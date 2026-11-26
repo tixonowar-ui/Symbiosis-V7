@@ -3,15 +3,24 @@ import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 import type { ActionKey } from '@generated/types/atlas.js';
 import {
+  HOST_OWNER_BIND_FINALS,
   HOST_OWNER_PROFILE_CREATE,
   HOST_SEAT_ACK,
   hostSeatAckPayloadValue,
   hostSeatViewValue,
+  hostOwnerBindPayloadValue,
+  type HostBindingFinal,
+  type HostBindingRow,
   type HostSeatEntry,
   type HostSeatApplicant,
   type HostSeatControlV3Message,
 } from '../shared/host-seat.js';
-import type { JsonObject, WorkflowCommandId, CommandReceipt } from '../shared/wire-protocol.js';
+import type {
+  JsonObject,
+  WorkflowCommandId,
+  WorkflowCommandCapabilityId,
+  CommandReceipt,
+} from '../shared/wire-protocol.js';
 import type { NetworkWorkflowRequest } from '../shared/network-application.js';
 import type {
   FormActionIntentV2Message,
@@ -19,6 +28,7 @@ import type {
   ProjectionSnapshotV2Message,
 } from '../shared/wire-v2-protocol.js';
 import { loadDeviceId } from '../persistence/index.js';
+import { readDeviceInstallationIdentity } from '../persistence/network-installation-identity.js';
 import {
   readCampaignCreationCursor,
   readLocalGmContext,
@@ -36,6 +46,12 @@ import {
   selectHostLocalFinals,
   beginHostLocalSeatHandoff,
   ackHostLocalSeatHandoff,
+  selectHostBindingFinals,
+  bindHostLocalFinals,
+  deferHostLocalBinding,
+  resumeHostLocalBinding,
+  readHostBindingContinuations,
+  readHostBindingReceiptForSelector,
   readHostLocalProfileScope,
   readHostLocalTerminalApplicant,
   readHostLocalTerminalApplicants,
@@ -71,6 +87,7 @@ type RestoreReason = Exclude<Reason, 'ADDRESSABLE_ROUTE'>;
 type Grant =
   | { role: 'LEGACY' }
   | { role: 'WAITING' }
+  | { role: 'SELECTOR' }
   | { role: 'GM'; gmContextId: string; campaignId: string }
   | {
       role: 'CANDIDATE';
@@ -84,6 +101,7 @@ export interface HostSeatClient {
   readonly network: LocalNetworkConnection;
   readonly campaign: CampaignConnection;
   readonly trusted: () => boolean;
+  readonly supports?: (id: WorkflowCommandCapabilityId) => boolean;
   readonly send: (message: LocalNetworkHostMessage) => void;
   readonly revoke: (scope: 'CONNECTION' | 'HANDOFF') => void;
   readonly characterContextId: () => string | null;
@@ -92,7 +110,7 @@ export interface HostSeatClient {
     ids: readonly string[],
   ) => readonly CommandReceipt[];
   readonly capabilities: (
-    role: 'GM' | 'CANDIDATE' | 'PLAYER' | null,
+    role: 'GM' | 'SELECTOR' | 'CANDIDATE' | 'PLAYER' | null,
   ) => readonly WorkflowCommandId[];
   readonly restoreGm: (
     origin: HostSeatOrigin,
@@ -115,6 +133,7 @@ function deliverySource(view: Snapshot) {
     formId: base.formId,
     revision: view.revisions.projectionRevision,
     virtual: typeof p['hostSeatView'] === 'string',
+    selectorRows: p['hostSeatView'] === 'BIND_SELECTOR' ? selectorRowsFromPayload(p) : null,
     terminalResultReadOnly:
       hostView?.hostSeatView === 'ACTIVE' && hostView.terminalResultReadOnly === true,
     campaignId: typeof p['campaignId'] === 'string' ? p['campaignId'] : null,
@@ -128,10 +147,21 @@ function deliverySource(view: Snapshot) {
     })),
   };
 }
+function selectorRowsFromPayload(payload: JsonObject): readonly HostBindingRow[] {
+  const view = hostSeatViewValue(payload);
+  return view.hostSeatView === 'BIND_SELECTOR' ? view.rows : denied();
+}
+function descriptor(row: HostBindingRow): HostBindingFinal {
+  const { sourceUuid, finalSnapshotVersion, metadataRevision, candidateSnapshotChecksum } = row;
+  return { sourceUuid, finalSnapshotVersion, metadataRevision, candidateSnapshotChecksum };
+}
 type NativeOrigin = { formId: string; revision: number };
 type ConnectionState = {
+  delivered: boolean;
   hostWorkflows: readonly WorkflowCommandId[];
   proof: string | null;
+  bindReplayProof: string | null;
+  acknowledgedProof: string | null;
   last: ReturnType<typeof deliverySource> | null;
   addressed: string | null;
   manageOrigin: HostSeatOrigin | null;
@@ -166,6 +196,8 @@ type Dependencies = {
   conflictingOperationPending: (id: string) => boolean;
   readApplicant: (origin: HostSeatOrigin, requestId: string) => HostSeatRequest | null;
   readScene: (origin: HostSeatOrigin) => { sceneId: string; included: readonly string[] } | null;
+  listUnassignedBindingFinals?: () => readonly HostBindingRow[];
+  readUnassignedBindingFinal?: (sourceUuid: string) => HostBindingRow;
 };
 
 export function createHostLocalSeatRuntime(d: Dependencies) {
@@ -180,7 +212,10 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     let item = sockets.get(c);
     if (!item) {
       item = {
+        delivered: false,
         proof: null,
+        bindReplayProof: null,
+        acknowledgedProof: null,
         last: null,
         addressed: null,
         manageOrigin: null,
@@ -197,6 +232,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     if (!c.trusted() || !state || !k || k !== state.activeProof || !state.active)
       return { role: 'WAITING' };
     const t = state.active;
+    if (t.kind === 'SELECTOR') return { role: 'SELECTOR' };
     if (t.kind === 'GM')
       return { role: 'GM', gmContextId: t.origin.gmContextId, campaignId: t.origin.campaignId };
     if (t.kind === 'CANDIDATE')
@@ -369,6 +405,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
   }
   function assign(c: HostSeatClient, view: Snapshot) {
     const binding = entry(c);
+    binding.delivered = true;
     const { base, layers, assignment } = view.presentation;
     if (layers[0]?.formId === 'PLY-030' && !binding.hostWorkflows.includes(HOST_SEAT_ACK)) {
       binding.addressed = null;
@@ -378,8 +415,10 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         assignment.reason,
       );
     } else if (
-      base.roleFilteredPayload['hostSeatView'] === 'SETUP' &&
-      !binding.hostWorkflows.includes(HOST_OWNER_PROFILE_CREATE)
+      (base.roleFilteredPayload['hostSeatView'] === 'SETUP' &&
+        !binding.hostWorkflows.includes(HOST_OWNER_PROFILE_CREATE)) ||
+      (base.roleFilteredPayload['hostSeatView'] === 'BIND_CONFIRM' &&
+        !binding.hostWorkflows.includes(HOST_OWNER_BIND_FINALS))
     ) {
       view = {
         ...view,
@@ -388,7 +427,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
           base: {
             ...base,
             availableActionKeys: base.availableActionKeys.filter(
-              (key) => key !== 'APP-003::CTA::011',
+              (key) => key !== 'APP-003::CTA::011' && key !== 'APP-003::CTA::008',
             ),
           },
         },
@@ -454,11 +493,26 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
   function neutral(c: HostSeatClient, s: HostLocalSeatHandoff, id: string, reason: RestoreReason) {
     const pending = s.pending;
     entry(c).addressed = pending?.handoffId ?? null;
-    if (!pending)
+    if (!pending) {
+      const continuations = neutralContinuations(c, s);
+      if (continuations.length)
+        return hostSeatSnapshot(
+          { hostSeatView: 'DEFERRED', revision: s.revision, continuations },
+          id,
+          reason,
+          ['PLY-030::CTA::007'],
+        );
       return hostSeatSnapshot({ hostSeatView: 'WAITING', revision: s.revision }, id, reason);
+    }
     const target = hostSeatRecipient(pending.target);
     const returning =
       pending.target.kind === 'GM' && pending.target.destinationFormId === 'CMP-009';
+    const phase =
+      pending.target.kind === 'SELECTOR'
+        ? 'SELECTOR'
+        : pending.pendingContinuationId
+          ? 'TARGET'
+          : pending.bindingPhase;
     return hostSeatSnapshot(
       {
         hostSeatView: 'CURTAIN',
@@ -466,22 +520,54 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         handoffId: pending.handoffId,
         signedReturnContext: pending.signedReturnContext,
         target,
+        ...(phase ? { bindingPhase: phase } : {}),
         decision: returning ? 'RETURN_INITIATOR' : 'ACTIVATE_TARGET',
       },
       id,
       reason,
       returning
         ? ['PLY-030::CTA::006']
-        : pending.target.kind === 'CANDIDATE' && !pending.target.requestOrNull
-          ? ['PLY-030::CTA::004', 'PLY-030::CTA::008']
-          : ['PLY-030::CTA::001'],
+        : phase === 'SELECTOR'
+          ? ['PLY-030::CTA::003', 'PLY-030::CTA::008']
+          : phase === 'TARGET'
+            ? ['PLY-030::CTA::004', 'PLY-030::CTA::005']
+            : pending.target.kind === 'CANDIDATE' && !pending.target.requestOrNull
+              ? ['PLY-030::CTA::004', 'PLY-030::CTA::008']
+              : ['PLY-030::CTA::001'],
     );
+  }
+  function neutralContinuations(c: HostSeatClient, s: HostLocalSeatHandoff) {
+    if (
+      s.pending ||
+      s.setupOrNull ||
+      s.active?.kind !== 'GM' ||
+      s.active.destinationFormId !== 'CMP-009' ||
+      !s.activeProof ||
+      !s.bindingContinuations.length ||
+      !c.trusted()
+    )
+      return [];
+    for (const [other, binding] of sockets)
+      if (
+        other.trusted() &&
+        (binding.proof === s.activeProof || binding.acknowledgedProof === s.activeProof)
+      )
+        return [];
+    try {
+      safe(s.active.origin);
+      return readHostBindingContinuations(db, owner(), s.active.origin);
+    } catch (error) {
+      if (error instanceof NetworkApplicationStoreError) return [];
+      throw error;
+    }
   }
   function revoke() {
     ++epoch;
     for (const [socket, b] of sockets) {
       b.last = null;
       b.proof = null;
+      b.bindReplayProof = null;
+      b.acknowledgedProof = null;
       b.addressed = null;
       b.manageOrigin = null;
       b.nativeOrigin = null;
@@ -498,8 +584,14 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
   }
   function setup(s: HostLocalSeatHandoff, id: string, reason: RestoreReason) {
     const prep = s.setupOrNull ?? denied();
-    const keys: ActionKey[] = ['APP-003::CTA::005', 'APP-003::CTA::010', 'APP-003::CTA::011'];
-    if (roster(s, prep.origin).length === 0) keys.push('APP-003::CTA::004');
+    const bindingExisting = prep.mode === 'BIND_EXISTING';
+    const keys: ActionKey[] = ['APP-003::CTA::010', 'APP-003::CTA::011'];
+    if (bindingExisting) {
+      if (prep.selectedProfileOrNull) keys.unshift('APP-003::CTA::007');
+    } else {
+      keys.unshift('APP-003::CTA::005');
+      if (roster(s, prep.origin).length === 0) keys.push('APP-003::CTA::004');
+    }
     if (s.profiles.length) keys.push('APP-003::CTA::012');
     if (
       prep.selectedProfileOrNull &&
@@ -516,6 +608,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     return hostSeatSnapshot(
       {
         hostSeatView: 'SETUP',
+        ...(bindingExisting ? { bindingExisting: true as const } : {}),
         revision: s.revision,
         profiles: s.profiles.map((p) => ({ ...p })),
         selectedProfileOrNull: prep.selectedProfileOrNull && { ...prep.selectedProfileOrNull },
@@ -523,6 +616,55 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       id,
       reason,
       keys,
+    );
+  }
+  function bindingSelector(s: HostLocalSeatHandoff, id: string, reason: RestoreReason) {
+    const t = s.active,
+      selector = s.selectorOrNull;
+    if (t?.kind !== 'SELECTOR' || !selector) return denied();
+    const profile = { ...t.profile };
+    const rows = d.listUnassignedBindingFinals?.() ?? denied();
+    if (selector.formId === 'APP-003') {
+      const selected = selector.selectedFinals.map((expected) =>
+        rows.find((row) => isDeepStrictEqual(descriptor(row), expected)),
+      );
+      // Another operation can retire a row before reconnect. Keep an exit without
+      // disclosing its historic identity or silently substituting a new selection.
+      if (selected.every((row) => row !== undefined)) {
+        const deviceId = owner();
+        return hostSeatSnapshot(
+          {
+            hostSeatView: 'BIND_CONFIRM',
+            revision: s.revision,
+            profile,
+            rows: selected,
+            installationId:
+              readDeviceInstallationIdentity(db, deviceId)?.keyFingerprintSha256 ?? denied(),
+            deviceId,
+            selectorHandoffReceiptId: selector.selectorHandoffReceiptId,
+            signedReturnContext: selector.signedReturnContext,
+            selectionRevision: selector.selectionRevision,
+          },
+          id,
+          reason,
+          ['APP-003::CTA::008', 'APP-003::CTA::010'],
+        );
+      }
+    }
+    return hostSeatSnapshot(
+      {
+        hostSeatView: 'BIND_SELECTOR',
+        revision: s.revision,
+        profile,
+        rows: rows.map((row) => ({ ...row })),
+        selectedSourceUuids: [],
+        selectorHandoffReceiptId: selector.selectorHandoffReceiptId,
+      },
+      id,
+      reason,
+      selector.formId === 'APP-004' && rows.length
+        ? ['APP-004::CTA::009', 'APP-004::CTA::010']
+        : ['APP-004::CTA::010'],
     );
   }
   function manage(
@@ -537,7 +679,20 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       cursor = readCampaignCreationCursor(db, origin.gmContextId);
     binding.manageOrigin = origin;
     binding.nativeOrigin = { formId: cursor.formId, revision: cursor.revisions.projectionRevision };
+    binding.delivered = true;
     const seats = roster(s, origin);
+    const safeBindingBoundary =
+      d.heldNetworkConfiguration(origin.campaignId) !== null &&
+      !d.conflictingOperationPending(origin.campaignId);
+    const bindingCanStart =
+      safeBindingBoundary &&
+      d.listUnassignedBindingFinals &&
+      d.readUnassignedBindingFinal &&
+      c.supports?.(HOST_OWNER_BIND_FINALS) === true;
+    const continuations =
+      safeBindingBoundary && s.active?.kind === 'GM' && s.bindingContinuations.length
+        ? readHostBindingContinuations(db, owner(), origin)
+        : [];
     const returnedProfiles =
       s.active?.kind === 'GM' && seats.length < 3
         ? s.profiles
@@ -558,6 +713,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         campaignId: origin.campaignId,
         gmContextId: origin.gmContextId,
         seats,
+        ...(continuations.length ? { continuations } : {}),
         ...(returnedProfiles.length ? { returnedProfiles } : {}),
       },
       id,
@@ -565,6 +721,8 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       [
         'CMP-009::CTA::001',
         ...(seats.length < 3 ? ['CMP-009::CTA::002' as const] : []),
+        ...(bindingCanStart ? ['CMP-009::CTA::005' as const] : []),
+        ...(continuations.length ? ['CMP-009::CTA::006' as const] : []),
         ...(returnedProfiles.length ? ['CMP-009::CTA::004' as const] : []),
       ],
     );
@@ -573,7 +731,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     const t = s.active;
     if (t?.kind !== 'CANDIDATE') return denied();
     const selectedSourceUuids = s.candidateSelectionOrNull?.selectedSourceUuids ?? [];
-    const keys: ActionKey[] = ['APP-003::CTA::014'];
+    const keys: ActionKey[] = s.candidateFromBinding ? [] : ['APP-003::CTA::014'];
     if (selectedSourceUuids.length < 3) keys.unshift('APP-003::CTA::001');
     if (selectedSourceUuids.length) keys.push('APP-003::CTA::009');
     return hostSeatSnapshot(
@@ -692,7 +850,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     const grant = authority(c),
       base = view.presentation.base,
       p = base.roleFilteredPayload;
-    if (grant.role === 'WAITING') return null;
+    if (grant.role === 'WAITING' || grant.role === 'SELECTOR') return null;
     const keys = new Set(base.availableActionKeys);
     const gm = grant.role === 'GM' || (grant.role === 'LEGACY' && view.projectionRole === 'gm');
     if (
@@ -987,6 +1145,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         if (state?.activeProof !== s.activeProof) denied();
       };
     let native: Snapshot;
+    if (t.kind === 'SELECTOR') return bindingSelector(s, id, reason);
     if (t.kind === 'GM') {
       const virtual =
         !s.gmDestinationConfirmed && ['CMP-009', 'PLY-027'].includes(t.destinationFormId);
@@ -1151,12 +1310,15 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     const s = fresh(),
       b = entry(c),
       key = m.deliveryKeyOrNull ? digest(m.deliveryKeyOrNull) : null;
+    const canRecoverBinding = !b.delivered || (key !== null && b.bindReplayProof === key);
     b.last = null;
     b.addressed = null;
     b.manageOrigin = null;
     b.nativeOrigin = null;
     const supportsHandoff = m.supportedWorkflowCommandIds.includes(HOST_SEAT_ACK);
+    b.acknowledgedProof = null;
     b.proof = supportsHandoff && key && key === s.activeProof ? key : null;
+    b.bindReplayProof = supportsHandoff && (canRecoverBinding || b.proof !== null) ? key : null;
     b.hostWorkflows = [];
     function publish(view: Snapshot, executable: readonly WorkflowCommandId[]) {
       c.send({
@@ -1167,12 +1329,14 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         revisions: view.revisions,
       });
       b.hostWorkflows = executable.filter(
-        (id) => id === HOST_SEAT_ACK || id === HOST_OWNER_PROFILE_CREATE,
+        (id) =>
+          id === HOST_SEAT_ACK || id === HOST_OWNER_PROFILE_CREATE || id === HOST_OWNER_BIND_FINALS,
       );
       assign(c, view);
     }
     function waitWithoutGrant() {
       b.proof = null;
+      b.bindReplayProof = null;
       b.addressed = null;
       b.manageOrigin = null;
       b.nativeOrigin = null;
@@ -1190,11 +1354,45 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     const role =
       b.proof && s.setupOrNull
         ? 'GM'
-        : grant.role === 'GM' || grant.role === 'PLAYER' || grant.role === 'CANDIDATE'
+        : grant.role === 'GM' ||
+            grant.role === 'PLAYER' ||
+            grant.role === 'CANDIDATE' ||
+            grant.role === 'SELECTOR'
           ? grant.role
           : null;
     if (!supportsHandoff || !c.capabilities(role).includes(HOST_SEAT_ACK))
       return waitWithoutGrant();
+    if (
+      canRecoverBinding &&
+      key &&
+      b.proof === null &&
+      m.unacknowledgedCommandIds.length === 1 &&
+      m.supportedWorkflowCommandIds.includes(HOST_OWNER_BIND_FINALS)
+    ) {
+      const saved = readHostBindingReceiptForSelector(
+        db,
+        owner(),
+        m.unacknowledgedCommandIds[0]!,
+        key,
+      );
+      if (saved?.binding) {
+        // Only the issuer's receipt crosses this recovery channel. Later roles receive their own delivery.
+        c.send({
+          protocolVersion: 1,
+          messageType: 'command.replay',
+          lifecycleState: 'IDEMPOTENT_REPLAY',
+          receipt: {
+            commandId: saved.commandId,
+            receiptId: saved.receiptId,
+            revisions: hostSeatVector(saved.revision),
+            result: saved.binding,
+          },
+        });
+        b.bindReplayProof = null;
+        publish(neutral(c, s, m.requestId, 'RECONNECT'), [HOST_SEAT_ACK]);
+        return;
+      }
+    }
     const view = await destination(c, s, m.requestId, 'RECONNECT', m.unacknowledgedCommandIds);
     const historical = deliverySource(view).terminalResultReadOnly;
     const executable = c
@@ -1203,13 +1401,21 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         (id) =>
           m.supportedWorkflowCommandIds.includes(id) &&
           (!historical || id === HOST_SEAT_ACK) &&
-          (!s.setupOrNull || id === HOST_SEAT_ACK || id === HOST_OWNER_PROFILE_CREATE),
+          (!s.setupOrNull || id === HOST_SEAT_ACK || id === HOST_OWNER_PROFILE_CREATE) &&
+          (role !== 'SELECTOR' || id === HOST_SEAT_ACK || id === HOST_OWNER_BIND_FINALS),
       );
     if (!executable.includes(HOST_SEAT_ACK)) return waitWithoutGrant();
     if (b.proof && state?.activeProof === b.proof && state.active) {
       const now = authority(c);
       const ids = m.unacknowledgedCommandIds;
-      if (ids.length) {
+      if (
+        ids.length &&
+        !(
+          now.role === 'SELECTOR' &&
+          ids.length === 1 &&
+          view.presentation.base.roleFilteredPayload['hostSeatView'] === 'BIND_CONFIRM'
+        )
+      ) {
         const receipts = historical
           ? []
           : now.role === 'PLAYER' || (now.role === 'CANDIDATE' && now.networkScopeIdOrNull !== null)
@@ -1287,13 +1493,15 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     const command =
       m.messageType === 'command.request' && m.commandKind === 'workflow-command' ? m : null;
     const ack = command?.workflowCommandId === HOST_SEAT_ACK ? command : null,
-      create = command?.workflowCommandId === HOST_OWNER_PROFILE_CREATE ? command : null;
-    if (!enabled && !control && !create && !nav) return false;
+      create = command?.workflowCommandId === HOST_OWNER_PROFILE_CREATE ? command : null,
+      bind = command?.workflowCommandId === HOST_OWNER_BIND_FINALS ? command : null;
+    if (!enabled && !control && !create && !bind && !nav) return false;
     const key = nav?.actionKey;
     if (
       !enabled &&
       !control &&
       !create &&
+      !bind &&
       key !== 'CMP-008::CTA::001' &&
       key !== 'CMP-009::CTA::001' &&
       key !== 'NET-017::CTA::006'
@@ -1343,8 +1551,14 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         assign(c, checked);
         return true;
       }
-      if (control?.operation === 'ENTER_SETUP') {
-        currentNav(c, control.expectedProjectionRevision, 'CMP-009::CTA::002', 'CMP-009');
+      if (control?.operation === 'ENTER_SETUP' || control?.operation === 'ENTER_BIND_SETUP') {
+        const bindingExisting = control.operation === 'ENTER_BIND_SETUP';
+        currentNav(
+          c,
+          control.expectedProjectionRevision,
+          bindingExisting ? 'CMP-009::CTA::005' : 'CMP-009::CTA::002',
+          'CMP-009',
+        );
         const grant = authority(c),
           origin = b.manageOrigin ?? denied();
         if (
@@ -1365,6 +1579,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
             activeProof: b.proof,
             origin: scoped,
             setupProof: key,
+            ...(bindingExisting ? { mode: 'BIND_EXISTING' as const } : {}),
           },
           () => {
             if (!c.trusted() || c.campaign.gmLocalContextId !== origin.gmContextId) denied();
@@ -1388,7 +1603,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         assign(c, setup(next, control.requestId, 'FORM_ACTION'));
         return true;
       }
-      if (!enabled) return false;
+      if (!enabled) return bind ? denied() : false;
       if (ack) {
         const payload = hostSeatAckPayloadValue(ack.payload),
           revision = idVector(ack.expectedRevisions),
@@ -1428,12 +1643,126 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         if (!out.replayed) {
           const next = fresh();
           revoke();
+          // The addressed GM has acknowledged and is about to resume with its new key.
+          // A second neutral socket must not start another transfer during that gap.
+          b.acknowledgedProof = next.activeProof;
           broadcast(next, c, ack.commandId);
         }
         result(c, out, { handoffId: payload.handoffId, decision: payload.decision });
         return true;
       }
       const guard = () => licensed(c, s);
+      if (bind) {
+        const payload = hostOwnerBindPayloadValue(bind.payload);
+        const expectedRevision = idVector(bind.expectedRevisions);
+        if (
+          bind.role !== 'player' ||
+          bind.commandId !== payload.commandId ||
+          expectedRevision !== payload.stateRevision ||
+          expectedRevision !== payload.projectionRevision
+        )
+          return denied();
+        const proof = b.bindReplayProof ?? b.proof ?? denied();
+        const out = bindHostLocalFinals(
+          db,
+          owner(),
+          {
+            commandId: bind.commandId,
+            expectedRevision,
+            activeProof: proof,
+            payload,
+          },
+          (actual, phase) => {
+            if (
+              !c.trusted() ||
+              readDeviceInstallationIdentity(db, owner())?.keyFingerprintSha256 !==
+                payload.installationId
+            )
+              denied();
+            if (phase === 'REPLAY') return;
+            guard();
+            currentNav(c, expectedRevision, 'APP-003::CTA::008', 'APP-003');
+            const t = actual.active;
+            if (t?.kind !== 'SELECTOR' || !b.hostWorkflows.includes(HOST_OWNER_BIND_FINALS))
+              return denied();
+            safe(t.origin);
+            for (const expected of payload.selectedFinals) {
+              const current = d.readUnassignedBindingFinal?.(expected.sourceUuid) ?? denied();
+              if (!isDeepStrictEqual(descriptor(current), expected)) denied();
+            }
+          },
+        );
+        completed = true;
+        const receipt = {
+          commandId: out.receipt.commandId,
+          receiptId: out.receipt.receiptId,
+          revisions: hostSeatVector(out.receipt.revision),
+          result: out.receipt.binding ?? denied(),
+        };
+        if (out.replayed) {
+          c.send({
+            protocolVersion: 1,
+            messageType: 'command.replay',
+            lifecycleState: 'IDEMPOTENT_REPLAY',
+            receipt,
+          });
+          return true;
+        }
+        const next = fresh();
+        revoke();
+        b.bindReplayProof = proof;
+        broadcast(next, c, bind.commandId);
+        c.send({
+          protocolVersion: 1,
+          messageType: 'command.result',
+          lifecycleState: 'COMMITTED',
+          receipt,
+        });
+        assign(c, neutral(c, next, bind.commandId, 'COMMAND_DESTINATION'));
+        return true;
+      }
+      if (control?.operation === 'RESUME_BINDING') {
+        const fromGm = b.last?.formId === 'CMP-009';
+        currentNav(
+          c,
+          control.expectedProjectionRevision,
+          fromGm ? 'CMP-009::CTA::006' : 'PLY-030::CTA::007',
+          fromGm ? 'CMP-009' : 'PLY-030',
+        );
+        const t = s.active;
+        if (t?.kind !== 'GM') return denied();
+        const continuation =
+          readHostBindingContinuations(db, owner(), t.origin).find(
+            (x) => x.pendingContinuationId === control.pendingContinuationId,
+          ) ?? denied();
+        resumeHostLocalBinding(
+          db,
+          owner(),
+          {
+            commandId: control.requestId,
+            expectedRevision: s.revision,
+            activeProof: s.activeProof,
+            origin: t.origin,
+            continuation,
+          },
+          (actual) => {
+            if (fromGm) licensed(c, actual);
+            else if (
+              !neutralContinuations(c, actual).some(
+                (row) => row.pendingContinuationId === control.pendingContinuationId,
+              )
+            )
+              denied();
+            safe(t.origin);
+          },
+        );
+        completed = true;
+        const next = fresh();
+        revoke();
+        broadcast(next, c, control.requestId);
+        assign(c, neutral(c, next, control.requestId, 'FORM_ACTION'));
+        return true;
+      }
       if (create) {
         const prep = s.setupOrNull ?? denied(),
           label = create.payload['targetProfileLabel'];
@@ -1513,7 +1842,8 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         nav &&
         (key === 'APP-003::CTA::004' ||
           key === 'APP-003::CTA::005' ||
-          key === 'APP-003::CTA::010' ||
+          key === 'APP-003::CTA::007' ||
+          (key === 'APP-003::CTA::010' && s.setupOrNull !== null) ||
           key === 'APP-003::CTA::013')
       ) {
         currentNav(c, nav.expectedProjectionRevision, nav.actionKey, nav.sourceFormId);
@@ -1539,15 +1869,21 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
           return true;
         }
         const target: HostLocalSeatTarget =
-          key === 'APP-003::CTA::013'
+          key === 'APP-003::CTA::007'
             ? {
-                kind: 'CANDIDATE',
+                kind: 'SELECTOR',
                 origin: prep.origin,
                 profile: prep.selectedProfileOrNull ?? denied(),
-                networkScopeIdOrNull: null,
-                requestOrNull: null,
               }
-            : { kind: 'GM', origin: prep.origin, destinationFormId: 'CMP-009' };
+            : key === 'APP-003::CTA::013'
+              ? {
+                  kind: 'CANDIDATE',
+                  origin: prep.origin,
+                  profile: prep.selectedProfileOrNull ?? denied(),
+                  networkScopeIdOrNull: null,
+                  requestOrNull: null,
+                }
+              : { kind: 'GM', origin: prep.origin, destinationFormId: 'CMP-009' };
         if (
           target.kind === 'CANDIDATE' &&
           readHostLocalProfileScope(
@@ -1561,24 +1897,32 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         begin(c, s, target, nav.navigationRequestId);
         return true;
       }
-      if (nav && key === 'PLY-030::CTA::008') {
+      if (nav && (key === 'PLY-030::CTA::008' || key === 'PLY-030::CTA::005')) {
         const p = s.pending ?? denied();
         currentNav(c, nav.expectedProjectionRevision, nav.actionKey, nav.sourceFormId);
-        if (b.addressed !== p.handoffId) return denied();
-        cancelHostLocalCandidateCurtain(
-          db,
-          owner(),
-          {
-            commandId: nav.navigationRequestId,
-            expectedRevision: s.revision,
-            handoffId: p.handoffId,
-            signedReturnContext: p.signedReturnContext,
-          },
-          () => {
-            if (!c.trusted() || b.addressed !== p.handoffId) denied();
-            safe(p.target.origin);
-          },
-        );
+        if (
+          b.addressed !== p.handoffId ||
+          (key === 'PLY-030::CTA::005') !== Boolean(p.pendingContinuationId)
+        )
+          return denied();
+        const change = {
+          commandId: nav.navigationRequestId,
+          expectedRevision: s.revision,
+          handoffId: p.handoffId,
+          signedReturnContext: p.signedReturnContext,
+        };
+        const checkCurtain = () => {
+          if (!c.trusted() || b.addressed !== p.handoffId) denied();
+          safe(p.target.origin);
+        };
+        if (p.pendingContinuationId)
+          deferHostLocalBinding(
+            db,
+            owner(),
+            { ...change, pendingContinuationId: p.pendingContinuationId },
+            checkCurtain,
+          );
+        else cancelHostLocalCandidateCurtain(db, owner(), change, checkCurtain);
         completed = true;
         const next = fresh();
         revoke();
@@ -1588,6 +1932,55 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       }
       if (!b.proof || !s.active || b.proof !== s.activeProof) return denied();
       const active = s.active;
+      if (active.kind === 'SELECTOR') {
+        if (control?.operation === 'SELECT_BIND_FINALS') {
+          currentNav(c, control.expectedProjectionRevision, 'APP-004::CTA::009', 'APP-004');
+          const offered = b.last?.selectorRows ?? denied();
+          const selected = control.selectedSourceUuids.map((id) =>
+            descriptor(offered.find((row) => row.sourceUuid === id) ?? denied()),
+          );
+          if (
+            selected.length < 1 ||
+            selected.length > 3 ||
+            new Set(control.selectedSourceUuids).size !== selected.length
+          )
+            return denied();
+          selectHostBindingFinals(
+            db,
+            owner(),
+            {
+              commandId: control.requestId,
+              expectedRevision: s.revision,
+              activeProof: b.proof,
+              selectedFinals: selected,
+            },
+            () => {
+              guard();
+              safe(active.origin);
+              for (const expected of selected) {
+                const row = d.readUnassignedBindingFinal?.(expected.sourceUuid) ?? denied();
+                if (!isDeepStrictEqual(descriptor(row), expected)) denied();
+              }
+            },
+          );
+          completed = true;
+          assign(c, bindingSelector(fresh(), control.requestId, 'FORM_ACTION'));
+          return true;
+        }
+        if (nav && (key === 'APP-004::CTA::010' || key === 'APP-003::CTA::010')) {
+          currentNav(c, nav.expectedProjectionRevision, nav.actionKey, nav.sourceFormId);
+          begin(
+            c,
+            s,
+            { kind: 'GM', origin: active.origin, destinationFormId: 'CMP-009' },
+            nav.navigationRequestId,
+          );
+          return true;
+        }
+        // Native player routes include library, sheet, network and campaign operations.
+        // A selector is entitled only to the two host presentations above.
+        return denied();
+      }
       if (!b.last && isTerminalSource(active)) return denied();
       if (b.last?.terminalResultReadOnly && key !== 'NET-007::CTA::005') {
         if (!nav || (key !== 'NET-007::CTA::001' && key !== 'NET-027::CTA::002')) return denied();
@@ -1714,6 +2107,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
             key === 'NET-003::CTA::005' ||
             key === 'NET-007::CTA::005')
         ) {
+          if (key === 'APP-003::CTA::014' && s.candidateFromBinding) return denied();
           currentNav(c, nav.expectedProjectionRevision, nav.actionKey, nav.sourceFormId);
           begin(
             c,

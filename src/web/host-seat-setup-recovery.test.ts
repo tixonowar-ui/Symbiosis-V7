@@ -1,11 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { HOST_OWNER_PROFILE_CREATE, HOST_SEAT_ACK } from '@shared/host-seat.js';
+import {
+  HOST_OWNER_BIND_FINALS,
+  HOST_OWNER_PROFILE_CREATE,
+  HOST_SEAT_ACK,
+  type HostOwnerBindPayload,
+} from '@shared/host-seat.js';
 import {
   CAMPAIGN_LIFECYCLE_WORKFLOW_IDS,
   campaignLifecycleGmActions,
   type CampaignLifecycleGmProjection,
 } from '@shared/campaign-lifecycle.js';
 import {
+  decodeClientMessage,
   decodeClientMessageV2,
   decodeClientMessageV3,
   encodeHostMessageV2,
@@ -115,6 +121,176 @@ async function start(states: WebClientState[]) {
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   return client;
 }
+
+describe('interrupted device-library binding', () => {
+  const profile = { targetLocalOwnerId: campaignId, targetProfileLabel: 'Владелец у окна' };
+  const row = {
+    name: 'Приватный оригинал',
+    sourceUuid: '00000000-0000-4000-8000-000000000020',
+    finalSnapshotVersion: 3,
+    metadataRevision: 1,
+    candidateSnapshotChecksum: 'c'.repeat(64),
+  };
+  const confirm = {
+    hostSeatView: 'BIND_CONFIRM',
+    profile,
+    rows: [row],
+    deviceId,
+    installationId: 'b'.repeat(64),
+    selectorHandoffReceiptId: receiptId,
+    signedReturnContext: 'signed-selector-only',
+    selectionRevision: 5,
+    revision: 5,
+  } as const;
+  const capabilities = [HOST_SEAT_ACK, HOST_OWNER_BIND_FINALS] as const;
+  const submit = async () => {
+    vi.stubGlobal('WebSocket', Socket);
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(JSON.stringify({ deviceId }))));
+    writeHostDelivery({
+      ...previous,
+      targetFingerprint: reconnectFingerprint({ kind: 'SELECTOR', ...profile }),
+    });
+    const states: WebClientState[] = [];
+    const client = await start(states);
+    const s = Socket.latest;
+    s.reconnect(
+      hostSeatSnapshot(confirm, resumeId(s), 'RECONNECT', ['APP-003::CTA::008']),
+      capabilities,
+    );
+    expect(states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { hostSeat: confirm } });
+    expect(client.requestFormAction('APP-003::CTA::008')).toEqual({ ok: true });
+    expect(states.at(-1)).toEqual({ kind: 'awaiting-snapshot', localHandoff: true });
+    const bind = JSON.parse(s.sent[1]!) as { commandId: string; payload: HostOwnerBindPayload };
+    expect(bind.payload.selectedFinals.map((r) => r.sourceUuid)).toEqual([row.sourceUuid]);
+    const storage = sessionStorage.getItem(HOST_DELIVERY_STORAGE);
+    expect(storage).toContain(bind.commandId);
+    for (const privateValue of [
+      row.name,
+      row.sourceUuid,
+      row.candidateSnapshotChecksum,
+      confirm.signedReturnContext,
+      profile.targetProfileLabel,
+    ])
+      expect(storage).not.toContain(privateValue);
+    client.disconnect();
+    const recovered: WebClientState[] = [];
+    await start(recovered);
+    const restarted = Socket.latest;
+    const probe = restarted.open();
+    expect(probe).toMatchObject({
+      messageType: 'host.seat.control',
+      deliveryKeyOrNull: previous.key,
+      unacknowledgedCommandIds: [bind.commandId],
+    });
+    if (probe.messageType !== 'host.seat.control' || probe.operation !== 'RESUME')
+      throw Error('Expected a selector probe');
+    return { restarted, recovered, id: probe.requestId, bind, original: s.sent[1] };
+  };
+
+  it.each([false, true])(
+    'resubmits the same id and payload only for a byte-identical live selector confirmation (changed=%s)',
+    async (changed) => {
+      const { restarted, recovered, id, original } = await submit();
+      const fresh = changed ? { ...confirm, rows: [{ ...row, metadataRevision: 2 }] } : confirm;
+      restarted.reconnect(
+        hostSeatSnapshot(fresh, id, 'RECONNECT', ['APP-003::CTA::008']),
+        capabilities,
+      );
+      if (changed) {
+        expect(restarted.sent).toHaveLength(1);
+        expect(recovered.at(-1)).toMatchObject({ kind: 'ready', snapshot: { hostSeat: fresh } });
+        expect(sessionStorage.getItem(HOST_DELIVERY_STORAGE)).not.toContain('pendingBinding');
+      } else {
+        expect(restarted.sent[1]).toBe(original);
+        expect(recovered.some((s) => s.kind === 'ready')).toBe(false);
+      }
+    },
+  );
+
+  it.each(['exact', 'other final', 'other recipient', 'already handed on'] as const)(
+    'keeps a recovered binding receipt off the neutral surface (%s)',
+    async (change) => {
+      const { restarted, recovered, id, bind } = await submit();
+      const result = {
+        ...profile,
+        bindingReceiptId: gmContextId,
+        grantId: receiptId,
+        pendingContinuationId: deviceId,
+        selectedFinals:
+          change === 'other final'
+            ? [{ ...bind.payload.selectedFinals[0], sourceUuid: deviceId }]
+            : bind.payload.selectedFinals,
+      };
+      restarted.onmessage?.({
+        data: JSON.stringify({
+          messageType: 'command.replay',
+          protocolVersion: 1,
+          lifecycleState: 'IDEMPOTENT_REPLAY',
+          receipt: {
+            commandId: bind.commandId,
+            receiptId: gmContextId,
+            revisions: hostSeatVector(6),
+            result,
+          },
+        }),
+      });
+      if (change === 'already handed on') {
+        restarted.reconnect(
+          hostSeatSnapshot({ hostSeatView: 'WAITING', revision: 8 }, id, 'RECONNECT'),
+          [],
+        );
+      } else if (change !== 'other final') {
+        const curtain = {
+          hostSeatView: 'CURTAIN',
+          target: {
+            kind: 'CANDIDATE',
+            ...profile,
+            targetLocalOwnerId:
+              change === 'other recipient' ? deviceId : profile.targetLocalOwnerId,
+          },
+          bindingPhase: 'TARGET',
+          handoffId: receiptId,
+          signedReturnContext: 'current-target',
+          decision: 'ACTIVATE_TARGET',
+          revision: 6,
+        } as const;
+        restarted.reconnect(
+          hostSeatSnapshot(curtain, id, 'RECONNECT', ['PLY-030::CTA::004', 'PLY-030::CTA::005']),
+        );
+      }
+      if (change === 'other final' || change === 'other recipient') {
+        expect(restarted.sent).toHaveLength(2);
+        expect(decodeClientMessage(restarted.sent[1]!, WEB_PROTOCOL_VOCABULARY)).toEqual({
+          ok: true,
+          value: {
+            messageType: 'protocol.refusal',
+            protocolVersion: 1,
+            refusal: { code: 'UNRECOGNIZED', path: '$.ordinarySeat', value: null },
+            relatedCommandId: null,
+          },
+        });
+        expect(restarted.readyState).toBe(3);
+      } else {
+        expect(restarted.sent).toHaveLength(1);
+      }
+      if (change === 'exact')
+        expect(recovered.at(-1)).toMatchObject({
+          kind: 'ready',
+          snapshot: {
+            hostSeat: { hostSeatView: 'CURTAIN', target: { kind: 'CANDIDATE', ...profile } },
+          },
+        });
+      else if (change === 'already handed on')
+        expect(recovered.at(-1)).toMatchObject({
+          kind: 'ready',
+          snapshot: { hostSeat: { hostSeatView: 'WAITING' }, availableActionKeys: [] },
+        });
+      else expect(recovered.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
+      expect(JSON.stringify(recovered)).not.toContain(row.sourceUuid);
+      expect(JSON.stringify(recovered)).not.toContain(row.name);
+    },
+  );
+});
 
 function manage(
   id: string,

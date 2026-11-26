@@ -1,4 +1,5 @@
 import type { NpcLobbyProjectionFields } from '../../shared/npc-presentation.js';
+import type { HostBindingRow } from '../../shared/host-owner-binding.js';
 import {
   campaignLifecycleGmProjectionValue,
   campaignLifecycleGmActions,
@@ -607,19 +608,24 @@ function publicText(value: JsonValue | undefined): string {
     throw new Error('network public text unavailable');
   return value;
 }
+export function bindingOriginalSummary(c: NetworkPreparedCandidate): HostBindingRow {
+  const metadata = publicObject(c.exportDocument['metadata']);
+  return {
+    sourceUuid: c.descriptor.sourceUuid,
+    finalSnapshotVersion: c.descriptor.finalSnapshotVersion,
+    metadataRevision: c.descriptor.metadataRevision,
+    candidateSnapshotChecksum: c.descriptor.sourceChecksum,
+    name: publicText(metadata['name']),
+  };
+}
 export function candidateSummary(
   c: NetworkPreparedCandidate,
   tabId: string,
 ): PublicFinalCandidateSummary {
-  const metadata = publicObject(c.exportDocument['metadata']);
   return {
-    sourceUuid: c.descriptor.sourceUuid,
+    ...bindingOriginalSummary(c),
     sourceSnapshotId: c.descriptor.sourceSnapshotId,
-    finalSnapshotVersion: c.descriptor.finalSnapshotVersion,
-    metadataRevision: c.descriptor.metadataRevision,
-    candidateSnapshotChecksum: c.descriptor.sourceChecksum,
     requestedControllerSeat: tabId,
-    name: publicText(metadata['name']),
   };
 }
 export function networkCapacity(

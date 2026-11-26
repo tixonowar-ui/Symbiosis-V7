@@ -11,7 +11,11 @@ import {
 import { createHostLocalSeatRuntime, type HostSeatClient } from './host-local-seat-runtime.js';
 import { restoreHostSeatGmForm } from './host-seat-gm-return.js';
 import type { WorkflowCommandCapabilityId } from '../shared/wire-protocol.js';
-import { HOST_OWNER_PROFILE_CREATE, HOST_SEAT_ACK } from '../shared/host-seat.js';
+import {
+  HOST_OWNER_BIND_FINALS,
+  HOST_OWNER_PROFILE_CREATE,
+  HOST_SEAT_ACK,
+} from '../shared/host-seat.js';
 import { loadEnemyAuthoringSourceCatalog } from './enemy-authoring-catalog.js';
 import { loadNpcAuthoringSourceCatalog } from './npc-catalog.js';
 import { loadNpcArtCatalog } from './npc-art.js';
@@ -829,6 +833,7 @@ function confirmedPlayerContext(
   return (
     current.contextId !== null &&
     deviceIdentityMatches(dependencies, current.deviceId) &&
+    navigationContextProfileMatches(dependencies, current) &&
     (current.identityDraftScope === null || isDeepStrictEqual(active, current.identityDraftScope))
   );
 }
@@ -989,6 +994,42 @@ function characterVisibleToOwner(
   );
 }
 
+function characterProfileMatches(
+  dependencies: NavigationDependencies,
+  deviceId: string,
+  characterId: string,
+): boolean {
+  // Older wizard drafts can predate an explicit device owner. A recorded owner survives reset.
+  const originalDevice = readLocalCharacterOwner(dependencies.database, characterId)?.ownerDeviceId;
+  return (
+    (originalDevice == null || originalDevice === deviceId) &&
+    readHostLocalCharacterOwner(dependencies.database, deviceId, characterId) ===
+      (dependencies.candidate?.targetLocalOwnerId ?? null)
+  );
+}
+
+function navigationContextProfileMatches(
+  dependencies: NavigationDependencies,
+  context: ConfirmedNavigationContext,
+): boolean {
+  const { deviceId, entityLocalCharacterId, identityDraftScope } = context;
+  if (
+    entityLocalCharacterId !== null &&
+    !characterProfileMatches(dependencies, deviceId, entityLocalCharacterId)
+  )
+    return false;
+  if (identityDraftScope === null) return true;
+  const draft = identityDraftScope.characterDraftId;
+  if (characterProfileMatches(dependencies, deviceId, draft)) return true;
+  // A fresh candidate has a scoped runtime identity draft before its first durable checkpoint.
+  return (
+    dependencies.candidate !== undefined &&
+    dependencies.identityDraft.readScope(identityDraftScope) !== null &&
+    readLocalCharacterOwner(dependencies.database, draft) === null &&
+    readHostLocalCharacterOwner(dependencies.database, deviceId, draft) === null
+  );
+}
+
 function chr001Navigation(
   message: FormActionIntentV2Message,
   current: ConfirmedPlayerContext,
@@ -1058,6 +1099,8 @@ function currentNavigationRevisions(
   if (connection.campaign.gmLocalContextId !== null)
     return dependencies.campaignCreation.currentVector(connection.campaign);
   const current = connection.current;
+  if (current !== null && !navigationContextProfileMatches(dependencies, current))
+    return checkedRevisions(dependencies.readRevisions());
   if (current?.postSaveScopeId !== undefined)
     return postSaveRevisions(postSavePresentationHead(current, dependencies));
   if (current === null || current.entityLocalCharacterId === null) {
@@ -2448,6 +2491,32 @@ function addressableRouteRefusal(
   };
 }
 
+function navigationReplayVisible(
+  dependencies: NavigationDependencies,
+  context: ConfirmedNavigationContext,
+  terminal: AddressableRouteTerminal | FormActionTerminal,
+): boolean {
+  if (!deviceIdentityMatches(dependencies, context.deviceId)) return false;
+  if (!navigationContextProfileMatches(dependencies, context)) return false;
+  if (
+    terminal.messageType !== 'projection.snapshot' ||
+    terminal.presentation.base.formId !== 'APP-004'
+  )
+    return true;
+  const rows = terminal.presentation.base.roleFilteredPayload['libraryEntries'];
+  return (
+    Array.isArray(rows) &&
+    rows.every(
+      (row: unknown) =>
+        typeof row === 'object' &&
+        row !== null &&
+        'localCharacterId' in row &&
+        typeof row.localCharacterId === 'string' &&
+        characterVisibleToOwner(dependencies, context.deviceId, row.localCharacterId),
+    )
+  );
+}
+
 function handleAddressableRoute(
   socket: WebSocket,
   message: AddressableRouteIntentV2Message,
@@ -2471,7 +2540,7 @@ function handleAddressableRoute(
       }
       if (
         known.nextContext !== undefined &&
-        !deviceIdentityMatches(dependencies, known.nextContext.deviceId)
+        !navigationReplayVisible(dependencies, known.nextContext, known.terminal)
       ) {
         sendCheckedV2(
           socket,
@@ -3387,7 +3456,7 @@ function handleFormAction(
       }
       if (
         known.nextContext !== undefined &&
-        !deviceIdentityMatches(dependencies, known.nextContext.deviceId)
+        !navigationReplayVisible(dependencies, known.nextContext, known.terminal)
       ) {
         sendCheckedV2(
           socket,
@@ -4078,7 +4147,16 @@ function knownCommandById(
   dependencies: NavigationDependencies,
 ): CommandJournalEntry | undefined {
   const inMemory = commandJournal.get(commandId);
-  if (inMemory !== undefined) return inMemory;
+  if (inMemory !== undefined) {
+    return inMemory.durableCharacterId === undefined ||
+      characterProfileMatches(
+        dependencies,
+        loadDeviceId(dependencies.database),
+        inMemory.durableCharacterId,
+      )
+      ? inMemory
+      : undefined;
+  }
   const durableCommand = loadCreationWizardCommandByCommandId(
     dependencies.database,
     commandId,
@@ -4086,12 +4164,14 @@ function knownCommandById(
     dependencies.symbiontCatalog,
   );
   if (durableCommand === null) return undefined;
-  const owner = readHostLocalCharacterOwner(
-    dependencies.database,
-    loadDeviceId(dependencies.database),
-    durableCommand.durableCheckpoint.localCharacter.localCharacterId,
-  );
-  if (owner !== (dependencies.candidate?.targetLocalOwnerId ?? null)) return undefined;
+  if (
+    !characterProfileMatches(
+      dependencies,
+      loadDeviceId(dependencies.database),
+      durableCommand.durableCheckpoint.localCharacter.localCharacterId,
+    )
+  )
+    return undefined;
   const entry = {
     durableCharacterId: durableCommand.durableCheckpoint.localCharacter.localCharacterId,
     request: durableCommand.request,
@@ -4427,6 +4507,18 @@ function handleLocalPostSaveCommand(
   }
 }
 
+function postSaveReceiptProfileMatches(
+  dependencies: NavigationDependencies,
+  device: string,
+  entry: NonNullable<ReturnType<typeof readPostSaveCommandById>>,
+): boolean {
+  const receipt = entry.command.receipt as unknown as CommandReceipt<PostSaveCommandResult>;
+  return (
+    characterProfileMatches(dependencies, device, entry.head.scope.entityId) &&
+    characterProfileMatches(dependencies, device, receipt.result.targetEntityId)
+  );
+}
+
 function handleCommandRequest(
   socket: WebSocket,
   message: CommandRequest,
@@ -4444,18 +4536,12 @@ function handleCommandRequest(
       return;
     }
   }
-  const priorPostSave = readPostSaveCommandById(
-    dependencies.database,
-    message.commandId,
-    loadDeviceId(dependencies.database),
-  );
+  const device = loadDeviceId(dependencies.database);
+  const priorPostSave = readPostSaveCommandById(dependencies.database, message.commandId, device);
   if (
     priorPostSave !== null &&
-    !characterVisibleToOwner(
-      dependencies,
-      loadDeviceId(dependencies.database),
-      priorPostSave.head.scope.entityId,
-    )
+    (!characterVisibleToOwner(dependencies, device, priorPostSave.head.scope.entityId) ||
+      !postSaveReceiptProfileMatches(dependencies, device, priorPostSave))
   ) {
     sendChecked(
       socket,
@@ -6152,13 +6238,15 @@ function handleReconnect(
 function loadAcknowledgedRandomDestination(
   dependencies: NavigationDependencies,
 ): DurableCreationWizardCheckpoint | undefined {
+  const device = loadDeviceId(dependencies.database);
   const candidates = listLocalCharacters(dependencies.database)
     .filter(
       (entry) =>
         (entry.lifecycleState === 'DRAFT' ||
           (entry.lifecycleState === 'FINAL' &&
             entry.payloadJson.includes('"finalizationStage"'))) &&
-        entry.payloadJson.includes('"randomSymbiontStage"'),
+        entry.payloadJson.includes('"randomSymbiontStage"') &&
+        characterProfileMatches(dependencies, device, entry.localCharacterId),
     )
     .map((entry) =>
       loadCreationWizardCheckpoint(
@@ -6176,13 +6264,15 @@ function loadAcknowledgedRandomDestination(
 function loadAcknowledgedSkillDestination(
   dependencies: NavigationDependencies,
 ): DurableCreationWizardCheckpoint | undefined {
+  const device = loadDeviceId(dependencies.database);
   const candidates = listLocalCharacters(dependencies.database)
     .filter(
       (entry) =>
         (entry.lifecycleState === 'DRAFT' ||
           (entry.lifecycleState === 'FINAL' &&
             entry.payloadJson.includes('"finalizationStage"'))) &&
-        entry.payloadJson.includes('"skillEligibilityStage"'),
+        entry.payloadJson.includes('"skillEligibilityStage"') &&
+        characterProfileMatches(dependencies, device, entry.localCharacterId),
     )
     .map((entry) =>
       loadCreationWizardCheckpoint(
@@ -6293,23 +6383,30 @@ function handleReconnectV2(
 
   const warningContext = connection.activeLayer?.dialogContext ?? null;
   if (warningContext !== null) {
-    advanceCreationWizardProjection(
-      dependencies.database,
-      warningContext.characterDraftId,
-      warningContext.wizardCheckpointId,
-      dependencies.skillStageCatalog,
-    );
+    if (characterProfileMatches(dependencies, deviceId, warningContext.characterDraftId))
+      advanceCreationWizardProjection(
+        dependencies.database,
+        warningContext.characterDraftId,
+        warningContext.wizardCheckpointId,
+        dependencies.skillStageCatalog,
+      );
     connection.activeLayer = null;
   }
 
   const shellRevisions = checkedRevisions(dependencies.readRevisions());
   const postSaveReplays = message.unacknowledgedCommandIds
     .map((id) => readPostSaveCommandById(dependencies.database, id, deviceId))
-    .filter((entry) => entry !== null);
+    .filter((entry) => entry !== null)
+    .filter((entry) => postSaveReceiptProfileMatches(dependencies, deviceId, entry));
   if (postSaveReplays.length > 1)
     throw new Error('reconnect has multiple pending post-save commands');
   let postSaveHead =
     postSaveReplays[0]?.head ?? readPostSaveCursor(dependencies.database, deviceId);
+  if (
+    postSaveHead?.scope.ownerContext === 'PLAYER_LOCAL' &&
+    !characterProfileMatches(dependencies, deviceId, postSaveHead.scope.entityId)
+  )
+    postSaveHead = null;
   if (postSaveHead?.scope.ownerContext === 'GM_ARCHIVE_EXPORT') {
     sendProtocolRefusal(socket, dependencies.vocabulary, {
       code: 'UNRECOGNIZED',
@@ -6322,7 +6419,12 @@ function handleReconnectV2(
   let restoreCursor: ConfirmedNavigationContext['restoredPostSaveCursor'];
   let replayViewCommandId: string | undefined;
   const storedRestore = readPostSaveRestoreCommand(dependencies.database, deviceId);
-  if (storedRestore !== null && postSaveReplays.length === 0) postSaveReplays.push(storedRestore);
+  if (
+    storedRestore !== null &&
+    postSaveReplays.length === 0 &&
+    postSaveReceiptProfileMatches(dependencies, deviceId, storedRestore)
+  )
+    postSaveReplays.push(storedRestore);
   for (const entry of postSaveReplays) {
     const receipt = entry.command.receipt as unknown as CommandReceipt<PostSaveCommandResult>;
     if (
@@ -6393,7 +6495,11 @@ function handleReconnectV2(
   ];
   const executableSet = new Set(executableWorkflowCommandIds);
   const creationCapabilities = creationWizardCapabilities(executableSet);
-  const restored = dependencies.identitySessions.get(deviceId);
+  const savedContext = dependencies.identitySessions.get(deviceId);
+  const restored =
+    savedContext !== undefined && navigationContextProfileMatches(dependencies, savedContext)
+      ? savedContext
+      : undefined;
   let replayDestination: DurableCreationWizardCheckpoint | undefined = postRestoreDestination;
   for (const destination of replayDestinations) {
     if (
@@ -7394,6 +7500,8 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
   const hostSeat = createHostLocalSeatRuntime({
     db: config.database,
     network: localNetwork,
+    listUnassignedBindingFinals: localNetwork.listUnassignedBindingFinals,
+    readUnassignedBindingFinal: localNetwork.readUnassignedBindingFinal,
     readApplicant: (origin, id) => gmNetwork.hostSeatApplicant(origin, id),
     readScene: (origin) => gmNetwork.hostSeatScene(origin),
     heldNetworkConfiguration: (campaignId) => campaignNetwork.heldNetworkConfiguration(campaignId),
@@ -7535,6 +7643,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
       campaign: connection.campaign,
       network: connection.network,
       trusted: trustedTransport,
+      supports: (id) => supported.includes(id),
       characterContextId: () => connection.current?.contextId ?? null,
       replayReceipts(role, ids) {
         const grant = authority();
@@ -7556,7 +7665,8 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
             if (
               prior !== null &&
               prior.head.scope.ownerContext === 'PLAYER_LOCAL' &&
-              characterVisibleToOwner(nav, device, prior.head.scope.entityId)
+              characterVisibleToOwner(nav, device, prior.head.scope.entityId) &&
+              postSaveReceiptProfileMatches(nav, device, prior)
             ) {
               receipts.push(prior.command.receipt as unknown as CommandReceipt);
             } else {
@@ -7602,7 +7712,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
         if (role === 'GM') {
           campaignCreation.negotiate(connection.campaign, supported);
           ids = connection.campaign.executableReview ?? [];
-        } else if (role !== null) {
+        } else if (role !== null && role !== 'SELECTOR') {
           ids = supported.filter(
             (id) =>
               (NETWORK_LOCAL_SUPPORTED_WORKFLOW_IDS as readonly string[]).includes(id) &&
@@ -7613,6 +7723,8 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
         if (supported.includes(HOST_SEAT_ACK)) offered.add(HOST_SEAT_ACK);
         if (role === 'GM' && supported.includes(HOST_OWNER_PROFILE_CREATE))
           offered.add(HOST_OWNER_PROFILE_CREATE);
+        if (role === 'SELECTOR' && supported.includes(HOST_OWNER_BIND_FINALS))
+          offered.add(HOST_OWNER_BIND_FINALS);
         const allowed = Array.from(offered).filter((id): id is WorkflowCommandId =>
           vocabulary.isWorkflowCommandId(id),
         );

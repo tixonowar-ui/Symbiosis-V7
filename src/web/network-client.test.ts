@@ -2715,6 +2715,7 @@ describe('NET-017 actual GM client transport family', () => {
       gmLocalContextId: CONTEXT,
       supportedWorkflowCommandIds: [
         'UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK',
+        'UI-CMD-LOCAL-OWNER-BIND-FINALS',
         'UI-CMD-LOCAL-OWNER-PROFILE-CREATE',
         ...GM_CAPS.slice(0, 1),
         'UI-CMD-ENEMY-DRAFT-PATCH',

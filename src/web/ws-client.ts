@@ -1,13 +1,22 @@
 import {
+  HOST_OWNER_BIND_FINALS,
   HOST_OWNER_PROFILE_CREATE,
   HOST_SEAT_ACK,
   hostSeatControlValue,
 } from '@shared/host-seat.js';
-import type { HostSeatControlV3Message, HostSeatView } from '@shared/host-seat.js';
+import type {
+  HostSeatControlV3Message,
+  HostSeatView,
+  HostOwnerBindPayload,
+} from '@shared/host-seat.js';
 import {
   checkedHostView,
   hostAckDelivery,
   hostAckReceipt,
+  hostBindingPayload,
+  hostBindingWitness,
+  matchesBindingReceipt,
+  matchesBindingSelector,
   matchesHostRecipient,
   newHostDeliveryKey,
   readHostDelivery,
@@ -739,6 +748,7 @@ export const WEB_PROTOCOL_VOCABULARY: ProtocolVocabulary & WireV3Vocabulary = {
   },
   isWorkflowCommandId: (value): value is WorkflowCommandId =>
     value === ORDINARY_SEAT_ACK ||
+    value === HOST_OWNER_BIND_FINALS ||
     value === HOST_OWNER_PROFILE_CREATE ||
     ENEMY_AUTHORING_WORKFLOWS.some((id) => id === value) ||
     NPC_WORKFLOW_COMMAND_IDS.some((id) => id === value) ||
@@ -4683,7 +4693,7 @@ function decodeConfirmedSnapshot(
         view.contextId === screen.gmContextId &&
         view.revision === screen.revision;
       if (
-        (base.formId !== 'APP-003' && base.formId !== 'CMP-009') ||
+        (base.formId !== 'APP-003' && base.formId !== 'CMP-009' && base.formId !== 'APP-004') ||
         layers.length !== hostLayers.length ||
         (layer &&
           !managingActive &&
@@ -4691,13 +4701,17 @@ function decodeConfirmedSnapshot(
             (view?.hostSeatView !== 'ROSTER' &&
               view?.hostSeatView !== 'SWITCH' &&
               view?.hostSeatView !== 'CURTAIN' &&
+              view?.hostSeatView !== 'DEFERRED' &&
               view?.hostSeatView !== 'GM_ONLY') ||
             view.revision !== screen.revision)) ||
         (screen.hostSeatView === 'MANAGE'
           ? base.routeBindings[0]?.value !== screen.campaignId
           : base.routeBindings.length !== 0) ||
         message.projectionRole !==
-          (screen.hostSeatView === 'SETUP' || screen.hostSeatView === 'MANAGE' ? 'gm' : 'player') ||
+          ((screen.hostSeatView === 'SETUP' && !screen.bindingExisting) ||
+          screen.hostSeatView === 'MANAGE'
+            ? 'gm'
+            : 'player') ||
         Object.values(message.revisions).some((n) => n !== screen.revision)
       )
         throw new Error('Invalid host handoff screen');
@@ -4723,6 +4737,7 @@ function decodeConfirmedSnapshot(
     if (
       view &&
       (view.hostSeatView !== 'ACTIVE' ||
+        view.target.kind === 'SELECTOR' ||
         message.projectionRole !== (view.target.kind === 'GM' ? 'gm' : 'player'))
     )
       throw new Error('Invalid private recipient');
@@ -6406,6 +6421,8 @@ function decodeAddressableRouteSnapshot(
     return unrecognized('$.presentation.assignment.reason', message.presentation.assignment.reason);
   }
   if (previous.formId === 'APP-004') {
+    if (previous.hostSeat?.hostSeatView === 'BIND_SELECTOR')
+      return unrecognized('$.addressableRoute', null);
     const selectedId = pending.bindings[0]?.value;
     const entry = (previous.projection as App004Projection).libraryEntries.find(
       (e) => e.localCharacterId === selectedId,
@@ -10721,16 +10738,25 @@ export function connectProjection(
     id: string;
     destination: string;
     targetFingerprint?: string;
+    bindingPhase?: 'TARGET' | 'SELECTOR' | 'GM_RETURN';
+    bindingSelectionFingerprint?: string;
     profileId?: string;
     finals?: readonly string[];
   } | null = null;
   let profileCommand: { id: string; label: string; ownerId: string | null } | null = null;
+  let bindingCommand: ReturnType<typeof hostBindingWitness> | null = null;
+  let refusedBindingSelector: string | null = null;
   let hostAckSent = false;
   let hostReplayReceiptId: string | null = null;
   let hostDraftFollowup: string | null = null;
   const setHostDelivery = (d: HostDelivery | null) => {
     writeHostDelivery(d);
     hostDelivery = d;
+  };
+  const clearPendingBinding = () => {
+    if (hostDelivery?.kind !== 'ACTIVE') return;
+    const { pendingBinding, ...grant } = hostDelivery;
+    if (pendingBinding) setHostDelivery(grant);
   };
   const hostTransitionOrChooser = () =>
     (hostIntent !== null && lastSnapshot === null) ||
@@ -11007,6 +11033,7 @@ export function connectProjection(
     hostDraftFollowup !== null ||
     hostIntent !== null ||
     profileCommand !== null ||
+    bindingCommand !== null ||
     hostAckSent ||
     seatControl !== null ||
     seatNavigation !== null ||
@@ -11491,6 +11518,7 @@ export function connectProjection(
     hostAckSent = false;
     hostIntent = null;
     profileCommand = null;
+    bindingCommand = null;
     if (!presentationPurged) purgeHostScreen();
     old?.close(1000, 'host handoff');
     if (deviceId !== null && !disposed && !terminal) openTransport(deviceId);
@@ -11524,6 +11552,44 @@ export function connectProjection(
     resetHostSocket(true);
     return true;
   };
+  const sendBinding = (payload: HostOwnerBindPayload, revisions: RevisionVector) => {
+    if (hostDelivery?.kind !== 'ACTIVE' || socket?.readyState !== WebSocket.OPEN)
+      throw new Error('The selector connection is unavailable');
+    const encoded = encodeClientMessage(
+      {
+        commandId: payload.commandId,
+        messageType: 'command.request',
+        protocolVersion: 1,
+        commandKind: 'workflow-command',
+        workflowCommandId: HOST_OWNER_BIND_FINALS,
+        role: 'player',
+        expectedRevisions: revisions,
+        payload,
+      },
+      WEB_PROTOCOL_VOCABULARY,
+    );
+    if (!encoded.ok) throw new Error('Invalid owner binding');
+    const witness = hostBindingWitness(payload);
+    setHostDelivery({
+      ...hostDelivery,
+      pendingBinding: {
+        id: witness.id,
+        payloadFingerprint: reconnectFingerprint(payload),
+        targetFingerprint: witness.targetFingerprint,
+        selectionFingerprint: witness.selectionFingerprint,
+        revision: witness.revision,
+      },
+    });
+    bindingCommand = witness;
+    // No selected row survives the handoff. Only this selector's fresh confirmation
+    // can reconstruct the exact pending request if its original send never committed.
+    purgeHostScreen();
+    try {
+      socket.send(encoded.text);
+    } catch {
+      resetHostSocket(true);
+    }
+  };
   const sendHostControl = (
     request: HostSeatControlV3Message,
     intent: NonNullable<typeof hostIntent>,
@@ -11537,7 +11603,8 @@ export function connectProjection(
     try {
       socket.send(encoded.text);
       // The host can enter setup even when its reply never reaches this window.
-      if (request.operation === 'ENTER_SETUP') hostRevocations()?.postMessage(null);
+      if (request.operation === 'ENTER_SETUP' || request.operation === 'ENTER_BIND_SETUP')
+        hostRevocations()?.postMessage(null);
     } catch {
       socket.close(1000, 'host control interrupted');
     }
@@ -11616,6 +11683,50 @@ export function connectProjection(
             targetFingerprint: reconnectFingerprint({ kind: 'CANDIDATE', ...profile }),
           },
           true,
+        );
+      } else if (
+        input.kind === 'RESUME_BINDING' &&
+        ((view.hostSeatView === 'MANAGE' && allowed('CMP-009::CTA::006')) ||
+          (view.hostSeatView === 'DEFERRED' && allowed('PLY-030::CTA::007')))
+      ) {
+        const continuation = view.continuations?.find((c) => c.pendingContinuationId === input.id);
+        if (!continuation) throw new Error();
+        sendHostControl(
+          { ...common, operation: 'RESUME_BINDING', pendingContinuationId: input.id },
+          {
+            id,
+            destination: 'CURTAIN',
+            targetFingerprint: reconnectFingerprint({
+              kind: 'CANDIDATE',
+              targetLocalOwnerId: continuation.targetLocalOwnerId,
+              targetProfileLabel: continuation.targetProfileLabel,
+            }),
+            bindingPhase: 'TARGET',
+          },
+          true,
+        );
+      } else if (
+        input.kind === 'SELECT_BIND_FINALS' &&
+        view.hostSeatView === 'BIND_SELECTOR' &&
+        matchesBindingSelector(hostDelivery, view) &&
+        allowed('APP-004::CTA::009') &&
+        input.ids.length >= 1 &&
+        input.ids.length <= 3 &&
+        new Set(input.ids).size === input.ids.length &&
+        input.ids.every((id) => view.rows.some((row) => row.sourceUuid === id))
+      ) {
+        sendHostControl(
+          { ...common, operation: 'SELECT_BIND_FINALS', selectedSourceUuids: input.ids },
+          {
+            id,
+            destination: 'BIND_CONFIRM',
+            bindingSelectionFingerprint: reconnectFingerprint(
+              input.ids.map((sourceUuid) =>
+                view.rows.find((row) => row.sourceUuid === sourceUuid)!,
+              ),
+            ),
+          },
+          false,
         );
       } else if (
         input.kind === 'SELECT_PROFILE' &&
@@ -11762,6 +11873,7 @@ export function connectProjection(
       hostIntent = null;
       hostAckSent = false;
       profileCommand = null;
+      bindingCommand = null;
       disconnectedOrdinaryGm = managed ? null : 'WITHDRAWN';
       // An offer to create profiles is common on an ordinary GM socket. Until a handoff,
       // its confirmed native screen may remain read-only while its window stays visible.
@@ -12487,6 +12599,8 @@ export function connectProjection(
     resumedNetworkScopeId: string | null,
   ): void => {
     let expectingCapabilities = true;
+    const bindingProbe = hostDelivery?.kind === 'ACTIVE' ? hostDelivery.pendingBinding : undefined;
+    let recoveredBinding = false;
     const hostResumeRevision =
       hostDelivery === null
         ? null
@@ -12557,6 +12671,43 @@ export function connectProjection(
         const message = decoded.value;
         if (message.messageType === 'command.result' || message.messageType === 'command.replay') {
           if (hostTransitionOrChooser()) return;
+          if (
+            bindingProbe &&
+            expectingCapabilities &&
+            message.receipt.commandId === bindingProbe.id
+          ) {
+            try {
+              if (
+                recoveredBinding ||
+                message.messageType !== 'command.replay' ||
+                !matchesBindingReceipt(bindingProbe, message.receipt)
+              )
+                throw new Error();
+              recoveredBinding = true;
+              hostRevision = Math.max(hostRevision, bindingProbe.revision);
+              setHostDelivery({ kind: 'NEUTRAL' });
+              purgeHostScreen();
+            } catch {
+              failUnexpected(
+                '$.hostSeat.binding',
+                null,
+                'The pending binding receipt did not match its selector.',
+              );
+            }
+            return;
+          }
+          if (bindingCommand?.id === message.receipt.commandId) {
+            try {
+              if (!matchesBindingReceipt(bindingCommand, message.receipt)) throw new Error();
+              bindingCommand.confirmed = true;
+              hostRevision = bindingCommand.revision;
+              setHostDelivery({ kind: 'NEUTRAL' });
+              purgeHostScreen();
+            } catch {
+              failUnexpected('$.hostSeat.binding', null, 'Invalid local owner binding receipt.');
+            }
+            return;
+          }
           if (
             hostAckSent &&
             hostDelivery?.kind === 'ACK' &&
@@ -12836,6 +12987,16 @@ export function connectProjection(
         }
         if (message.messageType === 'command.refusal') {
           if (hostTransitionOrChooser()) return;
+          if (bindingCommand?.id === message.commandId) {
+            if (message.refusal.code !== 'GUARD_REJECTED' || hostDelivery?.kind !== 'ACTIVE') {
+              failUnexpected('$.hostSeat.binding', null, 'Unexpected owner-binding refusal.');
+              return;
+            }
+            refusedBindingSelector = hostDelivery.receiptId;
+            clearPendingBinding();
+            resetHostSocket();
+            return;
+          }
           if (
             hostAckSent &&
             hostDelivery?.kind === 'ACK' &&
@@ -13849,6 +14010,11 @@ export function connectProjection(
             (hostIntent.targetFingerprint === undefined ||
               (v?.hostSeatView === 'CURTAIN' &&
                 reconnectFingerprint(v.target) === hostIntent.targetFingerprint)) &&
+            (hostIntent.bindingPhase === undefined ||
+              (v?.hostSeatView === 'CURTAIN' && v.bindingPhase === hostIntent.bindingPhase)) &&
+            (hostIntent.bindingSelectionFingerprint === undefined ||
+              (v?.hostSeatView === 'BIND_CONFIRM' &&
+                reconnectFingerprint(v.rows) === hostIntent.bindingSelectionFingerprint)) &&
             (hostIntent.profileId === undefined ||
               (v?.hostSeatView === 'SETUP' &&
                 v.selectedProfileOrNull?.targetLocalOwnerId === hostIntent.profileId)) &&
@@ -13866,6 +14032,19 @@ export function connectProjection(
                 p.targetLocalOwnerId === profileCommand!.ownerId &&
                 p.targetProfileLabel === profileCommand!.label,
             );
+          const bindingDestination =
+            bindingCommand !== null &&
+            assignment.reason === 'COMMAND_DESTINATION' &&
+            assignment.correlationId === bindingCommand.id &&
+            v?.hostSeatView === 'CURTAIN' &&
+            v.bindingPhase === 'TARGET' &&
+            v.revision === bindingCommand.revision &&
+            reconnectFingerprint(v.target) === bindingCommand.targetFingerprint;
+          if (bindingDestination && !bindingCommand?.confirmed) {
+            resetHostSocket();
+            return;
+          }
+          const bound = bindingDestination && bindingCommand?.confirmed;
           const onSubmit =
             v?.hostSeatView === 'CURTAIN' &&
             v.target.kind === 'GM' &&
@@ -13876,7 +14055,28 @@ export function connectProjection(
             pendingNetworkCommand.receipt !== null &&
             assignment.reason === 'COMMAND_DESTINATION' &&
             assignment.correlationId === pendingNetworkCommand.request.commandId;
-          const neutral = v?.hostSeatView === 'WAITING' || v?.hostSeatView === 'CURTAIN';
+          const neutral =
+            v?.hostSeatView === 'WAITING' ||
+            v?.hostSeatView === 'CURTAIN' ||
+            v?.hostSeatView === 'DEFERRED';
+          if (recoveredBinding) {
+            if (
+              !pair ||
+              !neutral ||
+              (v?.hostSeatView === 'CURTAIN' &&
+                v.revision === bindingProbe!.revision &&
+                (v.bindingPhase !== 'TARGET' ||
+                  reconnectFingerprint(v.target) !== bindingProbe!.targetFingerprint))
+            ) {
+              failUnexpected(
+                '$.hostSeat.binding',
+                null,
+                'A committed binding must resume at its current neutral boundary.',
+              );
+              return;
+            }
+            recoveredBinding = false;
+          }
           const systemPurge =
             assignment.reason === 'HOST_SYSTEM_EVENT' &&
             neutral &&
@@ -13980,7 +14180,7 @@ export function connectProjection(
               gmLocalContextId = v.target.kind === 'GM' ? v.contextId : null;
               networkScopeId = v.networkScopeIdOrNull;
             }
-          } else if (matchedIntent || profileDone || onSubmit || systemPurge || resumed) {
+          } else if (matchedIntent || profileDone || bound || onSubmit || systemPurge || resumed) {
             if (
               (v && v.revision < hostRevision) ||
               (v?.hostSeatView === 'MANAGE' &&
@@ -13993,6 +14193,8 @@ export function connectProjection(
                   !(next.hostActive && matchesHostRecipient(recipientGrant, next.hostActive))) ||
                   !(matchedIntent || resumed))) ||
               (v?.hostSeatView === 'SETUP' && hostDelivery?.kind !== 'SETUP') ||
+              ((v?.hostSeatView === 'BIND_SELECTOR' || v?.hostSeatView === 'BIND_CONFIRM') &&
+                !matchesBindingSelector(hostDelivery, v)) ||
               (v?.hostSeatView === 'GM_ONLY' &&
                 hostDelivery?.kind !== 'SETUP' &&
                 !(
@@ -14021,6 +14223,38 @@ export function connectProjection(
               return;
             }
             if (returnedGm) setHostDelivery(returnedGm);
+            const pendingBind =
+              hostDelivery?.kind === 'ACTIVE' ? hostDelivery.pendingBinding : undefined;
+            if (resumed && pendingBind) {
+              if (
+                v?.hostSeatView === 'CURTAIN' &&
+                v.bindingPhase === 'TARGET' &&
+                v.revision === pendingBind.revision &&
+                reconnectFingerprint(v.target) !== pendingBind.targetFingerprint
+              ) {
+                failUnexpected(
+                  '$.hostSeat.binding',
+                  null,
+                  'The addressed binding recipient changed.',
+                );
+                return;
+              }
+              if (
+                v?.hostSeatView === 'BIND_CONFIRM' &&
+                caps.includes(HOST_OWNER_BIND_FINALS) &&
+                next.availableActionKeys.includes('APP-003::CTA::008')
+              ) {
+                const payload = hostBindingPayload(v, pendingBind.id, next.revisions);
+                if (reconnectFingerprint(payload) === pendingBind.payloadFingerprint) {
+                  stagedCapabilities = null;
+                  hostCapabilities = caps;
+                  hostRevision = v.revision;
+                  sendBinding(payload, next.revisions);
+                  return;
+                }
+              }
+              clearPendingBinding();
+            }
             if (
               hostDelivery?.kind === 'SETUP' &&
               hostDelivery.previous &&
@@ -14081,6 +14315,7 @@ export function connectProjection(
             hostCapabilities = caps;
             hostIntent = null;
             profileCommand = null;
+            bindingCommand = null;
             stagedCapabilities = null;
             hostAckSent = false;
             if ((neutral && !resumed) || isolateSetup || leavingSetup) {
@@ -14090,12 +14325,30 @@ export function connectProjection(
               resetHostSocket(neutral);
               return;
             }
-            if (resumed && hostDelivery?.kind === 'ACK' && recipient) {
+            const deliveredReceipt =
+              v?.hostSeatView === 'BIND_SELECTOR' || v?.hostSeatView === 'BIND_CONFIRM'
+                ? v.selectorHandoffReceiptId
+                : recipient?.receiptId;
+            if (resumed && hostDelivery?.kind === 'ACK' && deliveredReceipt) {
               // RESUME identifies the current holder. Only the replay of the outstanding
               // command confirms its exact receipt before a private screen can be published.
-              hostReplayReceiptId = recipient.receiptId;
+              hostReplayReceiptId = deliveredReceipt;
             } else {
               adoptSnapshot(nativeSetupGm ? { ...next, hostSetupGm: true } : next, resumed);
+              if (refusedBindingSelector !== null) {
+                if (
+                  resumed &&
+                  (v?.hostSeatView === 'BIND_SELECTOR' || v?.hostSeatView === 'BIND_CONFIRM') &&
+                  refusedBindingSelector === v.selectorHandoffReceiptId
+                ) {
+                  onState({
+                    kind: 'command-refusal',
+                    refusal: { code: 'GUARD_REJECTED' },
+                    snapshot: next,
+                  });
+                }
+                refusedBindingSelector = null;
+              }
             }
             if (
               resumed &&
@@ -15261,7 +15514,7 @@ export function connectProjection(
                             ? [pendingRollCommit.request.commandId]
                             : [],
     } as const satisfies SessionReconnectV2Message;
-    const gmSupported = [HOST_SEAT_ACK, ...GM_ONLY_WORKFLOW_IDS];
+    const gmSupported = [HOST_SEAT_ACK, HOST_OWNER_BIND_FINALS, ...GM_ONLY_WORKFLOW_IDS];
     const gmResume: CampaignLocalContextResumeV3Message | null =
       gmLocalContextId === null
         ? null
@@ -15301,7 +15554,10 @@ export function connectProjection(
                   ...gmSupported,
                 ]),
               ],
-              unacknowledgedCommandIds: reconnect.unacknowledgedCommandIds,
+              unacknowledgedCommandIds:
+                hostDelivery.kind === 'ACTIVE' && hostDelivery.pendingBinding
+                  ? [hostDelivery.pendingBinding.id]
+                  : reconnect.unacknowledgedCommandIds,
             },
             WEB_PROTOCOL_VOCABULARY,
           )
@@ -16606,6 +16862,7 @@ export function connectProjection(
         disposed ||
         terminal ||
         lastSnapshot?.formId !== 'APP-004' ||
+        lastSnapshot.hostSeat?.hostSeatView === 'BIND_SELECTOR' ||
         commandPending() ||
         pendingFormAction !== null ||
         pendingAddressableRoute !== null
@@ -17550,7 +17807,10 @@ export function connectProjection(
         } as const;
         hostCapabilities = lastSnapshot.executableWorkflowCommandIds;
         try {
-          if (actionKey === 'CMP-009::CTA::002' && managedView?.hostSeatView === 'MANAGE') {
+          if (
+            (actionKey === 'CMP-009::CTA::002' || actionKey === 'CMP-009::CTA::005') &&
+            managedView?.hostSeatView === 'MANAGE'
+          ) {
             const key = newHostDeliveryKey();
             const gmFingerprint = reconnectFingerprint([
               managedView.campaignId,
@@ -17576,13 +17836,35 @@ export function connectProjection(
               previous: source,
             });
             sendHostControl(
-              { ...common, operation: 'ENTER_SETUP', deliveryKey: key },
+              {
+                ...common,
+                operation: actionKey === 'CMP-009::CTA::005' ? 'ENTER_BIND_SETUP' : 'ENTER_SETUP',
+                deliveryKey: key,
+              },
               { id, destination: 'SETUP' },
               true,
             );
             return { ok: true };
           }
-          if (managedView?.hostSeatView === 'CURTAIN' && actionKey !== 'PLY-030::CTA::008') {
+          if (actionKey === 'APP-003::CTA::008' && managedView?.hostSeatView === 'BIND_CONFIRM') {
+            if (
+              !hostCapabilities.includes(HOST_OWNER_BIND_FINALS) ||
+              hostDelivery?.kind !== 'ACTIVE' ||
+              !matchesBindingSelector(hostDelivery, managedView) ||
+              managedView.deviceId !== deviceId
+            )
+              throw new Error();
+            sendBinding(
+              hostBindingPayload(managedView, id, lastSnapshot.revisions),
+              lastSnapshot.revisions,
+            );
+            return { ok: true };
+          }
+          if (
+            managedView?.hostSeatView === 'CURTAIN' &&
+            actionKey !== 'PLY-030::CTA::008' &&
+            actionKey !== 'PLY-030::CTA::005'
+          ) {
             if (
               !hostCapabilities.includes(HOST_SEAT_ACK) ||
               !activeForm.availableActionKeys.includes(actionKey)
@@ -17625,6 +17907,9 @@ export function connectProjection(
             'APP-003::CTA::005': 'MANAGE',
             'APP-003::CTA::010': 'CURTAIN',
             'PLY-030::CTA::008': 'CURTAIN',
+            'PLY-030::CTA::005': 'CURTAIN',
+            'APP-003::CTA::007': 'CURTAIN',
+            'APP-004::CTA::010': 'CURTAIN',
             'PLY-027::CTA::001': 'MANAGE',
             'APP-003::CTA::013': 'CURTAIN',
             'APP-003::CTA::001': 'APP-004',
@@ -17646,10 +17931,13 @@ export function connectProjection(
             return { ok: false, detail: 'Выберите допущенное место для передачи.' };
           if (destination) {
             const target =
-              actionKey === 'APP-003::CTA::013' &&
+              (actionKey === 'APP-003::CTA::013' || actionKey === 'APP-003::CTA::007') &&
               managedView?.hostSeatView === 'SETUP' &&
               managedView.selectedProfileOrNull
-                ? { kind: 'CANDIDATE', ...managedView.selectedProfileOrNull }
+                ? {
+                    kind: actionKey === 'APP-003::CTA::007' ? 'SELECTOR' : 'CANDIDATE',
+                    ...managedView.selectedProfileOrNull,
+                  }
                 : destination === 'CURTAIN'
                   ? { kind: 'GM' }
                   : undefined;
@@ -17668,6 +17956,7 @@ export function connectProjection(
             hostIntent = {
               id,
               destination,
+              ...(actionKey === 'APP-003::CTA::007' ? { bindingPhase: 'SELECTOR' as const } : {}),
               ...(target ? { targetFingerprint: reconnectFingerprint(target) } : {}),
             };
             if (destination === 'CURTAIN' || destination === 'ROSTER' || destination === 'SWITCH') {

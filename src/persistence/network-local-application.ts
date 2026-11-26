@@ -244,6 +244,10 @@ export type LocalNetworkMutation =
     }
   | { readonly kind: 'SELECTION'; readonly selectedCandidates: readonly PublicCandidateRef[] }
   | {
+      readonly kind: 'RECONCILE_SELECTION';
+      readonly selectedCandidates: readonly PublicCandidateRef[];
+    }
+  | {
       readonly kind: 'SINGLE_CANDIDATE';
       readonly selectedCampaignId: string | null;
       readonly requestedControllerSeat: string | null;
@@ -1566,8 +1570,9 @@ function mutation(value: unknown, tabId: string): LocalNetworkMutation {
       if (typeof row['cancelReason'] !== 'string') return fail();
       return { kind: 'CANCEL_REASON', cancelReason: row['cancelReason'] };
     case 'SELECTION':
+    case 'RECONCILE_SELECTION':
       object(row, ['kind', 'selectedCandidates']);
-      return { kind: 'SELECTION', selectedCandidates: refs(row['selectedCandidates'], tabId) };
+      return { kind: row['kind'], selectedCandidates: refs(row['selectedCandidates'], tabId) };
     case 'SINGLE_CANDIDATE':
       object(row, ['kind', 'selectedCampaignId', 'requestedControllerSeat']);
       return {
@@ -1639,6 +1644,7 @@ function mutationInput(value: unknown, tabId: string): LocalNetworkMutationInput
     return fail();
   const client =
     row['clientRequestJsonOrNull'] === null ? null : semanticBody(row['clientRequestJsonOrNull']);
+  if (change.kind === 'RECONCILE_SELECTION' && client !== null) return fail();
   if (
     ['ADDRESS', 'SELECTION', 'SINGLE_CANDIDATE', 'CANCEL_REASON', 'NAVIGATE', 'INTENT'].includes(
       change.kind,
@@ -2095,6 +2101,31 @@ function reduce(
       data = true;
       draft = true;
       break;
+    case 'RECONCILE_SELECTION': {
+      idle();
+      if (!['NET-003', 'NET-004', 'CHR-027'].includes(current.formId)) return fail('UNAVAILABLE');
+      const retained = new Set(change.selectedCandidates.map((ref) => ref.sourceUuid));
+      // Replay uses the exact subset confirmed by the writing transaction. Later grants
+      // must not change what an earlier event meant.
+      if (
+        retained.size >= current.selectedCandidates.length ||
+        !same(
+          change.selectedCandidates,
+          current.selectedCandidates.filter((ref) => retained.has(ref.sourceUuid)),
+        )
+      )
+        return fail();
+      next.formId = current.sessionOrNull === null ? 'NET-001' : 'NET-003';
+      next.selectedCandidates = change.selectedCandidates;
+      next.preparedBatchOrNull = null;
+      if (current.formId === 'CHR-027') {
+        next.requestedControllerSeatOrNull = null;
+        next.selectedCampaignIdOrNull = null;
+      }
+      data = true;
+      draft = true;
+      break;
+    }
     case 'SELECTION':
       idle();
       if (current.formId !== 'NET-003') return fail('UNAVAILABLE');

@@ -1,6 +1,24 @@
 import { admissionCodecReaders } from './campaign-admission-codec.js';
 import { wireCodecPrimitives } from './wire-codec.js';
 import type { JsonObject, WorkflowCommandCapabilityId } from './wire-protocol.js';
+import {
+  bindingChecksum,
+  hostBindingRowsValue,
+  type HostBindingContinuation,
+  type HostBindingRow,
+} from './host-owner-binding.js';
+export {
+  HOST_OWNER_BIND_FINALS,
+  hostOwnerBindPayloadValue,
+  hostBindingReceiptValue,
+} from './host-owner-binding.js';
+export type {
+  HostBindingFinal,
+  HostBindingRow,
+  HostBindingContinuation,
+  HostOwnerBindPayload,
+  HostBindingReceipt,
+} from './host-owner-binding.js';
 
 export const HOST_OWNER_PROFILE_CREATE = 'UI-CMD-LOCAL-OWNER-PROFILE-CREATE' as const;
 export const HOST_SEAT_ACK = 'UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK' as const;
@@ -18,6 +36,7 @@ export interface HostSeatApplicant extends HostSeatProfile {
 }
 export type HostSeatRecipient =
   | { readonly kind: 'GM' }
+  | ({ readonly kind: 'SELECTOR' } & HostSeatProfile)
   | ({ readonly kind: 'CANDIDATE' } & HostSeatProfile)
   | ({ readonly kind: 'PLAYER'; readonly localControllerSeatId: string } & HostSeatProfile);
 export type HostSeatView = JsonObject & { readonly revision: number } & (
@@ -30,11 +49,34 @@ export type HostSeatView = JsonObject & { readonly revision: number } & (
         readonly gmContextId: string;
         readonly seats: readonly HostSeatEntry[];
         readonly returnedProfiles?: readonly HostSeatProfile[];
+        readonly continuations?: readonly HostBindingContinuation[];
       }
     | {
         readonly hostSeatView: 'SETUP';
         readonly profiles: readonly HostSeatProfile[];
         readonly selectedProfileOrNull: HostSeatProfile | null;
+        readonly bindingExisting?: true;
+      }
+    | {
+        readonly hostSeatView: 'BIND_SELECTOR';
+        readonly selectorHandoffReceiptId: string;
+        readonly profile: HostSeatProfile;
+        readonly rows: readonly HostBindingRow[];
+        readonly selectedSourceUuids: readonly string[];
+      }
+    | {
+        readonly hostSeatView: 'BIND_CONFIRM';
+        readonly profile: HostSeatProfile;
+        readonly rows: readonly HostBindingRow[];
+        readonly installationId: string;
+        readonly deviceId: string;
+        readonly selectorHandoffReceiptId: string;
+        readonly signedReturnContext: string;
+        readonly selectionRevision: number;
+      }
+    | {
+        readonly hostSeatView: 'DEFERRED';
+        readonly continuations: readonly HostBindingContinuation[];
       }
     | {
         readonly hostSeatView: 'ADMISSION';
@@ -52,6 +94,7 @@ export type HostSeatView = JsonObject & { readonly revision: number } & (
         readonly signedReturnContext: string;
         readonly target: HostSeatRecipient;
         readonly decision: HostSeatDecision;
+        readonly bindingPhase?: 'SELECTOR' | 'TARGET' | 'GM_RETURN';
       }
     | {
         readonly hostSeatView: 'ACTIVE';
@@ -79,6 +122,12 @@ export type HostSeatControlV3Message = {
     }
   | ({ readonly expectedProjectionRevision: number } & (
       | { readonly operation: 'ENTER_SETUP'; readonly deliveryKey: string }
+      | { readonly operation: 'ENTER_BIND_SETUP'; readonly deliveryKey: string }
+      | { readonly operation: 'RESUME_BINDING'; readonly pendingContinuationId: string }
+      | {
+          readonly operation: 'SELECT_BIND_FINALS';
+          readonly selectedSourceUuids: readonly string[];
+        }
       | { readonly operation: 'SELECT_PROFILE'; readonly targetLocalOwnerId: string }
       | { readonly operation: 'RESUME_PROFILE'; readonly targetLocalOwnerId: string }
       | { readonly operation: 'SELECT_SEAT'; readonly targetSeatId: string }
@@ -114,17 +163,37 @@ function uuidSelection(v: unknown, path: string) {
   if (ids.length > 3) invalid(path, 'zero to three owned FINALs', null);
   unique(ids, path);
 }
+function bindingSelection(value: unknown, path: string) {
+  const ids = list(value, path).map((item) => text(item, path + '[]'));
+  if (ids.length > 3) invalid(path, 'zero to three selected FINALs', null);
+  unique(ids, path);
+  return ids;
+}
+function continuations(value: unknown, path: string) {
+  const entries = list(value, path);
+  if (!entries.length) invalid(path, 'pending owner continuation', null);
+  const ids = entries.map((item) => {
+    const row = exact(
+      item,
+      'targetLocalOwnerId targetProfileLabel pendingContinuationId',
+      path + '[]',
+    );
+    profile(row, path + '[]');
+    return uuid(row['pendingContinuationId'], path + '[].pendingContinuationId');
+  });
+  unique(ids, path);
+}
 function recipient(v: unknown, path: string) {
   const kind = oneOf(
     wireCodecPrimitives.record(v, path)['kind'],
-    ['GM', 'CANDIDATE', 'PLAYER'] as const,
+    ['GM', 'CANDIDATE', 'PLAYER', 'SELECTOR'] as const,
     path + '.kind',
   );
   const row = exact(
     v,
     kind === 'GM'
       ? 'kind'
-      : kind === 'CANDIDATE'
+      : kind === 'CANDIDATE' || kind === 'SELECTOR'
         ? 'kind targetLocalOwnerId targetProfileLabel'
         : 'kind targetLocalOwnerId targetProfileLabel localControllerSeatId',
     path,
@@ -143,6 +212,9 @@ export function hostSeatControlValue(value: unknown): HostSeatControlV3Message {
     [
       'RESUME',
       'ENTER_SETUP',
+      'ENTER_BIND_SETUP',
+      'RESUME_BINDING',
+      'SELECT_BIND_FINALS',
       'SELECT_PROFILE',
       'RESUME_PROFILE',
       'SELECT_SEAT',
@@ -154,6 +226,9 @@ export function hostSeatControlValue(value: unknown): HostSeatControlV3Message {
   const fields = {
     RESUME: 'deliveryKeyOrNull supportedWorkflowCommandIds unacknowledgedCommandIds',
     ENTER_SETUP: 'deliveryKey',
+    ENTER_BIND_SETUP: 'deliveryKey',
+    RESUME_BINDING: 'pendingContinuationId',
+    SELECT_BIND_FINALS: 'selectedSourceUuids',
     SELECT_PROFILE: 'targetLocalOwnerId',
     RESUME_PROFILE: 'targetLocalOwnerId',
     SELECT_SEAT: 'targetSeatId',
@@ -183,7 +258,10 @@ export function hostSeatControlValue(value: unknown): HostSeatControlV3Message {
         invalid(p + '.' + field, 'workflow command IDs', null);
       unique(ids, p + '.' + field);
     }
-  } else if (operation === 'ENTER_SETUP') digest(r['deliveryKey'], p + '.deliveryKey');
+  } else if (operation === 'ENTER_SETUP' || operation === 'ENTER_BIND_SETUP')
+    digest(r['deliveryKey'], p + '.deliveryKey');
+  else if (operation === 'SELECT_BIND_FINALS')
+    bindingSelection(r['selectedSourceUuids'], p + '.selectedSourceUuids');
   else if (operation === 'SELECT_FINALS')
     uuidSelection(r['selectedSourceUuids'], p + '.selectedSourceUuids');
   else uuid(r[fields[operation]], p + '.' + fields[operation]);
@@ -208,6 +286,9 @@ export function hostSeatViewValue(value: unknown): HostSeatView {
       'SWITCH',
       'MANAGE',
       'SETUP',
+      'BIND_SELECTOR',
+      'BIND_CONFIRM',
+      'DEFERRED',
       'ADMISSION',
       'ROSTER',
       'CURTAIN',
@@ -221,6 +302,10 @@ export function hostSeatViewValue(value: unknown): HostSeatView {
     SWITCH: '',
     MANAGE: ' campaignId gmContextId seats',
     SETUP: ' profiles selectedProfileOrNull',
+    BIND_SELECTOR: ' profile rows selectedSourceUuids selectorHandoffReceiptId',
+    BIND_CONFIRM:
+      ' profile rows installationId deviceId selectorHandoffReceiptId signedReturnContext selectionRevision',
+    DEFERRED: ' continuations',
     ADMISSION: ' profile selectedSourceUuids',
     ROSTER: ' seats activeSeatIdOrNull',
     CURTAIN: ' handoffId signedReturnContext target decision',
@@ -237,6 +322,10 @@ export function hostSeatViewValue(value: unknown): HostSeatView {
     Object.hasOwn(wireCodecPrimitives.record(value, p), 'terminalResultReadOnly');
   const hasReturnedProfiles =
     kind === 'MANAGE' && Object.hasOwn(wireCodecPrimitives.record(value, p), 'returnedProfiles');
+  const raw = wireCodecPrimitives.record(value, p);
+  const hasContinuations = kind === 'MANAGE' && Object.hasOwn(raw, 'continuations');
+  const hasBindingSetup = kind === 'SETUP' && Object.hasOwn(raw, 'bindingExisting');
+  const hasBindingPhase = kind === 'CURTAIN' && Object.hasOwn(raw, 'bindingPhase');
   const r = exact(
     value,
     'hostSeatView revision' +
@@ -244,11 +333,18 @@ export function hostSeatViewValue(value: unknown): HostSeatView {
       (hasSeats ? ' seats' : '') +
       (hasSelection ? ' selectedSourceUuids' : '') +
       (hasReturnedProfiles ? ' returnedProfiles' : '') +
+      (hasContinuations ? ' continuations' : '') +
+      (hasBindingSetup ? ' bindingExisting' : '') +
+      (hasBindingPhase ? ' bindingPhase' : '') +
       (hasTerminal ? ' terminalResultReadOnly' : '') +
       (hasApplicants ? ' applicants' : ''),
     p,
   );
   integer(r['revision'], p + '.revision', 0);
+  if (hasContinuations || kind === 'DEFERRED')
+    continuations(r['continuations'], p + '.continuations');
+  if (hasBindingSetup && r['bindingExisting'] !== true)
+    invalid(p + '.bindingExisting', 'existing FINAL setup', null);
   if (kind === 'MANAGE' || kind === 'ROSTER' || hasSeats) {
     const seats = list(r['seats'], p + '.seats');
     if (seats.length > 3) invalid(p + '.seats', 'at most three admitted seats', null);
@@ -304,16 +400,46 @@ export function hostSeatViewValue(value: unknown): HostSeatView {
       )
     )
       invalid(p, 'an existing exact profile', null);
+  } else if (kind === 'BIND_SELECTOR' || kind === 'BIND_CONFIRM') {
+    readProfile(r['profile'], p + '.profile');
+    uuid(r['selectorHandoffReceiptId'], p + '.selectorHandoffReceiptId');
+    const rows = hostBindingRowsValue(r['rows'], p + '.rows');
+    if (kind === 'BIND_SELECTOR') {
+      const ids = new Set(rows.map((row) => row.sourceUuid));
+      const selection = bindingSelection(r['selectedSourceUuids'], p + '.selectedSourceUuids');
+      if (selection.some((id) => !ids.has(id))) invalid(p, 'selection from offered FINALs', null);
+    } else {
+      if (rows.length < 1 || rows.length > 3)
+        invalid(p + '.rows', 'one to three selected FINALs', null);
+      bindingChecksum(r['installationId'], p + '.installationId');
+      uuid(r['deviceId'], p + '.deviceId');
+      text(r['signedReturnContext'], p + '.signedReturnContext');
+      integer(r['selectionRevision'], p + '.selectionRevision', 0);
+    }
   } else if (kind === 'ADMISSION') {
     readProfile(r['profile'], p + '.profile');
     uuidSelection(r['selectedSourceUuids'], p + '.selectedSourceUuids');
   } else if (kind === 'CURTAIN') {
     uuid(r['handoffId'], p + '.handoffId');
     text(r['signedReturnContext'], p + '.signedReturnContext');
-    recipient(r['target'], p + '.target');
-    decision(r['decision'], p + '.decision');
+    const target = recipient(r['target'], p + '.target');
+    const ack = decision(r['decision'], p + '.decision');
+    if (hasBindingPhase) {
+      const phase = oneOf(
+        r['bindingPhase'],
+        ['SELECTOR', 'TARGET', 'GM_RETURN'] as const,
+        p + '.bindingPhase',
+      );
+      const expected = { SELECTOR: 'SELECTOR', TARGET: 'CANDIDATE', GM_RETURN: 'GM' } as const;
+      if (
+        expected[phase] !== target ||
+        ack !== (phase === 'GM_RETURN' ? 'RETURN_INITIATOR' : 'ACTIVATE_TARGET')
+      )
+        invalid(p, 'matching binding curtain and recipient', null);
+    } else if (target === 'SELECTOR') invalid(p, 'addressed selector curtain', null);
   } else if (kind === 'ACTIVE') {
     const role = recipient(r['target'], p + '.target');
+    if (role === 'SELECTOR') invalid(p, 'a dedicated selector view', null);
     if (hasSeats && role !== 'GM') invalid(p + '.seats', 'GM-only seat selection', null);
     if (
       hasTerminal &&

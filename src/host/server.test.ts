@@ -52,6 +52,18 @@ import { loadProtocolVocabulary } from './protocol-vocabulary.js';
 import { loadAppProjectionCatalog, projectApp001Bootstrap } from './projections/app.js';
 import type { App001Projection } from './projections/app.js';
 import { createHost, startHost } from './server.js';
+import { commitFixtureFinalBinding } from '../../tests/fixtures/host-existing-final-binding.js';
+import {
+  createCreationFinalizationSetup,
+  creationFinalSaveRequest,
+  creationPropertySummaryRequest,
+} from '../../tests/fixtures/creation-finalization-stage.js';
+import { commitCreationFinalization } from './creation-finalization.js';
+import { loadCreationWizardCheckpoint } from './creation-set-decide.js';
+import { loadLocalCharacterExportBaseline } from './local-character-export.js';
+import { openPlayerPostSave, type LocalPostSaveDependencies } from './local-character-post-save.js';
+import { prepareOwnedFinalAdmissionCandidate } from './device-admission-candidate.js';
+import { loadNetworkApplicationConfig } from './network-application-config.js';
 import {
   localHostBaseUrl,
   openLocalHostWebSocket,
@@ -536,6 +548,199 @@ describe('configured Fastify and ws host shell', () => {
       }
     } finally {
       await rm(dataDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it('rechecks a previously delivered library, sheet and pending FINAL receipt against a new owner grant', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'device-library-recovery-'));
+    const id = randomUUID();
+    const saveId = randomUUID();
+    try {
+      const fixture = await createCreationFinalizationSetup({
+        prefix: 'old-library',
+        raceChoice: 'FREE',
+        diceInputMode: 'AUTO',
+        characterDraftId: id,
+        databasePath: join(directory, 'symbiosis-v7.sqlite'),
+      });
+      const db = fixture.setup.database;
+      try {
+        const summary = commitCreationFinalization(
+          db,
+          creationPropertySummaryRequest(fixture.current, randomUUID()),
+          randomUUID(),
+          fixture.dependencies,
+        );
+        commitCreationFinalization(
+          db,
+          creationFinalSaveRequest(summary, saveId),
+          randomUUID(),
+          fixture.dependencies,
+        );
+        const catalog = fixture.setup.catalog;
+        const deps: LocalPostSaveDependencies = {
+          database: db,
+          symbiontCatalog: catalog,
+          baseline: await loadLocalCharacterExportBaseline(PROJECT_ROOT),
+          loadCheckpoint: (key) =>
+            loadCreationWizardCheckpoint(db, key, catalog.skillStage, catalog),
+          resumeForm: (cp) => cp.nextStageEnvelope.formId,
+        };
+        const device = loadDeviceId(db);
+        const { maxWitnessBytes } = (await loadNetworkApplicationConfig(PROJECT_ROOT)).transfer;
+        const { descriptor } = prepareOwnedFinalAdmissionCandidate(deps, device, id, {
+          maxWitnessBytes,
+        });
+        openPlayerPostSave(deps, id, 'CHR-040');
+        const host = await startHostApplication({
+          dataDirectory: directory,
+          interface: '127.0.0.1',
+          port: 0,
+          projectRoot: PROJECT_ROOT,
+          staticRoot,
+        });
+        try {
+          const origin = new URL(host.address).origin;
+          const socket = new WebSocket(origin.replace(/^http/u, 'ws') + '/state', { origin });
+          try {
+            await once(socket, 'open');
+            const exchange = async (message: ClientToHostV2Message, count = 1) => {
+              const frames = receiveSettledFrames(socket, count);
+              socket.send(clientTextV2(message, vocabulary));
+              return frames;
+            };
+            const projection = (frames: readonly string[]) => {
+              const last = hostMessageV2(frames.at(-1)!, vocabulary);
+              if (last.messageType !== 'projection.snapshot')
+                throw Error('Expected a confirmed projection');
+              return last;
+            };
+            const sheet = projection(await exchange(reconnectV2(device), 2));
+            expect(sheet.presentation.base.formId).toBe('CHR-040');
+            const showLibrary = formAction(
+              'old-library-list',
+              'CHR-040',
+              'CHR-040::CTA::003',
+              sheet.revisions.projectionRevision,
+            );
+            const library = projection(await exchange(showLibrary));
+            expect(library.presentation.base.roleFilteredPayload['finalCharacterIds']).toEqual([
+              id,
+            ]);
+            const routeTemplate = '/player/characters/:localCharacterId/create/chr-040';
+            if (!vocabulary.isAddressableRouteTemplate(routeTemplate))
+              throw Error('Expected the library FINAL route');
+            const open = {
+              messageType: 'navigation.addressable-route',
+              protocolVersion: 2,
+              navigationRequestId: 'old-library-open',
+              bindings: [{ parameterIndex: 0, source: 'client-selected', value: id }],
+              routeTemplate,
+              expectedProjectionRevision: library.revisions.projectionRevision,
+            } as const;
+            expect(projection(await exchange(open)).presentation.base.formId).toBe('CHR-040');
+            commitFixtureFinalBinding(db, device, [
+              {
+                sourceUuid: id,
+                finalSnapshotVersion: descriptor.finalSnapshotVersion,
+                metadataRevision: descriptor.metadataRevision,
+                candidateSnapshotChecksum: descriptor.sourceChecksum,
+              },
+            ]);
+            for (const message of [showLibrary, open]) {
+              const frames = await exchange(message);
+              expect(frames.join('')).not.toContain(id);
+              expect(hostMessageV2(frames[0]!, vocabulary)).toMatchObject({
+                refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+              });
+            }
+            const resumed = await exchange(
+              reconnectV2(device, {
+                reconnectRequestId: 'after-bind',
+                unacknowledgedCommandIds: [saveId],
+              }),
+              3,
+            );
+            expect(resumed.join('')).not.toContain(id);
+            const menu = projection(resumed);
+            expect(menu.presentation.base.formId).toBe('APP-001');
+            const player = projection(
+              await exchange(
+                formAction(
+                  'player-after-bind',
+                  'APP-001',
+                  'APP-001::CTA::001',
+                  menu.revisions.projectionRevision,
+                ),
+              ),
+            );
+            const after = projection(
+              await exchange(
+                formAction(
+                  'library-after-bind',
+                  'APP-002',
+                  'APP-002::CTA::002',
+                  player.revisions.projectionRevision,
+                ),
+              ),
+            );
+            expect(after.presentation.base.roleFilteredPayload['finalCharacterIds']).toEqual([]);
+            const denied = await exchange({
+              ...open,
+              navigationRequestId: 'open-after-bind',
+              expectedProjectionRevision: after.revisions.projectionRevision,
+            });
+            expect(hostMessageV2(denied[0]!, vocabulary)).toMatchObject({
+              refusal: { code: 'INVALID_BINDINGS' },
+            });
+          } finally {
+            socket.terminate();
+          }
+        } finally {
+          await host.close();
+        }
+        resetDeviceIdentity(db, () => undefined);
+        const replacement = await startHostApplication({
+          dataDirectory: directory,
+          interface: '127.0.0.1',
+          port: 0,
+          projectRoot: PROJECT_ROOT,
+          staticRoot,
+        });
+        try {
+          expect(replacement.deviceId).not.toBe(device);
+          const origin = new URL(replacement.address).origin;
+          const socket = new WebSocket(origin.replace(/^http/u, 'ws') + '/state', { origin });
+          try {
+            await once(socket, 'open');
+            const pending = receiveSettledFrames(socket, 3);
+            socket.send(
+              clientTextV2(
+                reconnectV2(replacement.deviceId, {
+                  reconnectRequestId: 'reset-library',
+                  unacknowledgedCommandIds: [saveId],
+                }),
+                vocabulary,
+              ),
+            );
+            const frames = await pending;
+            expect(frames.join('')).not.toContain(id);
+            expect(frames.join('')).not.toContain(device);
+            expect(hostMessageV2(frames.at(-1)!, vocabulary)).toMatchObject({
+              messageType: 'projection.snapshot',
+              presentation: { base: { formId: 'APP-001' } },
+            });
+          } finally {
+            socket.terminate();
+          }
+        } finally {
+          await replacement.close();
+        }
+      } finally {
+        db.close();
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
     }
   });
 

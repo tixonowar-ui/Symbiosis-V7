@@ -2906,7 +2906,12 @@ export function App(): ReactElement {
       targetHostSeat.current = null;
     if (selectedHostFinals.current?.scope !== libraryScope) selectedHostFinals.current = null;
   }, [lobbyScope, applicantScope, libraryScope]);
-  if (snapshot?.hostSeat && (snapshot.formId === 'APP-003' || snapshot.formId === 'CMP-009')) {
+  if (
+    snapshot?.hostSeat &&
+    (snapshot.formId === 'APP-003' ||
+      snapshot.formId === 'CMP-009' ||
+      snapshot.hostSeat.hostSeatView === 'BIND_SELECTOR')
+  ) {
     const form = snapshot.hostSeat.hostSeatView === 'MANAGE' ? snapshot : (layers[0] ?? snapshot);
     return (
       <>

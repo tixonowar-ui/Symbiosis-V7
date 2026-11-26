@@ -15,6 +15,11 @@ import { commitCreationFinalization } from '../../src/host/creation-finalization
 import { loadNetworkApplicationConfig } from '../../src/host/network-application-config.js';
 import { loadNetworkInstallation } from '../../src/host/network-installation.js';
 import { readLocalNetworkApplicationEvent } from '../../src/persistence/network-local-application.js';
+import {
+  readHostLocalCharacterOwner,
+  readHostLocalSeatHandoff,
+} from '../../src/persistence/host-local-seat.js';
+import { hostBindingReceiptValue } from '../../src/shared/host-seat.js';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 interface Ready {
@@ -212,6 +217,41 @@ export async function createNetworkBrowserProcess(finalCount: number) {
           db.close();
         }
       },
+      inspectOwnerBinding() {
+        const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+        try {
+          const device = ready!.deviceId;
+          const state = readHostLocalSeatHandoff(db, device);
+          const immutable = createHash('sha256');
+          for (const table of [
+            'local_character',
+            'local_character_owner',
+            'local_character_checkpoint',
+            'local_character_metadata_revision',
+          ]) {
+            const rows = db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all();
+            immutable.update(JSON.stringify([table, rows]));
+          }
+          const bindings = db
+            .prepare<[], { receipt: string }>(
+              "SELECT json_extract(record_json,'$.body.receipt.binding') AS receipt FROM local_seat_handoff_event WHERE json_extract(record_json,'$.body.command.operation')='BIND' ORDER BY revision",
+            )
+            .all()
+            .map((row) => hostBindingReceiptValue(JSON.parse(row.receipt)));
+          return {
+            originalsSha256: immutable.digest('hex'),
+            profiles: state.profiles,
+            continuations: state.bindingContinuations,
+            memberships: sourceIds.map((sourceUuid) => ({
+              sourceUuid,
+              ownerId: readHostLocalCharacterOwner(db, device, sourceUuid),
+            })),
+            bindings,
+          };
+        } finally {
+          db.close();
+        }
+      },
       inspectLocalTabHead(networkScopeId: string) {
         const db = new Database(databasePath, { readonly: true, fileMustExist: true });
         try {
@@ -397,6 +437,7 @@ export async function createHostLocalBrowserScenario(browser: Browser, finalCoun
       host,
       master,
       participant,
+      openPage,
       close: (originalError?: unknown) => disposeNetworkResources(resources, originalError),
     };
   } catch (error) {

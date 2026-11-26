@@ -6,7 +6,11 @@ import { expect, it } from 'vitest';
 import { openPersistenceDatabase } from './database.js';
 import { bootstrapDeviceIdentity, resetDeviceIdentity } from './device-identity.js';
 import { ordinaryHandoffPresentAtStartup } from './local-seat-handoff.js';
-import { ensureDeviceInstallationIdentity } from './network-installation-identity.js';
+import {
+  ensureDeviceInstallationIdentity,
+  readDeviceInstallationIdentity,
+} from './network-installation-identity.js';
+import type { HostBindingFinal } from '@shared/host-owner-binding.js';
 import { commitNewLocalCharacterCheckpoint } from './store.js';
 import { networkApplicationStorage as storage } from './network-local-application.js';
 import {
@@ -28,11 +32,18 @@ import {
   readHostLocalSeatHandoff,
   recordHostLocalCharacterBirth,
   selectHostLocalFinals,
+  selectHostSeatProfile,
   readHostLocalCharacterCursor,
   saveHostLocalCharacterCursor,
   markHostLocalGmDestination,
   returnHostSeatSetup,
   cancelHostLocalCandidateCurtain,
+  bindHostLocalFinals,
+  deferHostLocalBinding,
+  resumeHostLocalBinding,
+  selectHostBindingFinals,
+  readHostLocalOwnedCharacters,
+  readHostBindingContinuations,
   type HostLocalSeatTarget,
 } from './host-local-seat.js';
 
@@ -59,6 +70,369 @@ function installSeatIdentity(db: ReturnType<typeof openPersistenceDatabase>) {
   );
   return device;
 }
+
+it.each([1, 2, 3])(
+  'binds %i existing FINALs atomically and resumes the original grant across a file reopen',
+  (size) => {
+    const dir = mkdtempSync(join(tmpdir(), 'host-owner-binding-'));
+    const path = join(dir, 'local.sqlite');
+    let db = openPersistenceDatabase(path);
+    try {
+      const device = installSeatIdentity(db);
+      const installationId = readDeviceInstallationIdentity(db, device)!.keyFingerprintSha256;
+      const state = () => readHostLocalSeatHandoff(db, device);
+      const mutation = () => ({
+        commandId: randomUUID(),
+        expectedRevision: state().revision,
+        activeProof: state().activeProof,
+      });
+      const origin = {
+        campaignId: randomUUID(),
+        gmContextId: randomUUID(),
+        gmDeliveryProof: sha('gm'),
+        returnFormId: 'CMP-009',
+      };
+      const profile = { targetLocalOwnerId: randomUUID(), targetProfileLabel: 'За столом' };
+      const other = { ...profile, targetLocalOwnerId: randomUUID() };
+      const selectTarget = { kind: 'SELECTOR', origin, profile } as const;
+      const open = () =>
+        openHostLocalSeatSetup(
+          db,
+          device,
+          { ...mutation(), setupProof: sha(randomUUID()), origin, mode: 'BIND_EXISTING' },
+          allow,
+        );
+      const ackInput = () => {
+        const pending = state().pending!;
+        const gm = pending.target.kind === 'GM';
+        return {
+          commandId: randomUUID(),
+          expectedRevision: state().revision,
+          handoffId: pending.handoffId,
+          signedReturnContext: pending.signedReturnContext,
+          recipientProof: sha(randomUUID()),
+          role: gm ? ('gm' as const) : ('player' as const),
+          decision: gm ? ('RETURN_INITIATOR' as const) : ('ACTIVATE_TARGET' as const),
+        };
+      };
+      const originals: HostBindingFinal[] = Array.from({ length: size }, (_, index) => {
+        const sourceUuid = randomUUID();
+        commitNewLocalCharacterCheckpoint(
+          db,
+          sourceUuid,
+          randomUUID(),
+          (create) => create('DRAFT', JSON.stringify({ name: sourceUuid })),
+          { bindOwnerToDeviceId: device },
+        );
+        db.prepare(
+          "UPDATE local_character SET lifecycle_state='FINAL' WHERE local_character_id=?",
+        ).run(sourceUuid);
+        return {
+          sourceUuid,
+          finalSnapshotVersion: 1,
+          metadataRevision: index,
+          candidateSnapshotChecksum: sha(sourceUuid),
+        };
+      });
+      const sourceBytes = () =>
+        JSON.stringify([
+          db.prepare('SELECT * FROM local_character ORDER BY local_character_id').all(),
+          db.prepare('SELECT * FROM local_character_checkpoint ORDER BY local_character_id').all(),
+          db.prepare('SELECT * FROM local_character_owner ORDER BY local_character_id').all(),
+        ]);
+      const before = sourceBytes();
+      open();
+      createHostSeatProfile(db, device, { ...mutation(), origin, profile: other }, allow);
+      createHostSeatProfile(db, device, { ...mutation(), origin, profile }, allow);
+      beginHostLocalSeatHandoff(db, device, { ...mutation(), target: selectTarget }, allow);
+      if (size === 1) {
+        const curtain = state().pending!;
+        cancelHostLocalCandidateCurtain(
+          db,
+          device,
+          {
+            commandId: randomUUID(),
+            expectedRevision: state().revision,
+            handoffId: curtain.handoffId,
+            signedReturnContext: curtain.signedReturnContext,
+          },
+          allow,
+        );
+        expect(state().pending).toMatchObject({
+          bindingPhase: 'GM_RETURN',
+          target: { kind: 'GM' },
+        });
+        ackHostLocalSeatHandoff(db, device, ackInput(), allow);
+        expect(readHostLocalOwnedCharacters(db, device, profile.targetLocalOwnerId)).toEqual([]);
+        open();
+        selectHostSeatProfile(
+          db,
+          device,
+          { ...mutation(), targetLocalOwnerId: profile.targetLocalOwnerId },
+          allow,
+        );
+        beginHostLocalSeatHandoff(db, device, { ...mutation(), target: selectTarget }, allow);
+      }
+      const firstAck = ackInput();
+      ackHostLocalSeatHandoff(db, device, firstAck, allow);
+      expect(state().selectorOrNull).toMatchObject({ selectedFinals: [], formId: 'APP-004' });
+      const selection = { ...mutation(), selectedFinals: originals };
+      expect(() =>
+        selectHostBindingFinals(db, device, { ...selection, selectedFinals: [] }, allow),
+      ).toThrow();
+      expect(() =>
+        selectHostBindingFinals(
+          db,
+          device,
+          { ...selection, selectedFinals: [...originals, originals[0]!] },
+          allow,
+        ),
+      ).toThrow();
+      selectHostBindingFinals(db, device, selection, allow);
+      const selector = state().selectorOrNull!;
+      const fields = mutation();
+      const payload = {
+        commandId: fields.commandId,
+        deviceId: device,
+        installationId,
+        ...profile,
+        selectorHandoffReceiptId: selector.selectorHandoffReceiptId,
+        signedReturnContext: selector.signedReturnContext,
+        selectedFinals: originals,
+        selectionRevision: selector.selectionRevision,
+        stateRevision: fields.expectedRevision,
+        projectionRevision: fields.expectedRevision,
+      };
+      const command = { ...fields, payload };
+      for (const change of [
+        { targetLocalOwnerId: other.targetLocalOwnerId },
+        { deviceId: randomUUID() },
+        { installationId: sha('another installation') },
+        { selectorHandoffReceiptId: randomUUID() },
+        { signedReturnContext: 'another return' },
+        { selectionRevision: 0 },
+        { stateRevision: 0 },
+        { projectionRevision: 0 },
+        ...['candidateSnapshotChecksum', 'finalSnapshotVersion', 'metadataRevision'].map(
+          (field) => ({
+            selectedFinals: originals.map((row, i) =>
+              i === size - 1
+                ? { ...row, [field]: field === 'candidateSnapshotChecksum' ? sha('changed') : 17 }
+                : row,
+            ),
+          }),
+        ),
+      ]) {
+        expect(() =>
+          bindHostLocalFinals(
+            db,
+            device,
+            { ...command, payload: { ...payload, ...change } },
+            allow,
+          ),
+        ).toThrow();
+      }
+      const checkedInsideTransaction: string[] = [];
+      expect(() =>
+        bindHostLocalFinals(db, device, command, (_, phase) => {
+          if (phase !== 'APPLY' || !db.inTransaction) throw new Error('missing write transaction');
+          for (const row of originals) {
+            checkedInsideTransaction.push(row.sourceUuid);
+            if (row === originals.at(-1)) throw new Error('changed descriptor');
+          }
+        }),
+      ).toThrow();
+      expect(checkedInsideTransaction).toEqual(originals.map((row) => row.sourceUuid));
+      // Fail after appendSeatEvent inserted the event, but before its head is committed.
+      db.exec(
+        "CREATE TEMP TRIGGER fail_binding_head BEFORE UPDATE ON local_seat_handoff_head BEGIN SELECT RAISE(ABORT,'injected head failure'); END",
+      );
+      expect(() => bindHostLocalFinals(db, device, command, allow)).toThrow();
+      db.exec('DROP TRIGGER fail_binding_head');
+      expect(state()).toMatchObject({
+        revision: fields.expectedRevision,
+        selectorOrNull: selector,
+        bindingContinuations: [],
+      });
+      expect(readHostLocalOwnedCharacters(db, device, profile.targetLocalOwnerId)).toEqual([]);
+      const bound = bindHostLocalFinals(db, device, command, allow);
+      const receipt = bound.receipt.binding!;
+      expect(receipt).toMatchObject({
+        ...profile,
+        selectedFinals: originals,
+        bindingReceiptId: bound.receipt.receiptId,
+      });
+      const continuation = { ...profile, pendingContinuationId: receipt.pendingContinuationId };
+      const firstTarget = state().pending!;
+      expect(state()).toMatchObject({
+        active: null,
+        selectorOrNull: null,
+        bindingContinuations: [continuation],
+        pending: {
+          pendingContinuationId: receipt.pendingContinuationId,
+          target: { kind: 'CANDIDATE', profile },
+        },
+      });
+      expect(readHostLocalOwnedCharacters(db, device, profile.targetLocalOwnerId)).toEqual(
+        originals.map((row) => row.sourceUuid),
+      );
+      expect(readHostLocalOwnedCharacters(db, device, other.targetLocalOwnerId)).toEqual([]);
+      expect(() =>
+        bindHostLocalFinals(
+          db,
+          device,
+          { ...command, payload: { ...payload, targetLocalOwnerId: other.targetLocalOwnerId } },
+          allow,
+        ),
+      ).toThrow();
+      expect(() =>
+        cancelHostLocalCandidateCurtain(
+          db,
+          device,
+          {
+            commandId: randomUUID(),
+            expectedRevision: state().revision,
+            handoffId: firstTarget.handoffId,
+            signedReturnContext: firstTarget.signedReturnContext,
+          },
+          allow,
+        ),
+      ).toThrow();
+      const later = {
+        commandId: randomUUID(),
+        expectedRevision: state().revision,
+        handoffId: firstTarget.handoffId,
+        signedReturnContext: firstTarget.signedReturnContext,
+        pendingContinuationId: receipt.pendingContinuationId,
+      };
+      expect(() =>
+        deferHostLocalBinding(db, device, { ...later, pendingContinuationId: randomUUID() }, allow),
+      ).toThrow();
+      deferHostLocalBinding(db, device, later, allow);
+      expect(state().pending).toMatchObject({ bindingPhase: 'GM_RETURN', target: { kind: 'GM' } });
+      ackHostLocalSeatHandoff(db, device, ackInput(), allow);
+      db.close();
+      db = openPersistenceDatabase(path);
+      expect(state().bindingContinuations).toEqual([continuation]);
+      expect(readHostBindingContinuations(db, device, origin)).toEqual([continuation]);
+      expect(
+        readHostBindingContinuations(db, device, { ...origin, campaignId: randomUUID() }),
+      ).toEqual([]);
+      expect(
+        readHostBindingContinuations(db, device, { ...origin, gmDeliveryProof: sha('other') }),
+      ).toEqual([]);
+      open();
+      selectHostSeatProfile(
+        db,
+        device,
+        { ...mutation(), targetLocalOwnerId: other.targetLocalOwnerId },
+        allow,
+      );
+      beginHostLocalSeatHandoff(
+        db,
+        device,
+        { ...mutation(), target: { ...selectTarget, profile: other } },
+        allow,
+      );
+      ackHostLocalSeatHandoff(db, device, ackInput(), allow);
+      const otherSelector = state();
+      expect(() =>
+        selectHostBindingFinals(db, device, { ...mutation(), selectedFinals: originals }, allow),
+      ).toThrow();
+      expect(state()).toEqual(otherSelector);
+      beginHostLocalSeatHandoff(
+        db,
+        device,
+        { ...mutation(), target: { kind: 'GM', origin, destinationFormId: origin.returnFormId } },
+        allow,
+      );
+      ackHostLocalSeatHandoff(db, device, ackInput(), allow);
+      const resume = { ...mutation(), origin, continuation };
+      expect(() =>
+        resumeHostLocalBinding(
+          db,
+          device,
+          { ...resume, continuation: { ...continuation, ...other } },
+          allow,
+        ),
+      ).toThrow();
+      resumeHostLocalBinding(db, device, resume, allow);
+      const returnedTarget = state().pending!;
+      expect(returnedTarget.handoffId).not.toBe(firstTarget.handoffId);
+      expect(returnedTarget.signedReturnContext).not.toBe(firstTarget.signedReturnContext);
+      expect(returnedTarget.pendingContinuationId).toBe(firstTarget.pendingContinuationId);
+      const targetAck = ackInput();
+      expect(() =>
+        ackHostLocalSeatHandoff(
+          db,
+          device,
+          {
+            ...targetAck,
+            handoffId: firstTarget.handoffId,
+            signedReturnContext: firstTarget.signedReturnContext,
+          },
+          allow,
+        ),
+      ).toThrow();
+      ackHostLocalSeatHandoff(db, device, targetAck, allow);
+      const final = state();
+      expect(final).toMatchObject({
+        active: { kind: 'CANDIDATE', profile },
+        candidateSelectionOrNull: { formId: 'APP-004' },
+        bindingContinuations: [],
+        selectorOrNull: null,
+      });
+      expect(bindHostLocalFinals(db, device, command, allow)).toEqual({ ...bound, replayed: true });
+      expect(ackHostLocalSeatHandoff(db, device, firstAck, allow).replayed).toBe(true);
+      expect(state()).toEqual(final);
+      db.close();
+      db = openPersistenceDatabase(path);
+      expect(state().candidateFromBinding).toBe(true);
+      expect(() =>
+        beginHostLocalSeatHandoff(
+          db,
+          device,
+          { ...mutation(), target: { kind: 'GM', origin, destinationFormId: origin.returnFormId } },
+          allow,
+        ),
+      ).toThrow();
+      expect(() =>
+        beginHostLocalSeatHandoff(
+          db,
+          device,
+          {
+            ...mutation(),
+            commandId: 'host-seat-begin:' + randomUUID(),
+            target: { kind: 'GM', origin, destinationFormId: 'NET-017' },
+          },
+          allow,
+        ),
+      ).toThrow();
+      expect(
+        hostLocalProfileReturnedBeforeSubmit(
+          db,
+          device,
+          profile.targetLocalOwnerId,
+          origin.campaignId,
+        ),
+      ).toBe(false);
+      expect(state()).toEqual(final);
+      expect(readHostLocalOwnedCharacters(db, device, profile.targetLocalOwnerId)).toEqual(
+        originals.map((row) => row.sourceUuid),
+      );
+      expect(readHostLocalOwnedCharacters(db, device, other.targetLocalOwnerId)).toEqual([]);
+      expect(sourceBytes()).toBe(before);
+      expect(db.prepare('SELECT 1 FROM campaign_character_copy').get()).toBeUndefined();
+      resetDeviceIdentity(db, allow);
+      const reset = installSeatIdentity(db);
+      expect(readHostLocalOwnedCharacters(db, reset, profile.targetLocalOwnerId)).toEqual([]);
+      expect(readHostLocalSeatHandoff(db, reset).profiles).toEqual([]);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 it('confirms a first native GM destination from its exact signed setup return after reopen', () => {
   const dir = mkdtempSync(join(tmpdir(), 'host-seat-gm-native-'));

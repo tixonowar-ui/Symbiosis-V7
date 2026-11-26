@@ -1,7 +1,11 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { HOST_SEAT_ACK, HOST_OWNER_PROFILE_CREATE } from '@shared/host-seat.js';
+import {
+  HOST_SEAT_ACK,
+  HOST_OWNER_PROFILE_CREATE,
+  HOST_OWNER_BIND_FINALS,
+} from '@shared/host-seat.js';
 import type { HostSeatView } from '@shared/host-seat.js';
 import { CampaignLobbyFields } from '../net/admission-fields.js';
 import lobby from '../../../../tests/fixtures/campaign-lobby-owner.json';
@@ -10,6 +14,10 @@ import {
   HOST_DELIVERY_STORAGE,
   hostAckDelivery,
   hostAckReceipt,
+  hostBindingPayload,
+  hostBindingWitness,
+  matchesBindingReceipt,
+  matchesBindingSelector,
   matchesHostRecipient,
   readHostDelivery,
   writeHostDelivery,
@@ -45,6 +53,137 @@ afterEach(() => {
 });
 
 describe('single-computer GM handoffs', () => {
+  const descriptor = {
+    sourceUuid: id(21),
+    finalSnapshotVersion: 1,
+    metadataRevision: 3,
+    candidateSnapshotChecksum: 'a'.repeat(64),
+  };
+  const selectorCurtain = {
+    ...curtain,
+    target: { kind: 'SELECTOR', ...profile },
+    bindingPhase: 'SELECTOR',
+  } as const;
+  const confirmation = {
+    hostSeatView: 'BIND_CONFIRM',
+    revision: 5,
+    profile,
+    rows: [{ ...descriptor, name: 'Исходный лист' }],
+    installationId: 'b'.repeat(64),
+    deviceId: id(19),
+    selectorHandoffReceiptId: id(4),
+    signedReturnContext: 'signed-selector-context',
+    selectionRevision: 5,
+  } as const;
+
+  it('binds only the displayed versions under this selector receipt, even for identical profile labels', () => {
+    const ack = hostAckDelivery(selectorCurtain, vector(3), id(3));
+    const receipt = {
+      commandId: id(3),
+      receiptId: id(4),
+      revisions: vector(4),
+      result: { receiptId: id(4), handoffId: id(2), decision: 'ACTIVATE_TARGET' },
+    };
+    const selector = hostAckReceipt(ack, receipt);
+    expect(matchesBindingSelector(selector, confirmation)).toBe(true);
+    expect(
+      matchesBindingSelector(selector, { ...confirmation, selectorHandoffReceiptId: id(10) }),
+    ).toBe(false);
+    expect(
+      matchesBindingSelector(selector, {
+        ...confirmation,
+        profile: { ...profile, targetLocalOwnerId: id(20) },
+      }),
+    ).toBe(false);
+    expect(
+      matchesBindingSelector(
+        hostAckReceipt(hostAckDelivery(curtain, vector(3), id(3)), receipt),
+        confirmation,
+      ),
+    ).toBe(false);
+    const payload = hostBindingPayload(confirmation, id(5), vector(5));
+    expect(payload).toEqual({
+      ...profile,
+      commandId: id(5),
+      installationId: 'b'.repeat(64),
+      deviceId: id(19),
+      selectorHandoffReceiptId: id(4),
+      signedReturnContext: 'signed-selector-context',
+      selectionRevision: 5,
+      stateRevision: 5,
+      projectionRevision: 5,
+      selectedFinals: [descriptor],
+    });
+    const witness = hostBindingWitness(payload);
+    const result = {
+      ...profile,
+      bindingReceiptId: id(6),
+      grantId: id(7),
+      pendingContinuationId: id(8),
+      selectedFinals: [descriptor],
+    };
+    const binding = { commandId: id(5), receiptId: id(6), revisions: vector(6), result };
+    expect(matchesBindingReceipt(witness, binding)).toBe(true);
+    for (const changed of [
+      { ...binding, receiptId: id(9) },
+      { ...binding, revisions: vector(7) },
+      { ...binding, result: { ...result, targetLocalOwnerId: id(9) } },
+      {
+        ...binding,
+        result: { ...result, selectedFinals: [{ ...descriptor, metadataRevision: 2 }] },
+      },
+    ])
+      expect(matchesBindingReceipt(witness, changed)).toBe(false);
+    expect(JSON.stringify(witness)).not.toContain(descriptor.sourceUuid);
+    expect(() =>
+      checkedHostView(confirmation, 'APP-003', ['APP-003::CTA::008'], [HOST_SEAT_ACK]),
+    ).toThrow();
+    expect(
+      checkedHostView(
+        confirmation,
+        'APP-003',
+        ['APP-003::CTA::008'],
+        [HOST_SEAT_ACK, HOST_OWNER_BIND_FINALS],
+      ),
+    ).toEqual(confirmation);
+    expect(() =>
+      checkedHostView(selectorCurtain, 'PLY-030', ['PLY-030::CTA::004'], [HOST_SEAT_ACK]),
+    ).toThrow();
+  });
+
+  it('shows the exact binding and its consequences, then removes all selected originals at the target curtain', () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const container = document.createElement('div'),
+      root = createRoot(container);
+    const render = (formId: string, view: HostSeatView) =>
+      act(() =>
+        root.render(
+          <HostSeatPanel
+            key={view.hostSeatView}
+            formId={formId}
+            view={view}
+            actions={[]}
+            enabled={true}
+            getConnection={() => null}
+          />,
+        ),
+      );
+    try {
+      render('APP-003', confirmation);
+      expect(container.textContent).toContain(confirmation.rows[0].name);
+      expect(container.textContent).toContain(descriptor.sourceUuid);
+      expect(container.textContent).toContain(profile.targetLocalOwnerId);
+      expect(container.textContent).toContain('исчезнут из общей библиотеки');
+      expect(container.textContent).toContain('отдельная заявка');
+      render('PLY-030', { ...curtain, bindingPhase: 'TARGET' });
+      expect(container.innerHTML).not.toContain(descriptor.sourceUuid);
+      expect(container.innerHTML).not.toContain(confirmation.rows[0].name);
+      expect(container.textContent).toContain(profile.targetLocalOwnerId);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
   it('fetches protected GM art only with the current grant and revokes its blob on handoff', async () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     const projection = { ...lobby.gmBeforeStart, campaignArtChecksumOrNull: '0'.repeat(64) };
