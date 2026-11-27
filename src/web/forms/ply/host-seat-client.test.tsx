@@ -76,6 +76,60 @@ describe('single-computer GM handoffs', () => {
     selectionRevision: 5,
   } as const;
 
+  it('renders existing owner library reentry only from the selected profile offer', () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const setup = {
+      hostSeatView: 'SETUP',
+      revision: 9,
+      bindingExisting: true,
+      profiles: [profile, { ...profile, targetLocalOwnerId: id(9) }],
+      selectedProfileOrNull: profile,
+    } as const;
+    const action = 'APP-003::CTA::015';
+    for (const invalid of [
+      { ...setup, selectedProfileOrNull: null },
+      {
+        hostSeatView: 'SETUP',
+        revision: setup.revision,
+        profiles: setup.profiles,
+        selectedProfileOrNull: profile,
+      },
+      { ...setup, ownedFinalCount: 2 },
+      { ...setup, selectedSourceUuids: [id(21)] },
+    ])
+      expect(() => checkedHostView(invalid, 'APP-003', [action], [HOST_SEAT_ACK])).toThrow();
+    expect(() =>
+      checkedHostView(setup, 'APP-003', ['APP-003::CTA::013', action], [HOST_SEAT_ACK]),
+    ).toThrow();
+    const view = checkedHostView(setup, 'APP-003', [action], [HOST_SEAT_ACK]);
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      const render = (offered: boolean) =>
+        act(() =>
+          root.render(
+            <HostSeatPanel
+              formId="APP-003"
+              view={view}
+              actions={offered ? [action] : []}
+              enabled={true}
+              getConnection={() => null}
+            />,
+          ),
+        );
+      render(true);
+      expect(
+        container.querySelector('[data-atlas-action-key="APP-003::CTA::015"]')?.textContent,
+      ).toContain('Передать устройство владельцу сохранённой библиотеки');
+      expect(container.textContent).toContain(profile.targetLocalOwnerId);
+      expect(container.textContent).not.toContain(id(21));
+      render(false);
+      expect(container.querySelector('[data-atlas-action-key="APP-003::CTA::015"]')).toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
   it('binds only the displayed versions under this selector receipt, even for identical profile labels', () => {
     const ack = hostAckDelivery(selectorCurtain, vector(3), id(3));
     const receipt = {
@@ -184,80 +238,101 @@ describe('single-computer GM handoffs', () => {
     }
   });
 
-  it('fetches protected GM art only with the current grant and revokes its blob on handoff', async () => {
-    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-    const projection = { ...lobby.gmBeforeStart, campaignArtChecksumOrNull: '0'.repeat(64) };
-    const key = 'a'.repeat(64),
-      receiptId = id(10),
-      revoke = vi.fn();
-    writeHostDelivery({
-      kind: 'ACTIVE',
-      key,
-      receiptId,
-      targetFingerprint: 'e'.repeat(64),
-      revision: 4,
-    });
-    const fetch = vi.fn(() =>
-      Promise.resolve(
-        new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'image/png' } }),
-      ),
-    );
-    vi.stubGlobal('fetch', fetch);
-    class ObjectUrls extends URL {
-      static override createObjectURL() {
-        return 'blob:private-campaign-art';
+  it.each(['acknowledged', 'native'] as const)(
+    'fetches protected GM art only with the current grant and revokes its blob on handoff (%s)',
+    async (grant) => {
+      vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+      const projection = { ...lobby.gmBeforeStart, campaignArtChecksumOrNull: '0'.repeat(64) };
+      const key = 'a'.repeat(64),
+        receiptId = id(10),
+        revoke = vi.fn();
+      if (grant === 'acknowledged')
+        writeHostDelivery({
+          kind: 'ACTIVE',
+          key,
+          receiptId,
+          targetFingerprint: 'e'.repeat(64),
+          revision: 4,
+        });
+      const fetch = vi.fn(() =>
+        Promise.resolve(
+          new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'image/png' } }),
+        ),
+      );
+      vi.stubGlobal('fetch', fetch);
+      const nativeFetch = vi.fn((_url: URL, _signal: AbortSignal) =>
+        Promise.resolve(new Response(new Uint8Array([1, 2, 3]))),
+      );
+      class ObjectUrls extends URL {
+        static override createObjectURL() {
+          return 'blob:private-campaign-art';
+        }
+        static override revokeObjectURL(value: string) {
+          revoke(value);
+        }
       }
-      static override revokeObjectURL(value: string) {
-        revoke(value);
-      }
-    }
-    vi.stubGlobal('URL', ObjectUrls);
-    const container = document.createElement('div'),
-      root = createRoot(container);
-    try {
-      await act(async () => {
-        root.render(
-          <CampaignLobbyFields
-            formId="NET-016"
-            projection={projection}
-            managedReceiptId={receiptId}
-            onTimeChange={() => undefined}
-          />,
-        );
-        await Promise.resolve();
-      });
-      expect(fetch).toHaveBeenCalledWith(
-        new URL(
+      vi.stubGlobal('URL', ObjectUrls);
+      const container = document.createElement('div'),
+        root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            <CampaignLobbyFields
+              formId="NET-016"
+              projection={projection}
+              managedReceiptId={grant === 'acknowledged' ? receiptId : null}
+              fetchNativeArtwork={grant === 'native' ? nativeFetch : null}
+              onTimeChange={() => undefined}
+            />,
+          );
+          await Promise.resolve();
+        });
+        const url = new URL(
           '/campaign-art/' + projection.contextId + '/' + projection.campaignArtChecksumOrNull,
           window.location.href,
-        ),
-        expect.objectContaining({
-          cache: 'no-store',
-          redirect: 'error',
-          headers: { Authorization: 'Bearer ' + key },
-        }),
-      );
-      expect(container.querySelector('img[alt="Арт кампании"]')?.getAttribute('src')).toBe(
-        'blob:private-campaign-art',
-      );
-      expect(container.innerHTML).not.toContain(key);
-      act(() =>
-        root.render(
-          <HostSeatPanel
-            formId="PLY-030"
-            actions={[]}
-            enabled={true}
-            view={curtain}
-            getConnection={() => null}
-          />,
-        ),
-      );
-      expect(revoke).toHaveBeenCalledWith('blob:private-campaign-art');
-      expect(container.querySelector('img')).toBeNull();
-    } finally {
-      act(() => root.unmount());
-    }
-  });
+        );
+        if (grant === 'native') {
+          const ordinary = container.querySelector('img[alt="Арт кампании"]');
+          expect(ordinary?.getAttribute('src')).toBe(url.pathname);
+          expect(nativeFetch).not.toHaveBeenCalled();
+          await act(async () => {
+            ordinary!.dispatchEvent(new Event('error'));
+            await Promise.resolve();
+          });
+          expect(nativeFetch).toHaveBeenCalledWith(url, expect.any(AbortSignal));
+          expect(fetch).not.toHaveBeenCalled();
+        } else
+          expect(fetch).toHaveBeenCalledWith(
+            url,
+            expect.objectContaining({
+              cache: 'no-store',
+              redirect: 'error',
+              headers: { Authorization: 'Bearer ' + key },
+            }),
+          );
+        expect(container.querySelector('img[alt="Арт кампании"]')?.getAttribute('src')).toBe(
+          'blob:private-campaign-art',
+        );
+        expect(container.innerHTML).not.toContain(key);
+        act(() =>
+          root.render(
+            <HostSeatPanel
+              formId="PLY-030"
+              actions={[]}
+              enabled={true}
+              view={curtain}
+              getConnection={() => null}
+            />,
+          ),
+        );
+        expect(revoke).toHaveBeenCalledWith('blob:private-campaign-art');
+        if (grant === 'native') expect(nativeFetch.mock.calls[0]![1].aborted).toBe(true);
+        expect(container.querySelector('img')).toBeNull();
+      } finally {
+        act(() => root.unmount());
+      }
+    },
+  );
   it('keeps only a browser-bound exact ACK until its matching terminal, including response loss', () => {
     const pending = hostAckDelivery(curtain, vector(3), id(3));
     const other = hostAckDelivery(curtain, vector(3), id(3));

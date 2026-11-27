@@ -9,7 +9,7 @@ import {
   saveHostLocalCharacterCursor,
 } from '../persistence/host-local-seat.js';
 import { createHostLocalSeatRuntime, type HostSeatClient } from './host-local-seat-runtime.js';
-import { restoreHostSeatGmForm } from './host-seat-gm-return.js';
+import { readHostSeatGmReceipt, restoreHostSeatGmForm } from './host-seat-gm-return.js';
 import type { WorkflowCommandCapabilityId } from '../shared/wire-protocol.js';
 import {
   HOST_OWNER_BIND_FINALS,
@@ -900,7 +900,9 @@ function app004Navigation(
           dependencies.database,
           current.deviceId,
           candidate.targetLocalOwnerId,
-        ).map((id) => readLocalCharacter(dependencies.database, id));
+        )
+          .filter((id) => characterVisibleToOwner(dependencies, current.deviceId, id))
+          .map((id) => readLocalCharacter(dependencies.database, id));
   const projected = projectApp004(dependencies.catalog, 'player', {
     ...(candidate === undefined
       ? {}
@@ -998,14 +1000,23 @@ function characterProfileMatches(
   dependencies: NavigationDependencies,
   deviceId: string,
   characterId: string,
+  allowUnsavedDraft = false,
 ): boolean {
-  // Older wizard drafts can predate an explicit device owner. A recorded owner survives reset.
-  const originalDevice = readLocalCharacterOwner(dependencies.database, characterId)?.ownerDeviceId;
-  return (
-    (originalDevice == null || originalDevice === deviceId) &&
-    readHostLocalCharacterOwner(dependencies.database, deviceId, characterId) ===
-      (dependencies.candidate?.targetLocalOwnerId ?? null)
-  );
+  const db = dependencies.database;
+  const profile = dependencies.candidate?.targetLocalOwnerId ?? null;
+  const membership = readHostLocalCharacterOwner(db, deviceId, characterId);
+  const originalDevice = readLocalCharacterOwner(db, characterId)?.ownerDeviceId;
+  if (originalDevice != null) return originalDevice === deviceId && membership === profile;
+  if (membership !== null) return false;
+
+  // Ordinary wizard drafts can predate device ownership. Saved FINALs and variants require it.
+  const saved = db
+    .prepare<[string], { lifecycle_state: string }>(
+      'SELECT lifecycle_state FROM local_character WHERE local_character_id = ?',
+    )
+    .get(characterId);
+  if (saved !== undefined) return profile === null && saved.lifecycle_state === 'DRAFT';
+  return allowUnsavedDraft;
 }
 
 function navigationContextProfileMatches(
@@ -1018,15 +1029,14 @@ function navigationContextProfileMatches(
     !characterProfileMatches(dependencies, deviceId, entityLocalCharacterId)
   )
     return false;
-  if (identityDraftScope === null) return true;
-  const draft = identityDraftScope.characterDraftId;
-  if (characterProfileMatches(dependencies, deviceId, draft)) return true;
-  // A fresh candidate has a scoped runtime identity draft before its first durable checkpoint.
   return (
-    dependencies.candidate !== undefined &&
-    dependencies.identityDraft.readScope(identityDraftScope) !== null &&
-    readLocalCharacterOwner(dependencies.database, draft) === null &&
-    readHostLocalCharacterOwner(dependencies.database, deviceId, draft) === null
+    identityDraftScope === null ||
+    characterProfileMatches(
+      dependencies,
+      deviceId,
+      identityDraftScope.characterDraftId,
+      dependencies.identityDraft.readScope(identityDraftScope) !== null,
+    )
   );
 }
 
@@ -2497,6 +2507,21 @@ function navigationReplayVisible(
   terminal: AddressableRouteTerminal | FormActionTerminal,
 ): boolean {
   if (!deviceIdentityMatches(dependencies, context.deviceId)) return false;
+  const draft = context.identityDraftScope;
+  // Cancelling a new ordinary draft retires its editable scope. Its exact initial receipt survives.
+  if (
+    dependencies.candidate === undefined &&
+    draft !== null &&
+    context.entityLocalCharacterId === null &&
+    terminal.messageType === 'projection.snapshot' &&
+    terminal.presentation.assignment.reason === 'FORM_ACTION' &&
+    terminal.presentation.base.formId === CHR_001_FORM_ID &&
+    isDeepStrictEqual(
+      terminal.presentation.base.roleFilteredPayload,
+      projectInitialChr001(draft.characterDraftId, draft.wizardCheckpointId),
+    )
+  )
+    return characterProfileMatches(dependencies, context.deviceId, draft.characterDraftId, true);
   if (!navigationContextProfileMatches(dependencies, context)) return false;
   if (
     terminal.messageType !== 'projection.snapshot' ||
@@ -7500,6 +7525,12 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
   const hostSeat = createHostLocalSeatRuntime({
     db: config.database,
     network: localNetwork,
+    confirmsNativeGm: (client, gmLocalContextId) =>
+      confirmedHostedContext(config.database, {
+        gmLocalContextId,
+        networkScopeId: client.network.networkScopeId,
+        ordinaryParticipant: localNetwork.ordinaryParticipant(client.network),
+      }),
     listUnassignedBindingFinals: localNetwork.listUnassignedBindingFinals,
     readUnassignedBindingFinal: localNetwork.readUnassignedBindingFinal,
     readApplicant: (origin, id) => gmNetwork.hostSeatApplicant(origin, id),
@@ -7652,12 +7683,12 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
         for (const id of ids) {
           if (grant.role === 'GM') {
             if (connection.campaign.gmLocalContextId !== grant.gmContextId) continue;
-            const saved = campaignCreation.receipt(connection.campaign, id);
-            if (saved && saved.result.campaignId === grant.campaignId) receipts.push(saved);
-            else {
-              const receipt = gmNetwork.receipt(connection.campaign, id);
-              if (receipt) receipts.push(receipt);
-            }
+            const receipt = readHostSeatGmReceipt(
+              grant.campaignId,
+              () => campaignCreation.receipt(connection.campaign, id),
+              () => gmNetwork.receipt(connection.campaign, id),
+            );
+            if (receipt) receipts.push(receipt);
           } else if (grant.role === 'CANDIDATE') {
             const { nav, commands } = scopedNavigation();
             const device = loadDeviceId(config.database);
@@ -7767,6 +7798,9 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
             return target;
           },
         );
+        return result;
+      },
+      watchGm() {
         const epoch = hostSeat.deliveryEpoch();
         gmNetwork.watch(connection.campaign, (message) => {
           if (epoch === hostSeat.deliveryEpoch() && gmTrusted()) {
@@ -7777,7 +7811,6 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
             });
           }
         });
-        return result;
       },
       openOwnedLibrary(ownerId, correlationId, reason) {
         const { nav } = scopedNavigation();
@@ -7980,7 +8013,10 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
         if (hostSeat.enabled()) {
           const authorization = request.headers.authorization ?? '';
           const bearer = /^Bearer ([0-9a-f]{64})$/u.exec(authorization)?.[1];
-          if (bearer === undefined || !hostSeat.mayReadGmArt(request.params.contextId, bearer)) {
+          if (
+            bearer === undefined ||
+            !hostSeat.mayReadGmArt(request.params.contextId, bearer, request.params.checksum)
+          ) {
             await reply.code(403).send({ error: 'LOCAL_GM_ONLY' });
             return;
           }

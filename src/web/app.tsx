@@ -2739,6 +2739,11 @@ export function App(): ReactElement {
   const selectedHostFinals = useRef<{ scope: string; ids: readonly string[] } | null>(null);
   const targetHostSeat = useRef<{ scope: string; id: string } | null>(null);
   const connectionRef = useRef<ProjectionConnection | null>(null);
+  const fetchNativeArtwork = useCallback(
+    (url: URL, signal: AbortSignal) =>
+      connectionRef.current?.fetchNativeGmArtwork(url, signal) ?? null,
+    [],
+  );
   const enemyInputRef = useRef<JsonObject | null>({});
   const enemyStatsDraftRef = useRef<JsonObject | null>(null);
 
@@ -3162,6 +3167,7 @@ export function App(): ReactElement {
             ) : null}
             {isCampaignLobbyGmForm(snapshot.formId) ? (
               <CampaignLobbyFields
+                fetchNativeArtwork={fetchNativeArtwork}
                 managedReceiptId={
                   snapshot.hostSeat?.hostSeatView === 'ACTIVE' &&
                   snapshot.hostSeat.target.kind === 'GM'

@@ -3,6 +3,7 @@ import {
   HOST_OWNER_PROFILE_CREATE,
   HOST_SEAT_ACK,
   hostSeatControlValue,
+  nativeGmArtRequestId,
 } from '@shared/host-seat.js';
 import type {
   HostSeatControlV3Message,
@@ -2217,6 +2218,7 @@ export type FormActionRequestResult =
   { readonly ok: false; readonly detail: string } | { readonly ok: true };
 
 export interface ProjectionConnection {
+  fetchNativeGmArtwork(url: URL, signal: AbortSignal): Promise<Response> | null;
   submitHostSeatInput(input: HostSeatInput): FormActionRequestResult;
   selectOrdinarySeat(targetSeatId: string): FormActionRequestResult;
   resumeOrdinarySeat(): FormActionRequestResult;
@@ -10726,10 +10728,12 @@ export function connectProjection(
   };
   let seatDelivery = readSeatDelivery();
   let hostDelivery: HostDelivery | null = null;
+  let deliveryBeforeGmResume: HostDelivery | null = null;
   let disconnectedOrdinaryGm: 'VISIBLE' | 'WITHDRAWN' | null = null;
   let hostRevocationChannel: BroadcastChannel | null = null;
   let hostRevocationObservedOn: WebSocket | null = null;
   let pendingNativeGmResume: WebSocket | null = null;
+  let nativeGmArtwork: { socket: WebSocket; key: string } | null = null;
   let recoveringSetupSource: Extract<HostDelivery, { kind: 'SETUP' }> | null = null;
   let newSetupProbeRefused = false;
   let hostRevision = -1;
@@ -10738,7 +10742,7 @@ export function connectProjection(
     id: string;
     destination: string;
     targetFingerprint?: string;
-    bindingPhase?: 'TARGET' | 'SELECTOR' | 'GM_RETURN';
+    bindingPhase?: 'TARGET' | 'SELECTOR' | 'GM_RETURN' | null;
     bindingSelectionFingerprint?: string;
     profileId?: string;
     finals?: readonly string[];
@@ -11474,6 +11478,7 @@ export function connectProjection(
     publishNetworkDraft();
   };
   const purgeHostScreen = () => {
+    nativeGmArtwork = null;
     suspendedHostOwner = null;
     suspendedGm = null;
     hostReplayReceiptId = null;
@@ -11862,6 +11867,7 @@ export function connectProjection(
     gmLocalContextId !== null &&
     lastSnapshot?.executableWorkflowCommandIds.includes(HOST_OWNER_PROFILE_CREATE) === true;
   const resetSeatTransport = (withdrawOrdinaryGm = false) => {
+    nativeGmArtwork = null;
     hostReplayReceiptId = null;
     hostDraftFollowup = null;
     const ordinaryGm = ordinaryHostGm();
@@ -12621,6 +12627,7 @@ export function connectProjection(
       try {
         activeSocket.send(reconnectText);
       } catch (error: unknown) {
+        nativeGmArtwork = null;
         socket = null;
         scheduleSeatReconnect();
         onState({
@@ -12654,6 +12661,10 @@ export function connectProjection(
         return;
       }
 
+      if (deliveryBeforeGmResume !== null && envelopeProtocolVersion(frame) !== 2) {
+        failUnexpected('$.protocolVersion', null, 'A new GM context requires a reconnect pair.');
+        return;
+      }
       if (envelopeProtocolVersion(frame) === WIRE_PROTOCOL_VERSION) {
         const decoded = decodeHostMessage(frame, WEB_PROTOCOL_VOCABULARY);
         if (!decoded.ok) {
@@ -13795,15 +13806,20 @@ export function connectProjection(
       if (
         expectingCapabilities &&
         stagedCapabilities === null &&
-        hostResumeRevision !== null &&
         message.messageType === 'navigation.form-action.refusal' &&
         message.navigationRequestId === requestId &&
         message.refusal.code === 'NAVIGATION_UNAVAILABLE' &&
-        message.revisions.projectionRevision >= hostResumeRevision &&
+        (hostResumeRevision !== null
+          ? message.revisions.projectionRevision >= hostResumeRevision
+          : pendingNativeGmResume === activeSocket) &&
         message.revisions.projectionRevision === message.revisions.stateRevision &&
         message.revisions.projectionRevision === message.revisions.actorVisibilityRevision
       ) {
-        if (probePreviousSetupOwner(true, message.revisions.projectionRevision)) return;
+        if (
+          hostResumeRevision !== null &&
+          probePreviousSetupOwner(true, message.revisions.projectionRevision)
+        )
+          return;
         if (recoveringSetupSource) {
           hostDelivery = observeSetupRevision(
             recoveringSetupSource,
@@ -13880,7 +13896,12 @@ export function connectProjection(
               base.roleFilteredPayload['hostSeatView'] !== 'WAITING'))
         )
           return;
-        if (tagged || hostIntent !== null || hostDelivery !== null) {
+        if (
+          tagged ||
+          hostIntent !== null ||
+          hostDelivery !== null ||
+          deliveryBeforeGmResume !== null
+        ) {
           const pair = stagedCapabilities;
           const caps =
             pair?.executableWorkflowCommandIds ??
@@ -13904,6 +13925,55 @@ export function connectProjection(
           }
           const next = decodedHost.value,
             v = next.hostSeat;
+          if (deliveryBeforeGmResume !== null) {
+            if (
+              pair &&
+              (v?.hostSeatView === 'WAITING' ||
+                v?.hostSeatView === 'CURTAIN' ||
+                v?.hostSeatView === 'DEFERRED')
+            ) {
+              // The native ticket did not establish another GM. The prior physical
+              // delivery remains intact for an explicit reconnect on a separate socket.
+              hostDelivery = deliveryBeforeGmResume;
+              deliveryBeforeGmResume = null;
+              gmLocalContextId = null;
+              storeGmContextTicket(null);
+              nativeGmArtwork = null;
+              socket = null;
+              activeSocket.close(1000, 'native GM context unavailable');
+              onState({
+                kind: 'disconnected',
+                code: null,
+                snapshot: null,
+                detail: 'Хост не подтвердил новый контекст мастера.',
+              });
+              return;
+            }
+            // The new GM can resume inside a native screen or dialog. The decoded
+            // reconnect pair must bind its campaign scope to the ticket on this socket.
+            if (pair && !tagged && message.projectionRole === 'gm' && ownGmQueue(next)) {
+              setHostDelivery(null);
+              deliveryBeforeGmResume = null;
+              stagedCapabilities = null;
+              hostCapabilities = caps;
+              adoptSnapshot(next, true);
+              return;
+            }
+            if (
+              !pair ||
+              message.projectionRole !== 'gm' ||
+              v?.hostSeatView !== 'MANAGE' ||
+              v.gmContextId !== gmLocalContextId ||
+              next.layers.length !== 0
+            ) {
+              failUnexpected(
+                '$.hostSeat',
+                null,
+                'The native resume did not confirm its GM context.',
+              );
+              return;
+            }
+          }
           if (
             (v && v.revision < Math.max(hostRevision, pair ? (hostResumeRevision ?? -1) : -1)) ||
             (next.formId === 'CMP-006' && next.projection['hostDeviceId'] !== deviceId)
@@ -14011,7 +14081,8 @@ export function connectProjection(
               (v?.hostSeatView === 'CURTAIN' &&
                 reconnectFingerprint(v.target) === hostIntent.targetFingerprint)) &&
             (hostIntent.bindingPhase === undefined ||
-              (v?.hostSeatView === 'CURTAIN' && v.bindingPhase === hostIntent.bindingPhase)) &&
+              (v?.hostSeatView === 'CURTAIN' &&
+                (v.bindingPhase ?? null) === hostIntent.bindingPhase)) &&
             (hostIntent.bindingSelectionFingerprint === undefined ||
               (v?.hostSeatView === 'BIND_CONFIRM' &&
                 reconnectFingerprint(v.rows) === hostIntent.bindingSelectionFingerprint)) &&
@@ -14222,6 +14293,10 @@ export function connectProjection(
               failUnexpected('$.hostSeat', null, 'Host seat recipient, scope or revision changed.');
               return;
             }
+            if (deliveryBeforeGmResume !== null) {
+              setHostDelivery(null);
+              deliveryBeforeGmResume = null;
+            }
             if (returnedGm) setHostDelivery(returnedGm);
             const pendingBind =
               hostDelivery?.kind === 'ACTIVE' ? hostDelivery.pendingBinding : undefined;
@@ -14365,13 +14440,28 @@ export function connectProjection(
             }
             return;
           }
+          // A GM watcher may refresh its current queue before the host assigns
+          // the requested management screen. Let the native revision/scope checks
+          // below handle that observation without consuming the pending navigation.
+          const currentGm = lastSnapshot?.hostSeat;
+          const managementRefresh =
+            hostIntent?.destination === 'MANAGE' &&
+            assignment.reason === 'HOST_SYSTEM_EVENT' &&
+            next.formId === lastSnapshot?.formId &&
+            currentGm?.hostSeatView === 'ACTIVE' &&
+            currentGm.target.kind === 'GM' &&
+            v?.hostSeatView === 'ACTIVE' &&
+            v.target.kind === 'GM' &&
+            v.revision === currentGm.revision &&
+            v.receiptId === currentGm.receiptId &&
+            v.contextId === currentGm.contextId;
           if (
             !nativeSetupGm &&
             (!v ||
               v.hostSeatView !== 'ACTIVE' ||
               !matchesHostRecipient(hostDelivery, v) ||
               v.revision < hostRevision ||
-              hostIntent ||
+              (hostIntent !== null && !managementRefresh) ||
               profileCommand ||
               (pair && !nativeRecovery))
           ) {
@@ -15459,6 +15549,7 @@ export function connectProjection(
   };
 
   const openTransport = (currentDeviceId: string): void => {
+    nativeGmArtwork = null;
     cancelSeatReconnect();
     // Refusal refresh may reconnect without a preceding close event. NPC input stays
     // readonly until this transport delivers the checked capabilities/projection pair.
@@ -15471,7 +15562,14 @@ export function connectProjection(
     peerState = null;
     pendingPeerControl = null;
     onCampaignPeerState?.(null);
-    const requestId = createRequestId('reconnect');
+    const artKey =
+      hostDelivery === null &&
+      recoveringSetupSource === null &&
+      networkScopeId === null &&
+      gmLocalContextId !== null
+        ? newHostDeliveryKey()
+        : null;
+    const requestId = artKey === null ? createRequestId('reconnect') : nativeGmArtRequestId(artKey);
     const reconnect = {
       deviceId: currentDeviceId,
       knownRevisions: lastSnapshot?.revisions ?? suspendedPlayerRevisions ?? NO_KNOWN_REVISIONS,
@@ -15572,13 +15670,8 @@ export function connectProjection(
       );
     stagedCapabilities = null;
     const nextSocket = new WebSocket(stateSocketUrl(window.location.href));
-    pendingNativeGmResume =
-      hostDelivery === null &&
-      recoveringSetupSource === null &&
-      networkResume === null &&
-      gmResume !== null
-        ? nextSocket
-        : null;
+    nativeGmArtwork = artKey === null ? null : { socket: nextSocket, key: artKey };
+    pendingNativeGmResume = artKey === null ? null : nextSocket;
     // A sibling may enter setup before this socket receives its first GM snapshot.
     if (pendingNativeGmResume !== null && hostRevocations() === null)
       hostRevocationObservedOn = pendingNativeGmResume;
@@ -15610,12 +15703,27 @@ export function connectProjection(
     if (disposed) return;
     deviceId = identity.value;
     hostDelivery = readHostDelivery();
+    const ticket = readGmContextTicket();
     if (hostDelivery !== null) {
       seatAuthorityKnown = true;
+      // Physical-seat tabs discard their native GM ticket at handoff. A separately
+      // supplied ticket must prove the new campaign at the host before replacing
+      // the old delivery. Unresolved operations keep their exact recovery path.
+      if (
+        ticket !== null &&
+        UUID_PATTERN.test(ticket) &&
+        networkContextTicket() === null &&
+        hostDelivery.kind !== 'ACK' &&
+        !(hostDelivery.kind === 'SETUP' && hostDelivery.previous) &&
+        !(hostDelivery.kind === 'ACTIVE' && hostDelivery.pendingBinding)
+      ) {
+        deliveryBeforeGmResume = hostDelivery;
+        hostDelivery = null;
+        gmLocalContextId = ticket;
+      }
       openTransport(deviceId);
       return;
     }
-    const ticket = readGmContextTicket();
     if (ticket !== null && UUID_PATTERN.test(ticket)) gmLocalContextId = ticket;
     else if (ticket !== null) storeGmContextTicket(null);
     const networkTicket = networkContextTicket();
@@ -15836,6 +15944,37 @@ export function connectProjection(
   return {
     requestCampaignPeerAction,
     submitHostSeatInput,
+    fetchNativeGmArtwork: (url, signal) => {
+      const art = nativeGmArtwork;
+      const checksum = lastSnapshot?.projection['campaignArtChecksumOrNull'];
+      if (
+        disposed ||
+        terminal ||
+        signal.aborted ||
+        art === null ||
+        socket !== art.socket ||
+        socket.readyState !== WebSocket.OPEN ||
+        hostDelivery !== null ||
+        deliveryBeforeGmResume !== null ||
+        gmLocalContextId === null ||
+        lastSnapshot === null ||
+        !isCampaignLobbyGmForm(lastSnapshot.formId) ||
+        lastSnapshot.hostSeat ||
+        lastSnapshot.projection['contextId'] !== gmLocalContextId ||
+        typeof checksum !== 'string' ||
+        !/^[0-9a-f]{64}$/u.test(checksum) ||
+        url.href !==
+          new URL('/campaign-art/' + gmLocalContextId + '/' + checksum, window.location.href).href
+      )
+        return null;
+      return fetch(url, {
+        headers: { Authorization: 'Bearer ' + art.key },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error',
+        signal,
+      });
+    },
     chooseLocalRole: (role) => {
       if (
         disposed ||
@@ -16897,6 +17036,7 @@ export function connectProjection(
     disconnect: () => {
       if (disposed) return;
       disposed = true;
+      nativeGmArtwork = null;
       cancelSeatReconnect();
       window.removeEventListener?.('online', reconnectOrdinaryOnline);
       window.removeEventListener?.('offline', suspendOrdinarySeat);
@@ -17912,6 +18052,7 @@ export function connectProjection(
             'APP-004::CTA::010': 'CURTAIN',
             'PLY-027::CTA::001': 'MANAGE',
             'APP-003::CTA::013': 'CURTAIN',
+            'APP-003::CTA::015': 'CURTAIN',
             'APP-003::CTA::001': 'APP-004',
             'APP-004::CTA::002': 'ADMISSION',
             'APP-003::CTA::009': 'NET-003',
@@ -17931,7 +18072,9 @@ export function connectProjection(
             return { ok: false, detail: 'Выберите допущенное место для передачи.' };
           if (destination) {
             const target =
-              (actionKey === 'APP-003::CTA::013' || actionKey === 'APP-003::CTA::007') &&
+              (actionKey === 'APP-003::CTA::007' ||
+                actionKey === 'APP-003::CTA::013' ||
+                actionKey === 'APP-003::CTA::015') &&
               managedView?.hostSeatView === 'SETUP' &&
               managedView.selectedProfileOrNull
                 ? {
@@ -17957,6 +18100,7 @@ export function connectProjection(
               id,
               destination,
               ...(actionKey === 'APP-003::CTA::007' ? { bindingPhase: 'SELECTOR' as const } : {}),
+              ...(actionKey === 'APP-003::CTA::015' ? { bindingPhase: null } : {}),
               ...(target ? { targetFingerprint: reconnectFingerprint(target) } : {}),
             };
             if (destination === 'CURTAIN' || destination === 'ROSTER' || destination === 'SWITCH') {

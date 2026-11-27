@@ -1,4 +1,5 @@
 import { admissionCodecReaders } from './campaign-admission-codec.js';
+import { reconnectFingerprint } from './reconnect-fingerprint.js';
 import { wireCodecPrimitives } from './wire-codec.js';
 import type { JsonObject, WorkflowCommandCapabilityId } from './wire-protocol.js';
 import {
@@ -22,6 +23,12 @@ export type {
 
 export const HOST_OWNER_PROFILE_CREATE = 'UI-CMD-LOCAL-OWNER-PROFILE-CREATE' as const;
 export const HOST_SEAT_ACK = 'UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK' as const;
+
+/** A correlation ID can be broadcast. Only the originating socket holds the art key. */
+export function nativeGmArtRequestId(key: string): string {
+  if (!/^[0-9a-f]{64}$/u.test(key)) throw new Error('Invalid native GM artwork key');
+  return 'reconnect-' + reconnectFingerprint(['native-gm-campaign-art-v1', key]);
+}
 
 export interface HostSeatProfile extends JsonObject {
   readonly targetLocalOwnerId: string;

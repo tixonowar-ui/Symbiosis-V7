@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openPersistenceDatabase } from '../persistence/database.js';
+import { readHostedCampaignCreationOrigin } from '../persistence/campaign-creation.js';
+import { prepareNextOwnerLibraryCampaign } from '../../tests/fixtures/owner-library-campaign-reentry.js';
+import { confirmedHostedContext } from './server.js';
+import { readHostSeatGmReceipt, restoreHostSeatGmForm } from './host-seat-gm-return.js';
 import {
   createCreationFinalizationSetup,
   creationFinalSaveRequest,
@@ -32,6 +36,8 @@ import type {
 } from '../shared/wire-protocol.js';
 import {
   ackHostLocalSeatHandoff,
+  openHostLocalSeatSetup,
+  returnHostSeatSetup,
   readHostLocalOwnedCharacters,
   readHostLocalSeatHandoff,
   readHostLocalProfileScope,
@@ -43,6 +49,7 @@ import {
   HOST_OWNER_PROFILE_CREATE,
   HOST_SEAT_ACK,
   hostSeatViewValue,
+  nativeGmArtRequestId,
   type HostBindingRow,
 } from '../shared/host-seat.js';
 import { CAMPAIGN_LIFECYCLE_WORKFLOW_IDS } from '../shared/campaign-lifecycle.js';
@@ -234,6 +241,259 @@ async function enterFirstHostSetup() {
 
 it('opens CMP-009 from the confirmed CMP-008 GM cursor and erases its private settings at setup', async () => {
   await enterFirstHostSetup();
+}, 60_000);
+
+it('restores only the current native GM before entering setup and limits artwork to its live delivery', async () => {
+  const p = await net.client();
+  const a = await net.host({ path: p.path });
+  const owner = a.principal.hostOwnerDeviceId;
+  const oldReceipt = readHostedCampaignCreationOrigin(a.db, a.campaignId, a.validate).command
+    .receipt;
+  const previous = {
+    campaignId: a.campaignId,
+    gmContextId: a.gmLocalContextId,
+    returnFormId: 'CMP-009',
+    gmDeliveryProof: createHash('sha256').update(randomUUID()).digest('hex'),
+  };
+  const setupProof = createHash('sha256').update(randomUUID()).digest('hex');
+  const guardA = () => {
+    expect(
+      confirmedHostedContext(a.db, {
+        gmLocalContextId: previous.gmContextId,
+        networkScopeId: null,
+        ordinaryParticipant: false,
+      }),
+    ).toBe(true);
+  };
+  openHostLocalSeatSetup(
+    a.db,
+    owner,
+    {
+      commandId: randomUUID(),
+      expectedRevision: 0,
+      activeProof: null,
+      origin: previous,
+      setupProof,
+    },
+    guardA,
+  );
+  returnHostSeatSetup(
+    a.db,
+    owner,
+    {
+      commandId: randomUUID(),
+      expectedRevision: 1,
+      activeProof: setupProof,
+      formId: 'CMP-009',
+    },
+    guardA,
+  );
+  const prior = readHostLocalSeatHandoff(a.db, owner);
+  expect(prior.active).toMatchObject({ kind: 'GM', origin: previous });
+  await a.close();
+  const next = await prepareNextOwnerLibraryCampaign(p.path, a.port, a.campaignId);
+  const b = await net.host({ path: p.path, campaignId: next.campaignId, port: a.port });
+  const gm = net.gmClient(b);
+  const supported = [
+    HOST_SEAT_ACK,
+    HOST_OWNER_BIND_FINALS,
+    HOST_OWNER_PROFILE_CREATE,
+    ...CAMPAIGN_LIFECYCLE_WORKFLOW_IDS,
+  ] as const;
+  const receipt = readHostedCampaignCreationOrigin(b.db, next.campaignId, b.validate).command
+    .receipt;
+  const missing = randomUUID();
+  let busy: string | null = null;
+  const makeRuntime = (db: typeof b.db) =>
+    createHostLocalSeatRuntime({
+      db,
+      network: p.runtimeForTest,
+      heldNetworkConfiguration: b.runtime.heldNetworkConfiguration,
+      conflictingOperationPending: (id) =>
+        id === busy || b.runtime.operationCounts(id).pendingOperationCount > 0,
+      confirmsNativeGm: (c, gmLocalContextId) =>
+        confirmedHostedContext(db, {
+          gmLocalContextId,
+          networkScopeId: c.network.networkScopeId,
+          ordinaryParticipant: p.runtimeForTest.ordinaryParticipant(c.network),
+        }),
+      listUnassignedBindingFinals: p.runtimeForTest.listUnassignedBindingFinals,
+      readUnassignedBindingFinal: p.runtimeForTest.readUnassignedBindingFinal,
+      readApplicant: gm.runtime.hostSeatApplicant,
+      readScene: gm.runtime.hostSeatScene,
+    });
+  let runtime = makeRuntime(b.db);
+  const socket = () => {
+    const frames: LocalNetworkHostMessage[] = [];
+    const client: HostSeatClient = {
+      campaign: { ...gm.c, gmLocalContextId: null, executableReview: [] },
+      network: { ...p.c },
+      trusted: () => b.db.open,
+      supports: (id) => supported.some((x) => x === id),
+      capabilities: (role) => {
+        if (role !== 'GM') return [HOST_SEAT_ACK];
+        gm.campaign.negotiate(client.campaign, supported);
+        return [HOST_SEAT_ACK, HOST_OWNER_PROFILE_CREATE, ...CAMPAIGN_LIFECYCLE_WORKFLOW_IDS];
+      },
+      characterContextId: () => null,
+      send: (m) => frames.push(m),
+      revoke: vi.fn(() => {
+        gm.runtime.unwatch(client.campaign);
+        p.runtimeForTest.disconnect(client.network);
+        client.campaign.gmLocalContextId = null;
+        client.campaign.executableReview = [];
+        client.campaign.executableCreate = false;
+      }),
+      openOwnedLibrary: () => {
+        throw new Error('Unexpected owner library');
+      },
+      restoreGm: async (origin, form, id, reason) => {
+        expect([origin.campaignId, origin.gmContextId, form]).toEqual([
+          next.campaignId,
+          next.gmLocalContextId,
+          'CURRENT',
+        ]);
+        gm.runtime.refreshConnectionPresentation(client.campaign);
+        const current = await gm.campaign.snapshot(client.campaign, id, reason);
+        return restoreHostSeatGmForm(current, origin, form, id, reason, () => {
+          throw new Error('Restoring CURRENT must preserve the GM cursor');
+        });
+      },
+      replayReceipts: (role, ids) => {
+        expect(role).toBe('GM');
+        const grant = runtime.authority(client);
+        if (grant.role !== 'GM' || client.campaign.gmLocalContextId !== grant.gmContextId)
+          return [];
+        return ids.flatMap((id) => {
+          const saved = readHostSeatGmReceipt(
+            grant.campaignId,
+            () => gm.campaign.receipt(client.campaign, id),
+            () => gm.runtime.receipt(client.campaign, id),
+          );
+          return saved ? [saved] : [];
+        });
+      },
+    };
+    return { client, frames };
+  };
+  const resume = (
+    c: HostSeatClient,
+    gmLocalContextId: string,
+    id: string,
+    ids: readonly string[] = [],
+  ) =>
+    runtime.handle(c, {
+      messageType: 'campaign.local-context.resume',
+      protocolVersion: 3,
+      reconnectRequestId: id,
+      gmLocalContextId,
+      knownRevisions: hostSeatVector(0),
+      supportedWorkflowCommandIds: supported,
+      unacknowledgedCommandIds: ids,
+    });
+  const observer = socket();
+  for (const wrong of [randomUUID(), previous.gmContextId]) {
+    await resume(observer.client, wrong, randomUUID(), [receipt.commandId]);
+    expect(runtime.authority(observer.client)).toEqual({ role: 'WAITING' });
+    expect(observer.frames.at(-1)).toMatchObject({
+      presentation: { base: { roleFilteredPayload: { hostSeatView: 'WAITING' } } },
+    });
+    expect(JSON.stringify(observer.frames)).not.toContain(next.campaignId);
+  }
+  for (const campaignId of [previous.campaignId, next.campaignId]) {
+    busy = campaignId;
+    const id = randomUUID();
+    await resume(observer.client, next.gmLocalContextId, id);
+    expect(observer.frames.at(-1)).toMatchObject({
+      messageType: 'navigation.form-action.refusal',
+      navigationRequestId: id,
+      presentationUnchanged: true,
+      refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+    });
+    expect(runtime.authority(observer.client)).toEqual({ role: 'WAITING' });
+    expect(readHostLocalSeatHandoff(b.db, owner)).toEqual(prior);
+  }
+  busy = null;
+  const reopened = openPersistenceDatabase(p.path);
+  try {
+    runtime = makeRuntime(reopened);
+    expect(readHostLocalSeatHandoff(reopened, owner)).toEqual(prior);
+    const active = socket();
+    const key = createHash('sha256').update(randomUUID()).digest('hex');
+    const art = createHash('sha256').update('campaign B art').digest('hex');
+    const artRequest = nativeGmArtRequestId(key);
+    await resume(active.client, next.gmLocalContextId, artRequest, [
+      oldReceipt.commandId,
+      receipt.commandId,
+      missing,
+    ]);
+    expect(runtime.authority(active.client)).toEqual({
+      role: 'GM',
+      campaignId: next.campaignId,
+      gmContextId: next.gmLocalContextId,
+    });
+    expect(active.frames).toContainEqual({
+      messageType: 'command.replay',
+      protocolVersion: 1,
+      lifecycleState: 'IDEMPOTENT_REPLAY',
+      receipt,
+    });
+    expect(active.frames).toContainEqual(
+      expect.objectContaining({ messageType: 'command.refusal', commandId: missing }),
+    );
+    expect(active.frames).toContainEqual(
+      expect.objectContaining({ messageType: 'command.refusal', commandId: oldReceipt.commandId }),
+    );
+    expect(JSON.stringify(active.frames)).not.toContain(oldReceipt.receiptId);
+    const management = active.frames.at(-1);
+    if (management?.messageType !== 'projection.snapshot' || management.protocolVersion !== 2)
+      throw Error('Expected a current GM management projection');
+    expect(management.presentation.base.availableActionKeys).toContain('CMP-009::CTA::005');
+    expect(management).toMatchObject({
+      presentation: {
+        base: {
+          formId: 'CMP-009',
+          roleFilteredPayload: { campaignId: next.campaignId, gmContextId: next.gmLocalContextId },
+        },
+      },
+    });
+    expect(JSON.stringify(active.frames)).not.toContain(previous.campaignId);
+    expect(runtime.mayReadGmArt(next.gmLocalContextId, key, art)).toBe(false);
+    const native = await gm.campaign.snapshot(active.client.campaign, randomUUID(), 'FORM_ACTION');
+    // Exercise the HTTP artwork gate separately from the browser's actual lobby navigation.
+    const artworkView = (campaignId: string): ProjectionSnapshotV2Message => ({
+      ...native,
+      presentation: {
+        ...native.presentation,
+        base: {
+          ...native.presentation.base,
+          formId: 'NET-016',
+          availableActionKeys: [],
+          roleFilteredPayload: { campaignId, campaignArtChecksumOrNull: art },
+        },
+      },
+    });
+    expect(runtime.decorate(active.client, artworkView(previous.campaignId))).toBeNull();
+    expect(runtime.decorate(active.client, artworkView(next.campaignId))).not.toBeNull();
+    expect(runtime.mayReadGmArt(next.gmLocalContextId, key, art)).toBe(true);
+    expect(runtime.mayReadGmArt(previous.gmContextId, key, art)).toBe(false);
+    expect(runtime.mayReadGmArt(next.gmLocalContextId, art, art)).toBe(false);
+    expect(runtime.mayReadGmArt(next.gmLocalContextId, key, key)).toBe(false);
+    const replacement = socket();
+    const nextKey = createHash('sha256').update(randomUUID()).digest('hex');
+    await resume(replacement.client, next.gmLocalContextId, nativeGmArtRequestId(nextKey));
+    expect(active.client.revoke).toHaveBeenCalledWith('HANDOFF');
+    expect(runtime.authority(active.client)).toEqual({ role: 'WAITING' });
+    expect(runtime.decorate(active.client, artworkView(next.campaignId))).toBeNull();
+    expect(runtime.mayReadGmArt(next.gmLocalContextId, key, art)).toBe(false);
+    expect(runtime.decorate(replacement.client, artworkView(next.campaignId))).not.toBeNull();
+    expect(runtime.mayReadGmArt(next.gmLocalContextId, nextKey, art)).toBe(true);
+    runtime.forget(replacement.client);
+    expect(runtime.mayReadGmArt(next.gmLocalContextId, nextKey, art)).toBe(false);
+    expect(readHostLocalSeatHandoff(reopened, owner)).toEqual(prior);
+  } finally {
+    reopened.close();
+  }
 }, 60_000);
 
 async function confirmExistingFinal() {

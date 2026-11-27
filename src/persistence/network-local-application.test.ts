@@ -6,6 +6,8 @@ import { setImmediate } from 'node:timers/promises';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openPersistenceDatabase } from './database.js';
+import { hostLocalCampaignOperationsSettled } from './host-local-campaign-operations.js';
+import { hostLocalCampaignBoundarySafe } from './host-local-seat.js';
 import { bootstrapDeviceIdentity, resetDeviceIdentity } from './device-identity.js';
 import {
   commitLocalNetworkTabClose,
@@ -781,6 +783,9 @@ describe('owner request review enrichment and delivery', () => {
     const file = join(dir, 'db.sqlite'),
       p = setup(file),
       s = submittedForReview(p);
+    const campaignId = s.batch.campaignProof.campaignId;
+    expect(hostLocalCampaignOperationsSettled(p.db, p.scope.ownerDeviceId, campaignId)).toBe(false);
+    expect(hostLocalCampaignBoundarySafe(p.db, p.scope.ownerDeviceId, campaignId)).toBe(true);
     const lane = prepareLocalRequestLaneBinding(
         p.db,
         p.scope,
@@ -831,6 +836,10 @@ describe('owner request review enrichment and delivery', () => {
     expect(readLocalRequestLaneBinding(p.db, p.scope, s.batch.requestId)?.receiptOrNull).toBeNull();
     p.db.close();
     const db = open(file);
+    expect(readLocalNetworkApplication(db, p.scope).pendingCommandIdOrNull).toBeNull();
+    expect(hostLocalCampaignBoundarySafe(db, p.scope.ownerDeviceId, campaignId)).toBe(false);
+    expect(hostLocalCampaignOperationsSettled(db, p.scope.ownerDeviceId, campaignId)).toBe(false);
+    expect(hostLocalCampaignOperationsSettled(db, p.scope.ownerDeviceId, randomUUID())).toBe(true);
     const acknowledged = acknowledgeLocalRequestLaneBinding(
       db,
       p.scope,
@@ -844,6 +853,8 @@ describe('owner request review enrichment and delivery', () => {
     });
     expect(acknowledged.current.current.formId).toBe(current.formId);
     expect(acknowledged.current.current.pendingCommandIdOrNull).toBeNull();
+    expect(hostLocalCampaignBoundarySafe(db, p.scope.ownerDeviceId, campaignId)).toBe(true);
+    expect(hostLocalCampaignOperationsSettled(db, p.scope.ownerDeviceId, campaignId)).toBe(true);
     expect(
       readOwnedLocalNetworkTab(db, p.scope.ownerDeviceId, p.scope.networkScopeId)?.lifecycleState,
     ).toBe('UNBOUND');

@@ -351,6 +351,19 @@ export async function createNetworkBrowserProcess(finalCount: number) {
         await stop();
         await start();
       },
+      async startNextOwnerLibraryCampaign(previousId: string) {
+        await stop();
+        const { prepareNextOwnerLibraryCampaign } =
+          await import('./owner-library-campaign-reentry.js');
+        const next = await prepareNextOwnerLibraryCampaign(databasePath, port, previousId);
+        await start();
+        return next;
+      },
+      async assertOpenOwnerRequestBlocksRelease(campaignId: string) {
+        const { assertOpenOwnerRequestBlocksRelease } =
+          await import('./owner-library-campaign-reentry.js');
+        await assertOpenOwnerRequestBlocksRelease(databasePath, campaignId);
+      },
       async close() {
         try {
           await stop();

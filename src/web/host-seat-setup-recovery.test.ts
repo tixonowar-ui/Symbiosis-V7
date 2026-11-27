@@ -3,6 +3,7 @@ import {
   HOST_OWNER_BIND_FINALS,
   HOST_OWNER_PROFILE_CREATE,
   HOST_SEAT_ACK,
+  nativeGmArtRequestId,
   type HostOwnerBindPayload,
 } from '@shared/host-seat.js';
 import {
@@ -23,13 +24,22 @@ import type {
 } from '@shared/index.js';
 import { reconnectFingerprint } from '@shared/reconnect-fingerprint.js';
 import {
+  campaignLobbyGmActions,
+  campaignLobbyGmProjectionValue,
+} from '@shared/campaign-lobby-presentation.js';
+import lobby from '../../tests/fixtures/campaign-lobby-owner.json';
+import {
   hostSeatLayer,
   hostSeatSnapshot,
   hostSeatVector,
 } from '../host/host-local-seat-presentation.js';
 import { GM_CONTEXT_STORAGE_KEY } from './forms/cmp/campaign-create.js';
 import { presentedFormDefinition } from './forms/index.js';
-import { HOST_DELIVERY_STORAGE, writeHostDelivery } from './forms/ply/host-seat-client.js';
+import {
+  HOST_DELIVERY_STORAGE,
+  hostAckDelivery,
+  writeHostDelivery,
+} from './forms/ply/host-seat-client.js';
 import { connectProjection, WEB_PROTOCOL_VOCABULARY } from './ws-client.js';
 import type { ProjectionConnection, WebClientState } from './ws-client.js';
 
@@ -340,6 +350,489 @@ function resumeId(socket: Socket) {
   throw new Error('Expected an owned GM reconnect');
 }
 
+const capabilities = [HOST_SEAT_ACK, HOST_OWNER_PROFILE_CREATE] as const;
+const nativeCapabilities = [...capabilities, ...CAMPAIGN_LIFECYCLE_WORKFLOW_IDS];
+function menu(
+  id: string,
+  options: { dialog?: boolean; projectionRevision?: number; reason?: 'FORM_ACTION' } = {},
+): ProjectionSnapshotV2Message {
+  const revisions = {
+    stateRevision: 4,
+    projectionRevision: options.projectionRevision ?? 9,
+    actorVisibilityRevision: 3,
+  };
+  const anchor = {
+    contextId: gmContextId,
+    campaignId,
+    ...revisions,
+    campaignRevision: 2,
+    settingsRevision: 0,
+    campaignStatus: 'PAUSED' as const,
+    pauseReasonOrNull: null,
+    firstStartCompleted: false,
+  };
+  const value = {
+    ...anchor,
+    title: 'Кампания',
+    descriptionOrNull: null,
+    defaultFutureRollMode: 'MANUAL',
+    networkForNextLaunch: {
+      hostAddress: '127.0.0.1',
+      hostPort: 31770,
+      networkInterface: 'loopback',
+    },
+    activeListenerEndpointOrNull: {
+      hostAddress: '127.0.0.1',
+      hostPort: 31771,
+      networkInterface: 'loopback',
+    },
+    availableNetworkInterfaces: [
+      { hostAddress: '127.0.0.1', networkInterface: 'loopback', family: 'IPv4' },
+    ],
+    campaignArtChecksumOrNull: null,
+    currentCapacity: 3,
+    activePlayerCount: 0,
+    safeBoundary: true,
+    pendingOperationCount: 0,
+    clockMode: null,
+    checkpointPreview: { campaignRevision: 2, checkpointSha256: 'a'.repeat(64) },
+    devices: [],
+    commandId: null,
+  } satisfies CampaignLifecycleGmProjection;
+  return {
+    protocolVersion: 2,
+    messageType: 'projection.snapshot',
+    projectionRole: 'gm',
+    revisions,
+    presentation: {
+      assignment: { reason: options.reason ?? 'RECONNECT', correlationId: id },
+      layers: options.dialog
+        ? [
+            {
+              formId: 'CMP-014',
+              formType: 'dialog',
+              routeTemplate: presentedFormDefinition('CMP-014')!.route,
+              routeBindings: [],
+              roleFilteredPayload: value,
+              availableActionKeys: campaignLifecycleGmActions('CMP-014', value, nativeCapabilities),
+            },
+          ]
+        : [],
+      base: {
+        formId: 'CMP-008',
+        formType: 'screen',
+        routeTemplate: '/master/campaigns/:campaignId/campaign/cmp-008',
+        routeBindings: [{ parameterIndex: 0, source: 'inherited', value: campaignId }],
+        availableActionKeys: options.dialog
+          ? []
+          : [
+              ...campaignLifecycleGmActions('CMP-008', value, nativeCapabilities),
+              'CMP-008::CTA::001',
+            ],
+        roleFilteredPayload: { ...value, currentCampaignLifecycle: anchor },
+      },
+    },
+  };
+}
+
+describe('existing owner library reentry', () => {
+  const caps = capabilities;
+  const owner = { targetLocalOwnerId: campaignId, targetProfileLabel: 'Ира' };
+  const peer = { ...owner, targetLocalOwnerId: receiptId };
+  function browser() {
+    vi.stubGlobal('WebSocket', Socket);
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(JSON.stringify({ deviceId }))));
+  }
+
+  function lobbyCursor(
+    id: string,
+    formId: 'CMP-007' | 'NET-016',
+    art: string | null = null,
+  ): ProjectionSnapshotV2Message {
+    const projection = { ...lobby.gmBeforeStart, campaignArtChecksumOrNull: art };
+    const { campaignId, stateRevision, actorVisibilityRevision, projectionRevision } = projection;
+    return {
+      messageType: 'projection.snapshot',
+      protocolVersion: 2,
+      projectionRole: 'gm',
+      revisions: { stateRevision, actorVisibilityRevision, projectionRevision },
+      presentation: {
+        assignment: { correlationId: id, reason: 'RECONNECT' },
+        base: {
+          formId,
+          formType: 'screen',
+          routeTemplate: presentedFormDefinition(formId)!.route,
+          routeBindings: [{ parameterIndex: 0, source: 'inherited', value: campaignId }],
+          availableActionKeys: campaignLobbyGmActions(
+            formId,
+            campaignLobbyGmProjectionValue(projection),
+            caps,
+          ),
+          roleFilteredPayload: projection,
+        },
+        layers: [],
+      },
+    };
+  }
+
+  it.each(['ACK', 'BIND', 'ENTER_SETUP'] as const)(
+    'recovers an unresolved %s before considering another GM ticket',
+    async (operation) => {
+      browser();
+      const grant =
+        operation === 'ENTER_SETUP'
+          ? { ...setupGrant, previous, sourceRevision: setupGrant.revision }
+          : operation === 'ACK'
+            ? hostAckDelivery(
+                {
+                  hostSeatView: 'CURTAIN',
+                  handoffId: receiptId,
+                  decision: 'ACTIVATE_TARGET',
+                  signedReturnContext: 'signed-by-host-for-A',
+                  revision: 3,
+                  target: { kind: 'CANDIDATE', ...owner },
+                },
+                hostSeatVector(3),
+                deviceId,
+              )
+            : {
+                ...previous,
+                targetFingerprint: reconnectFingerprint({ kind: 'SELECTOR', ...owner }),
+                pendingBinding: {
+                  id: deviceId,
+                  payloadFingerprint: 'b'.repeat(64),
+                  targetFingerprint: reconnectFingerprint({ kind: 'CANDIDATE', ...owner }),
+                  selectionFingerprint: 'c'.repeat(64),
+                  revision: previous.revision + 1,
+                },
+              };
+      writeHostDelivery(grant);
+      sessionStorage.setItem(GM_CONTEXT_STORAGE_KEY, gmContextId);
+      await start([]);
+      expect(Socket.latest.open()).toMatchObject({
+        messageType: 'host.seat.control',
+        operation: 'RESUME',
+        deliveryKeyOrNull: grant.key,
+      });
+    },
+  );
+
+  it.each(['verified', 'wrong GM', 'old active', 'unavailable', 'lost reply'] as const)(
+    'requires the separate native GM ticket to replace a previous delivery (%s)',
+    async (reply) => {
+      browser();
+      writeHostDelivery(previous);
+      sessionStorage.setItem(GM_CONTEXT_STORAGE_KEY, gmContextId);
+      const states: WebClientState[] = [];
+      const client = await start(states);
+      const socket = Socket.latest;
+      const request = socket.open();
+      expect(request).toMatchObject({
+        messageType: 'campaign.local-context.resume',
+        gmLocalContextId: gmContextId,
+        unacknowledgedCommandIds: [],
+      });
+      if (request.messageType !== 'campaign.local-context.resume')
+        throw Error('Expected GM resume');
+      expect(socket.sent[0]).not.toContain(previous.key);
+      expect(sessionStorage.getItem(HOST_DELIVERY_STORAGE)).toContain(previous.key);
+      const id = request.reconnectRequestId;
+      if (reply === 'lost reply') {
+        client.disconnect();
+        await start(states);
+        expect(Socket.latest.open()).toMatchObject({
+          messageType: 'campaign.local-context.resume',
+        });
+      } else if (reply === 'unavailable') {
+        socket.reconnect(
+          hostSeatSnapshot({ hostSeatView: 'WAITING', revision: 9 }, id, 'RECONNECT'),
+          [],
+        );
+        expect(states.at(-1)).toMatchObject({ kind: 'disconnected', snapshot: null });
+        expect(sessionStorage.getItem(GM_CONTEXT_STORAGE_KEY)).toBeNull();
+        client.reconnect();
+        expect(Socket.latest.open()).toMatchObject({
+          messageType: 'host.seat.control',
+          deliveryKeyOrNull: previous.key,
+        });
+      } else {
+        const snapshot =
+          reply === 'old active'
+            ? manage(id, true)
+            : hostSeatSnapshot(
+                {
+                  hostSeatView: 'MANAGE',
+                  revision: 1,
+                  gmContextId: reply === 'wrong GM' ? receiptId : gmContextId,
+                  campaignId,
+                  seats: [],
+                },
+                id,
+                'RECONNECT',
+                ['CMP-009::CTA::005'],
+              );
+        socket.reconnect(snapshot, caps);
+        if (reply === 'verified') {
+          expect(states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'CMP-009' } });
+          expect(sessionStorage.getItem(HOST_DELIVERY_STORAGE)).toBeNull();
+          expect(client.requestFormAction('CMP-009::CTA::005')).toEqual({ ok: true });
+          expect(socket.request(1)).toMatchObject({ operation: 'ENTER_BIND_SETUP' });
+          return;
+        }
+        expect(states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
+      }
+      expect(states.some((s) => s.kind === 'ready')).toBe(false);
+      expect(sessionStorage.getItem(HOST_DELIVERY_STORAGE)).toContain(previous.key);
+    },
+  );
+
+  it.each(['CMP-007', 'NET-016'] as const)(
+    'restores the native GM cursor after a previous delivery (%s)',
+    async (formId) => {
+      browser();
+      writeHostDelivery(previous);
+      const ticket = lobby.gmBeforeStart.contextId;
+      sessionStorage.setItem(GM_CONTEXT_STORAGE_KEY, ticket);
+      const states: WebClientState[] = [];
+      await start(states);
+      const socket = Socket.latest;
+      socket.reconnect(lobbyCursor(resumeId(socket), formId), caps);
+      expect(states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId } });
+      expect(sessionStorage.getItem(HOST_DELIVERY_STORAGE)).toBeNull();
+      expect(sessionStorage.getItem(GM_CONTEXT_STORAGE_KEY)).toBe(ticket);
+    },
+  );
+
+  it('restores the native GM cursor after a previous delivery and navigates from a dialog to management', async () => {
+    browser();
+    writeHostDelivery(previous);
+    sessionStorage.setItem(GM_CONTEXT_STORAGE_KEY, gmContextId);
+    const states: WebClientState[] = [];
+    const client = await start(states);
+    const socket = Socket.latest;
+    socket.reconnect(menu(resumeId(socket), { dialog: true }), nativeCapabilities);
+    expect(states.at(-1)).toMatchObject({
+      kind: 'ready',
+      snapshot: { formId: 'CMP-008', layers: [{ formId: 'CMP-014' }] },
+    });
+    expect(sessionStorage.getItem(HOST_DELIVERY_STORAGE)).toBeNull();
+    expect(client.requestFormAction('CMP-014::CTA::003')).toEqual({ ok: true });
+    const close = decodeClientMessageV2(socket.sent[1]!, WEB_PROTOCOL_VOCABULARY);
+    if (!close.ok || close.value.messageType !== 'navigation.form-action')
+      throw Error('Expected native modal navigation');
+    socket.publish(
+      menu(close.value.navigationRequestId, { projectionRevision: 10, reason: 'FORM_ACTION' }),
+    );
+    expect(states.at(-1)).toMatchObject({
+      kind: 'ready',
+      snapshot: { formId: 'CMP-008', layers: [] },
+    });
+    expect(client.requestFormAction('CMP-008::CTA::001')).toEqual({ ok: true });
+    const open = decodeClientMessageV2(socket.sent[2]!, WEB_PROTOCOL_VOCABULARY);
+    if (!open.ok || open.value.messageType !== 'navigation.form-action')
+      throw Error('Expected management navigation');
+    socket.publish(manage(open.value.navigationRequestId, false, 7, 'FORM_ACTION'));
+    expect(states.at(-1)).toMatchObject({
+      kind: 'ready',
+      snapshot: { formId: 'CMP-009', layers: [] },
+    });
+    expect(sessionStorage.getItem(GM_CONTEXT_STORAGE_KEY)).toBe(gmContextId);
+  });
+
+  it.each([
+    'different ticket',
+    'foreign dialog',
+    'stale receipt',
+    'stale pair',
+    'unpaired',
+  ] as const)(
+    'rejects an unconfirmed native GM cursor after a previous delivery (%s)',
+    async (variant) => {
+      browser();
+      writeHostDelivery(previous);
+      const ticket = variant === 'different ticket' ? deviceId : gmContextId;
+      sessionStorage.setItem(GM_CONTEXT_STORAGE_KEY, ticket);
+      const states: WebClientState[] = [];
+      await start(states);
+      const socket = Socket.latest;
+      const id = resumeId(socket);
+      if (variant === 'stale receipt') {
+        socket.reconnect(qr(id, 'correct', true), caps);
+      } else {
+        const snapshot = menu(id, { dialog: true });
+        const { presentation } = snapshot;
+        const layer = presentation.layers[0]!;
+        if (variant === 'foreign dialog')
+          socket.reconnect(
+            {
+              ...snapshot,
+              presentation: {
+                ...presentation,
+                layers: [
+                  {
+                    ...layer,
+                    roleFilteredPayload: { ...layer.roleFilteredPayload, contextId: receiptId },
+                  },
+                ],
+              },
+            },
+            nativeCapabilities,
+          );
+        else if (variant === 'stale pair')
+          socket.reconnect(menu(receiptId, { dialog: true }), nativeCapabilities);
+        else if (variant === 'unpaired') socket.publish(snapshot);
+        else socket.reconnect(snapshot, nativeCapabilities);
+      }
+      expect(states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
+      expect(states.some((s) => s.kind === 'ready')).toBe(false);
+      expect(sessionStorage.getItem(GM_CONTEXT_STORAGE_KEY)).toBe(ticket);
+      expect(sessionStorage.getItem(HOST_DELIVERY_STORAGE)).toContain(previous.key);
+    },
+  );
+
+  it('keeps a proven native GM ticket through a temporary reconnect refusal', async () => {
+    browser();
+    writeHostDelivery(previous);
+    sessionStorage.setItem(GM_CONTEXT_STORAGE_KEY, gmContextId);
+    const first = await start([]);
+    const initial = Socket.latest;
+    initial.reconnect(manage(resumeId(initial), false), caps);
+    expect(sessionStorage.getItem(HOST_DELIVERY_STORAGE)).toBeNull();
+    first.disconnect();
+    const states: WebClientState[] = [];
+    const client = await start(states);
+    const paused = Socket.latest;
+    paused.refuse(resumeId(paused), 10);
+    expect(states.at(-1)).toMatchObject({ kind: 'disconnected', snapshot: null });
+    expect(sessionStorage.getItem(GM_CONTEXT_STORAGE_KEY)).toBe(gmContextId);
+    expect(sessionStorage.getItem(HOST_DELIVERY_STORAGE)).toBeNull();
+    expect(client.reconnect().ok).toBe(true);
+    const verified = Socket.latest;
+    const request = verified.open();
+    if (request.messageType !== 'campaign.local-context.resume') throw Error('Expected GM resume');
+    expect(request.gmLocalContextId).toBe(gmContextId);
+    verified.reconnect(qr(request.reconnectRequestId, 'correct', false), []);
+    expect(states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'CMP-006' } });
+  });
+
+  it('binds the native GM artwork bearer to the exact visible art and live resume socket', async () => {
+    const projection = { ...lobby.gmBeforeStart, campaignArtChecksumOrNull: 'f'.repeat(64) };
+    const { contextId } = projection;
+    const path = new URL(
+      '/campaign-art/' + contextId + '/' + projection.campaignArtChecksumOrNull,
+      window.location.href,
+    );
+    const fetch = vi.fn((_resource: RequestInfo | URL, _init?: RequestInit) =>
+      Promise.resolve(new Response(JSON.stringify({ deviceId }))),
+    );
+    vi.stubGlobal('WebSocket', Socket);
+    vi.stubGlobal('fetch', fetch);
+    sessionStorage.setItem(GM_CONTEXT_STORAGE_KEY, contextId);
+    const states: WebClientState[] = [];
+    const client = await start(states);
+    const socket = Socket.latest;
+    const requestId = resumeId(socket);
+    const signal = new AbortController().signal;
+    expect(client.fetchNativeGmArtwork(path, signal)).toBeNull();
+    socket.reconnect(lobbyCursor(requestId, 'NET-016', projection.campaignArtChecksumOrNull), caps);
+    expect(states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'NET-016' } });
+    for (const invalid of [
+      new URL(path.pathname, 'https://other.example'),
+      new URL(path.pathname.replace(contextId, deviceId), path),
+      new URL(path.pathname.replace(projection.campaignArtChecksumOrNull, '0'.repeat(64)), path),
+      new URL(path.href + '?other=1'),
+    ])
+      expect(client.fetchNativeGmArtwork(invalid, signal)).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await client.fetchNativeGmArtwork(path, signal);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const key =
+      new Headers(fetch.mock.calls[1]?.[1]?.headers)
+        .get('Authorization')
+        ?.slice('Bearer '.length) ?? '';
+    expect(key).toMatch(/^[0-9a-f]{64}$/u);
+    expect(nativeGmArtRequestId(key)).toBe(requestId);
+    expect(requestId).not.toContain(key);
+    expect(() => nativeGmArtRequestId(requestId)).toThrow();
+    expect(JSON.stringify(states) + JSON.stringify(sessionStorage)).not.toContain(key);
+    socket.lost();
+    expect(client.fetchNativeGmArtwork(path, signal)).toBeNull();
+    client.disconnect();
+    await start([]);
+    expect(resumeId(Socket.latest)).not.toBe(requestId);
+  });
+
+  it.each(['selected', 'other profile', 'binding target'] as const)(
+    'sends standard navigation and checks the selected recipient on the reentry curtain (%s)',
+    async (reply) => {
+      browser();
+      writeHostDelivery(setupGrant);
+      const states: WebClientState[] = [];
+      const client = await start(states);
+      const socket = Socket.latest;
+      socket.reconnect(
+        hostSeatSnapshot(
+          {
+            hostSeatView: 'SETUP',
+            bindingExisting: true,
+            revision: 10,
+            profiles: [owner, peer],
+            selectedProfileOrNull: owner,
+          },
+          resumeId(socket),
+          'RECONNECT',
+          ['APP-003::CTA::015'],
+        ),
+        caps,
+      );
+      expect(client.requestFormAction('APP-003::CTA::013').ok).toBe(false);
+      expect(client.requestFormAction('APP-003::CTA::015')).toEqual({ ok: true });
+      expect(states.at(-1)).toMatchObject({ kind: 'awaiting-snapshot', localHandoff: true });
+      const navigation = decodeClientMessageV2(socket.sent[1]!, WEB_PROTOCOL_VOCABULARY);
+      if (!navigation.ok || navigation.value.messageType !== 'navigation.form-action')
+        throw Error('Expected ordinary navigation');
+      expect(navigation.value).toMatchObject({
+        sourceFormId: 'APP-003',
+        actionKey: 'APP-003::CTA::015',
+        expectedProjectionRevision: 10,
+      });
+      const curtain = {
+        hostSeatView: 'CURTAIN',
+        revision: 11,
+        handoffId: receiptId,
+        decision: 'ACTIVATE_TARGET',
+        signedReturnContext: 'signed-by-host-for-B',
+        target: { kind: 'CANDIDATE', ...(reply === 'other profile' ? peer : owner) },
+        ...(reply === 'binding target' ? { bindingPhase: 'TARGET' as const } : {}),
+      } as const;
+      socket.publish(
+        hostSeatSnapshot(curtain, navigation.value.navigationRequestId, 'FORM_ACTION', [
+          'PLY-030::CTA::004',
+        ]),
+      );
+      if (reply !== 'selected') {
+        expect(states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
+        return;
+      }
+      client.disconnect();
+      const afterReload: WebClientState[] = [];
+      const fresh = await start(afterReload);
+      const resumed = Socket.latest;
+      resumed.reconnect(
+        hostSeatSnapshot(curtain, resumeId(resumed), 'RECONNECT', [
+          'PLY-030::CTA::004',
+          'PLY-030::CTA::008',
+        ]),
+        caps,
+      );
+      expect(afterReload.at(-1)).toMatchObject({ kind: 'ready', snapshot: { hostSeat: curtain } });
+      expect(resumed.sent).toHaveLength(1);
+      expect(fresh.requestFormAction('PLY-030::CTA::004')).toEqual({ ok: true });
+      expect(resumed.sent[1]).toContain('ACTIVATE_TARGET');
+    },
+  );
+});
+
 function qr(
   id: string,
   field: 'correct' | 'context' | 'device',
@@ -483,70 +976,6 @@ it.each(['managed setup', 'ordinary GM'] as const)(
 );
 
 describe('ordinary GM disconnected seat privacy', () => {
-  const capabilities = [HOST_SEAT_ACK, HOST_OWNER_PROFILE_CREATE] as const;
-  const nativeCapabilities = [...capabilities, ...CAMPAIGN_LIFECYCLE_WORKFLOW_IDS];
-  function menu(id: string): ProjectionSnapshotV2Message {
-    const revisions = { stateRevision: 4, projectionRevision: 9, actorVisibilityRevision: 3 };
-    const anchor = {
-      contextId: gmContextId,
-      campaignId,
-      ...revisions,
-      campaignRevision: 2,
-      settingsRevision: 0,
-      campaignStatus: 'PAUSED' as const,
-      pauseReasonOrNull: null,
-      firstStartCompleted: false,
-    };
-    const value = {
-      ...anchor,
-      title: 'Кампания',
-      descriptionOrNull: null,
-      defaultFutureRollMode: 'MANUAL',
-      networkForNextLaunch: {
-        hostAddress: '127.0.0.1',
-        hostPort: 31770,
-        networkInterface: 'loopback',
-      },
-      activeListenerEndpointOrNull: {
-        hostAddress: '127.0.0.1',
-        hostPort: 31771,
-        networkInterface: 'loopback',
-      },
-      availableNetworkInterfaces: [
-        { hostAddress: '127.0.0.1', networkInterface: 'loopback', family: 'IPv4' },
-      ],
-      campaignArtChecksumOrNull: null,
-      currentCapacity: 3,
-      activePlayerCount: 0,
-      safeBoundary: true,
-      pendingOperationCount: 0,
-      clockMode: null,
-      checkpointPreview: { campaignRevision: 2, checkpointSha256: 'a'.repeat(64) },
-      devices: [],
-      commandId: null,
-    } satisfies CampaignLifecycleGmProjection;
-    return {
-      protocolVersion: 2,
-      messageType: 'projection.snapshot',
-      projectionRole: 'gm',
-      revisions,
-      presentation: {
-        assignment: { reason: 'RECONNECT', correlationId: id },
-        layers: [],
-        base: {
-          formId: 'CMP-008',
-          formType: 'screen',
-          routeTemplate: '/master/campaigns/:campaignId/campaign/cmp-008',
-          routeBindings: [{ parameterIndex: 0, source: 'inherited', value: campaignId }],
-          availableActionKeys: [
-            ...campaignLifecycleGmActions('CMP-008', value, nativeCapabilities),
-            'CMP-008::CTA::001',
-          ],
-          roleFilteredPayload: { ...value, currentCampaignLifecycle: anchor },
-        },
-      },
-    };
-  }
   function foreground() {
     const channels = new Set<LocalChannel>();
     const notices: unknown[] = [];

@@ -1,3 +1,4 @@
+import { createFixtureHostedCampaign } from './hosted-campaign-birth.js';
 import { createTestPhaseDiagnostics } from './test-phase-diagnostics.js';
 import { encodeDeviceAdmissionPeerCommand } from '../../src/host/device-admission-peer-commands.js';
 import { decodeDeviceAdmissionPeerResponse } from '../../src/host/device-admission-peer-response.js';
@@ -11,6 +12,7 @@ import {
   type CampaignPeerControlV3Message,
 } from '@shared/campaign-lifecycle.js';
 import * as localConnectionStore from '../../src/persistence/local-campaign-connection.js';
+import { hostLocalCampaignOperationsSettled } from '../../src/persistence/host-local-campaign-operations.js';
 import {
   readLocalCampaignConnection,
   observeLocalCampaignConnection,
@@ -84,17 +86,7 @@ import {
   bootstrapDeviceIdentity,
   loadDeviceId,
 } from '../../src/persistence/index.js';
-import {
-  ensureLocalGmProfile,
-  createLocalGmContext,
-  createCampaignDraft,
-  readCampaignDraft,
-  commitCampaignDraftUpdate,
-  navigateCampaignDraft,
-  commitCampaignCreation,
-  readHostedCampaignCreationOrigin,
-  type RedactedCampaignDraftRequest,
-} from '../../src/persistence/campaign-creation.js';
+import { readHostedCampaignCreationOrigin } from '../../src/persistence/campaign-creation.js';
 import { readHostedCurrentPausedCampaign } from '../../src/persistence/current-paused-campaign.js';
 import {
   readHostedPausedCampaignIds,
@@ -2263,143 +2255,20 @@ async function host(
     if (!ids.includes(options.campaignId)) throw new Error('Expected persisted campaign');
     campaignId = options.campaignId;
   } else {
-    campaignId = randomUUID();
-    const context = randomUUID(),
-      draftId = randomUUID();
-    const owned = () => {
-      if (loadDeviceId(db) !== owner || !http.listening)
-        throw new Error('Real source ownership unavailable');
-    };
-    ensureLocalGmProfile(db, { ownerDeviceId: owner, masterProfileId: randomUUID() }, owned);
-    // read the real profile id through its public owner reader rather than inventing another owner.
-    const { readLocalGmProfile } = await import('../../src/persistence/campaign-creation.js');
-    createLocalGmContext(
-      db,
-      {
-        ownerDeviceId: owner,
-        masterProfileId: readLocalGmProfile(db, owner)!.masterProfileId,
-        gmLocalContextId: context,
+    const created = await createFixtureHostedCampaign(db, bind, {
+      owner,
+      port: address.port,
+      capacity: options.capacity ?? 3,
+      title: 'Actual peer campaign',
+      createdAt: '2026-10-30T10:00:00.000Z',
+      baselineVersion: baseline.baselineVersion,
+      secret,
+      owned: () => {
+        if (loadDeviceId(db) !== owner || !http.listening)
+          throw new Error('Real source ownership unavailable');
       },
-      owned,
-    );
-    createCampaignDraft(
-      db,
-      { gmLocalContextId: context, campaignDraftId: draftId, expectedRevisions: zero },
-      owned,
-    );
-    for (const stage of [
-      {
-        form: 'CMP-001',
-        variant: 'METADATA',
-        values: { title: 'Actual peer campaign', description: null, art: null },
-      },
-      {
-        form: 'CMP-002',
-        variant: 'HOST',
-        values: {
-          hostAddress: '127.0.0.1',
-          hostPort: address.port,
-          networkInterface: loopback.networkInterface,
-          activePlayerCapacity: options.capacity ?? 3,
-        },
-      },
-      { form: 'CMP-003', variant: 'SECRET', values: { secretProvided: true } },
-      { form: 'CMP-004', variant: 'MODE', values: { defaultFutureRollMode: 'AUTO' } },
-    ] as const) {
-      let draft = readCampaignDraft(db, context, draftId);
-      if (draft.formId !== stage.form) {
-        navigateCampaignDraft(
-          db,
-          {
-            gmLocalContextId: context,
-            campaignDraftId: draftId,
-            expectedDraftRevision: draft.draftRevision,
-            expectedRevisions: vector(draft),
-            sourceFormId: draft.formId,
-            targetFormId: stage.form,
-          },
-          owned,
-        );
-        draft = readCampaignDraft(db, context, draftId);
-      }
-      commitCampaignDraftUpdate(
-        db,
-        {
-          request: {
-            messageType: 'campaign.draft.replace',
-            protocolVersion: 3,
-            draftUpdateId: randomUUID(),
-            scope: {
-              gmLocalContextId: context,
-              campaignDraftId: draftId,
-              sourceFormId: stage.form,
-            },
-            expectedDraftRevision: draft.draftRevision,
-            expectedRevisions: vector(draft),
-            variant: stage.variant,
-            values: stage.values,
-          } as RedactedCampaignDraftRequest,
-          ...(stage.variant === 'SECRET'
-            ? { secretUpdate: { kind: 'REPLACE' as const, preparedVerifier: { ...secret } } }
-            : {}),
-        },
-        owned,
-      );
-    }
-    let draft = readCampaignDraft(db, context, draftId);
-    navigateCampaignDraft(
-      db,
-      {
-        gmLocalContextId: context,
-        campaignDraftId: draftId,
-        expectedDraftRevision: draft.draftRevision,
-        expectedRevisions: vector(draft),
-        sourceFormId: draft.formId,
-        targetFormId: 'CMP-005',
-      },
-      owned,
-    );
-    draft = readCampaignDraft(db, context, draftId);
-    const preflight = await bind.prepare(draftId, draft.values.host);
-    if (preflight.status !== 'PASS') throw new Error('Actual bind failed');
-    commitCampaignCreation(
-      db,
-      {
-        campaignId,
-        receiptId: randomUUID(),
-        createdAt: '2026-10-30T10:00:00.000Z',
-        qrPayload: campaignQrPayload('127.0.0.1', address.port, campaignId),
-        baselineVersion: baseline.baselineVersion,
-        request: {
-          protocolVersion: 1,
-          messageType: 'command.request',
-          commandKind: 'workflow-command',
-          workflowCommandId: 'UI-CMD-CAMPAIGN-CREATE',
-          role: 'gm',
-          commandId: randomUUID(),
-          expectedRevisions: vector(draft),
-          payload: {
-            stage: 'CAMPAIGN_CREATE',
-            sourceFormId: 'CMP-005',
-            gmLocalContextId: context,
-            campaignDraftId: draftId,
-            draftRevision: draft.draftRevision,
-            preflightLeaseId: preflight.leaseIdOrNull!,
-          },
-        },
-      },
-      (fresh, ctx) => {
-        owned();
-        if (
-          ctx.ownerDeviceId !== owner ||
-          fresh.currentVerifier === null ||
-          !bind.validate(preflight.leaseIdOrNull!, draftId, fresh.values.host)
-        )
-          throw new Error('Real CREATE source changed');
-        validateMasterSecretVerifier(fresh.currentVerifier);
-      },
-    );
-    bind.retainForCampaign(draftId, campaignId);
+    });
+    campaignId = created.campaignId;
   }
   const header = () => readHostedCurrentPausedCampaign(db, campaignId, validate);
   if (options.campaignId !== undefined) {
@@ -4199,6 +4068,24 @@ function createAdmissionScenario(scenario: AdmissionScenario, existing?: () => S
                       base: { roleFilteredPayload: { pendingCommandIdOrNull: command.commandId } },
                     },
                   });
+                const reopened = openPersistenceDatabase(p.path);
+                try {
+                  const application = readLocalNetworkApplication(reopened, p.scope());
+                  expect(application.pendingCommandIdOrNull).toBeNull();
+                  const admission = readLocalAdmission(reopened, p.scope(), requestId)!;
+                  expect(
+                    localAdmissionStore.localLobbyPendingCommandId(admission, application.tabId),
+                  ).toBe(command.commandId);
+                  expect(
+                    hostLocalCampaignOperationsSettled(
+                      reopened,
+                      p.scope().ownerDeviceId,
+                      h.campaignId,
+                    ),
+                  ).toBe(false);
+                } finally {
+                  reopened.close();
+                }
                 p.releaseOwnerRecovery();
                 await expect
                   .poll(
@@ -4234,6 +4121,9 @@ function createAdmissionScenario(scenario: AdmissionScenario, existing?: () => S
                 ).toBe(false);
                 expect(campaignLobbyPlayerProjectionValue(p.payload()).lobby.ready).toBe(true);
                 expect(p.payload()['pendingCommandIdOrNull']).toBeNull();
+                expect(
+                  hostLocalCampaignOperationsSettled(p.db, p.scope().ownerDeviceId, h.campaignId),
+                ).toBe(true);
                 await p.send(command);
                 expect(p.sent[0]).toEqual(receipt);
                 expect(
@@ -5147,6 +5037,20 @@ function createAdmissionScenario(scenario: AdmissionScenario, existing?: () => S
           p.holdDecisionRecovery();
           await p.send(command);
           expect(p.payload()['pendingCommandIdOrNull']).toBe(command.commandId);
+          const reopened = openPersistenceDatabase(p.path);
+          try {
+            expect(
+              readLocalNetworkApplication(reopened, p.scope()).pendingCommandIdOrNull,
+            ).toBeNull();
+            expect(
+              readLocalAdmission(reopened, p.scope(), requestId)?.pendingDecisionOrNull?.commandId,
+            ).toBe(command.commandId);
+            expect(
+              hostLocalCampaignOperationsSettled(reopened, p.scope().ownerDeviceId, h.campaignId),
+            ).toBe(false);
+          } finally {
+            reopened.close();
+          }
           const passive = await p.additionalOwnerView();
           expect(passive.messages.at(-1)).toMatchObject({
             presentation: {
@@ -5175,6 +5079,9 @@ function createAdmissionScenario(scenario: AdmissionScenario, existing?: () => S
           });
           const receipt = readLocalAdmission(p.db, p.scope(), requestId)!.receiptOrNull!;
           expect(receipt).toMatchObject({ commandId: command.commandId, decision: 'ACCEPT' });
+          expect(
+            hostLocalCampaignOperationsSettled(p.db, p.scope().ownerDeviceId, h.campaignId),
+          ).toBe(true);
           const replayIndex = p.sent.findIndex(
             (m) => m.messageType === 'command.replay' && m.receipt.commandId === command.commandId,
           );

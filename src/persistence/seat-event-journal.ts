@@ -11,6 +11,7 @@ export interface SeatEventReceipt {
   readonly revision: number;
   readonly receiptId: string;
   readonly candidateContextId?: string;
+  readonly ownerLibraryInstallationId?: string;
   readonly selectorContextId?: string;
   readonly binding?: HostBindingReceipt;
   readonly bindingSubmitAck?: { readonly eventId: string; readonly eventsSha256: string };

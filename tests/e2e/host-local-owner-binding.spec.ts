@@ -1,12 +1,14 @@
+import {
+  manage,
+  createProfile,
+  selectOriginals,
+  deferAndReturn,
+} from '../fixtures/host-local-owner-browser.js';
 import { expect, test, type Page } from '@playwright/test';
 import { hostSeatViewValue } from '../../src/shared/host-seat.js';
 import type { ProjectionSnapshotV2Message } from '../../src/shared/wire-v2-protocol.js';
 import { verifyNeutralSurface } from '../fixtures/local-seat-browser.js';
-import {
-  atlasControl,
-  createNetworkCampaign,
-  networkForm,
-} from '../fixtures/network-admission-browser.js';
+import { atlasControl, networkForm } from '../fixtures/network-admission-browser.js';
 import { createHostLocalBrowserScenario } from '../fixtures/network-application-e2e.js';
 
 test.use({ channel: 'chrome' });
@@ -49,50 +51,6 @@ function fromCurtain(
     after,
   );
   return frames.slice(i);
-}
-
-async function manage(master: Page, host: Host) {
-  await createNetworkCampaign(master, host.baseURL);
-  for (const key of ['CMP-006::CTA::001', 'CMP-007::CTA::003', 'CMP-008::CTA::001'])
-    await click(master, key);
-  await expect(atlasControl(master, 'CMP-009::CTA::005')).toBeVisible();
-}
-
-async function createProfile(master: Page, host: Host) {
-  await click(master, 'CMP-009::CTA::005');
-  await master.getByLabel('Метка нового профиля').fill(profileLabel);
-  const previous = host.inspectOwnerBinding().profiles;
-  await click(master, 'APP-003::CTA::011');
-  const selected = master.getByText('Выбран профиль:', { exact: false });
-  await expect(selected).toContainText(profileLabel);
-  const added = host
-    .inspectOwnerBinding()
-    .profiles.filter(
-      (p) => !previous.some((old) => old.targetLocalOwnerId === p.targetLocalOwnerId),
-    );
-  expect(added).toHaveLength(1);
-  const profile = added[0]!;
-  expect(profile.targetProfileLabel).toBe(profileLabel);
-  await expect(selected).toContainText(profile.targetLocalOwnerId);
-  return profile;
-}
-
-async function selectOriginals(selector: Page, sourceIds: readonly string[]) {
-  for (const sourceUuid of sourceIds)
-    await selector.getByRole('checkbox', { name: new RegExp(sourceUuid, 'u') }).check();
-  await click(selector, 'APP-004::CTA::009');
-  const confirmation = selector.getByRole('list', { name: 'Выбранные оригиналы' });
-  await expect(confirmation.getByRole('listitem')).toHaveCount(sourceIds.length);
-  for (const id of sourceIds) await expect(confirmation).toContainText(id);
-  await expect(selector.getByText(/исчезнут из общей библиотеки/u)).toContainText(
-    'отдельная заявка',
-  );
-}
-
-async function deferAndReturn(master: Page, target: Page) {
-  await click(target, 'PLY-030::CTA::005');
-  await click(master, 'PLY-030::CTA::006');
-  await expect(networkForm(master, 'CMP-009')).toBeVisible();
 }
 
 function expectNoAdmission(host: Host) {
@@ -248,6 +206,7 @@ test('cancelling a selector leaves originals unassigned and same-label profiles 
     openPage,
     close,
   } = await createHostLocalBrowserScenario(browser, 3);
+  const masterFrames = watch(master);
   let failure: unknown;
   try {
     const selectorA = await openPage(),
@@ -373,6 +332,26 @@ test('cancelling a selector leaves originals unassigned and same-label profiles 
     expect(host.inspectOrdinarySeats().controllers).toHaveLength(0);
   } catch (error) {
     failure = error;
+    const projections = masterFrames.flatMap((raw) => {
+      const frame = JSON.parse(raw) as ProjectionSnapshotV2Message;
+      if (frame.messageType !== 'projection.snapshot' || frame.protocolVersion !== 2) return [];
+      const { assignment, base, layers } = frame.presentation;
+      return [
+        {
+          assignment,
+          revisions: frame.revisions,
+          forms: [base, ...layers].map((part) => ({
+            form: part.formId,
+            role: part.roleFilteredPayload['hostSeatView'],
+            actions: part.availableActionKeys,
+          })),
+        },
+      ];
+    });
+    await test.info().attach('gm-projection-sequence', {
+      contentType: 'application/json',
+      body: JSON.stringify(projections.slice(-20)),
+    });
   } finally {
     await close(failure);
   }

@@ -6,6 +6,7 @@ import {
   HOST_OWNER_BIND_FINALS,
   HOST_OWNER_PROFILE_CREATE,
   HOST_SEAT_ACK,
+  nativeGmArtRequestId,
   hostSeatAckPayloadValue,
   hostSeatViewValue,
   hostOwnerBindPayloadValue,
@@ -22,6 +23,7 @@ import type {
   CommandReceipt,
 } from '../shared/wire-protocol.js';
 import type { NetworkWorkflowRequest } from '../shared/network-application.js';
+import { isCampaignLobbyGmForm } from '../shared/campaign-lobby.js';
 import type {
   FormActionIntentV2Message,
   PresentationAssignmentReason,
@@ -31,7 +33,7 @@ import { loadDeviceId } from '../persistence/index.js';
 import { readDeviceInstallationIdentity } from '../persistence/network-installation-identity.js';
 import {
   readCampaignCreationCursor,
-  readLocalGmContext,
+  readCampaignCreationOrigin,
   readActiveLocalGmContext,
   type GmRequestReviewScope,
 } from '../persistence/campaign-creation.js';
@@ -52,12 +54,16 @@ import {
   resumeHostLocalBinding,
   readHostBindingContinuations,
   readHostBindingReceiptForSelector,
+  hostLocalCampaignBoundarySafe,
+  hostLocalProfileCanReenter,
+  readHostLocalCampaignRelease,
   readHostLocalProfileScope,
   readHostLocalTerminalApplicant,
   readHostLocalTerminalApplicants,
   readHostLocalTerminalTarget,
   hostLocalProfileReturnedBeforeSubmit,
   readHostLocalOwnedCharacters,
+  readHostLocalSelectedFinals,
   promoteHostLocalSeat,
   returnHostSeatSetup,
   cancelHostLocalCandidateCurtain,
@@ -68,6 +74,7 @@ import {
   type HostSeatRequest,
 } from '../persistence/host-local-seat.js';
 import type { CampaignConnection } from './campaign-creation.js';
+import { validateMasterSecretVerifier } from './campaign-secret.js';
 import type {
   LocalNetworkClientMessage,
   LocalNetworkHostMessage,
@@ -118,6 +125,7 @@ export interface HostSeatClient {
     correlationId: string,
     reason: RestoreReason,
   ) => Promise<Snapshot>;
+  readonly watchGm?: () => void;
   readonly openOwnedLibrary: (
     ownerId: string,
     correlationId: string,
@@ -137,6 +145,8 @@ function deliverySource(view: Snapshot) {
     terminalResultReadOnly:
       hostView?.hostSeatView === 'ACTIVE' && hostView.terminalResultReadOnly === true,
     campaignId: typeof p['campaignId'] === 'string' ? p['campaignId'] : null,
+    campaignArt:
+      typeof p['campaignArtChecksumOrNull'] === 'string' ? p['campaignArtChecksumOrNull'] : null,
     applicantIds:
       hostView?.hostSeatView === 'ACTIVE'
         ? (hostView.applicants ?? []).map((x) => x.requestId)
@@ -165,6 +175,10 @@ type ConnectionState = {
   last: ReturnType<typeof deliverySource> | null;
   addressed: string | null;
   manageOrigin: HostSeatOrigin | null;
+  nativeGm: {
+    previous: NonNullable<ReturnType<typeof readHostLocalCampaignRelease>>;
+    requestId: string;
+  } | null;
   nativeOrigin: NativeOrigin | null;
 };
 class HostSeatPublicationError extends Error {}
@@ -194,6 +208,7 @@ type Dependencies = {
   network: ReturnType<typeof createLocalNetworkRuntime>;
   heldNetworkConfiguration: (id: string) => { hostAddress: string; hostPort: number } | null;
   conflictingOperationPending: (id: string) => boolean;
+  confirmsNativeGm?: (client: HostSeatClient, contextId: string) => boolean;
   readApplicant: (origin: HostSeatOrigin, requestId: string) => HostSeatRequest | null;
   readScene: (origin: HostSeatOrigin) => { sceneId: string; included: readonly string[] } | null;
   listUnassignedBindingFinals?: () => readonly HostBindingRow[];
@@ -219,6 +234,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         last: null,
         addressed: null,
         manageOrigin: null,
+        nativeGm: null,
         nativeOrigin: null,
         hostWorkflows: [],
       };
@@ -228,10 +244,23 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
   }
   function authority(c: HostSeatClient): Grant {
     if (!enabled) return { role: 'LEGACY' };
-    const k = sockets.get(c)?.proof;
+    const binding = sockets.get(c);
+    const native = binding?.manageOrigin;
+    if (
+      c.trusted() &&
+      binding?.nativeGm &&
+      native &&
+      state?.active?.kind === 'GM' &&
+      isDeepStrictEqual(binding.nativeGm.previous.origin, state.active.origin) &&
+      c.campaign.gmLocalContextId === native.gmContextId &&
+      currentOrigin(native)
+    )
+      return { role: 'GM', gmContextId: native.gmContextId, campaignId: native.campaignId };
+    const k = binding?.proof;
     if (!c.trusted() || !state || !k || k !== state.activeProof || !state.active)
       return { role: 'WAITING' };
     const t = state.active;
+    if (!currentOrigin(t.origin)) return { role: 'WAITING' };
     if (t.kind === 'SELECTOR') return { role: 'SELECTOR' };
     if (t.kind === 'GM')
       return { role: 'GM', gmContextId: t.origin.gmContextId, campaignId: t.origin.campaignId };
@@ -251,17 +280,18 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       seatId: t.localControllerSeatId,
     };
   }
+  function currentOrigin(origin: HostSeatOrigin) {
+    const device = owner();
+    if (readActiveLocalGmContext(db, device)?.gmLocalContextId !== origin.gmContextId) return false;
+    const cursor = readCampaignCreationCursor(db, origin.gmContextId);
+    return (
+      cursor.ownerDeviceId === device &&
+      ['QUEUE', 'ADMISSION', 'CAMPAIGN'].includes(cursor.kind) &&
+      cursor.targetId === origin.campaignId
+    );
+  }
   function checkOrigin(origin: HostSeatOrigin) {
-    const gm = readLocalGmContext(db, origin.gmContextId),
-      cursor = readCampaignCreationCursor(db, origin.gmContextId);
-    if (
-      gm.ownerDeviceId !== owner() ||
-      readActiveLocalGmContext(db, gm.ownerDeviceId)?.gmLocalContextId !== origin.gmContextId ||
-      cursor.ownerDeviceId !== gm.ownerDeviceId ||
-      !['QUEUE', 'ADMISSION', 'CAMPAIGN'].includes(cursor.kind) ||
-      cursor.targetId !== origin.campaignId
-    )
-      denied();
+    if (!currentOrigin(origin)) denied();
   }
   function safe(origin: HostSeatOrigin) {
     checkOrigin(origin);
@@ -364,6 +394,15 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
   }
   function verifyTarget(s: HostLocalSeatHandoff, t: HostLocalSeatTarget) {
     safe(t.origin);
+    if (t.kind === 'CANDIDATE' && t.basis === 'EXISTING_OWNER_LIBRARY') {
+      readCampaignCreationOrigin(db, t.origin.gmContextId, t.origin.campaignId, (binding) => {
+        validateMasterSecretVerifier(binding.verifier);
+      });
+      if (
+        !hostLocalProfileCanReenter(db, owner(), t.profile.targetLocalOwnerId, t.origin.campaignId)
+      )
+        denied();
+    }
     if (
       t.kind === 'GM' &&
       ['GM-001', 'NET-016'].includes(t.destinationFormId) &&
@@ -561,21 +600,27 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       throw error;
     }
   }
-  function revoke() {
+  function revokeClient(
+    socket: HostSeatClient,
+    b: ConnectionState,
+    scope: 'CONNECTION' | 'HANDOFF',
+  ) {
+    b.last = null;
+    b.proof = null;
+    b.bindReplayProof = null;
+    b.acknowledgedProof = null;
+    b.addressed = null;
+    b.manageOrigin = null;
+    b.nativeGm = null;
+    b.nativeOrigin = null;
+    const negotiatedAck = b.hostWorkflows.includes(HOST_SEAT_ACK);
+    socket.revoke(scope);
+    b.hostWorkflows =
+      negotiatedAck && socket.capabilities(null).includes(HOST_SEAT_ACK) ? [HOST_SEAT_ACK] : [];
+  }
+  function revoke(except?: HostSeatClient) {
     ++epoch;
-    for (const [socket, b] of sockets) {
-      b.last = null;
-      b.proof = null;
-      b.bindReplayProof = null;
-      b.acknowledgedProof = null;
-      b.addressed = null;
-      b.manageOrigin = null;
-      b.nativeOrigin = null;
-      const negotiatedAck = b.hostWorkflows.includes(HOST_SEAT_ACK);
-      socket.revoke('HANDOFF');
-      b.hostWorkflows =
-        negotiatedAck && socket.capabilities(null).includes(HOST_SEAT_ACK) ? [HOST_SEAT_ACK] : [];
-    }
+    for (const [socket, b] of sockets) if (socket !== except) revokeClient(socket, b, 'HANDOFF');
   }
   function broadcast(s: HostLocalSeatHandoff, except: HostSeatClient, id: string) {
     for (const socket of sockets.keys())
@@ -587,7 +632,18 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     const bindingExisting = prep.mode === 'BIND_EXISTING';
     const keys: ActionKey[] = ['APP-003::CTA::010', 'APP-003::CTA::011'];
     if (bindingExisting) {
-      if (prep.selectedProfileOrNull) keys.unshift('APP-003::CTA::007');
+      if (prep.selectedProfileOrNull) {
+        keys.unshift('APP-003::CTA::007');
+        if (
+          hostLocalProfileCanReenter(
+            db,
+            owner(),
+            prep.selectedProfileOrNull.targetLocalOwnerId,
+            prep.origin.campaignId,
+          )
+        )
+          keys.push('APP-003::CTA::015');
+      }
     } else {
       keys.unshift('APP-003::CTA::005');
       if (roster(s, prep.origin).length === 0) keys.push('APP-003::CTA::004');
@@ -690,11 +746,14 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       d.readUnassignedBindingFinal &&
       c.supports?.(HOST_OWNER_BIND_FINALS) === true;
     const continuations =
-      safeBindingBoundary && s.active?.kind === 'GM' && s.bindingContinuations.length
+      !binding.nativeGm &&
+      safeBindingBoundary &&
+      s.active?.kind === 'GM' &&
+      s.bindingContinuations.length
         ? readHostBindingContinuations(db, owner(), origin)
         : [];
     const returnedProfiles =
-      s.active?.kind === 'GM' && seats.length < 3
+      !binding.nativeGm && s.active?.kind === 'GM' && seats.length < 3
         ? s.profiles
             .filter((profile) =>
               hostLocalProfileReturnedBeforeSubmit(
@@ -720,20 +779,38 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       reason,
       [
         'CMP-009::CTA::001',
-        ...(seats.length < 3 ? ['CMP-009::CTA::002' as const] : []),
+        ...(!binding.nativeGm && seats.length < 3 ? ['CMP-009::CTA::002' as const] : []),
         ...(bindingCanStart ? ['CMP-009::CTA::005' as const] : []),
         ...(continuations.length ? ['CMP-009::CTA::006' as const] : []),
         ...(returnedProfiles.length ? ['CMP-009::CTA::004' as const] : []),
       ],
     );
   }
+  function currentSelection(s: HostLocalSeatHandoff) {
+    const target = s.active;
+    if (target?.kind !== 'CANDIDATE') return denied();
+    return readHostLocalSelectedFinals(
+      db,
+      owner(),
+      target.profile.targetLocalOwnerId,
+      s.candidateSelectionOrNull?.selectedSourceUuids ?? [],
+    );
+  }
   function admission(s: HostLocalSeatHandoff, id: string, reason: RestoreReason) {
     const t = s.active;
     if (t?.kind !== 'CANDIDATE') return denied();
-    const selectedSourceUuids = s.candidateSelectionOrNull?.selectedSourceUuids ?? [];
-    const keys: ActionKey[] = s.candidateFromBinding ? [] : ['APP-003::CTA::014'];
+    const saved = s.candidateSelectionOrNull?.selectedSourceUuids ?? [];
+    const selectedSourceUuids = currentSelection(s);
+    // A partially restored library needs a new explicit selection before handoff or submission.
+    const complete = saved.length === selectedSourceUuids.length;
+    const canReturn =
+      !s.candidateFromBinding &&
+      complete &&
+      (t.basis !== 'EXISTING_OWNER_LIBRARY' ||
+        hostLocalCampaignBoundarySafe(db, owner(), t.origin.campaignId));
+    const keys: ActionKey[] = canReturn ? ['APP-003::CTA::014'] : [];
     if (selectedSourceUuids.length < 3) keys.unshift('APP-003::CTA::001');
-    if (selectedSourceUuids.length) keys.push('APP-003::CTA::009');
+    if (complete && selectedSourceUuids.length) keys.push('APP-003::CTA::009');
     return hostSeatSnapshot(
       {
         hostSeatView: 'ADMISSION',
@@ -863,13 +940,27 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       c.campaign.executableReview.includes(HOST_OWNER_PROFILE_CREATE)
     )
       keys.add('CMP-008::CTA::001');
-    if (grant.role === 'LEGACY') {
+    if (
+      b.nativeGm &&
+      (grant.role !== 'GM' || view.projectionRole !== 'gm' || p['campaignId'] !== grant.campaignId)
+    )
+      return null;
+    if (
+      b.nativeGm &&
+      grant.role === 'GM' &&
+      base.formId === 'NET-017' &&
+      view.presentation.layers.length === 0 &&
+      d.heldNetworkConfiguration(grant.campaignId) &&
+      !d.conflictingOperationPending(grant.campaignId)
+    )
+      keys.add('NET-017::CTA::006');
+    if (grant.role === 'LEGACY' || b.nativeGm) {
       const result = {
         ...view,
         presentation: { ...view.presentation, base: { ...base, availableActionKeys: [...keys] } },
       };
       b.last =
-        gm && (base.formId === 'CMP-008' || base.formId === 'NET-017')
+        gm && (b.nativeGm || base.formId === 'CMP-008' || base.formId === 'NET-017')
           ? deliverySource(result)
           : null;
       return result;
@@ -1009,7 +1100,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
                 ...(keys.has('NET-016::CTA::006') ? { seats: roster(s, origin) } : {}),
                 ...(applicants?.length ? { applicants } : {}),
                 ...(active.kind === 'CANDIDATE' && base.formId === 'APP-004'
-                  ? { selectedSourceUuids: s.candidateSelectionOrNull?.selectedSourceUuids ?? [] }
+                  ? { selectedSourceUuids: currentSelection(s) }
                   : {}),
               },
               [],
@@ -1028,6 +1119,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
   }
   function licensed(c: HostSeatClient, s: HostLocalSeatHandoff) {
     if (!c.trusted() || !s.activeProof || entry(c).proof !== s.activeProof) return denied();
+    checkOrigin((s.setupOrNull ?? s.active ?? denied()).origin);
   }
   function currentNav(c: HostSeatClient, revision: number, key: ActionKey, form?: string) {
     const b = entry(c),
@@ -1078,7 +1170,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       !['LEGACY', 'GM'].includes(authority(c).role)
     )
       return denied();
-    const origin = s.active?.origin ?? {
+    const origin = (b.nativeGm ? b.manageOrigin : s.active?.origin) ?? {
       gmContextId: gmId,
       campaignId: cid,
       returnFormId: 'CMP-009',
@@ -1112,6 +1204,122 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     );
     return { ...result, presentation: { ...result.presentation, layers: [badge] } };
   }
+  async function resumeReleasedCampaign(
+    c: HostSeatClient,
+    m: Extract<LocalNetworkClientMessage, { messageType: 'campaign.local-context.resume' }>,
+  ) {
+    const s = fresh();
+    const prior = s.active;
+    if (
+      prior?.kind !== 'GM' ||
+      s.pending ||
+      s.setupOrNull ||
+      !s.activeProof ||
+      !m.supportedWorkflowCommandIds.includes(HOST_SEAT_ACK) ||
+      !m.supportedWorkflowCommandIds.includes(HOST_OWNER_BIND_FINALS) ||
+      !m.supportedWorkflowCommandIds.includes(HOST_OWNER_PROFILE_CREATE) ||
+      !d.confirmsNativeGm?.(c, m.gmLocalContextId)
+    )
+      return false;
+    const cursor = readCampaignCreationCursor(db, m.gmLocalContextId);
+    if (prior.origin.campaignId === cursor.targetId) return false;
+    const release = readHostLocalCampaignRelease(db, owner(), prior.origin);
+    if (!release) return false;
+    if (
+      !d.heldNetworkConfiguration(cursor.targetId) ||
+      d.conflictingOperationPending(cursor.targetId) ||
+      d.conflictingOperationPending(prior.origin.campaignId)
+    ) {
+      c.send({
+        messageType: 'navigation.form-action.refusal',
+        protocolVersion: 2,
+        navigationRequestId: m.reconnectRequestId,
+        revisions: hostSeatVector(s.revision),
+        presentationUnchanged: true,
+        refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+      });
+      return true;
+    }
+    const origin: HostSeatOrigin = {
+      campaignId: cursor.targetId,
+      gmContextId: m.gmLocalContextId,
+      returnFormId: 'CMP-009',
+      gmDeliveryProof: digest(randomUUID()),
+    };
+    // The native ticket belongs to the new GM. No delivery proof from the previous
+    // campaign is granted to this socket or included in the new GM projection.
+    const b = entry(c);
+    revokeClient(c, b, 'CONNECTION');
+    b.nativeGm = { previous: release, requestId: m.reconnectRequestId };
+    b.manageOrigin = origin;
+    c.campaign.gmLocalContextId = m.gmLocalContextId;
+    try {
+      const capabilities = c
+        .capabilities('GM')
+        .filter((id) => m.supportedWorkflowCommandIds.includes(id));
+      b.hostWorkflows = capabilities.filter(
+        (id) => id === HOST_SEAT_ACK || id === HOST_OWNER_PROFILE_CREATE,
+      );
+      const native = await c.restoreGm(origin, 'CURRENT', m.reconnectRequestId, 'RECONNECT');
+      safe(origin);
+      if (
+        d.conflictingOperationPending(prior.origin.campaignId) ||
+        !isDeepStrictEqual(readHostLocalCampaignRelease(db, owner(), prior.origin), release) ||
+        !d.confirmsNativeGm?.(c, origin.gmContextId)
+      )
+        denied();
+      const checked = decorate(c, native) ?? denied();
+      const base = checked.presentation.base;
+      const atManagementEntry =
+        checked.presentation.layers.length === 0 &&
+        (base.availableActionKeys.includes('CMP-008::CTA::001') ||
+          base.availableActionKeys.includes('NET-017::CTA::006'));
+      const view = atManagementEntry
+        ? manage(c, s, origin, m.reconnectRequestId, 'RECONNECT')
+        : checked;
+      const receipts = c.replayReceipts('GM', m.unacknowledgedCommandIds);
+      // Preparing B can await native projection work. Other sockets retain their
+      // current delivery until the release and both campaign identities still match.
+      revoke(c);
+      c.watchGm?.();
+      broadcast(s, c, m.reconnectRequestId);
+      for (const commandId of m.unacknowledgedCommandIds) {
+        const receipt = receipts.find((item) => item.commandId === commandId);
+        c.send(
+          receipt
+            ? {
+                messageType: 'command.replay',
+                protocolVersion: 1,
+                lifecycleState: 'IDEMPOTENT_REPLAY',
+                receipt,
+              }
+            : {
+                messageType: 'command.refusal',
+                protocolVersion: 1,
+                commandId,
+                lastLifecycleState: null,
+                revisions: native.revisions,
+                refusal: { code: 'GUARD_REJECTED' },
+              },
+        );
+      }
+      c.send({
+        messageType: 'session.reconnect.capabilities',
+        protocolVersion: 2,
+        reconnectRequestId: m.reconnectRequestId,
+        revisions: view.revisions,
+        executableWorkflowCommandIds: capabilities,
+      });
+      assign(c, view);
+    } catch (error) {
+      b.nativeGm = null;
+      b.manageOrigin = null;
+      b.last = null;
+      c.revoke('CONNECTION');
+      throw error;
+    }
+    return true;
+  }
   function confirmNativeGm(s: HostLocalSeatHandoff, verify: () => void) {
     const ack = s.activeReceiptIdOrNull;
     const setupReturn = s.setupReturnReceiptIdOrNull;
@@ -1138,6 +1346,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
   ) {
     const b = entry(c);
     if (!b.proof || s.activeProof !== b.proof) return neutral(c, s, id, reason);
+    checkOrigin((s.setupOrNull ?? s.active ?? denied()).origin);
     if (s.setupOrNull) return setup(s, id, reason);
     const t = s.active ?? denied(),
       verify = () => {
@@ -1156,6 +1365,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
           : t.destinationFormId;
       native = await c.restoreGm(t.origin, desired, id, reason);
       verify();
+      c.watchGm?.();
       if (virtual)
         return t.destinationFormId === 'CMP-009'
           ? activeManage(c, s, id, reason)
@@ -1314,10 +1524,15 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     b.last = null;
     b.addressed = null;
     b.manageOrigin = null;
+    b.nativeGm = null;
     b.nativeOrigin = null;
     const supportsHandoff = m.supportedWorkflowCommandIds.includes(HOST_SEAT_ACK);
     b.acknowledgedProof = null;
-    b.proof = supportsHandoff && key && key === s.activeProof ? key : null;
+    const origin = (s.setupOrNull ?? s.active)?.origin;
+    b.proof =
+      supportsHandoff && key && key === s.activeProof && origin && currentOrigin(origin)
+        ? key
+        : null;
     b.bindReplayProof = supportsHandoff && (canRecoverBinding || b.proof !== null) ? key : null;
     b.hostWorkflows = [];
     function publish(view: Snapshot, executable: readonly WorkflowCommandId[]) {
@@ -1512,6 +1727,12 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       if (!c.trusted()) return denied();
       if (
         enabled &&
+        m.messageType === 'campaign.local-context.resume' &&
+        (await resumeReleasedCampaign(c, m))
+      )
+        return true;
+      if (
+        enabled &&
         (m.messageType === 'session.reconnect' ||
           m.messageType === 'campaign.local-context.resume' ||
           m.messageType === 'network.local-context.resume')
@@ -1542,12 +1763,13 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         const origin = b.manageOrigin ?? denied();
         safe(origin);
         const snap = await c.restoreGm(origin, 'CMP-008', nav.navigationRequestId, 'FORM_ACTION');
-        if (s.active?.kind === 'GM' && !s.gmDestinationConfirmed) {
+        if (!b.nativeGm && s.active?.kind === 'GM' && !s.gmDestinationConfirmed) {
           if (snap.projectionRole !== 'gm' || snap.presentation.base.formId !== 'CMP-008')
             return denied();
           confirmNativeGm(s, () => licensed(c, s));
         }
         const checked = decorate(c, snap) ?? denied();
+        c.watchGm?.();
         assign(c, checked);
         return true;
       }
@@ -1569,20 +1791,31 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         const key = digest(control.deliveryKey);
         const sourceWorkflows =
           grant.role === 'LEGACY' ? (c.campaign.executableReview ?? []) : b.hostWorkflows;
-        const scoped = { ...origin, gmDeliveryProof: s.active?.origin.gmDeliveryProof ?? key };
+        const release = b.nativeGm?.previous;
+        if (release && !bindingExisting) return denied();
+        const scoped = release
+          ? origin
+          : { ...origin, gmDeliveryProof: s.active?.origin.gmDeliveryProof ?? key };
         openHostLocalSeatSetup(
           db,
           owner(),
           {
             commandId: control.requestId,
             expectedRevision: s.revision,
-            activeProof: b.proof,
+            activeProof: release ? s.activeProof : b.proof,
             origin: scoped,
             setupProof: key,
+            ...(release ? { releaseFrom: release } : {}),
             ...(bindingExisting ? { mode: 'BIND_EXISTING' as const } : {}),
           },
           () => {
             if (!c.trusted() || c.campaign.gmLocalContextId !== origin.gmContextId) denied();
+            if (
+              release &&
+              (!d.confirmsNativeGm?.(c, origin.gmContextId) ||
+                d.conflictingOperationPending(release.origin.campaignId))
+            )
+              denied();
             safe(origin);
           },
         );
@@ -1604,6 +1837,18 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         return true;
       }
       if (!enabled) return bind ? denied() : false;
+      if (b.nativeGm) {
+        if (
+          authority(c).role !== 'GM' ||
+          control ||
+          ack ||
+          create ||
+          bind ||
+          b.last?.formId === 'CMP-009'
+        )
+          return denied();
+        return false;
+      }
       if (ack) {
         const payload = hostSeatAckPayloadValue(ack.payload),
           revision = idVector(ack.expectedRevisions),
@@ -1844,7 +2089,8 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
           key === 'APP-003::CTA::005' ||
           key === 'APP-003::CTA::007' ||
           (key === 'APP-003::CTA::010' && s.setupOrNull !== null) ||
-          key === 'APP-003::CTA::013')
+          key === 'APP-003::CTA::013' ||
+          key === 'APP-003::CTA::015')
       ) {
         currentNav(c, nav.expectedProjectionRevision, nav.actionKey, nav.sourceFormId);
         guard();
@@ -1875,9 +2121,12 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
                 origin: prep.origin,
                 profile: prep.selectedProfileOrNull ?? denied(),
               }
-            : key === 'APP-003::CTA::013'
+            : key === 'APP-003::CTA::013' || key === 'APP-003::CTA::015'
               ? {
                   kind: 'CANDIDATE',
+                  ...(key === 'APP-003::CTA::015'
+                    ? { basis: 'EXISTING_OWNER_LIBRARY' as const }
+                    : {}),
                   origin: prep.origin,
                   profile: prep.selectedProfileOrNull ?? denied(),
                   networkScopeIdOrNull: null,
@@ -1886,6 +2135,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
               : { kind: 'GM', origin: prep.origin, destinationFormId: 'CMP-009' };
         if (
           target.kind === 'CANDIDATE' &&
+          target.basis === undefined &&
           readHostLocalProfileScope(
             db,
             owner(),
@@ -2014,7 +2264,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
           const selected =
             control?.operation === 'SELECT_FINALS'
               ? control.selectedSourceUuids
-              : (s.candidateSelectionOrNull?.selectedSourceUuids ?? []);
+              : currentSelection(s);
           if (control)
             currentNav(c, control.expectedProjectionRevision, 'APP-004::CTA::002', 'APP-004');
           else currentNav(c, nav!.expectedProjectionRevision, nav!.actionKey, nav!.sourceFormId);
@@ -2046,6 +2296,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         if (nav && key === 'APP-003::CTA::009') {
           currentNav(c, nav.expectedProjectionRevision, nav.actionKey, nav.sourceFormId);
           const selected = s.candidateSelectionOrNull?.selectedSourceUuids ?? [];
+          if (currentSelection(s).length !== selected.length) return denied();
           if (active.networkScopeIdOrNull !== null) {
             selectHostLocalFinals(
               db,
@@ -2285,22 +2536,54 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
   let frames = Promise.resolve();
   return {
     enabled: () => enabled,
-    managesGmOrigin: (scope: GmRequestReviewScope) =>
-      state?.active?.kind === 'GM' &&
-      state.active.origin.campaignId === scope.campaignId &&
-      state.active.origin.gmContextId === scope.gmLocalContextId &&
-      owner() === scope.ownerDeviceId,
+    managesGmOrigin(scope: GmRequestReviewScope) {
+      if (state?.active?.kind !== 'GM' || owner() !== scope.ownerDeviceId) return false;
+      const matches = (origin: HostSeatOrigin) =>
+        origin.campaignId === scope.campaignId &&
+        origin.gmContextId === scope.gmLocalContextId &&
+        currentOrigin(origin);
+      if (matches(state.active.origin)) return true;
+      for (const [client, b] of sockets)
+        if (
+          b.nativeGm &&
+          b.manageOrigin &&
+          matches(b.manageOrigin) &&
+          authority(client).role === 'GM'
+        )
+          return true;
+      return false;
+    },
     authority,
     deliveryEpoch: () => epoch,
     decorate,
     forget: (c: HostSeatClient) => {
       sockets.delete(c);
     },
-    mayReadGmArt: (gmContextId: string, key: string) =>
-      !!state?.activeProof &&
-      digest(key) === state.activeProof &&
-      state.active?.kind === 'GM' &&
-      state.active.origin.gmContextId === gmContextId,
+    mayReadGmArt(gmContextId: string, key: string, checksum?: string) {
+      if (state?.active?.kind !== 'GM' || !state.activeProof) return false;
+      if (digest(key) === state.activeProof && state.active.origin.gmContextId === gmContextId)
+        return currentOrigin(state.active.origin);
+      if (!checksum || !/^[0-9a-f]{64}$/u.test(key)) return false;
+      const commitment = nativeGmArtRequestId(key);
+      for (const [client, b] of sockets) {
+        if (
+          b.nativeGm?.requestId !== commitment ||
+          !b.last ||
+          !isCampaignLobbyGmForm(b.last.formId) ||
+          b.last.campaignArt !== checksum ||
+          client.campaign.gmLocalContextId !== gmContextId
+        )
+          continue;
+        const grant = authority(client);
+        if (
+          grant.role === 'GM' &&
+          grant.gmContextId === gmContextId &&
+          grant.campaignId === b.last.campaignId
+        )
+          return true;
+      }
+      return false;
+    },
     handle(c: HostSeatClient, m: LocalNetworkClientMessage) {
       const result = frames.then(() => process(c, m));
       frames = result.then(

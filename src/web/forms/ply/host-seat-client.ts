@@ -438,7 +438,13 @@ export function checkedHostView(
       if (view.profiles.length) allowed.push('APP-003::CTA::012');
       if (view.selectedProfileOrNull !== null) {
         allowed.push('APP-003::CTA::013');
-        if (view.bindingExisting) allowed.push('APP-003::CTA::007');
+        if (view.bindingExisting) {
+          allowed.push('APP-003::CTA::007', 'APP-003::CTA::015');
+          if (actions.includes('APP-003::CTA::013') && actions.includes('APP-003::CTA::015'))
+            throw new Error(
+              'The selected profile cannot have both an empty and an existing library',
+            );
+        }
       }
       break;
     case 'BIND_SELECTOR':
