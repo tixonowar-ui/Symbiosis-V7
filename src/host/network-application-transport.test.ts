@@ -130,9 +130,9 @@ it.each(['NET-003', 'CHR-027', 'NET-004', 'NET-005', 'NET-003 with two selected 
       preparedBatchOrNull: null,
     });
     expect(p.payload()['selectedCandidates']).toEqual(retained);
-    expect(p.payload()['eligibleFinalCandidates']).toEqual(
-      retained.map((ref) => expect.objectContaining(ref)),
-    );
+    const eligible = p.payload()['eligibleFinalCandidates'];
+    expect(eligible).toHaveLength(retained.length);
+    expect(eligible).toMatchObject(retained);
     expect(JSON.stringify(p.sent)).not.toContain(original.sourceUuid);
     await p.replace('SELECTION', { selectedCandidates });
     expect(p.sent).toContainEqual(

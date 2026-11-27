@@ -2536,7 +2536,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
   let frames = Promise.resolve();
   return {
     enabled: () => enabled,
-    managesGmOrigin(scope: GmRequestReviewScope) {
+    managesGmOrigin: (scope: GmRequestReviewScope) => {
       if (state?.active?.kind !== 'GM' || owner() !== scope.ownerDeviceId) return false;
       const matches = (origin: HostSeatOrigin) =>
         origin.campaignId === scope.campaignId &&
