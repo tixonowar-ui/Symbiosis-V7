@@ -10752,7 +10752,7 @@ export function connectProjection(
   let refusedBindingSelector: string | null = null;
   let hostAckSent = false;
   let hostReplayReceiptId: string | null = null;
-  let hostDraftFollowup: string | null = null;
+  let hostDraftFollowup: { updateId: string; identity?: IdentityDraftClient } | null = null;
   const setHostDelivery = (d: HostDelivery | null) => {
     writeHostDelivery(d);
     hostDelivery = d;
@@ -11033,8 +11033,7 @@ export function connectProjection(
     return { ok: true };
   }
 
-  const commandPending = (ignoreLocalNpcInput = false) =>
-    hostDraftFollowup !== null ||
+  const otherCommandPending = (ignoreLocalNpcInput = false) =>
     hostIntent !== null ||
     profileCommand !== null ||
     bindingCommand !== null ||
@@ -11062,6 +11061,8 @@ export function connectProjection(
     pendingCheckpoint !== null ||
     pendingSetDecision !== null ||
     pendingRollCommit !== null;
+  const commandPending = (ignoreLocalNpcInput = false) =>
+    hostDraftFollowup !== null || otherCommandPending(ignoreLocalNpcInput);
   const visibleSnapshotBase = (
     snapshot: ConfirmedProjectionSnapshot,
     identityValue: IdentityDraftClient | null,
@@ -11869,6 +11870,8 @@ export function connectProjection(
   const resetSeatTransport = (withdrawOrdinaryGm = false) => {
     nativeGmArtwork = null;
     hostReplayReceiptId = null;
+    // Edits made between the native result and its physical presentation were never sent.
+    if (hostDraftFollowup?.identity === identity) identity = null;
     hostDraftFollowup = null;
     const ordinaryGm = ordinaryHostGm();
     const managed =
@@ -13269,7 +13272,7 @@ export function connectProjection(
             );
             return;
           }
-          hostDraftFollowup = message.draftUpdateId;
+          hostDraftFollowup = { updateId: message.draftUpdateId };
         }
         // A safe-boundary transition has no outstanding native v3 edit. A background
         // response can finish while the host is assigning the neutral curtain.
@@ -13743,7 +13746,11 @@ export function connectProjection(
             (['stateRevision', 'projectionRevision', 'actorVisibilityRevision'] as const).every(
               (axis) => message.revisions[axis] >= lastSnapshot!.revisions[axis],
             );
-          const next = identity.receiveResult(message, draft.values);
+          const followup = hostDraftFollowup;
+          const deferReplacement =
+            active?.hostSeatView === 'ACTIVE' && followup?.updateId === message.draftUpdateId;
+          if (applicable && deferReplacement) followup.identity = identity;
+          const next = identity.receiveResult(message, draft.values, deferReplacement);
           if (applicable) {
             lastSnapshot =
               lastSnapshot.hostSeat?.hostSeatView === 'ACTIVE' &&
@@ -13992,7 +13999,7 @@ export function connectProjection(
           if (
             hostDraftFollowup !== null &&
             assignment.reason === 'FORM_ACTION' &&
-            assignment.correlationId === hostDraftFollowup
+            assignment.correlationId === hostDraftFollowup.updateId
           ) {
             const previous = lastSnapshot,
               old = previous?.hostSeat;
@@ -14037,8 +14044,13 @@ export function connectProjection(
               );
               return;
             }
+            const stagedIdentity = hostDraftFollowup.identity;
             hostDraftFollowup = null;
             lastSnapshot = nativeSetupGm ? { ...next, hostSetupGm: true } : next;
+            if (fresh && stagedIdentity && stagedIdentity === identity) {
+              sendIdentity(stagedIdentity.flush());
+              onIdentityDraft(stagedIdentity.state);
+            }
             notifyReady();
             return;
           }
@@ -17251,11 +17263,16 @@ export function connectProjection(
       }
       if (identity === null || lastSnapshot?.formId !== 'CHR-001')
         return { ok: false, detail: 'no active CHR-001 draft scope' };
-      if (commandPending())
+      if (
+        otherCommandPending() ||
+        (hostDraftFollowup !== null && hostDraftFollowup.identity !== identity)
+      )
         return { ok: false, detail: 'identity is frozen while checkpoint delivery is pending' };
       if ([values.age, values.massKg].some((value) => value !== null && !Number.isFinite(value)))
         return { ok: false, detail: 'identity draft numbers must be finite' };
-      const request = identity.edit(values);
+      // The editor stays live while the host confirms the physical recipient in a second frame.
+      identity.stage(values);
+      const request = hostDraftFollowup === null ? identity.flush() : null;
       onIdentityDraft(identity.state);
       if (lastSnapshot !== null)
         onState({

@@ -276,6 +276,8 @@ describe('host computer recipient bootstrap', () => {
     'identity edit',
     'identity foreign scope',
     'identity changed promotion',
+    'identity coalesces edits while presentation is pending',
+    'identity drops queued edits on foreign presentation receipt',
   ])('keeps a fresh projection private until the correct key resumes it (%s)', async (scenario) => {
     const forged = scenario === 'forged recipient';
     const owner = '00000000-0000-4000-8000-000000000001',
@@ -299,7 +301,8 @@ describe('host computer recipient bootstrap', () => {
     );
     writeHostDelivery({ kind: 'NEUTRAL' });
     const states: WebClientState[] = [];
-    const connection = connectProjection((s) => states.push(s));
+    const onIdentityDraft = vi.fn();
+    const connection = connectProjection((s) => states.push(s), onIdentityDraft);
     decoderConnections.push(connection);
     try {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -579,9 +582,13 @@ describe('host computer recipient bootstrap', () => {
           kind: 'ready',
           snapshot: { formId: 'CHR-001', hostSeat: { contextId: owner, receiptId } },
         });
+        const foreignReceipt =
+          scenario === 'identity drops queued edits on foreign presentation receipt';
+        const editDuringFollowup =
+          scenario === 'identity coalesces edits while presentation is pending' || foreignReceipt;
         const values = {
           name: 'Имя кандидата',
-          age: 29,
+          age: editDuringFollowup ? null : 29,
           sex: 'FEMALE',
           massKg: 62,
           description: null,
@@ -609,23 +616,23 @@ describe('host computer recipient bootstrap', () => {
             contextId: scenario === 'identity foreign scope' ? handoff : owner,
           },
         };
-        const editedBase = projectionBase('CHR-001', edited, [
-          'CHR-001::CTA::001',
-          'CHR-001::CTA::002',
-        ]);
-        const editedRevisions = { ...initialRevisions, projectionRevision: 6 };
-        fresh.message(
-          JSON.stringify({
-            protocolVersion: 3,
-            messageType: 'character.identity-draft.result',
-            draftUpdateId: edit.draftUpdateId,
-            scope: edit.scope,
-            draftRevision: 1,
-            revisions: editedRevisions,
-            projectionRole: 'player',
-            presentation: { base: editedBase, layers: [] },
-          }),
+        const editedBase = projectionBase(
+          'CHR-001',
+          edited,
+          values.age === null ? ['CHR-001::CTA::002'] : ['CHR-001::CTA::001', 'CHR-001::CTA::002'],
         );
+        const editedRevisions = { ...initialRevisions, projectionRevision: 6 };
+        const draftResult = {
+          protocolVersion: 3,
+          messageType: 'character.identity-draft.result',
+          draftUpdateId: edit.draftUpdateId,
+          scope: edit.scope,
+          draftRevision: 1,
+          revisions: editedRevisions,
+          projectionRole: 'player',
+          presentation: { base: editedBase, layers: [] },
+        } as const;
+        fresh.message(JSON.stringify(draftResult));
         if (scenario === 'identity foreign scope') {
           expect(states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
           return;
@@ -635,24 +642,52 @@ describe('host computer recipient bootstrap', () => {
           snapshot: { formId: 'CHR-001', hostSeat: { contextId: owner } },
         });
         expect(connection.requestFormAction('CHR-001::CTA::001').ok).toBe(false);
-        fresh.message(
-          checkedHostTextV2({
-            protocolVersion: 2,
-            messageType: 'projection.snapshot',
-            projectionRole: 'player',
-            revisions: editedRevisions,
-            presentation: {
-              assignment: { reason: 'FORM_ACTION', correlationId: edit.draftUpdateId },
-              base:
-                scenario === 'identity changed promotion'
-                  ? { ...editedBase, roleFilteredPayload: { ...edited, name: 'Другая запись' } }
-                  : editedBase,
-              layers: [badge],
-            },
-          }),
-        );
-        if (scenario === 'identity changed promotion') {
+        const sentAfterResult = fresh.sent.length;
+        const withAge = { ...values, age: 31 };
+        const latest = { ...withAge, massKg: 75 };
+        if (editDuringFollowup) {
+          expect(connection.replaceIdentityDraft(withAge).ok).toBe(true);
+          expect(connection.replaceIdentityDraft(latest).ok).toBe(true);
+          expect(onIdentityDraft).toHaveBeenLastCalledWith(
+            expect.objectContaining({ dirty: true, widgetValues: latest }),
+          );
+          expect(connection.requestFormAction('CHR-001::CTA::001').ok).toBe(false);
+          expect(fresh.sent).toHaveLength(sentAfterResult);
+        }
+        const decorated = {
+          protocolVersion: 2,
+          messageType: 'projection.snapshot',
+          projectionRole: 'player',
+          revisions: editedRevisions,
+          presentation: {
+            assignment: { reason: 'FORM_ACTION', correlationId: edit.draftUpdateId },
+            base:
+              scenario === 'identity changed promotion'
+                ? { ...editedBase, roleFilteredPayload: { ...edited, name: 'Другая запись' } }
+                : editedBase,
+            layers: [
+              {
+                ...badge,
+                roleFilteredPayload: {
+                  ...badge.roleFilteredPayload,
+                  receiptId: foreignReceipt ? handoff : receiptId,
+                },
+              },
+            ],
+          },
+        } as const;
+        fresh.message(checkedHostTextV2(decorated));
+        if (scenario === 'identity changed promotion' || foreignReceipt) {
           expect(states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
+          expect(fresh.sent).toHaveLength(sentAfterResult + 1);
+          expect(decodeClientMessage(fresh.sent.at(-1)!, WEB_PROTOCOL_VOCABULARY)).toMatchObject({
+            ok: true,
+            value: {
+              messageType: 'protocol.refusal',
+              relatedCommandId: null,
+              refusal: { code: 'UNRECOGNIZED', path: '$.ordinarySeat', value: null },
+            },
+          });
           return;
         }
         expect(states.at(-1)).toMatchObject({
@@ -664,10 +699,53 @@ describe('host computer recipient bootstrap', () => {
             hostSeat: { contextId: owner, receiptId },
           },
         });
+        let checkpointRevisions = editedRevisions;
+        if (editDuringFollowup) {
+          expect(fresh.sent).toHaveLength(sentAfterResult + 1);
+          const sent = decodeClientMessageV3(fresh.sent.at(-1)!, WEB_PROTOCOL_VOCABULARY);
+          if (!sent.ok || sent.value.messageType !== 'character.identity-draft.replace')
+            throw new Error('expected one coalesced identity edit');
+          expect(sent.value).toMatchObject({
+            scope: edit.scope,
+            expectedDraftRevision: 1,
+            expectedRevisions: editedRevisions,
+            values: latest,
+          });
+          expect(sent.value.draftUpdateId).not.toBe(edit.draftUpdateId);
+          const base = projectionBase('CHR-001', { ...edited, ...latest, draftRevision: 2 }, [
+            'CHR-001::CTA::001',
+            'CHR-001::CTA::002',
+          ]);
+          checkpointRevisions = { ...editedRevisions, projectionRevision: 7 };
+          fresh.message(
+            JSON.stringify({
+              ...draftResult,
+              draftUpdateId: sent.value.draftUpdateId,
+              draftRevision: 2,
+              revisions: checkpointRevisions,
+              presentation: { base, layers: [] },
+            }),
+          );
+          expect(connection.requestFormAction('CHR-001::CTA::001').ok).toBe(false);
+          fresh.message(
+            checkedHostTextV2({
+              ...decorated,
+              revisions: checkpointRevisions,
+              presentation: {
+                assignment: { reason: 'FORM_ACTION', correlationId: sent.value.draftUpdateId },
+                base,
+                layers: [badge],
+              },
+            }),
+          );
+          expect(onIdentityDraft).toHaveBeenLastCalledWith(
+            expect.objectContaining({ dirty: false, outstanding: null, widgetValues: latest }),
+          );
+        }
         expect(connection.requestFormAction('CHR-001::CTA::001').ok).toBe(true);
         expect(decoderCommand(fresh)).toMatchObject({
           workflowCommandId: 'UI-CMD-CHAR-WIZARD-CHECKPOINT',
-          expectedRevisions: editedRevisions,
+          expectedRevisions: checkpointRevisions,
         });
       }
       if (scenario === 'background revocation') {

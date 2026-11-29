@@ -111,6 +111,43 @@ describe('IdentityDraftClient', () => {
       widgetValues: values('Alice'),
     });
   });
+  it('flushes the latest staged fields against the acknowledged draft revision', () => {
+    const client = new IdentityDraftClient(snapshot(), allocator());
+    const name = values('Alice');
+    const withAge = { ...name, age: 31 };
+    const latest = { ...withAge, massKg: 75 };
+    client.edit(name);
+    expect(client.edit(withAge)).toBeNull();
+    expect(client.receiveResult(result('update-1'), name, true)).toBeNull();
+    expect(client.state).toMatchObject({ dirty: true, outstanding: null, widgetValues: withAge });
+    client.stage(latest);
+    expect(client.pendingForReconnect()).toBeNull();
+    const sent = client.flush();
+    expect(sent).toMatchObject({
+      ...request('update-2', 'Alice', 1, revisions(3)),
+      values: latest,
+    });
+    expect(client.pendingForReconnect()?.request).toEqual(sent);
+    expect(client.flush()).toBeNull();
+  });
+  it('discards unsent edits on reconnect and allocates no request for reverted values', () => {
+    const client = new IdentityDraftClient(snapshot(), allocator());
+    const name = values('Alice');
+    const withAge = { ...name, age: 31 };
+    client.edit(name);
+    expect(client.receiveResult(result('update-1'), name, true)).toBeNull();
+    client.stage(withAge);
+    client.stage(name);
+    expect(client.flush()).toBeNull();
+    expect(client.state.dirty).toBe(false);
+    client.stage(withAge);
+    expect(client.pendingForReconnect()).toBeNull();
+    const recovered = snapshot({ draftRevision: 1, revisions: revisions(3), values: name });
+    expect(client.resumeAfterSnapshot(recovered)).toBeNull();
+    expect(client.state).toMatchObject({ dirty: false, outstanding: null, widgetValues: name });
+    expect(client.flush()).toBeNull();
+    expect(client.edit(values('Bob'))).toMatchObject(request('update-2', 'Bob', 1, revisions(3)));
+  });
   it('treats a sex-only edit as a full dirty replacement and coalesces the next choice', () => {
     const client = new IdentityDraftClient(snapshot(), allocator());
     const first = client.edit(values(null, 'MALE'));
