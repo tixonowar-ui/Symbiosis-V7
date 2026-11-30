@@ -1,11 +1,13 @@
 import type { ActionKey } from '@generated/types/atlas.js';
 import {
+  HOST_OWNER_BIND_FINALS,
   HOST_OWNER_PROFILE_CREATE,
   HOST_SEAT_ACK,
+  hostBindingReceiptValue,
   hostSeatAckPayloadValue,
   hostSeatViewValue,
 } from '@shared/host-seat.js';
-import type { HostSeatAckPayload, HostSeatView } from '@shared/host-seat.js';
+import type { HostOwnerBindPayload, HostSeatAckPayload, HostSeatView } from '@shared/host-seat.js';
 import { reconnectFingerprint } from '@shared/reconnect-fingerprint.js';
 import type {
   CommandReceipt,
@@ -18,6 +20,8 @@ export type HostSeatInput =
   | { readonly kind: 'CREATE_PROFILE'; readonly label: string }
   | { readonly kind: 'SELECT_PROFILE'; readonly id: string }
   | { readonly kind: 'RESUME_PROFILE'; readonly id: string }
+  | { readonly kind: 'RESUME_BINDING'; readonly id: string }
+  | { readonly kind: 'SELECT_BIND_FINALS'; readonly ids: readonly string[] }
   | { readonly kind: 'SELECT_SEAT'; readonly id: string }
   | { readonly kind: 'SELECT_APPLICANT'; readonly id: string }
   | { readonly kind: 'SELECT_FINALS'; readonly ids: readonly string[] };
@@ -30,6 +34,7 @@ type ActiveGrant = {
   readonly receiptId: string;
   readonly targetFingerprint: string;
   readonly revision: number;
+  readonly pendingBinding?: BindingReceiptWitness & { readonly payloadFingerprint: string };
 };
 type SetupGrant = {
   readonly kind: 'SETUP';
@@ -184,21 +189,56 @@ function parseHostDelivery(value: unknown, allowSetupSource: boolean): HostDeliv
     throw new Error('Invalid host recipient witness');
   if (
     value.kind === 'ACTIVE' &&
-    Object.keys(value).length === 5 &&
+    Object.keys(value).length === ('pendingBinding' in value ? 6 : 5) &&
     'receiptId' in value &&
     typeof value.receiptId === 'string' &&
     'revision' in value &&
     typeof value.revision === 'number' &&
     Number.isSafeInteger(value.revision) &&
     value.revision >= 0
-  )
+  ) {
+    let pendingBinding: ActiveGrant['pendingBinding'];
+    if ('pendingBinding' in value) {
+      const bind = value.pendingBinding;
+      if (
+        !bind ||
+        typeof bind !== 'object' ||
+        Object.keys(bind).length !== 5 ||
+        !('id' in bind) ||
+        typeof bind.id !== 'string' ||
+        !bind.id.length ||
+        !('payloadFingerprint' in bind) ||
+        typeof bind.payloadFingerprint !== 'string' ||
+        !/^[0-9a-f]{64}$/u.test(bind.payloadFingerprint) ||
+        !('selectionFingerprint' in bind) ||
+        typeof bind.selectionFingerprint !== 'string' ||
+        !/^[0-9a-f]{64}$/u.test(bind.selectionFingerprint) ||
+        !('targetFingerprint' in bind) ||
+        typeof bind.targetFingerprint !== 'string' ||
+        !/^[0-9a-f]{64}$/u.test(bind.targetFingerprint) ||
+        !('revision' in bind) ||
+        typeof bind.revision !== 'number' ||
+        !Number.isSafeInteger(bind.revision) ||
+        bind.revision <= value.revision
+      )
+        throw new Error('Invalid pending local owner binding');
+      pendingBinding = {
+        id: bind.id,
+        payloadFingerprint: bind.payloadFingerprint,
+        targetFingerprint: bind.targetFingerprint,
+        selectionFingerprint: bind.selectionFingerprint,
+        revision: bind.revision,
+      };
+    }
     return {
       kind: 'ACTIVE',
       key: value.key,
       targetFingerprint: value.targetFingerprint,
       receiptId: value.receiptId,
       revision: value.revision,
+      ...(pendingBinding ? { pendingBinding } : {}),
     };
+  }
   if (value.kind === 'ACK' && 'request' in value && Object.keys(value).length === 4) {
     const r = value.request as Partial<HostAck> | null;
     if (
@@ -277,6 +317,85 @@ export function matchesHostRecipient(
   );
 }
 
+type BindingView = Extract<HostSeatView, { hostSeatView: 'BIND_SELECTOR' | 'BIND_CONFIRM' }>;
+
+export function matchesBindingSelector(delivery: HostDelivery | null, view: BindingView): boolean {
+  const fingerprint = reconnectFingerprint({ kind: 'SELECTOR', ...view.profile });
+  return (
+    (delivery?.kind === 'ACTIVE' &&
+      delivery.receiptId === view.selectorHandoffReceiptId &&
+      delivery.revision <= view.revision &&
+      delivery.targetFingerprint === fingerprint) ||
+    (delivery?.kind === 'ACK' &&
+      view.revision === delivery.request.expectedRevisions.projectionRevision + 1 &&
+      delivery.targetFingerprint === fingerprint)
+  );
+}
+
+export function hostBindingPayload(
+  view: Extract<HostSeatView, { hostSeatView: 'BIND_CONFIRM' }>,
+  commandId: string,
+  revisions: RevisionVector,
+): HostOwnerBindPayload {
+  return {
+    commandId,
+    installationId: view.installationId,
+    deviceId: view.deviceId,
+    ...view.profile,
+    selectorHandoffReceiptId: view.selectorHandoffReceiptId,
+    signedReturnContext: view.signedReturnContext,
+    selectionRevision: view.selectionRevision,
+    stateRevision: revisions.stateRevision,
+    projectionRevision: revisions.projectionRevision,
+    selectedFinals: view.rows.map(
+      ({ sourceUuid, finalSnapshotVersion, metadataRevision, candidateSnapshotChecksum }) => ({
+        sourceUuid,
+        finalSnapshotVersion,
+        metadataRevision,
+        candidateSnapshotChecksum,
+      }),
+    ),
+  };
+}
+
+export function hostBindingWitness(payload: HostOwnerBindPayload) {
+  return {
+    id: payload.commandId,
+    selectionFingerprint: reconnectFingerprint(payload.selectedFinals),
+    targetFingerprint: reconnectFingerprint({
+      kind: 'CANDIDATE',
+      targetLocalOwnerId: payload.targetLocalOwnerId,
+      targetProfileLabel: payload.targetProfileLabel,
+    }),
+    revision: payload.projectionRevision + 1,
+    confirmed: false,
+  };
+}
+
+type BindingReceiptWitness = Pick<
+  ReturnType<typeof hostBindingWitness>,
+  'id' | 'targetFingerprint' | 'selectionFingerprint' | 'revision'
+>;
+
+export function matchesBindingReceipt(
+  witness: BindingReceiptWitness,
+  receipt: CommandReceipt,
+): boolean {
+  const result = hostBindingReceiptValue(receipt.result);
+  return (
+    receipt.commandId === witness.id &&
+    result.bindingReceiptId === receipt.receiptId &&
+    Object.values(receipt.revisions).every((n) => n === witness.revision) &&
+    witness.selectionFingerprint === reconnectFingerprint(result.selectedFinals) &&
+    witness.targetFingerprint ===
+      reconnectFingerprint({
+        kind: 'CANDIDATE',
+        targetLocalOwnerId: result.targetLocalOwnerId,
+        targetProfileLabel: result.targetProfileLabel,
+      })
+  );
+}
+
 export function checkedHostView(
   payload: unknown,
   formId: string,
@@ -296,7 +415,8 @@ export function checkedHostView(
       if (formId !== 'APP-003') throw new Error('Invalid waiting screen');
       break;
     case 'MANAGE':
-      allowed = ['CMP-009::CTA::001'];
+      allowed = ['CMP-009::CTA::001', 'CMP-009::CTA::005'];
+      if (view.continuations?.length) allowed.push('CMP-009::CTA::006');
       if (view.seats.length < 3) allowed.push('CMP-009::CTA::002');
       if (view.returnedProfiles?.length) {
         if (view.seats.length >= 3 || !actions.includes('CMP-009::CTA::004'))
@@ -311,10 +431,35 @@ export function checkedHostView(
       break;
     case 'SETUP':
       if (formId !== 'APP-003') throw new Error('Invalid profile setup screen');
-      allowed = ['APP-003::CTA::004', 'APP-003::CTA::005', 'APP-003::CTA::010'];
+      allowed = view.bindingExisting
+        ? ['APP-003::CTA::010']
+        : ['APP-003::CTA::004', 'APP-003::CTA::005', 'APP-003::CTA::010'];
       if (capabilities.includes(HOST_OWNER_PROFILE_CREATE)) allowed.push('APP-003::CTA::011');
       if (view.profiles.length) allowed.push('APP-003::CTA::012');
-      if (view.selectedProfileOrNull !== null) allowed.push('APP-003::CTA::013');
+      if (view.selectedProfileOrNull !== null) {
+        allowed.push('APP-003::CTA::013');
+        if (view.bindingExisting) {
+          allowed.push('APP-003::CTA::007', 'APP-003::CTA::015');
+          if (actions.includes('APP-003::CTA::013') && actions.includes('APP-003::CTA::015'))
+            throw new Error(
+              'The selected profile cannot have both an empty and an existing library',
+            );
+        }
+      }
+      break;
+    case 'BIND_SELECTOR':
+      if (formId !== 'APP-004') throw new Error('Invalid device selection screen');
+      allowed = ['APP-004::CTA::010'];
+      if (view.rows.length > 0) allowed.push('APP-004::CTA::009');
+      break;
+    case 'BIND_CONFIRM':
+      if (formId !== 'APP-003') throw new Error('Invalid binding confirmation screen');
+      allowed = ['APP-003::CTA::010'];
+      if (capabilities.includes(HOST_OWNER_BIND_FINALS)) allowed.push('APP-003::CTA::008');
+      break;
+    case 'DEFERRED':
+      if (formId !== 'PLY-030') throw new Error('Invalid deferred handoff screen');
+      allowed = ['PLY-030::CTA::007'];
       break;
     case 'ADMISSION':
       if (formId !== 'APP-003') throw new Error('Invalid profile admission screen');
@@ -335,6 +480,15 @@ export function checkedHostView(
       break;
     case 'CURTAIN':
       if (formId !== 'PLY-030') throw new Error('Invalid host curtain');
+      if (view.bindingPhase !== undefined) {
+        allowed =
+          view.bindingPhase === 'SELECTOR'
+            ? ['PLY-030::CTA::003', 'PLY-030::CTA::008']
+            : view.bindingPhase === 'TARGET'
+              ? ['PLY-030::CTA::004', 'PLY-030::CTA::005']
+              : ['PLY-030::CTA::006'];
+        break;
+      }
       allowed =
         view.decision === 'RETURN_INITIATOR' && view.target.kind === 'GM'
           ? ['PLY-030::CTA::006']

@@ -1728,38 +1728,48 @@ function ProfileEditor({
   );
 }
 
+type NativeArtworkFetch = (url: URL, signal: AbortSignal) => Promise<Response> | null;
+
 function CampaignArtwork({
   path,
   receiptId,
   setupGm,
+  fetchNativeArtwork,
 }: {
   path: string;
   receiptId: string | null;
   setupGm: boolean;
+  fetchNativeArtwork: NativeArtworkFetch | null;
 }): ReactElement | null {
   const [blob, setBlob] = useState<string | null>(null);
+  const [needsNativeProof, setNeedsNativeProof] = useState(false);
+  const native = receiptId === null && !setupGm;
   useEffect(() => {
-    if (receiptId === null && !setupGm) return;
+    if (native && !needsNativeProof) return;
     const url = new URL(path, window.location.href);
-    const delivery = readHostDelivery();
-    if (
-      url.origin !== window.location.origin ||
-      !url.pathname.startsWith('/campaign-art/') ||
-      !(
+    if (url.origin !== window.location.origin || !url.pathname.startsWith('/campaign-art/')) return;
+    const controller = new AbortController();
+    let request: Promise<Response> | null;
+    if (native) {
+      request = fetchNativeArtwork?.(url, controller.signal) ?? null;
+    } else {
+      const delivery = readHostDelivery();
+      if (!(
         (delivery?.kind === 'ACTIVE' && delivery.receiptId === receiptId) ||
         (delivery?.kind === 'SETUP' && setupGm)
-      )
-    )
-      return;
-    const controller = new AbortController();
+      ))
+        return;
+      request = fetch(url, {
+        cache: 'no-store',
+        redirect: 'error',
+        credentials: 'same-origin',
+        signal: controller.signal,
+        headers: { Authorization: 'Bearer ' + delivery.key },
+      });
+    }
+    if (request === null) return;
     let href: string | null = null;
-    void fetch(url, {
-      cache: 'no-store',
-      redirect: 'error',
-      credentials: 'same-origin',
-      signal: controller.signal,
-      headers: { Authorization: 'Bearer ' + delivery.key },
-    })
+    void request
       .then(async (response) => {
         if (!response.ok) return;
         const image = await response.blob();
@@ -1774,10 +1784,16 @@ function CampaignArtwork({
       controller.abort();
       if (href !== null) URL.revokeObjectURL(href);
     };
-  }, [receiptId, path, setupGm]);
-  const source = receiptId === null && !setupGm ? path : blob;
+  }, [receiptId, path, setupGm, native, needsNativeProof, fetchNativeArtwork]);
+  const direct = native && !needsNativeProof;
+  const source = direct ? path : blob;
   return source === null ? null : (
-    <img alt="Арт кампании" src={source} style={{ maxWidth: '100%', maxHeight: 360 }} />
+    <img
+      alt="Арт кампании"
+      src={source}
+      style={{ maxWidth: '100%', maxHeight: 360 }}
+      onError={direct && fetchNativeArtwork ? () => setNeedsNativeProof(true) : undefined}
+    />
   );
 }
 
@@ -1787,11 +1803,13 @@ export function CampaignLobbyFields({
   onTimeChange,
   managedReceiptId = null,
   setupGm = false,
+  fetchNativeArtwork = null,
 }: {
   readonly formId: string;
   readonly projection: JsonObject;
   readonly managedReceiptId?: string | null;
   readonly setupGm?: boolean;
+  readonly fetchNativeArtwork?: NativeArtworkFetch | null;
   readonly onTimeChange: (value: InitialCampaignTimeInput | null) => void;
 }): ReactElement {
   const p = campaignLobbyGmProjectionValue(projection);
@@ -1829,6 +1847,7 @@ export function CampaignLobbyFields({
           path={'/campaign-art/' + p.contextId + '/' + p.campaignArtChecksumOrNull}
           receiptId={managedReceiptId}
           setupGm={setupGm}
+          fetchNativeArtwork={fetchNativeArtwork}
         />
       )}
       <p>

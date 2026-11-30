@@ -15,6 +15,7 @@ export interface AtlasActionSelection {
 
 export interface AtlasFormProps {
   readonly availableActionKeys: readonly ActionKey[];
+  readonly actionLabel?: (action: ImplementedFormAction) => string;
   readonly formId: string;
   readonly onAction: (selection: AtlasActionSelection) => void;
   readonly projectionContent?: ReactNode;
@@ -23,6 +24,7 @@ export interface AtlasFormProps {
 
 interface AtlasFormContentProps {
   readonly availableActionKeys: AtlasFormProps['availableActionKeys'];
+  readonly actionLabel?: AtlasFormProps['actionLabel'];
   readonly model: AtlasFormModel;
   readonly onAction: AtlasFormProps['onAction'];
   readonly projectionContent?: ReactNode;
@@ -66,7 +68,12 @@ function Action({
   );
 }
 
-function Actions({ availableActionKeys, model, onAction }: AtlasFormContentProps): ReactElement {
+function Actions({
+  availableActionKeys,
+  actionLabel,
+  model,
+  onAction,
+}: AtlasFormContentProps): ReactElement {
   const actions = availableFormActions(model.id, availableActionKeys);
   if (actions.length === 0)
     return <p data-atlas-actions="available-empty">Хост не назначил доступных действий.</p>;
@@ -74,7 +81,12 @@ function Actions({ availableActionKeys, model, onAction }: AtlasFormContentProps
   return (
     <ul data-atlas-actions="available">
       {actions.map((action) => (
-        <Action key={action.actionKey} action={action} formId={model.id} onAction={onAction} />
+        <Action
+          key={action.actionKey}
+          action={actionLabel ? { ...action, label: actionLabel(action) } : action}
+          formId={model.id}
+          onAction={onAction}
+        />
       ))}
     </ul>
   );
@@ -82,6 +94,7 @@ function Actions({ availableActionKeys, model, onAction }: AtlasFormContentProps
 
 function AtlasFormContent({
   availableActionKeys,
+  actionLabel,
   model,
   onAction,
   projectionContent,
@@ -96,7 +109,12 @@ function AtlasFormContent({
         {projectionContent}
         <section aria-labelledby={`${model.id}-actions`}>
           <h2 id={`${model.id}-actions`}>Доступные действия</h2>
-          <Actions availableActionKeys={availableActionKeys} model={model} onAction={onAction} />
+          <Actions
+            availableActionKeys={availableActionKeys}
+            actionLabel={actionLabel}
+            model={model}
+            onAction={onAction}
+          />
         </section>
       </>
     );
@@ -153,7 +171,12 @@ function AtlasFormContent({
 
       <section aria-labelledby={`${model.id}-actions`}>
         <h2 id={`${model.id}-actions`}>Доступные действия</h2>
-        <Actions availableActionKeys={availableActionKeys} model={model} onAction={onAction} />
+        <Actions
+          availableActionKeys={availableActionKeys}
+          actionLabel={actionLabel}
+          model={model}
+          onAction={onAction}
+        />
       </section>
     </>
   );
@@ -161,6 +184,7 @@ function AtlasFormContent({
 
 export function AtlasForm({
   availableActionKeys,
+  actionLabel,
   formId,
   onAction,
   projectionContent,
@@ -170,6 +194,7 @@ export function AtlasForm({
   const content = (
     <AtlasFormContent
       availableActionKeys={availableActionKeys}
+      actionLabel={actionLabel}
       model={model}
       onAction={onAction}
       projectionContent={projectionContent}

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import type { FastifyInstance } from 'fastify';
@@ -37,7 +37,11 @@ import type {
 } from '@shared/index.js';
 
 import { openPersistenceDatabase } from '../persistence/database.js';
-import { openHostLocalSeatSetup } from '../persistence/host-local-seat.js';
+import {
+  openHostLocalSeatSetup,
+  readHostLocalOwnedCharacters,
+  selectHostSeatProfile,
+} from '../persistence/host-local-seat.js';
 import {
   bootstrapDeviceIdentity,
   createLocalGmContext,
@@ -52,6 +56,21 @@ import { loadProtocolVocabulary } from './protocol-vocabulary.js';
 import { loadAppProjectionCatalog, projectApp001Bootstrap } from './projections/app.js';
 import type { App001Projection } from './projections/app.js';
 import { createHost, startHost } from './server.js';
+import { commitFixtureFinalBinding } from '../../tests/fixtures/host-existing-final-binding.js';
+import { prepareHostLocalCandidateSite } from '../../tests/fixtures/host-local-request-site.js';
+import { setupNetworkFixture } from '../../tests/fixtures/network-application-scenarios.js';
+import { HOST_SEAT_ACK, type HostSeatControlV3Message } from '../shared/host-seat.js';
+import {
+  createCreationFinalizationSetup,
+  creationFinalSaveRequest,
+  creationPropertySummaryRequest,
+} from '../../tests/fixtures/creation-finalization-stage.js';
+import { commitCreationFinalization } from './creation-finalization.js';
+import { loadCreationWizardCheckpoint } from './creation-set-decide.js';
+import { loadLocalCharacterExportBaseline } from './local-character-export.js';
+import { openPlayerPostSave, type LocalPostSaveDependencies } from './local-character-post-save.js';
+import { prepareOwnedFinalAdmissionCandidate } from './device-admission-candidate.js';
+import { loadNetworkApplicationConfig } from './network-application-config.js';
 import {
   localHostBaseUrl,
   openLocalHostWebSocket,
@@ -539,6 +558,442 @@ describe('configured Fastify and ws host shell', () => {
     }
   });
 
+  describe('addressed owner library', () => {
+    setupNetworkFixture('host-local-application-returns');
+
+    it('rechecks physical ownership for every FINAL on owner library re-entry and direct sheet access', async () => {
+      const { p, device, profile, origin, ids, state, hand } =
+        await prepareHostLocalCandidateSite(3);
+      const [available, unbound, selected] = ids;
+      if (!available || !unbound || !selected)
+        throw Error('Expected three completed owner originals');
+      hand({ kind: 'GM', origin, destinationFormId: 'CMP-009' });
+      const mutation = () => ({
+        commandId: randomUUID(),
+        expectedRevision: state().revision,
+        activeProof: state().activeProof,
+      });
+      const allow = () => undefined;
+      openHostLocalSeatSetup(
+        p.db,
+        device,
+        {
+          ...mutation(),
+          origin,
+          setupProof: createHash('sha256').update(randomUUID()).digest('hex'),
+          mode: 'BIND_EXISTING',
+        },
+        allow,
+      );
+      selectHostSeatProfile(
+        p.db,
+        device,
+        { ...mutation(), targetLocalOwnerId: profile.targetLocalOwnerId },
+        allow,
+      );
+      // A partial restore can retain both signed memberships and lose one original's device row.
+      expect(
+        p.db
+          .prepare(
+            'DELETE FROM local_character_owner WHERE local_character_id=? AND owner_device_id=?',
+          )
+          .run(unbound, device).changes,
+      ).toBe(1);
+      expect(readHostLocalOwnedCharacters(p.db, device, profile.targetLocalOwnerId)).toEqual(ids);
+      const recipient = hand({
+        kind: 'CANDIDATE',
+        basis: 'EXISTING_OWNER_LIBRARY',
+        origin,
+        profile,
+        networkScopeIdOrNull: null,
+        requestOrNull: null,
+      });
+      const directory = dirname(p.path);
+      const livePath = join(directory, 'symbiosis-v7.sqlite');
+      await p.db.backup(livePath);
+      const host = await startHostApplication({
+        dataDirectory: directory,
+        interface: '127.0.0.1',
+        port: 0,
+        projectRoot: PROJECT_ROOT,
+        staticRoot,
+      });
+      try {
+        const address = new URL(host.address).origin;
+        const socket = new WebSocket(address.replace(/^http/u, 'ws') + '/state', {
+          origin: address,
+        });
+        try {
+          await once(socket, 'open');
+          async function exchange(
+            message: ClientToHostV2Message | HostSeatControlV3Message,
+            count = 1,
+          ) {
+            const frames = receiveFrames(socket, count);
+            socket.send(JSON.stringify(message));
+            return (await frames).map((raw) => hostMessageV2(raw, vocabulary));
+          }
+          function snapshot(messages: readonly HostToClientV2Message[]) {
+            const result = messages.at(-1);
+            if (result?.messageType !== 'projection.snapshot')
+              throw Error('Expected host projection');
+            return result;
+          }
+          const resume = () =>
+            exchange(
+              {
+                protocolVersion: 3,
+                messageType: 'host.seat.control',
+                operation: 'RESUME',
+                requestId: randomUUID(),
+                deliveryKeyOrNull: recipient.key,
+                supportedWorkflowCommandIds: [HOST_SEAT_ACK],
+                unacknowledgedCommandIds: [],
+              },
+              2,
+            );
+          const frames = await resume();
+          expect(JSON.stringify(frames)).not.toContain(unbound);
+          const library = snapshot(frames);
+          expect(library.presentation.base.formId).toBe('APP-004');
+          expect(library.presentation.base.roleFilteredPayload['finalCharacterIds']).toEqual(
+            [available, selected].sort(),
+          );
+          const routeTemplate = '/player/characters/:localCharacterId/create/chr-040';
+          if (!vocabulary.isAddressableRouteTemplate(routeTemplate))
+            throw Error('Missing FINAL route');
+          const verifiedRoute = routeTemplate;
+          const route = (id: string, revision: number) =>
+            ({
+              protocolVersion: 2,
+              messageType: 'navigation.addressable-route',
+              navigationRequestId: randomUUID(),
+              routeTemplate: verifiedRoute,
+              bindings: [{ parameterIndex: 0, source: 'client-selected', value: id }],
+              expectedProjectionRevision: revision,
+            }) as const;
+          const select = (selectedSourceUuids: string[], revision: number) =>
+            exchange({
+              protocolVersion: 3,
+              messageType: 'host.seat.control',
+              operation: 'SELECT_FINALS',
+              requestId: randomUUID(),
+              selectedSourceUuids,
+              expectedProjectionRevision: revision,
+            });
+          async function navigate(
+            source: FormActionIntentV2Message['sourceFormId'],
+            key: FormActionIntentV2Message['actionKey'],
+            revision: number,
+          ) {
+            return snapshot(await exchange(formAction(randomUUID(), source, key, revision)));
+          }
+          const initialRevision = library.revisions.projectionRevision;
+          expect(await select([available, unbound], initialRevision)).toMatchObject([
+            {
+              messageType: 'navigation.form-action.refusal',
+              refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+            },
+          ]);
+          expect(await exchange(route(unbound, initialRevision))).toMatchObject([
+            { refusal: { code: 'INVALID_BINDINGS' } },
+          ]);
+          const originalOpen = route(selected, initialRevision);
+          const sheet = snapshot(await exchange(originalOpen));
+          expect(sheet.presentation.base).toMatchObject({
+            formId: 'CHR-040',
+            routeBindings: [{ value: selected }],
+          });
+          const back = await navigate(
+            'CHR-040',
+            'CHR-040::CTA::003',
+            sheet.revisions.projectionRevision,
+          );
+          expect(back.presentation.base.formId).toBe('APP-004');
+          const confirmation = snapshot(
+            await select([available, selected], back.revisions.projectionRevision),
+          );
+          expect(confirmation.presentation.base.roleFilteredPayload['selectedSourceUuids']).toEqual(
+            [available, selected],
+          );
+          expect(confirmation.presentation.base.availableActionKeys).toContain('APP-003::CTA::009');
+          const liveDb = openPersistenceDatabase(livePath);
+          try {
+            expect(
+              liveDb
+                .prepare(
+                  'DELETE FROM local_character_owner WHERE local_character_id=? AND owner_device_id=?',
+                )
+                .run(selected, device).changes,
+            ).toBe(1);
+            expect(
+              readHostLocalOwnedCharacters(liveDb, device, profile.targetLocalOwnerId),
+            ).toEqual(ids);
+          } finally {
+            liveDb.close();
+          }
+          const restored = await resume();
+          expect(JSON.stringify(restored)).not.toContain(selected);
+          const stale = snapshot(restored);
+          expect(stale.presentation.base).toMatchObject({
+            formId: 'APP-003',
+            roleFilteredPayload: { selectedSourceUuids: [available] },
+          });
+          expect(stale.presentation.base.availableActionKeys).not.toContain('APP-003::CTA::009');
+          expect(stale.presentation.base.availableActionKeys).toContain('APP-003::CTA::001');
+          const replay = await exchange(originalOpen);
+          expect(replay).toMatchObject([
+            {
+              messageType: 'navigation.addressable-route.refusal',
+              refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+            },
+          ]);
+          expect(JSON.stringify(replay)).not.toContain(selected);
+          const fresh = await navigate(
+            'APP-003',
+            'APP-003::CTA::001',
+            stale.revisions.projectionRevision,
+          );
+          expect(fresh.presentation.base).toMatchObject({
+            formId: 'APP-004',
+            roleFilteredPayload: {
+              finalCharacterIds: [available],
+              libraryEntries: [{ localCharacterId: available, lifecycleState: 'FINAL' }],
+            },
+          });
+          expect(await exchange(route(selected, fresh.revisions.projectionRevision))).toMatchObject(
+            [{ refusal: { code: 'INVALID_BINDINGS' } }],
+          );
+          const chosen = snapshot(await select([available], fresh.revisions.projectionRevision));
+          expect(chosen.presentation.base.roleFilteredPayload['selectedSourceUuids']).toEqual([
+            available,
+          ]);
+          expect(chosen.presentation.base.availableActionKeys).toContain('APP-003::CTA::009');
+          const browse = await navigate(
+            'APP-003',
+            'APP-003::CTA::001',
+            chosen.revisions.projectionRevision,
+          );
+          const healthy = snapshot(
+            await exchange(route(available, browse.revisions.projectionRevision)),
+          );
+          expect(healthy).toMatchObject({
+            messageType: 'projection.snapshot',
+            presentation: { base: { formId: 'CHR-040', routeBindings: [{ value: available }] } },
+          });
+        } finally {
+          socket.terminate();
+        }
+      } finally {
+        await host.close();
+      }
+    }, 60_000);
+  });
+
+  it('rechecks a previously delivered library, sheet and pending FINAL receipt against a new owner grant', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'device-library-recovery-'));
+    const id = randomUUID();
+    const saveId = randomUUID();
+    try {
+      const fixture = await createCreationFinalizationSetup({
+        prefix: 'old-library',
+        raceChoice: 'FREE',
+        diceInputMode: 'AUTO',
+        characterDraftId: id,
+        databasePath: join(directory, 'symbiosis-v7.sqlite'),
+      });
+      const db = fixture.setup.database;
+      try {
+        const summary = commitCreationFinalization(
+          db,
+          creationPropertySummaryRequest(fixture.current, randomUUID()),
+          randomUUID(),
+          fixture.dependencies,
+        );
+        commitCreationFinalization(
+          db,
+          creationFinalSaveRequest(summary, saveId),
+          randomUUID(),
+          fixture.dependencies,
+        );
+        const catalog = fixture.setup.catalog;
+        const deps: LocalPostSaveDependencies = {
+          database: db,
+          symbiontCatalog: catalog,
+          baseline: await loadLocalCharacterExportBaseline(PROJECT_ROOT),
+          loadCheckpoint: (key) =>
+            loadCreationWizardCheckpoint(db, key, catalog.skillStage, catalog),
+          resumeForm: (cp) => cp.nextStageEnvelope.formId,
+        };
+        const device = loadDeviceId(db);
+        const { maxWitnessBytes } = (await loadNetworkApplicationConfig(PROJECT_ROOT)).transfer;
+        const { descriptor } = prepareOwnedFinalAdmissionCandidate(deps, device, id, {
+          maxWitnessBytes,
+        });
+        openPlayerPostSave(deps, id, 'CHR-040');
+        const host = await startHostApplication({
+          dataDirectory: directory,
+          interface: '127.0.0.1',
+          port: 0,
+          projectRoot: PROJECT_ROOT,
+          staticRoot,
+        });
+        try {
+          const origin = new URL(host.address).origin;
+          const socket = new WebSocket(origin.replace(/^http/u, 'ws') + '/state', { origin });
+          try {
+            await once(socket, 'open');
+            const exchange = async (message: ClientToHostV2Message, count = 1) => {
+              const frames = receiveSettledFrames(socket, count);
+              socket.send(clientTextV2(message, vocabulary));
+              return frames;
+            };
+            const projection = (frames: readonly string[]) => {
+              const last = hostMessageV2(frames.at(-1)!, vocabulary);
+              if (last.messageType !== 'projection.snapshot')
+                throw Error('Expected a confirmed projection');
+              return last;
+            };
+            const sheet = projection(await exchange(reconnectV2(device), 2));
+            expect(sheet.presentation.base.formId).toBe('CHR-040');
+            const showLibrary = formAction(
+              'old-library-list',
+              'CHR-040',
+              'CHR-040::CTA::003',
+              sheet.revisions.projectionRevision,
+            );
+            const library = projection(await exchange(showLibrary));
+            expect(library.presentation.base.roleFilteredPayload['finalCharacterIds']).toEqual([
+              id,
+            ]);
+            const routeTemplate = '/player/characters/:localCharacterId/create/chr-040';
+            if (!vocabulary.isAddressableRouteTemplate(routeTemplate))
+              throw Error('Expected the library FINAL route');
+            const open = {
+              messageType: 'navigation.addressable-route',
+              protocolVersion: 2,
+              navigationRequestId: 'old-library-open',
+              bindings: [{ parameterIndex: 0, source: 'client-selected', value: id }],
+              routeTemplate,
+              expectedProjectionRevision: library.revisions.projectionRevision,
+            } as const;
+            expect(projection(await exchange(open)).presentation.base.formId).toBe('CHR-040');
+            // An ordinary FINAL can also lose its device link without acquiring a profile.
+            const setOriginalDevice = db.prepare(
+              'UPDATE local_character_owner SET owner_device_id=? WHERE local_character_id=?',
+            );
+            expect(setOriginalDevice.run(null, id).changes).toBe(1);
+            const orphanReplay = await exchange(open);
+            expect(orphanReplay.join('')).not.toContain(id);
+            expect(hostMessageV2(orphanReplay[0]!, vocabulary)).toMatchObject({
+              refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+            });
+            expect(setOriginalDevice.run(device, id).changes).toBe(1);
+            commitFixtureFinalBinding(db, device, [
+              {
+                sourceUuid: id,
+                finalSnapshotVersion: descriptor.finalSnapshotVersion,
+                metadataRevision: descriptor.metadataRevision,
+                candidateSnapshotChecksum: descriptor.sourceChecksum,
+              },
+            ]);
+            for (const message of [showLibrary, open]) {
+              const frames = await exchange(message);
+              expect(frames.join('')).not.toContain(id);
+              expect(hostMessageV2(frames[0]!, vocabulary)).toMatchObject({
+                refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+              });
+            }
+            const resumed = await exchange(
+              reconnectV2(device, {
+                reconnectRequestId: 'after-bind',
+                unacknowledgedCommandIds: [saveId],
+              }),
+              3,
+            );
+            expect(resumed.join('')).not.toContain(id);
+            const menu = projection(resumed);
+            expect(menu.presentation.base.formId).toBe('APP-001');
+            const player = projection(
+              await exchange(
+                formAction(
+                  'player-after-bind',
+                  'APP-001',
+                  'APP-001::CTA::001',
+                  menu.revisions.projectionRevision,
+                ),
+              ),
+            );
+            const after = projection(
+              await exchange(
+                formAction(
+                  'library-after-bind',
+                  'APP-002',
+                  'APP-002::CTA::002',
+                  player.revisions.projectionRevision,
+                ),
+              ),
+            );
+            expect(after.presentation.base.roleFilteredPayload['finalCharacterIds']).toEqual([]);
+            const denied = await exchange({
+              ...open,
+              navigationRequestId: 'open-after-bind',
+              expectedProjectionRevision: after.revisions.projectionRevision,
+            });
+            expect(hostMessageV2(denied[0]!, vocabulary)).toMatchObject({
+              refusal: { code: 'INVALID_BINDINGS' },
+            });
+          } finally {
+            socket.terminate();
+          }
+        } finally {
+          await host.close();
+        }
+        resetDeviceIdentity(db, () => undefined);
+        const replacement = await startHostApplication({
+          dataDirectory: directory,
+          interface: '127.0.0.1',
+          port: 0,
+          projectRoot: PROJECT_ROOT,
+          staticRoot,
+        });
+        try {
+          expect(replacement.deviceId).not.toBe(device);
+          const origin = new URL(replacement.address).origin;
+          const socket = new WebSocket(origin.replace(/^http/u, 'ws') + '/state', { origin });
+          try {
+            await once(socket, 'open');
+            const pending = receiveSettledFrames(socket, 3);
+            socket.send(
+              clientTextV2(
+                reconnectV2(replacement.deviceId, {
+                  reconnectRequestId: 'reset-library',
+                  unacknowledgedCommandIds: [saveId],
+                }),
+                vocabulary,
+              ),
+            );
+            const frames = await pending;
+            expect(frames.join('')).not.toContain(id);
+            expect(frames.join('')).not.toContain(device);
+            expect(hostMessageV2(frames.at(-1)!, vocabulary)).toMatchObject({
+              messageType: 'projection.snapshot',
+              presentation: { base: { formId: 'APP-001' } },
+            });
+          } finally {
+            socket.terminate();
+          }
+        } finally {
+          await replacement.close();
+        }
+      } finally {
+        db.close();
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('rejects invalid network configuration before listening', async () => {
     await expect(startHost(app, { interface: '', port: 0 })).rejects.toThrow(
       'interface configuration',
@@ -935,6 +1390,17 @@ describe('configured Fastify and ws host shell', () => {
       response = receiveFrames(socket, 1);
       socket.send(clientTextV2(createCharacter, vocabulary));
       expect((await response)[0]).toBe(chr001Text);
+
+      response = receiveFrames(socket, 1);
+      socket.send(
+        clientTextV3({ ...identityRequest, draftUpdateId: 'edit-after-draft-cancel' }, vocabulary),
+      );
+      expect(hostMessageV3((await response)[0] ?? '', vocabulary)).toMatchObject({
+        messageType: 'character.identity-draft.refusal',
+        refusal: { code: 'DRAFT_UNAVAILABLE' },
+        presentationUnchanged: true,
+      });
+      expect(revisionWrites).toHaveLength(4);
 
       const createAgain = formAction(
         'navigation-character-again',

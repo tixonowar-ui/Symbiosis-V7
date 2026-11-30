@@ -40,6 +40,7 @@ import type { ConfirmedProjectionSnapshot } from './ws-client.js';
 import { GM_CONTEXT_STORAGE_KEY } from './forms/cmp/campaign-create.js';
 import { presentedFormDefinition } from './forms/index.js';
 import { App } from './app.js';
+import { hostSeatLayer, hostSeatSnapshot } from '../host/host-local-seat-presentation.js';
 import type { NetworkDraftClientState } from './forms/net/network-fields.js';
 
 const DEVICE = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -2647,6 +2648,101 @@ function gmDecision(command: Record<string, unknown>) {
   };
 }
 describe('NET-017 actual GM client transport family', () => {
+  it.each([
+    'current',
+    'foreign receipt',
+    'foreign GM',
+    'different seat revision',
+    'changed queue',
+  ] as const)(
+    'keeps the pending management navigation across an authenticated queue refresh (%s)',
+    async (observed) => {
+      const receiptId = REQUEST;
+      writeHostDelivery({
+        kind: 'ACTIVE',
+        key: 'a'.repeat(64),
+        receiptId,
+        revision: 4,
+        targetFingerprint: reconnectFingerprint({ kind: 'GM' }),
+      });
+      const { connection, socket, states } = await openNetworkTransport(DEVICE);
+      const resumeId = sent(socket)['requestId'] as string;
+      const capabilities = [...GM_CAPS, HOST_OWNER_PROFILE_CREATE, HOST_SEAT_ACK];
+      socket.message({
+        protocolVersion: 2,
+        messageType: 'session.reconnect.capabilities',
+        reconnectRequestId: resumeId,
+        revisions: ZERO,
+        executableWorkflowCommandIds: capabilities,
+      });
+      const queue = gmQueue();
+      const frame = (refresh: boolean): ProjectionSnapshotV2Message => {
+        const base = gmSnapshot(
+          'NET-017',
+          refresh && observed === 'changed queue'
+            ? { ...queue, decisionReason: 'Изменено' }
+            : queue,
+          ZERO,
+          refresh ? 'network-gm-view:' + 'b'.repeat(64) : resumeId,
+          refresh ? 'HOST_SYSTEM_EVENT' : 'RECONNECT',
+        );
+        return {
+          ...base,
+          presentation: {
+            ...base.presentation,
+            base: {
+              ...base.presentation.base,
+              availableActionKeys: [
+                ...base.presentation.base.availableActionKeys,
+                'NET-017::CTA::006',
+              ],
+            },
+            layers: [
+              hostSeatLayer(
+                'PLY-029',
+                {
+                  hostSeatView: 'ACTIVE',
+                  revision: refresh && observed === 'different seat revision' ? 5 : 4,
+                  target: { kind: 'GM' },
+                  contextId: refresh && observed === 'foreign GM' ? SCOPE : CONTEXT,
+                  receiptId: refresh && observed === 'foreign receipt' ? ATTEMPT : receiptId,
+                  networkScopeIdOrNull: null,
+                },
+                [],
+              ),
+            ],
+          },
+        };
+      };
+      socket.message(frame(false));
+      expect(states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'NET-017' } });
+      expect(connection.requestFormAction('NET-017::CTA::006')).toEqual({ ok: true });
+      const navigation = sent(socket);
+      socket.message(frame(true));
+      if (observed !== 'current') {
+        expect(states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
+        return;
+      }
+      expect(states.at(-1)?.kind).toBe('ready');
+      expect(connection.requestFormAction('NET-017::CTA::006').ok).toBe(false);
+      socket.message(
+        hostSeatSnapshot(
+          {
+            hostSeatView: 'MANAGE',
+            campaignId: CAMPAIGN,
+            gmContextId: CONTEXT,
+            revision: 4,
+            seats: [],
+          },
+          navigation['navigationRequestId'] as string,
+          'FORM_ACTION',
+          ['CMP-009::CTA::005'],
+        ),
+      );
+      expect(states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'CMP-009' } });
+    },
+  );
+
   it('checks admission OPEN as a presentation advance and rejects a fabricated state advance', () => {
     const v = { stateRevision: 2, projectionRevision: 4, actorVisibilityRevision: 0 };
     const source = { projection: gmQueue(v), layers: [] } as unknown as ConfirmedProjectionSnapshot;
@@ -2715,6 +2811,7 @@ describe('NET-017 actual GM client transport family', () => {
       gmLocalContextId: CONTEXT,
       supportedWorkflowCommandIds: [
         'UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK',
+        'UI-CMD-LOCAL-OWNER-BIND-FINALS',
         'UI-CMD-LOCAL-OWNER-PROFILE-CREATE',
         ...GM_CAPS.slice(0, 1),
         'UI-CMD-ENEMY-DRAFT-PATCH',

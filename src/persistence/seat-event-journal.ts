@@ -2,6 +2,7 @@ import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { readDeviceInstallationIdentity } from './network-installation-identity.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
+import type { HostBindingReceipt } from '@shared/host-owner-binding.js';
 
 export interface SeatEventReceipt {
   readonly kind: 'ROSTER' | 'BEGIN' | 'ACK';
@@ -10,6 +11,10 @@ export interface SeatEventReceipt {
   readonly revision: number;
   readonly receiptId: string;
   readonly candidateContextId?: string;
+  readonly ownerLibraryInstallationId?: string;
+  readonly selectorContextId?: string;
+  readonly binding?: HostBindingReceipt;
+  readonly bindingSubmitAck?: { readonly eventId: string; readonly eventsSha256: string };
   readonly closedTabReceiptSha256?: string;
   readonly terminalReturnSha256?: string;
   readonly cancelledRequest?: {

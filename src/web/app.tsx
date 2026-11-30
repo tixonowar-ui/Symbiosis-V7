@@ -2739,6 +2739,11 @@ export function App(): ReactElement {
   const selectedHostFinals = useRef<{ scope: string; ids: readonly string[] } | null>(null);
   const targetHostSeat = useRef<{ scope: string; id: string } | null>(null);
   const connectionRef = useRef<ProjectionConnection | null>(null);
+  const fetchNativeArtwork = useCallback(
+    (url: URL, signal: AbortSignal) =>
+      connectionRef.current?.fetchNativeGmArtwork(url, signal) ?? null,
+    [],
+  );
   const enemyInputRef = useRef<JsonObject | null>({});
   const enemyStatsDraftRef = useRef<JsonObject | null>(null);
 
@@ -2906,7 +2911,12 @@ export function App(): ReactElement {
       targetHostSeat.current = null;
     if (selectedHostFinals.current?.scope !== libraryScope) selectedHostFinals.current = null;
   }, [lobbyScope, applicantScope, libraryScope]);
-  if (snapshot?.hostSeat && (snapshot.formId === 'APP-003' || snapshot.formId === 'CMP-009')) {
+  if (
+    snapshot?.hostSeat &&
+    (snapshot.formId === 'APP-003' ||
+      snapshot.formId === 'CMP-009' ||
+      snapshot.hostSeat.hostSeatView === 'BIND_SELECTOR')
+  ) {
     const form = snapshot.hostSeat.hostSeatView === 'MANAGE' ? snapshot : (layers[0] ?? snapshot);
     return (
       <>
@@ -3157,6 +3167,7 @@ export function App(): ReactElement {
             ) : null}
             {isCampaignLobbyGmForm(snapshot.formId) ? (
               <CampaignLobbyFields
+                fetchNativeArtwork={fetchNativeArtwork}
                 managedReceiptId={
                   snapshot.hostSeat?.hostSeatView === 'ACTIVE' &&
                   snapshot.hostSeat.target.kind === 'GM'

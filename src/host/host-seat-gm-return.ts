@@ -1,4 +1,6 @@
 import type { FormActionIntentV2Message, ProjectionSnapshotV2Message } from '../shared/index.js';
+import type { CommandReceipt } from '../shared/wire-protocol.js';
+import { CampaignCreationStoreError } from '../persistence/campaign-creation.js';
 import { CAMPAIGN_LOBBY_GM_NAV_TARGETS } from '../shared/campaign-lobby.js';
 import { CAMPAIGN_LIFECYCLE_NAV_TARGETS } from '../shared/campaign-lifecycle.js';
 import {
@@ -10,6 +12,21 @@ import {
 type Snapshot = ProjectionSnapshotV2Message;
 type Action = FormActionIntentV2Message['actionKey'];
 type Form = FormActionIntentV2Message['sourceFormId'];
+
+export function readHostSeatGmReceipt(
+  campaignId: string,
+  readCreation: () => CommandReceipt | null,
+  readReview: () => CommandReceipt | null,
+): CommandReceipt | null {
+  try {
+    const created = readCreation();
+    return created ? (created.result['campaignId'] === campaignId ? created : null) : readReview();
+  } catch (error) {
+    // A reconnect batch can include a command from a GM context that has since closed.
+    if (error instanceof CampaignCreationStoreError && error.code === 'FOREIGN_OWNER') return null;
+    throw error;
+  }
+}
 
 // A hand-back may cross from the queue to the lobby. Use the same guarded
 // presentation transitions as a GM and preserve their durable revisions.

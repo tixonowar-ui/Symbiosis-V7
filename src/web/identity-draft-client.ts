@@ -70,15 +70,21 @@ export class IdentityDraftClient {
     });
   }
   edit(values: IdentityDraftValues): IdentityDraftReplaceV3Message | null {
+    this.stage(values);
+    return this.flush();
+  }
+  stage(values: IdentityDraftValues): void {
     this.#widgetValues = copy(values);
     this.#lastRefusal = null;
-    const coalesced = this.#outstanding !== null;
-    this.#dirty = coalesced || !sameValues(this.#widgetValues, this.#confirmed.values);
-    return !coalesced && this.#dirty ? this.#issue() : null;
+    this.#dirty = this.#outstanding !== null || !sameValues(values, this.#confirmed.values);
+  }
+  flush(): IdentityDraftReplaceV3Message | null {
+    return this.#outstanding === null && this.#dirty ? this.#issue() : null;
   }
   receiveResult(
     message: IdentityDraftResultV3Message,
     canonicalValues: IdentityDraftValues,
+    deferReplacement = false,
   ): IdentityDraftReplaceV3Message | null {
     const outstanding = this.#outstanding;
     if (outstanding === null || message.draftUpdateId !== outstanding.draftUpdateId) return null;
@@ -96,7 +102,11 @@ export class IdentityDraftClient {
       values: copy(canonicalValues),
     };
     this.#lastRefusal = null;
-    if (!sameValues(this.#widgetValues, sentValues)) return this.#issue();
+    if (!sameValues(this.#widgetValues, sentValues)) {
+      if (!deferReplacement) return this.#issue();
+      this.#dirty = !sameValues(this.#widgetValues, canonicalValues);
+      return null;
+    }
     this.#widgetValues = copy(canonicalValues);
     this.#dirty = false;
     return null;

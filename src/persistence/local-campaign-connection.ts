@@ -262,7 +262,9 @@ function history(db: Database.Database, scope: LocalNetworkScope) {
   const app = readLocalNetworkApplication(db, scope),
     session = app.sessionOrNull;
   if (session === null || app.requestOrNull === null) return s.fail('INVALID_INPUT');
-  const campaignId = session.campaignProof.campaignId;
+  return connectionHistory(db, scope, session.campaignProof.campaignId);
+}
+function connectionHistory(db: Database.Database, scope: LocalNetworkScope, campaignId: string) {
   const pin = readLocalNetworkHostPin(db, scope.ownerDeviceId, campaignId);
   if (pin === null) return s.fail('FOREIGN_OWNER');
   let state: LocalCampaignConnection = {
@@ -349,6 +351,37 @@ function history(db: Database.Database, scope: LocalNetworkScope) {
   )
     return s.fail();
   return { state, pin, hash, events };
+}
+/** A retired tab can lose its current request while retaining its original reconnect journal. */
+export function readRecordedCampaignConnection(
+  db: Database.Database,
+  network: ReturnType<typeof s.admissionHistory>,
+): LocalCampaignConnection | null {
+  const scope = {
+    ownerDeviceId: network.current.ownerDeviceId,
+    networkScopeId: network.current.networkScopeId,
+  };
+  const first = db
+    .prepare<[string], Row>(
+      'SELECT * FROM local_campaign_connection_event WHERE network_scope_id=? ORDER BY revision LIMIT 1',
+    )
+    .get(scope.networkScopeId);
+  if (!first) {
+    if (s.at(db, 'local_campaign_connection_head', 'network_scope_id', scope.networkScopeId))
+      return s.fail();
+    return null;
+  }
+  const campaignId = s.text(s.object(s.checked(first))['campaignId']);
+  if (
+    ![...network.outboxes.values()].some(
+      ({ intent, acknowledgementOrNull }) =>
+        intent.operation === 'SUBMIT' &&
+        acknowledgementOrNull?.operation === 'SUBMIT' &&
+        intent.batch.campaignProof.campaignId === campaignId,
+    )
+  )
+    return s.fail();
+  return connectionHistory(db, scope, campaignId).state;
 }
 export function readLocalCampaignConnection(
   db: Database.Database,

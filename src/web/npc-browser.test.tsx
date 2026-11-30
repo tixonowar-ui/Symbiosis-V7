@@ -15,7 +15,7 @@ import {
   hostSeatControlValue,
 } from '@shared/host-seat.js';
 import { reconnectFingerprint } from '@shared/reconnect-fingerprint.js';
-import { writeHostDelivery } from './forms/ply/host-seat-client.js';
+import { type HostDelivery, writeHostDelivery } from './forms/ply/host-seat-client.js';
 import {
   NpcBrowserSession,
   decodeNpcProjection,
@@ -591,8 +591,9 @@ afterEach(async () => {
   window.sessionStorage.clear();
   vi.unstubAllGlobals();
 });
-function setup() {
-  window.sessionStorage.setItem(GM_CONTEXT_STORAGE_KEY, id(1));
+function setup(hostDelivery?: HostDelivery) {
+  if (hostDelivery) writeHostDelivery(hostDelivery);
+  else window.sessionStorage.setItem(GM_CONTEXT_STORAGE_KEY, scope.contextId);
   vi.stubGlobal('WebSocket', Socket);
   vi.stubGlobal(
     'fetch',
@@ -644,8 +645,8 @@ function resume(socket: Socket, p = identity(), supported: readonly string[] = c
   });
   socket.message(snapshot(p, r.reconnectRequestId));
 }
-async function client(onResume: (socket: Socket) => void = resume) {
-  setup();
+async function client(onResume: (socket: Socket) => void = resume, hostDelivery?: HostDelivery) {
+  setup(hostDelivery);
   const states: WebClientState[] = [],
     controls: (NpcControlPresentation | null)[] = [];
   const c = connectProjection(
@@ -724,18 +725,32 @@ describe('actual projection connection NPC branch', () => {
   it.each(['standalone GM', 'scoped GM', 'reassigned curtain', 'regressed GM'] as const)(
     'evicts the NPC screen and only retries the acknowledged GM operation (%s)',
     async (mode) => {
-      const scoped = mode !== 'standalone GM',
-        revision = 7,
+      const revision = 7,
         target = { kind: 'GM' } as const;
+      const delivery =
+        mode === 'standalone GM'
+          ? undefined
+          : {
+              kind: 'ACTIVE' as const,
+              key: 'a'.repeat(64),
+              receiptId: id(55),
+              targetFingerprint: reconnectFingerprint(target),
+              revision,
+            };
       const ownedCaps = [...caps, HOST_SEAT_ACK, HOST_OWNER_PROFILE_CREATE];
       const checkedResume = (s: Socket, afterLoss = false) => {
-        if (!scoped) {
+        if (!delivery) {
           resume(s, identity(), ownedCaps);
+          expect(JSON.parse(s.sent[0]!)).toMatchObject({
+            messageType: 'campaign.local-context.resume',
+            gmLocalContextId: scope.contextId,
+          });
           return;
         }
         s.open();
         const m = hostSeatControlValue(JSON.parse(s.sent[0]!));
         if (m.operation !== 'RESUME') throw new Error('missing GM key');
+        expect(m.deliveryKeyOrNull).toBe(delivery.key);
         const base = snapshot(identity(), m.requestId),
           isCurtain = afterLoss && mode === 'reassigned curtain';
         const vector = isCurtain
@@ -824,15 +839,7 @@ describe('actual projection connection NPC branch', () => {
             },
           });
       };
-      if (scoped)
-        writeHostDelivery({
-          kind: 'ACTIVE',
-          key: 'a'.repeat(64),
-          receiptId: id(55),
-          targetFingerprint: reconnectFingerprint(target),
-          revision,
-        });
-      const { c, socket, states, controls } = await client((s) => checkedResume(s));
+      const { c, socket, states, controls } = await client((s) => checkedResume(s), delivery);
       expect(c.replaceNpcStage({ formId: 'NPC-002', values: editedInput() }).ok).toBe(true);
       const original = socket.sent.at(-1)!;
       socket.lost();

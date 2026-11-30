@@ -15,6 +15,7 @@ export const hostSeatVector = (revision: number): RevisionVector => ({
 });
 export function hostSeatRecipient(t: HostLocalSeatTarget): HostSeatRecipient {
   if (t.kind === 'GM') return { kind: 'GM' };
+  if (t.kind === 'SELECTOR') return { kind: 'SELECTOR', ...t.profile };
   if (t.kind === 'PLAYER')
     return { kind: 'PLAYER', ...t.profile, localControllerSeatId: t.localControllerSeatId };
   return { kind: 'CANDIDATE', ...t.profile };
@@ -40,7 +41,7 @@ export function hostSeatSnapshot(
   actions: readonly ActionKey[] = [],
 ): ProjectionSnapshotV2Message {
   const overlay =
-    view.hostSeatView === 'CURTAIN'
+    view.hostSeatView === 'CURTAIN' || view.hostSeatView === 'DEFERRED'
       ? 'PLY-030'
       : view.hostSeatView === 'ROSTER'
         ? 'PLY-028'
@@ -51,7 +52,8 @@ export function hostSeatSnapshot(
   return {
     messageType: 'projection.snapshot',
     protocolVersion: 2,
-    projectionRole: manage || view.hostSeatView === 'SETUP' ? 'gm' : 'player',
+    projectionRole:
+      manage || (view.hostSeatView === 'SETUP' && !view.bindingExisting) ? 'gm' : 'player',
     revisions: hostSeatVector(view.revision),
     presentation: {
       assignment: { correlationId, reason },
@@ -64,15 +66,24 @@ export function hostSeatSnapshot(
             roleFilteredPayload: view,
             availableActionKeys: actions,
           }
-        : {
-            formId: 'APP-003',
-            formType: 'screen',
-            routeTemplate: '/local/app-003',
-            routeBindings: [],
-            roleFilteredPayload:
-              overlay === null ? view : { hostSeatView: 'WAITING', revision: view.revision },
-            availableActionKeys: overlay === null ? actions : [],
-          },
+        : view.hostSeatView === 'BIND_SELECTOR'
+          ? {
+              formId: 'APP-004',
+              formType: 'screen',
+              routeTemplate: '/player/characters',
+              routeBindings: [],
+              roleFilteredPayload: view,
+              availableActionKeys: actions,
+            }
+          : {
+              formId: 'APP-003',
+              formType: 'screen',
+              routeTemplate: '/local/app-003',
+              routeBindings: [],
+              roleFilteredPayload:
+                overlay === null ? view : { hostSeatView: 'WAITING', revision: view.revision },
+              availableActionKeys: overlay === null ? actions : [],
+            },
       layers: overlay === null ? [] : [hostSeatLayer(overlay, view, actions)],
     },
   };

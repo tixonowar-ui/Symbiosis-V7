@@ -23,29 +23,55 @@ export function HostSeatPanel({
 }) {
   const [label, setLabel] = useState('');
   const [id, setId] = useState('');
+  const [continuationId, setContinuationId] = useState('');
+  const [selected, setSelected] = useState<readonly string[]>(
+    view.hostSeatView === 'BIND_SELECTOR' ? view.selectedSourceUuids : [],
+  );
   const [error, setError] = useState(false);
+  const continuations =
+    view.hostSeatView === 'MANAGE' || view.hostSeatView === 'DEFERRED'
+      ? view.continuations
+      : undefined;
+  const continuation = continuations?.find((c) => c.pendingContinuationId === continuationId);
   const options =
     view.hostSeatView === 'ROSTER'
       ? view.seats.filter((s) => s.localControllerSeatId !== view.activeSeatIdOrNull)
       : [];
-  const available = actions.filter((k) =>
-    k === 'APP-003::CTA::011'
-      ? label.trim().length > 0
-      : k === 'APP-003::CTA::012'
-        ? view.hostSeatView === 'SETUP' && view.profiles.some((p) => p.targetLocalOwnerId === id)
-        : k === 'CMP-009::CTA::004'
-          ? view.hostSeatView === 'MANAGE' &&
-            view.returnedProfiles?.some((p) => p.targetLocalOwnerId === id)
-          : k === 'PLY-028::CTA::003'
-            ? options.some((s) => s.localControllerSeatId === id)
-            : true,
-  );
+  const available = actions.filter((key) => {
+    switch (key) {
+      case 'APP-003::CTA::011':
+        return label.trim().length > 0;
+      case 'APP-003::CTA::012':
+        return (
+          view.hostSeatView === 'SETUP' && view.profiles.some((p) => p.targetLocalOwnerId === id)
+        );
+      case 'CMP-009::CTA::004':
+        return (
+          view.hostSeatView === 'MANAGE' &&
+          view.returnedProfiles?.some((p) => p.targetLocalOwnerId === id)
+        );
+      case 'PLY-028::CTA::003':
+        return options.some((s) => s.localControllerSeatId === id);
+      case 'APP-004::CTA::009':
+        return selected.length > 0 && selected.length <= 3;
+      case 'CMP-009::CTA::006':
+      case 'PLY-030::CTA::007':
+        return continuation !== undefined;
+      default:
+        return true;
+    }
+  });
   return (
     <fieldset disabled={!enabled}>
       <AtlasForm
         playerContentOnly
         formId={formId}
         availableActionKeys={available}
+        actionLabel={({ actionKey, label }) =>
+          continuation && (actionKey === 'CMP-009::CTA::006' || actionKey === 'PLY-030::CTA::007')
+            ? label.replace('[метка + идентификатор]', profileName(continuation))
+            : label
+        }
         projectionContent={
           <>
             {view.hostSeatView === 'WAITING' ? <p>Ожидание передачи устройства.</p> : null}
@@ -54,9 +80,74 @@ export function HostSeatPanel({
             ) : null}
             {view.hostSeatView === 'CURTAIN' ? (
               <p>
-                Получатель устройства: {recipientName(view.target)}. Получив устройство, подтвердите
-                передачу.
+                {view.target.kind === 'SELECTOR' ? (
+                  <>
+                    Передайте устройство тому, кто распоряжается общей библиотекой. Выбор листов для
+                    профиля {profileName(view.target)}.
+                  </>
+                ) : (
+                  <>
+                    Получатель устройства: {recipientName(view.target)}. Получив устройство,
+                    подтвердите передачу.
+                  </>
+                )}
               </p>
+            ) : null}
+            {continuations &&
+            (actions.includes('CMP-009::CTA::006') || actions.includes('PLY-030::CTA::007')) ? (
+              <label>
+                Отложенная передача
+                <select value={continuationId} onChange={(e) => setContinuationId(e.target.value)}>
+                  <option value="">Выберите передачу</option>
+                  {continuations.map((c) => (
+                    <option key={c.pendingContinuationId} value={c.pendingContinuationId}>
+                      {profileName(c)} · {c.pendingContinuationId}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            {view.hostSeatView === 'BIND_SELECTOR' ? (
+              <fieldset>
+                <legend>Неназначенные персонажи для профиля {profileName(view.profile)}</legend>
+                {view.rows.length === 0 ? (
+                  <p>На устройстве нет неназначенных готовых персонажей.</p>
+                ) : null}
+                {view.rows.map((row) => (
+                  <label key={row.sourceUuid}>
+                    <input
+                      type="checkbox"
+                      checked={selected.includes(row.sourceUuid)}
+                      disabled={!selected.includes(row.sourceUuid) && selected.length >= 3}
+                      onChange={(e) =>
+                        setSelected(
+                          e.target.checked
+                            ? [...selected, row.sourceUuid]
+                            : selected.filter((x) => x !== row.sourceUuid),
+                        )
+                      }
+                    />
+                    {row.name} ({row.sourceUuid})
+                  </label>
+                ))}
+              </fieldset>
+            ) : null}
+            {view.hostSeatView === 'BIND_CONFIRM' ? (
+              <>
+                <p>Получатель оригиналов: {profileName(view.profile)}.</p>
+                <ul aria-label="Выбранные оригиналы">
+                  {view.rows.map((row) => (
+                    <li key={row.sourceUuid}>
+                      {row.name} ({row.sourceUuid})
+                    </li>
+                  ))}
+                </ul>
+                <p>
+                  После привязки оригиналы будут доступны только этому профилю и исчезнут из общей
+                  библиотеки устройства. Отменить привязку или передать их другому профилю здесь
+                  нельзя. Для допуска в кампанию потребуется отдельная заявка.
+                </p>
+              </>
             ) : null}
             {view.hostSeatView === 'ACTIVE' ? (
               <p role="status">Устройство передано: {recipientName(view.target)}.</p>
@@ -138,16 +229,26 @@ export function HostSeatPanel({
         }
         onAction={({ actionKey }) => {
           const c = getConnection();
-          const res =
-            actionKey === 'APP-003::CTA::011'
-              ? c?.submitHostSeatInput({ kind: 'CREATE_PROFILE', label })
-              : actionKey === 'APP-003::CTA::012'
-                ? c?.submitHostSeatInput({ kind: 'SELECT_PROFILE', id })
-                : actionKey === 'CMP-009::CTA::004'
-                  ? c?.submitHostSeatInput({ kind: 'RESUME_PROFILE', id })
-                  : actionKey === 'PLY-028::CTA::003'
-                    ? c?.submitHostSeatInput({ kind: 'SELECT_SEAT', id })
-                    : c?.requestFormAction(actionKey);
+          const dispatch = () => {
+            switch (actionKey) {
+              case 'APP-003::CTA::011':
+                return c?.submitHostSeatInput({ kind: 'CREATE_PROFILE', label });
+              case 'APP-003::CTA::012':
+                return c?.submitHostSeatInput({ kind: 'SELECT_PROFILE', id });
+              case 'CMP-009::CTA::004':
+                return c?.submitHostSeatInput({ kind: 'RESUME_PROFILE', id });
+              case 'PLY-028::CTA::003':
+                return c?.submitHostSeatInput({ kind: 'SELECT_SEAT', id });
+              case 'APP-004::CTA::009':
+                return c?.submitHostSeatInput({ kind: 'SELECT_BIND_FINALS', ids: selected });
+              case 'CMP-009::CTA::006':
+              case 'PLY-030::CTA::007':
+                return c?.submitHostSeatInput({ kind: 'RESUME_BINDING', id: continuationId });
+              default:
+                return c?.requestFormAction(actionKey);
+            }
+          };
+          const res = dispatch();
           setError(!res?.ok);
         }}
       />

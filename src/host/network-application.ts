@@ -203,6 +203,7 @@ import { LocalNetworkPeerError } from './network-local-peer.js';
 import { parseCampaignLanAddress } from './campaign-lan-address.js';
 import {
   projectNetworkApplication,
+  bindingOriginalSummary,
   candidateSummary,
   networkCapacity,
   projectOwnerAdmission,
@@ -354,6 +355,7 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
       exact(known.input.mutation, mutation);
       return commitLocalNetworkMutation(db, known.input, guard(c));
     }
+    const verify = guard(c);
     return commitLocalNetworkMutation(
       db,
       {
@@ -365,7 +367,48 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
         clientRequestJsonOrNull: client,
         mutation,
       },
-      guard(c),
+      (source, phase) => {
+        verify();
+        if (phase === 'APPLY' && mutation.kind === 'RECONCILE_SELECTION')
+          exact(mutation.selectedCandidates, stillOwnedSelection(c, source));
+        if (
+          phase === 'APPLY' &&
+          mutation.kind === 'INTENT' &&
+          mutation.intent.operation === 'SUBMIT'
+        ) {
+          const profile = currentFinalProfile(c, source);
+          for (const { descriptor } of mutation.intent.batch.candidates) {
+            if (!ownsOriginal(source.ownerDeviceId, descriptor.sourceUuid, profile)) unavailable();
+          }
+        }
+      },
+    );
+  }
+  function currentFinalProfile(c: LocalNetworkConnection, s: LocalNetworkScope) {
+    const profile = readHostLocalScopeOwner(db, s.ownerDeviceId, s.networkScopeId);
+    if (profile !== null) {
+      const seat = readHostLocalSeatHandoff(db, s.ownerDeviceId);
+      if (
+        seat.active?.kind !== 'CANDIDATE' ||
+        seat.active.profile.targetLocalOwnerId !== profile ||
+        seat.active.networkScopeIdOrNull !== s.networkScopeId ||
+        seat.candidateAckReceiptIdOrNull === null ||
+        c.contextId !== profile
+      )
+        return unavailable();
+    }
+    return profile;
+  }
+  function ownsOriginal(device: string, sourceUuid: string, profile: string | null) {
+    return (
+      readLocalCharacterOwner(db, sourceUuid)?.ownerDeviceId === device &&
+      readHostLocalCharacterOwner(db, device, sourceUuid) === profile
+    );
+  }
+  function stillOwnedSelection(c: LocalNetworkConnection, s: LocalNetworkApplication) {
+    const profile = currentFinalProfile(c, s);
+    return s.selectedCandidates.filter((ref) =>
+      ownsOriginal(s.ownerDeviceId, ref.sourceUuid, profile),
     );
   }
   function prepared(c: LocalNetworkConnection, id: string): NetworkPreparedCandidate {
@@ -376,19 +419,38 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
       {
         maxWitnessBytes: d.config.transfer.maxWitnessBytes,
       },
-      c.networkScopeId === null ? null : readHostLocalScopeOwner(db, owner(c), c.networkScopeId),
+      c.networkScopeId === null ? null : currentFinalProfile(c, scope(c)),
     );
   }
-  function ownedAvailableFinals(s: LocalNetworkApplication) {
-    const profile = readHostLocalScopeOwner(db, s.ownerDeviceId, s.networkScopeId);
+  function ownedAvailableFinals(c: LocalNetworkConnection, s: LocalNetworkApplication) {
+    const profile = currentFinalProfile(c, s);
     const imported = d.peer.admissionCapacity(s.networkScopeId)?.alreadyImportedSourceUuids;
     return listLocalCharacters(db).filter(
       (row) =>
         row.lifecycleState === 'FINAL' &&
-        readLocalCharacterOwner(db, row.localCharacterId)?.ownerDeviceId === s.ownerDeviceId &&
-        readHostLocalCharacterOwner(db, s.ownerDeviceId, row.localCharacterId) === profile &&
+        ownsOriginal(s.ownerDeviceId, row.localCharacterId, profile) &&
         !imported?.includes(row.localCharacterId),
     );
+  }
+  function readUnassignedBindingFinal(sourceUuid: string) {
+    return bindingOriginalSummary(
+      prepareOwnedFinalAdmissionCandidate(d.postSave, loadDeviceId(db), sourceUuid, {
+        maxWitnessBytes: d.config.transfer.maxWitnessBytes,
+      }),
+    );
+  }
+  function listUnassignedBindingFinals() {
+    return db
+      .transaction(() => {
+        const device = loadDeviceId(db);
+        return listLocalCharacters(db)
+          .filter(
+            (row) =>
+              row.lifecycleState === 'FINAL' && ownsOriginal(device, row.localCharacterId, null),
+          )
+          .map((row) => readUnassignedBindingFinal(row.localCharacterId));
+      })
+      .deferred();
   }
   function candidates(
     c: LocalNetworkConnection,
@@ -398,7 +460,36 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
       return s.preparedBatchOrNull?.candidates ?? [];
     if (s.formId === 'CHR-027') return s.selectedCandidates.map((r) => prepared(c, r.sourceUuid));
     if (s.formId !== 'NET-003') return [];
-    return ownedAvailableFinals(s).map((row) => prepared(c, row.localCharacterId));
+    return ownedAvailableFinals(c, s).map((row) => prepared(c, row.localCharacterId));
+  }
+  function currentDraftSelection(
+    c: LocalNetworkConnection,
+    s: LocalNetworkApplication,
+    persist: boolean,
+  ): LocalNetworkApplication {
+    if (!s.selectedCandidates.length || !['NET-003', 'NET-004', 'CHR-027'].includes(s.formId))
+      return s;
+    // An existing SUBMIT outbox owns its pinned copy even while awaiting the peer's reply.
+    if (
+      s.pendingCommandIdOrNull &&
+      readLocalNetworkOutbox(db, scope(c), s.pendingCommandIdOrNull)?.intent.operation === 'SUBMIT'
+    )
+      return s;
+    const selectedCandidates = stillOwnedSelection(c, s);
+    if (selectedCandidates.length === s.selectedCandidates.length) return s;
+    const formId = s.sessionOrNull === null ? 'NET-001' : 'NET-003';
+    if (!persist || s.pendingCommandIdOrNull !== null)
+      return {
+        ...s,
+        formId,
+        selectedCandidates,
+        preparedBatchOrNull: null,
+        ...(s.formId === 'CHR-027'
+          ? { requestedControllerSeatOrNull: null, selectedCampaignIdOrNull: null }
+          : {}),
+      };
+    return mutate(c, { kind: 'RECONCILE_SELECTION', selectedCandidates }, undefined, null, s)
+      .current;
   }
   const project = (
     c: LocalNetworkConnection,
@@ -422,6 +513,7 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
       };
       return projectLocalCampaignLobby(input) ?? projectOwnerAdmission(input);
     }
+    s = currentDraftSelection(c, s, false);
     const capacity = d.peer.admissionCapacity(s.networkScopeId);
     return projectNetworkApplication({
       state: s,
@@ -451,7 +543,7 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
     verifiedCurrent?: LocalNetworkApplication,
     verifiedAdmission?: ReturnType<typeof readLocalAdmissionPresentation>,
   ): ProjectionSnapshotV2Message => {
-    const s = verifiedCurrent ?? current(c),
+    const s = currentDraftSelection(c, verifiedCurrent ?? current(c), true),
       base = project(c, s, verifiedAdmission);
     return ordinary.decorate(c, {
       messageType: 'projection.snapshot',
@@ -1931,6 +2023,24 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
       s = fresh(c, p.contextId, m.expectedRevisions, p.expectedDraftRevision);
     }
     const base = project(c, s);
+    const refuseChangedSelection = () => {
+      const destination = snapshot(c, m.commandId, 'COMMAND_DESTINATION', s);
+      send({
+        messageType: 'command.refusal',
+        protocolVersion: 1,
+        commandId: m.commandId,
+        lastLifecycleState: null,
+        revisions: destination.revisions,
+        refusal: { code: 'GUARD_REJECTED' },
+      });
+      send(destination);
+    };
+    if (
+      m.workflowCommandId === 'UI-CMD-DEVICE-REQUEST-SUBMIT' &&
+      s.formId === 'NET-004' &&
+      base.formId !== s.formId
+    )
+      return refuseChangedSelection();
     const action =
       m.workflowCommandId === 'UI-CMD-CONNECTION-OPEN' && s.formId === 'NET-011'
         ? 'NET-011::CTA::003'
@@ -2018,18 +2128,9 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
       )
         unavailable();
       exact(p.selectedCandidates, s.selectedCandidates);
-      // A persisted draft still belongs to the same device/profile when it is actually submitted.
-      const profile = readHostLocalScopeOwner(db, s.ownerDeviceId, s.networkScopeId);
-      if (
-        b.candidates.some(
-          (candidate) =>
-            readHostLocalCharacterOwner(db, s.ownerDeviceId, candidate.descriptor.sourceUuid) !==
-            profile,
-        )
-      )
-        unavailable();
       const capacity = await refreshCapacity(c);
       exact(current(c), s);
+      if (currentDraftSelection(c, s, false) !== s) return refuseChangedSelection();
       if (
         !networkCapacity(
           capacity.campaign,
@@ -2223,6 +2324,7 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
           mutation = { kind: 'SELECTION', selectedCandidates: m.values.selectedCandidates };
           break;
         case 'SINGLE_CANDIDATE':
+          if (currentDraftSelection(c, s, false) !== s) return unavailable();
           if (
             m.values.selectedCampaignId !== null &&
             m.values.selectedCampaignId !== s.sessionOrNull?.campaignProof.campaignId
@@ -2242,6 +2344,7 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
       }
       result = mutate(c, mutation, m.draftUpdateId, wire);
     }
+    const destination = currentDraftSelection(c, result.current, true);
     send({
       messageType: 'network.draft.result',
       protocolVersion: 3,
@@ -2250,11 +2353,11 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
       changed: result.receipt.changed,
       appliedDraftRevision: result.receipt.draftRevision,
       appliedRevisions: result.receipt.revisions,
-      draftRevision: result.current.draftRevision,
-      revisions: vector(result.current),
+      draftRevision: destination.draftRevision,
+      revisions: vector(destination),
       projectionRole: 'player',
       presentation: {
-        base: snapshot(c, m.draftUpdateId, 'FORM_ACTION', result.current).presentation.base,
+        base: snapshot(c, m.draftUpdateId, 'FORM_ACTION', destination).presentation.base,
         layers: [],
       },
     });
@@ -2556,6 +2659,7 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
     if (m.actionKey === 'CHR-027::CTA::002') {
       const sourceId = s.selectedCandidates[0]?.sourceUuid;
       if (sourceId === undefined) unavailable();
+      const profile = currentFinalProfile(c, s);
       prepared(c, sourceId);
       if (s.sessionOrNull === null) {
         commitLocalNetworkTabClose(
@@ -2587,6 +2691,8 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
       c.contextId = null;
       const target = await shell.returnToFinal(sourceId, m.navigationRequestId);
       trust(c);
+      if (owner(c) !== s.ownerDeviceId || !ownsOriginal(s.ownerDeviceId, sourceId, profile))
+        unavailable();
       send(target);
       return;
     }
@@ -2689,6 +2795,8 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
         ? await shell.exitToPlayer(originalNavigationId)
         : await shell.returnToFinal(exit.target.sourceUuid, originalNavigationId);
     trust(c);
+    if (exit.target.kind === 'LOCAL_FINAL' && !ownsOriginal(owner(c), exit.target.sourceUuid, null))
+      unavailable();
     if (reason === 'RECONNECT')
       send({
         messageType: 'session.reconnect.capabilities',
@@ -2811,7 +2919,9 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
     c.contextId = randomUUID();
     c.executableWorkflowCommandIds = m.supportedWorkflowCommandIds;
     shell.enterNetwork();
-    let s = current(c);
+    // A peer outage may navigate to diagnostics. Reconcile the local draft while
+    // its source form still identifies the pre-submit selection.
+    let s = currentDraftSelection(c, resumed, true);
     if (s.pendingCommandIdOrNull !== null) {
       const out = readLocalNetworkOutbox(db, scope(c), s.pendingCommandIdOrNull)!;
       try {
@@ -3227,9 +3337,9 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
   };
   const candidateLibrary = createOrdinaryCandidateLibrary(
     (c) => {
-      const application = current(c);
+      const application = currentDraftSelection(c, current(c), true);
       if (!canSelectLibrary(c, application)) return unavailable();
-      const available = ownedAvailableFinals(application).flatMap((row) => {
+      const available = ownedAvailableFinals(c, application).flatMap((row) => {
         // Retain the summary only, so preparing the next FINAL can release the previous full export.
         const candidate = prepared(c, row.localCharacterId);
         return candidate.descriptor.baselineVersion === d.baseline.baselineVersion
@@ -4422,6 +4532,8 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
   }
   return {
     hostScopeIdle,
+    readUnassignedBindingFinal,
+    listUnassignedBindingFinals,
     awaitHostReturnBoundary(c: LocalNetworkConnection, check: () => boolean) {
       if (!closed && c.trusted()) blockedHostReturns.set(c, check);
     },

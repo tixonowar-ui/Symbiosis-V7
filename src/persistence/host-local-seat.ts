@@ -17,14 +17,32 @@ import {
   type LocalNetworkTabEntryGuard,
 } from './network-local-tab.js';
 import { readLocalCharacterOwner, readPostSaveHeadById } from './local-character-post-save.js';
-import { isRecordingHostLocalBirth } from './store.js';
+import {
+  isRecordingHostLocalBirth,
+  loadCampaignCheckpoint,
+  loadLocalCharacterCheckpoint,
+} from './store.js';
+import {
+  readActiveLocalGmContext,
+  readCampaignCreationCursor,
+  readCampaignCreationOrigin,
+} from './campaign-creation.js';
 import {
   ordinaryHandoffPresentAtStartup,
   seatHandoffJournalPresent,
 } from './local-seat-handoff.js';
 import { readHostLocalRoster } from './local-seat-roster.js';
+import { hostLocalCampaignOperationsSettled } from './host-local-campaign-operations.js';
 import { FORM_IDS, type FormId } from '@generated/types/atlas.js';
 import { appendSeatEvent, readSeatEvents, type SeatEventReceipt } from './seat-event-journal.js';
+import { readDeviceInstallationIdentity } from './network-installation-identity.js';
+import {
+  hostBindingFinalsValue,
+  hostOwnerBindPayloadValue,
+  type HostBindingContinuation,
+  type HostBindingFinal,
+  type HostOwnerBindPayload,
+} from '@shared/host-owner-binding.js';
 
 export interface HostSeatOrigin {
   readonly gmContextId: string;
@@ -50,7 +68,13 @@ export interface HostSeatRequest {
 export type HostLocalSeatTarget =
   | { readonly kind: 'GM'; readonly origin: HostSeatOrigin; readonly destinationFormId: string }
   | {
+      readonly kind: 'SELECTOR';
+      readonly origin: HostSeatOrigin;
+      readonly profile: HostSeatProfile;
+    }
+  | {
       readonly kind: 'CANDIDATE';
+      readonly basis?: 'EXISTING_OWNER_LIBRARY';
       readonly origin: HostSeatOrigin;
       readonly profile: HostSeatProfile;
       readonly networkScopeIdOrNull: string | null;
@@ -71,6 +95,8 @@ export interface HostLocalSeatPending {
   readonly signedReturnContext: string;
   readonly target: HostLocalSeatTarget;
   readonly source: HostLocalSeatTarget;
+  readonly pendingContinuationId?: string;
+  readonly bindingPhase?: 'GM_RETURN';
 }
 export interface HostLocalSeatHandoff {
   readonly revision: number;
@@ -82,11 +108,22 @@ export interface HostLocalSeatHandoff {
   readonly setupReturnReceiptIdOrNull: string | null;
   readonly candidateContextIdOrNull: string | null;
   readonly candidateAckReceiptIdOrNull: string | null;
+  readonly candidateFromBinding: boolean;
   readonly setupOrNull: {
     readonly origin: HostSeatOrigin;
     readonly setupProof: string;
     readonly selectedProfileOrNull: HostSeatProfile | null;
+    readonly mode?: 'BIND_EXISTING';
   } | null;
+  readonly selectorOrNull: {
+    readonly contextId: string;
+    readonly selectorHandoffReceiptId: string;
+    readonly signedReturnContext: string;
+    readonly selectionRevision: number;
+    readonly formId: 'APP-004' | 'APP-003';
+    readonly selectedFinals: readonly HostBindingFinal[];
+  } | null;
+  readonly bindingContinuations: readonly HostBindingContinuation[];
   readonly candidateSelectionOrNull: {
     readonly selectedSourceUuids: readonly string[];
     readonly formId: 'APP-003' | 'APP-004' | 'NET-003';
@@ -105,7 +142,12 @@ type Mutator = {
   readonly expectedRevision: number;
   readonly activeProof: string | null;
 };
-type Setup = Mutator & { readonly origin: HostSeatOrigin; readonly setupProof: string };
+type Setup = Mutator & {
+  readonly origin: HostSeatOrigin;
+  readonly setupProof: string;
+  readonly mode?: 'BIND_EXISTING';
+  readonly releaseFrom?: { readonly origin: HostSeatOrigin; readonly checkpointSha256: string };
+};
 type Create = Mutator & { readonly origin: HostSeatOrigin; readonly profile: HostSeatProfile };
 type Begin = Mutator & {
   readonly target: HostLocalSeatTarget;
@@ -152,6 +194,13 @@ type CancelCurtain = Pick<
   Ack,
   'commandId' | 'expectedRevision' | 'handoffId' | 'signedReturnContext'
 >;
+type SelectBinding = Mutator & { readonly selectedFinals: readonly HostBindingFinal[] };
+type Bind = Mutator & { readonly payload: HostOwnerBindPayload };
+type DeferBinding = CancelCurtain & { readonly pendingContinuationId: string };
+type ResumeBinding = Mutator & {
+  readonly origin: HostSeatOrigin;
+  readonly continuation: HostBindingContinuation;
+};
 type Command =
   | (Setup & { operation: 'SETUP' })
   | (Create & { operation: 'PROFILE' })
@@ -165,6 +214,10 @@ type Command =
   | (Cursor & { operation: 'CURSOR' })
   | (ReturnSetup & { operation: 'RETURN_SETUP' })
   | (CancelCurtain & { operation: 'CANCEL_CURTAIN' })
+  | (SelectBinding & { operation: 'SELECT_BINDING' })
+  | (Bind & { operation: 'BIND' })
+  | (DeferBinding & { operation: 'DEFER_BINDING' })
+  | (ResumeBinding & { operation: 'RESUME_BINDING' })
   | (Mutator & { operation: 'SELECT_PROFILE'; targetLocalOwnerId: string });
 interface HostBody {
   ownerDeviceId: string;
@@ -174,6 +227,7 @@ interface HostBody {
   receipt: SeatEventReceipt;
 }
 interface Scope {
+  fromBinding?: true;
   released?: true;
   terminal?: Extract<HostLocalSeatTarget, { kind: 'CANDIDATE' }>;
   networkScopeId: string;
@@ -185,9 +239,16 @@ interface History {
   state: HostLocalSeatHandoff;
   scopes: Scope[];
   returnedProfiles: Map<string, HostSeatOrigin>;
+  bindingOrigins: Map<string, HostSeatOrigin>;
+  bindingReceipts: Map<
+    string,
+    { selectorProof: string; installationId: string; receipt: SeatEventReceipt }
+  >;
   characters: Map<string, string>;
   cursors: Map<string, CharacterCursor>;
   usedProofs: Set<string>;
+  gmOriginProofs: Set<string>;
+  cancelledLibraryReturnId: string | null;
   setupAuthority: { receipt: string | null; handoff: string | null } | null;
   found: HostBody | null;
   digest: string | null;
@@ -203,8 +264,11 @@ function empty(): HostLocalSeatHandoff {
     activeHandoffIdOrNull: null,
     candidateContextIdOrNull: null,
     candidateAckReceiptIdOrNull: null,
+    candidateFromBinding: false,
     setupOrNull: null,
     candidateSelectionOrNull: null,
+    selectorOrNull: null,
+    bindingContinuations: [],
     pending: null,
     profiles: [],
   };
@@ -230,6 +294,10 @@ function checkTarget(target: HostLocalSeatTarget) {
     return;
   }
   checkProfile(target.profile);
+  if (target.kind === 'SELECTOR') {
+    s.object(target, ['kind', 'origin', 'profile']);
+    return;
+  }
   if (target.kind === 'PLAYER') {
     s.object(target, [
       'kind',
@@ -250,7 +318,16 @@ function checkTarget(target: HostLocalSeatTarget) {
     return;
   }
   if (target.kind !== 'CANDIDATE') return s.fail('INVALID_INPUT');
-  s.object(target, ['kind', 'origin', 'profile', 'networkScopeIdOrNull', 'requestOrNull']);
+  s.object(target, [
+    'kind',
+    'origin',
+    'profile',
+    'networkScopeIdOrNull',
+    'requestOrNull',
+    ...('basis' in target ? ['basis'] : []),
+  ]);
+  if ('basis' in target && target.basis !== 'EXISTING_OWNER_LIBRARY')
+    return s.fail('INVALID_INPUT');
   if (target.networkScopeIdOrNull !== null) s.uuid(target.networkScopeIdOrNull);
   const request = target.requestOrNull;
   if (request !== null) {
@@ -277,6 +354,67 @@ function checkTarget(target: HostLocalSeatTarget) {
 }
 function verifiedProfile(state: HostLocalSeatHandoff, profile: HostSeatProfile) {
   if (!state.profiles.some((p) => s.same(p, profile))) return s.fail('FOREIGN_OWNER');
+}
+function checkBindingFinals(
+  rows: readonly HostBindingFinal[],
+  owners: ReadonlyMap<string, string>,
+) {
+  for (const row of hostBindingFinalsValue(rows, '$.selectedFinals'))
+    if (owners.has(row.sourceUuid)) return s.fail('FOREIGN_OWNER');
+}
+function verifiedSelector(state: HostLocalSeatHandoff, command: Bind | SelectBinding) {
+  const selector = state.selectorOrNull;
+  const active = state.active;
+  if (command.expectedRevision !== state.revision) return s.fail('STALE_REVISION');
+  if (
+    !selector ||
+    active?.kind !== 'SELECTOR' ||
+    !command.activeProof ||
+    command.activeProof !== state.activeProof
+  )
+    return s.fail('FOREIGN_OWNER');
+  if ('payload' in command) {
+    const p = hostOwnerBindPayloadValue(command.payload);
+    if (
+      selector.formId !== 'APP-003' ||
+      p.commandId !== command.commandId ||
+      p.selectorHandoffReceiptId !== selector.selectorHandoffReceiptId ||
+      p.signedReturnContext !== selector.signedReturnContext ||
+      p.targetLocalOwnerId !== active.profile.targetLocalOwnerId ||
+      p.targetProfileLabel !== active.profile.targetProfileLabel ||
+      !s.same(p.selectedFinals, selector.selectedFinals)
+    )
+      return s.fail('FOREIGN_OWNER');
+    if (
+      p.selectionRevision !== selector.selectionRevision ||
+      p.stateRevision !== state.revision ||
+      p.projectionRevision !== state.revision
+    )
+      return s.fail('STALE_REVISION');
+  } else if (selector.formId !== 'APP-004') return s.fail('FOREIGN_OWNER');
+  return { active, selector };
+}
+
+function bindingTarget(
+  source: Extract<HostLocalSeatTarget, { kind: 'GM' | 'SELECTOR' }>,
+  profile: HostSeatProfile,
+  pendingContinuationId: string,
+  receipt: SeatEventReceipt,
+  signature: string,
+): HostLocalSeatPending {
+  return {
+    handoffId: receipt.handoffId,
+    signedReturnContext: signature,
+    source,
+    target: {
+      kind: 'CANDIDATE',
+      origin: source.origin,
+      profile,
+      networkScopeIdOrNull: null,
+      requestOrNull: null,
+    },
+    pendingContinuationId,
+  };
 }
 function networkEntry(c: Attach | Selection, prefix: string) {
   return c.commandId.startsWith(prefix)
@@ -327,6 +465,9 @@ function releasedCandidateScope(h: History, c: Command) {
     return null;
   if (
     active.requestOrNull ||
+    h.state.candidateFromBinding ||
+    (active.basis === 'EXISTING_OWNER_LIBRARY' &&
+      h.state.candidateSelectionOrNull?.formId !== 'APP-003') ||
     c.target.origin.returnFormId !== 'CMP-009' ||
     !s.same(active.origin, c.target.origin)
   )
@@ -345,14 +486,32 @@ function closeIds(receiptId: string, source?: Begin['retireReturnFrom']) {
     closeReceiptId: prefix + 'closed:' + receiptId,
   };
 }
-function acknowledgedEventsHash(
-  db: Db,
-  device: string,
-  scope: string,
-  submitEvent: string,
-  cancelEvent: string,
-) {
-  const hashes = [submitEvent, cancelEvent].map((id) => {
+function bindingSubmitReturn(h: History, c: Command) {
+  const active = h.state.active;
+  if (
+    c.operation !== 'BEGIN' ||
+    c.target.kind !== 'GM' ||
+    active?.kind !== 'CANDIDATE' ||
+    (!h.state.candidateFromBinding &&
+      !(active.basis === 'EXISTING_OWNER_LIBRARY' && c.target.destinationFormId !== 'CMP-009')) ||
+    active.requestOrNull
+  )
+    return null;
+  const prefix = 'host-seat-begin:';
+  if (
+    !active.networkScopeIdOrNull ||
+    c.target.destinationFormId !== 'NET-017' ||
+    !s.same(c.target.origin, active.origin) ||
+    !c.commandId.startsWith(prefix)
+  )
+    return s.fail('FOREIGN_OWNER');
+  return {
+    networkScopeId: active.networkScopeIdOrNull,
+    commandId: s.text(c.commandId.slice(prefix.length)),
+  };
+}
+function acknowledgedEventsHash(db: Db, device: string, scope: string, ...eventIds: string[]) {
+  const hashes = eventIds.map((id) => {
     const row = s.at(db, 'local_network_application_event', 'event_id', id);
     if (!row || row['owner_device_id'] !== device || row['network_scope_id'] !== scope)
       return s.fail();
@@ -368,6 +527,7 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
   if (
     c.operation !== 'ACK' &&
     c.operation !== 'CANCEL_CURTAIN' &&
+    c.operation !== 'DEFER_BINDING' &&
     (st.pending !== null || st.activeProof !== c.activeProof)
   )
     return s.fail('FOREIGN_OWNER');
@@ -375,18 +535,47 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
   switch (c.operation) {
     case 'SETUP':
       checkOrigin(c.origin);
+      if (
+        c.mode !== undefined &&
+        (c.mode !== 'BIND_EXISTING' || c.origin.returnFormId !== 'CMP-009')
+      )
+        return s.fail('INVALID_INPUT');
       s.hash(c.setupProof);
       if (h.usedProofs.has(c.setupProof)) return s.fail('FOREIGN_OWNER');
+      if (c.releaseFrom !== undefined) {
+        s.object(c.releaseFrom, ['origin', 'checkpointSha256']);
+        checkOrigin(c.releaseFrom.origin);
+        s.hash(c.releaseFrom.checkpointSha256);
+        if (
+          c.mode !== 'BIND_EXISTING' ||
+          st.active?.kind !== 'GM' ||
+          !s.same(st.active.origin, c.releaseFrom.origin) ||
+          c.releaseFrom.origin.campaignId === c.origin.campaignId ||
+          c.releaseFrom.origin.gmDeliveryProof === c.origin.gmDeliveryProof ||
+          h.usedProofs.has(c.origin.gmDeliveryProof) ||
+          h.gmOriginProofs.has(c.origin.gmDeliveryProof)
+        )
+          return s.fail('FOREIGN_OWNER');
+      }
       h.usedProofs.add(c.setupProof);
+      h.gmOriginProofs.add(c.origin.gmDeliveryProof);
       if (
         st.setupOrNull ||
-        (st.active && (st.active.kind !== 'GM' || !s.same(st.active.origin, c.origin)))
+        (st.active &&
+          (st.active.kind !== 'GM' || (!c.releaseFrom && !s.same(st.active.origin, c.origin))))
       )
         return s.fail('FOREIGN_OWNER');
-      h.setupAuthority = { receipt: st.activeReceiptIdOrNull, handoff: st.activeHandoffIdOrNull };
+      h.setupAuthority = c.releaseFrom
+        ? { receipt: null, handoff: null }
+        : { receipt: st.activeReceiptIdOrNull, handoff: st.activeHandoffIdOrNull };
       next = {
         ...next,
-        setupOrNull: { origin: c.origin, setupProof: c.setupProof, selectedProfileOrNull: null },
+        setupOrNull: {
+          origin: c.origin,
+          setupProof: c.setupProof,
+          selectedProfileOrNull: null,
+          ...(c.mode ? { mode: c.mode } : {}),
+        },
         active: null,
         activeProof: c.setupProof,
         activeReceiptIdOrNull: null,
@@ -443,6 +632,7 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
         !setup ||
         !c.activeProof ||
         !h.setupAuthority ||
+        setup.mode === 'BIND_EXISTING' ||
         !['CMP-009', 'PLY-027'].includes(c.formId)
       )
         return s.fail('FOREIGN_OWNER');
@@ -467,6 +657,18 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
       checkTarget(c.target);
       const origin = st.setupOrNull?.origin ?? st.active?.origin;
       if (!origin || !s.same(origin, c.target.origin)) return s.fail('FOREIGN_OWNER');
+      if (
+        (c.target.kind === 'SELECTOR' &&
+          (st.setupOrNull?.mode !== 'BIND_EXISTING' ||
+            !s.same(st.setupOrNull.selectedProfileOrNull, c.target.profile))) ||
+        (st.setupOrNull?.mode === 'BIND_EXISTING' &&
+          c.target.kind === 'CANDIDATE' &&
+          !s.same(st.setupOrNull.selectedProfileOrNull, c.target.profile)) ||
+        ((st.active?.kind === 'SELECTOR' || st.setupOrNull?.mode === 'BIND_EXISTING') &&
+          c.target.kind === 'GM' &&
+          c.target.destinationFormId !== origin.returnFormId)
+      )
+        return s.fail('FOREIGN_OWNER');
       const released = releasedCandidateScope(h, c);
       if (released !== null) {
         const binding = h.scopes.find((scope) => scope.networkScopeId === released);
@@ -506,7 +708,8 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
           )
         )
           return s.fail('FOREIGN_OWNER');
-        if (st.setupOrNull && c.target.kind !== 'CANDIDATE') return s.fail('FOREIGN_OWNER');
+        if (st.setupOrNull && c.target.kind !== 'CANDIDATE' && c.target.kind !== 'SELECTOR')
+          return s.fail('FOREIGN_OWNER');
         if (c.target.kind === 'CANDIDATE') {
           const scope = c.target.networkScopeIdOrNull;
           const linked = h.scopes.find((q) => q.networkScopeId === scope);
@@ -517,12 +720,23 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
           const returned = h.returnedProfiles.get(ownerId + '/' + origin.campaignId);
           const canResume =
             source.kind === 'GM' && !!returned && s.same(origin, returned) && !usedScope;
+          if (c.target.basis === 'EXISTING_OWNER_LIBRARY') {
+            if (
+              st.setupOrNull?.mode !== 'BIND_EXISTING' ||
+              !s.same(st.setupOrNull.selectedProfileOrNull, c.target.profile) ||
+              scope !== null ||
+              c.target.requestOrNull !== null ||
+              pendingBinding(h, ownerId, origin.campaignId) ||
+              !Array.from(h.characters.values()).includes(ownerId)
+            )
+              return s.fail('FOREIGN_OWNER');
+          }
           if (
             (st.setupOrNull &&
               (scope !== null ||
                 c.target.requestOrNull !== null ||
-                usedScope ||
-                Array.from(h.characters.values()).includes(ownerId))) ||
+                (c.target.basis === undefined &&
+                  (usedScope || Array.from(h.characters.values()).includes(ownerId))))) ||
             (!st.setupOrNull &&
               (!scope || !c.target.requestOrNull) &&
               !(scope === null && c.target.requestOrNull === null && canResume)) ||
@@ -550,30 +764,54 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
           signedReturnContext: signature,
           source,
           target: c.target,
+          ...(c.target.kind === 'GM' &&
+          (source.kind === 'SELECTOR' || st.setupOrNull?.mode === 'BIND_EXISTING')
+            ? { bindingPhase: 'GM_RETURN' as const }
+            : {}),
         },
       };
       break;
     }
+    case 'DEFER_BINDING':
     case 'CANCEL_CURTAIN': {
       const p = st.pending;
       if (
         !p ||
         p.handoffId !== c.handoffId ||
         p.signedReturnContext !== c.signedReturnContext ||
-        p.source.kind !== 'GM' ||
+        (p.source.kind !== 'GM' &&
+          !(c.operation === 'DEFER_BINDING' && p.source.kind === 'SELECTOR')) ||
         p.source.origin.returnFormId !== 'CMP-009' ||
-        p.target.kind !== 'CANDIDATE' ||
-        p.target.requestOrNull !== null ||
-        p.target.networkScopeIdOrNull !== null ||
+        (p.target.kind !== 'SELECTOR' &&
+          (p.target.kind !== 'CANDIDATE' ||
+            p.target.requestOrNull !== null ||
+            p.target.networkScopeIdOrNull !== null)) ||
+        (c.operation === 'DEFER_BINDING'
+          ? !p.pendingContinuationId ||
+            p.pendingContinuationId !== c.pendingContinuationId ||
+            !st.bindingContinuations.some(
+              (row) => row.pendingContinuationId === c.pendingContinuationId,
+            )
+          : p.pendingContinuationId !== undefined) ||
         !s.same(p.source.origin, p.target.origin)
       )
         return s.fail('FOREIGN_OWNER');
+      // Cancellation keeps the GM as both endpoints. The signed original curtain identifies its basis.
+      h.cancelledLibraryReturnId =
+        c.operation === 'CANCEL_CURTAIN' &&
+        p.target.kind === 'CANDIDATE' &&
+        p.target.basis === 'EXISTING_OWNER_LIBRARY'
+          ? r.handoffId
+          : null;
       next = {
         ...next,
         pending: {
           handoffId: r.handoffId,
           signedReturnContext: signature,
           source: p.source,
+          ...(p.target.kind === 'SELECTOR' || c.operation === 'DEFER_BINDING'
+            ? { bindingPhase: 'GM_RETURN' as const }
+            : {}),
           target: {
             kind: 'GM',
             origin: p.source.origin,
@@ -596,6 +834,36 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
       if (c.decision !== 'ACTIVATE_TARGET' && c.decision !== 'RETURN_INITIATOR')
         return s.fail('INVALID_INPUT');
       const active = pending.target;
+      if (pending.pendingContinuationId !== undefined) {
+        const continuation = st.bindingContinuations.find(
+          (row) => row.pendingContinuationId === pending.pendingContinuationId,
+        );
+        if (
+          !continuation ||
+          active.kind !== 'CANDIDATE' ||
+          continuation.targetLocalOwnerId !== active.profile.targetLocalOwnerId ||
+          continuation.targetProfileLabel !== active.profile.targetProfileLabel ||
+          !s.same(h.bindingOrigins.get(continuation.pendingContinuationId), active.origin)
+        )
+          return s.fail('FOREIGN_OWNER');
+        next = {
+          ...next,
+          bindingContinuations: st.bindingContinuations.filter((row) => row !== continuation),
+        };
+        h.bindingOrigins.delete(continuation.pendingContinuationId);
+      }
+      if (active.kind === 'SELECTOR')
+        next = {
+          ...next,
+          selectorOrNull: {
+            contextId: s.uuid(r.selectorContextId),
+            selectorHandoffReceiptId: r.receiptId,
+            signedReturnContext: pending.signedReturnContext,
+            selectionRevision: r.revision,
+            formId: 'APP-004',
+            selectedFinals: [],
+          },
+        };
       if (c.role !== (active.kind === 'GM' ? 'gm' : 'player') || h.usedProofs.has(c.recipientProof))
         return s.fail('FOREIGN_OWNER');
       h.usedProofs.add(c.recipientProof);
@@ -604,7 +872,13 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
         active.destinationFormId === 'CMP-009' &&
         active.origin.returnFormId === 'CMP-009';
       if ((c.decision === 'RETURN_INITIATOR') !== gmReturn) return s.fail('FOREIGN_OWNER');
-      if (gmReturn && pending.source.kind === 'CANDIDATE' && !pending.source.requestOrNull)
+      h.cancelledLibraryReturnId = null;
+      if (
+        gmReturn &&
+        pending.source.kind === 'CANDIDATE' &&
+        pending.source.basis === undefined &&
+        !pending.source.requestOrNull
+      )
         h.returnedProfiles.set(
           pending.source.profile.targetLocalOwnerId + '/' + active.origin.campaignId,
           active.origin,
@@ -636,7 +910,84 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
         activeReceiptIdOrNull: r.receiptId,
         activeHandoffIdOrNull: c.handoffId,
         candidateAckReceiptIdOrNull: candidateAck,
+        candidateFromBinding:
+          active.kind === 'CANDIDATE' &&
+          (pending.pendingContinuationId !== undefined || linked?.fromBinding === true),
         candidateSelectionOrNull: selection,
+      };
+      break;
+    }
+    case 'SELECT_BINDING': {
+      const { selector } = verifiedSelector(st, c);
+      checkBindingFinals(c.selectedFinals, h.characters);
+      next = {
+        ...next,
+        selectorOrNull: {
+          ...selector,
+          selectedFinals: c.selectedFinals,
+          selectionRevision: r.revision,
+          formId: 'APP-003',
+        },
+      };
+      break;
+    }
+    case 'BIND': {
+      const { active: target } = verifiedSelector(st, c);
+      const p = c.payload,
+        binding = r.binding;
+      if (
+        !binding ||
+        binding.bindingReceiptId !== r.receiptId ||
+        binding.targetLocalOwnerId !== p.targetLocalOwnerId ||
+        binding.targetProfileLabel !== p.targetProfileLabel ||
+        !s.same(binding.selectedFinals, p.selectedFinals)
+      )
+        return s.fail('FOREIGN_OWNER');
+      checkBindingFinals(p.selectedFinals, h.characters);
+      s.uuid(binding.grantId);
+      const id = s.uuid(binding.pendingContinuationId);
+      for (const row of p.selectedFinals) h.characters.set(row.sourceUuid, p.targetLocalOwnerId);
+      h.bindingOrigins.set(id, target.origin);
+      h.returnedProfiles.delete(p.targetLocalOwnerId + '/' + target.origin.campaignId);
+      next = {
+        ...next,
+        active: null,
+        activeProof: null,
+        activeReceiptIdOrNull: null,
+        activeHandoffIdOrNull: null,
+        bindingContinuations: [
+          ...st.bindingContinuations,
+          { ...target.profile, pendingContinuationId: id },
+        ],
+        pending: bindingTarget(target, target.profile, id, r, signature),
+      };
+      break;
+    }
+    case 'RESUME_BINDING': {
+      const continuation = st.bindingContinuations.find((row) => s.same(row, c.continuation));
+      const gm = st.active;
+      if (
+        !continuation ||
+        gm?.kind !== 'GM' ||
+        !s.same(gm.origin, c.origin) ||
+        !s.same(h.bindingOrigins.get(continuation.pendingContinuationId), c.origin)
+      )
+        return s.fail('FOREIGN_OWNER');
+      const { targetLocalOwnerId, targetProfileLabel } = continuation;
+      next = {
+        ...next,
+        active: null,
+        activeProof: null,
+        activeReceiptIdOrNull: null,
+        activeHandoffIdOrNull: null,
+        gmDestinationConfirmed: false,
+        pending: bindingTarget(
+          gm,
+          { targetLocalOwnerId, targetProfileLabel },
+          continuation.pendingContinuationId,
+          r,
+          signature,
+        ),
       };
       break;
     }
@@ -670,6 +1021,7 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
           candidateAckReceiptId: c.candidateAckReceiptId,
           ownerId,
           campaignId: st.active.origin.campaignId,
+          ...(st.candidateFromBinding ? { fromBinding: true } : {}),
         });
         next = {
           ...next,
@@ -760,21 +1112,27 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
     next = { ...next, gmDestinationConfirmed: false };
   if (c.operation !== 'RETURN_SETUP' && next.setupReturnReceiptIdOrNull !== null)
     next = { ...next, setupReturnReceiptIdOrNull: null };
+  if (next.active?.kind !== 'SELECTOR') next = { ...next, selectorOrNull: null };
   if (next.active?.kind !== 'CANDIDATE') {
-    next = { ...next, candidateContextIdOrNull: null };
+    next = { ...next, candidateContextIdOrNull: null, candidateFromBinding: false };
   } else if (c.operation === 'ACK' && next.active?.kind === 'CANDIDATE') {
     next = { ...next, candidateContextIdOrNull: s.uuid(r.candidateContextId) };
   }
   h.state = next;
 }
 function history(db: Db, device: string, commandId?: string): History {
+  let installationId: string | undefined;
   const h: History = {
     state: empty(),
     scopes: [],
     returnedProfiles: new Map(),
+    bindingOrigins: new Map(),
+    bindingReceipts: new Map(),
     characters: new Map(),
     cursors: new Map(),
     usedProofs: new Set(),
+    gmOriginProofs: new Set(),
+    cancelledLibraryReturnId: null,
     found: null,
     digest: null,
     setupAuthority: null,
@@ -783,7 +1141,31 @@ function history(db: Db, device: string, commandId?: string): History {
     if ('hostLocal' in event.body) {
       const body = event.body as HostBody;
       if (body.hostLocal !== 1) return s.fail();
+      const libraryEntry =
+        body.command.operation === 'BEGIN' &&
+        body.command.target.kind === 'CANDIDATE' &&
+        body.command.target.basis === 'EXISTING_OWNER_LIBRARY';
+      if (libraryEntry !== (body.receipt.ownerLibraryInstallationId !== undefined)) return s.fail();
+      if (libraryEntry) {
+        installationId ??= readDeviceInstallationIdentity(db, device)?.keyFingerprintSha256;
+        if (body.receipt.ownerLibraryInstallationId !== installationId)
+          return s.fail('FOREIGN_OWNER');
+      }
+      if ((body.command.operation === 'BIND') !== (body.receipt.binding !== undefined))
+        return s.fail();
+      if (body.command.operation === 'BIND' && body.command.payload.deviceId !== device)
+        return s.fail('FOREIGN_OWNER');
       const released = releasedCandidateScope(h, body.command);
+      const submitted = bindingSubmitReturn(h, body.command);
+      const bindingAck = body.receipt.bindingSubmitAck;
+      if (
+        Boolean(submitted) !== Boolean(bindingAck) ||
+        (submitted &&
+          bindingAck &&
+          acknowledgedEventsHash(db, device, submitted.networkScopeId, bindingAck.eventId) !==
+            bindingAck.eventsSha256)
+      )
+        return s.fail();
       const source = body.command.operation === 'BEGIN' ? body.command.retireReturnFrom : undefined;
       const cancelled = source === 'NET-003';
       const proof = body.receipt.cancelledRequest;
@@ -835,12 +1217,24 @@ function history(db: Db, device: string, commandId?: string): History {
         if (s.sha(s.canonical(close)) !== body.receipt.closedTabReceiptSha256) return s.fail();
       } else if (body.receipt.closedTabReceiptSha256 !== undefined) return s.fail();
       transition(h, body.command, body.receipt, event.signature);
+      if (body.command.operation === 'BIND') {
+        h.bindingReceipts.set(body.command.commandId, {
+          selectorProof: s.hash(body.command.activeProof),
+          installationId: body.command.payload.installationId,
+          receipt: body.receipt,
+        });
+      }
       if (body.receipt.commandId === commandId) h.found = body;
     } else {
       if (event.body.receipt.commandId === commandId) return s.fail('IDEMPOTENCY_CONFLICT');
       if (event.body.receipt.kind === 'ACK')
         h.usedProofs.add(s.hash(s.object(event.body.command)['recipientProof']));
-      h.state = { ...empty(), profiles: h.state.profiles, revision: event.body.receipt.revision };
+      h.state = {
+        ...empty(),
+        profiles: h.state.profiles,
+        bindingContinuations: h.state.bindingContinuations,
+        revision: event.body.receipt.revision,
+      };
       h.setupAuthority = null;
     }
     h.digest = event.digest;
@@ -863,7 +1257,13 @@ export function hostLocalSeatPresentAtStartup(db: Db): boolean {
 }
 type OwnershipIndex = Pick<
   History,
-  'state' | 'scopes' | 'characters' | 'returnedProfiles' | 'cursors'
+  | 'state'
+  | 'scopes'
+  | 'characters'
+  | 'returnedProfiles'
+  | 'cursors'
+  | 'bindingOrigins'
+  | 'bindingReceipts'
 > & {
   terminalRead: { requestId: string; value: ReturnType<typeof readLocalAdmissionTerminal> } | null;
 };
@@ -897,8 +1297,25 @@ function withOwnershipIndex<T>(
       return select(known.index, !nested);
     const index = seatHandoffJournalPresent(db)
       ? s.read(db, device, () => {
-          const { scopes, characters, returnedProfiles, state, cursors } = history(db, device);
-          return { scopes, characters, returnedProfiles, state, cursors, terminalRead: null };
+          const {
+            scopes,
+            characters,
+            returnedProfiles,
+            state,
+            cursors,
+            bindingOrigins,
+            bindingReceipts,
+          } = history(db, device);
+          return {
+            scopes,
+            characters,
+            returnedProfiles,
+            state,
+            cursors,
+            bindingOrigins,
+            bindingReceipts,
+            terminalRead: null,
+          };
         })
       : null;
     const result = select(index, !nested);
@@ -909,6 +1326,182 @@ function withOwnershipIndex<T>(
 }
 function ownershipIndex(db: Db, device: string) {
   return withOwnershipIndex(db, device, (index) => index);
+}
+/** A lost reply can be read by its issuing selector without granting that selector a current delivery. */
+export function readHostBindingReceiptForSelector(
+  db: Db,
+  device: string,
+  commandId: string,
+  selectorProof: string,
+) {
+  const saved = ownershipIndex(db, device)?.bindingReceipts.get(commandId);
+  if (
+    !saved ||
+    saved.selectorProof !== selectorProof ||
+    readDeviceInstallationIdentity(db, device)?.keyFingerprintSha256 !== saved.installationId
+  )
+    return null;
+  return structuredClone(saved.receipt);
+}
+export function readHostBindingContinuations(
+  db: Db,
+  device: string,
+  origin: HostSeatOrigin,
+): readonly HostBindingContinuation[] {
+  const index = ownershipIndex(db, device);
+  if (!index) return [];
+  return structuredClone(
+    index.state.bindingContinuations.filter((row) =>
+      s.same(index.bindingOrigins.get(row.pendingContinuationId), origin),
+    ),
+  );
+}
+function pendingBinding(
+  index: Pick<History, 'state' | 'bindingOrigins'>,
+  profileId: string,
+  campaignId: string,
+) {
+  return index.state.bindingContinuations.some(
+    (row) =>
+      row.targetLocalOwnerId === profileId &&
+      index.bindingOrigins.get(row.pendingContinuationId)?.campaignId === campaignId,
+  );
+}
+export function hostLocalProfileHasPendingBinding(
+  db: Db,
+  device: string,
+  profileId: string,
+  campaignId: string,
+) {
+  const index = ownershipIndex(db, device);
+  return index !== null && pendingBinding(index, profileId, campaignId);
+}
+function currentDeviceFinal(db: Db, device: string, id: string): boolean {
+  const final = db.prepare<[string], { lifecycle_state: string }>(
+    'SELECT lifecycle_state FROM local_character WHERE local_character_id=?',
+  );
+  if (
+    final.get(id)?.lifecycle_state !== 'FINAL' ||
+    readLocalCharacterOwner(db, id)?.ownerDeviceId !== device
+  )
+    return false;
+  loadLocalCharacterCheckpoint(db, id);
+  return true;
+}
+function hasFinal(
+  db: Db,
+  device: string,
+  characters: ReadonlyMap<string, string>,
+  profileId: string,
+) {
+  for (const [id, owner] of characters)
+    if (owner === profileId && currentDeviceFinal(db, device, id)) return true;
+  return false;
+}
+export function hostLocalProfileHasFinal(db: Db, device: string, profileId: string) {
+  return withOwnershipIndex(
+    db,
+    device,
+    (index) => index !== null && hasFinal(db, device, index.characters, profileId),
+  );
+}
+export function readHostLocalSelectedFinals(
+  db: Db,
+  device: string,
+  profileId: string,
+  selected: readonly string[],
+): readonly string[] {
+  if (!selected.length) return [];
+  return withOwnershipIndex(db, device, (index) =>
+    selected.filter(
+      (id) => index?.characters.get(id) === profileId && currentDeviceFinal(db, device, id),
+    ),
+  );
+}
+function verifyCampaignCreator(db: Db, device: string, origin: HostSeatOrigin) {
+  readCampaignCreationOrigin(db, origin.gmContextId, origin.campaignId, (owner) => {
+    if (owner.ownerDeviceId !== device) s.fail('FOREIGN_OWNER');
+  });
+}
+function verifyCurrentCampaign(db: Db, device: string, origin: HostSeatOrigin) {
+  const cursor = readCampaignCreationCursor(db, origin.gmContextId);
+  const checkpoint = loadCampaignCheckpoint(db, origin.campaignId);
+  const snapshot = s.object(JSON.parse(checkpoint.snapshotJson) as unknown);
+  const lifecycle = s.object(snapshot['campaign'])['lifecycleState'];
+  if (
+    (lifecycle !== 'PAUSED' && lifecycle !== 'HOSTING') ||
+    readActiveLocalGmContext(db, device)?.gmLocalContextId !== origin.gmContextId ||
+    cursor.ownerDeviceId !== device ||
+    !['QUEUE', 'ADMISSION', 'CAMPAIGN'].includes(cursor.kind) ||
+    cursor.targetId !== origin.campaignId
+  )
+    return s.fail('FOREIGN_OWNER');
+  verifyCampaignCreator(db, device, origin);
+}
+export function hostLocalCampaignBoundarySafe(db: Db, device: string, campaignId: string): boolean {
+  // An acknowledged request can wait for the GM of this campaign while another profile uses the device.
+  return hostLocalCampaignOperationsSettled(db, device, campaignId, () => false);
+}
+function profileCanReenter(
+  db: Db,
+  device: string,
+  index: Pick<History, 'scopes' | 'state' | 'characters' | 'bindingOrigins'>,
+  profileId: string,
+  campaignId: string,
+) {
+  return (
+    !pendingBinding(index, profileId, campaignId) &&
+    hasFinal(db, device, index.characters, profileId) &&
+    hostLocalCampaignOperationsSettled(db, device, campaignId, (id) =>
+      index.scopes.some(
+        (scope) =>
+          scope.networkScopeId === id &&
+          scope.ownerId === profileId &&
+          scope.campaignId === campaignId &&
+          !scope.released,
+      ),
+    )
+  );
+}
+export function hostLocalProfileCanReenter(
+  db: Db,
+  device: string,
+  profileId: string,
+  campaignId: string,
+) {
+  return withOwnershipIndex(
+    db,
+    device,
+    (index) => index !== null && profileCanReenter(db, device, index, profileId, campaignId),
+  );
+}
+function campaignRelease(
+  db: Db,
+  device: string,
+  index: Pick<History, 'state'>,
+  origin: HostSeatOrigin,
+) {
+  if (
+    index.state.pending ||
+    index.state.setupOrNull ||
+    index.state.active?.kind !== 'GM' ||
+    !s.same(index.state.active.origin, origin)
+  )
+    return null;
+  verifyCampaignCreator(db, device, origin);
+  const checkpoint = loadCampaignCheckpoint(db, origin.campaignId);
+  const snapshot = s.object(JSON.parse(checkpoint.snapshotJson) as unknown);
+  const lifecycle = s.object(snapshot['campaign'])['lifecycleState'];
+  if (lifecycle !== 'COMPLETED' && lifecycle !== 'IMMUTABLE_ARCHIVE') return null;
+  if (!hostLocalCampaignOperationsSettled(db, device, origin.campaignId)) return null;
+  return { origin, checkpointSha256: s.sha(s.canonical(checkpoint)) };
+}
+export function readHostLocalCampaignRelease(db: Db, device: string, origin: HostSeatOrigin) {
+  return withOwnershipIndex(
+    db,
+    device,
+    (index) => index && campaignRelease(db, device, index, origin),
+  );
 }
 export function readHostLocalScopeOwner(db: Db, device: string, scope: string): string | null {
   return (
@@ -1035,13 +1628,23 @@ function commit(db: Db, device: string, c: Command, guard: Guard) {
           s.guarded(db, guard, h.state, 'REPLAY');
           return { receipt: h.found.receipt, replayed: true };
         }
+        if (c.operation === 'SETUP' && c.releaseFrom !== undefined) {
+          const prior = campaignRelease(db, device, h, c.releaseFrom.origin);
+          if (!prior || !s.same(prior, c.releaseFrom)) return s.fail('FOREIGN_OWNER');
+          verifyCurrentCampaign(db, device, c.origin);
+        }
+        const receiptId = randomUUID();
         let r: SeatEventReceipt = {
           commandId: c.commandId,
-          receiptId: randomUUID(),
+          receiptId,
           kind:
             c.operation === 'ACK'
               ? 'ACK'
-              : c.operation === 'BEGIN' || c.operation === 'CANCEL_CURTAIN'
+              : c.operation === 'BEGIN' ||
+                  c.operation === 'CANCEL_CURTAIN' ||
+                  c.operation === 'DEFER_BINDING' ||
+                  c.operation === 'RESUME_BINDING' ||
+                  c.operation === 'BIND'
                 ? 'BEGIN'
                 : 'ROSTER',
           revision: h.state.revision + 1,
@@ -1054,8 +1657,79 @@ function commit(db: Db, device: string, c: Command, guard: Guard) {
           ...(c.operation === 'ACK' && h.state.pending?.target.kind === 'CANDIDATE'
             ? { candidateContextId: randomUUID() }
             : {}),
+          ...(c.operation === 'ACK' && h.state.pending?.target.kind === 'SELECTOR'
+            ? { selectorContextId: randomUUID() }
+            : {}),
+          ...(c.operation === 'BIND'
+            ? {
+                binding: {
+                  bindingReceiptId: receiptId,
+                  grantId: randomUUID(),
+                  pendingContinuationId: randomUUID(),
+                  targetLocalOwnerId: c.payload.targetLocalOwnerId,
+                  targetProfileLabel: c.payload.targetProfileLabel,
+                  selectedFinals: c.payload.selectedFinals,
+                },
+              }
+            : {}),
         };
+        if (c.operation === 'BIND' || c.operation === 'SELECT_BINDING') {
+          verifiedSelector(h.state, c);
+          if (c.operation === 'BIND') {
+            if (
+              c.payload.deviceId !== device ||
+              c.payload.installationId !==
+                readDeviceInstallationIdentity(db, device)?.keyFingerprintSha256
+            )
+              return s.fail('FOREIGN_OWNER');
+          }
+          const rows = c.operation === 'BIND' ? c.payload.selectedFinals : c.selectedFinals;
+          checkBindingFinals(rows, h.characters);
+          const final = db.prepare<[string], { lifecycle_state: string }>(
+            'SELECT lifecycle_state FROM local_character WHERE local_character_id=?',
+          );
+          for (const row of rows)
+            if (
+              final.get(row.sourceUuid)?.lifecycle_state !== 'FINAL' ||
+              readLocalCharacterOwner(db, row.sourceUuid)?.ownerDeviceId !== device
+            )
+              return s.fail('FOREIGN_OWNER');
+        }
         s.guarded(db, guard, h.state, 'APPLY');
+        const submitted = bindingSubmitReturn(h, c);
+        if (submitted) {
+          const delivery = s.deliveryHistory(
+            db,
+            { ownerDeviceId: device, networkScopeId: submitted.networkScopeId },
+            submitted.commandId,
+          );
+          const header = delivery.current.requestOrNull;
+          const ack = delivery.outbox?.acknowledgementOrNull;
+          const event = delivery.acknowledgementEvent;
+          if (
+            !header ||
+            header.closureOrNull ||
+            header.submitCommandId !== submitted.commandId ||
+            delivery.outbox?.intent.operation !== 'SUBMIT' ||
+            ack?.operation !== 'SUBMIT' ||
+            !event ||
+            ack.request.submitReceiptId !== header.submitReceiptId ||
+            delivery.outbox.intent.requestId !== header.requestId
+          )
+            return s.fail('FOREIGN_OWNER');
+          r = {
+            ...r,
+            bindingSubmitAck: {
+              eventId: event.input.eventId,
+              eventsSha256: acknowledgedEventsHash(
+                db,
+                device,
+                submitted.networkScopeId,
+                event.input.eventId,
+              ),
+            },
+          };
+        }
         const released = releasedCandidateScope(h, c);
         if (released !== null) {
           const scope = { ownerDeviceId: device, networkScopeId: released };
@@ -1214,11 +1888,8 @@ function commit(db: Db, device: string, c: Command, guard: Guard) {
             return s.fail('FOREIGN_OWNER');
         }
         if (c.operation === 'SELECTION') {
-          const row = db.prepare<[string], { lifecycle_state: string }>(
-            'SELECT lifecycle_state FROM local_character WHERE local_character_id=?',
-          );
           for (const id of c.selectedSourceUuids)
-            if (row.get(id)?.lifecycle_state !== 'FINAL') return s.fail('FOREIGN_OWNER');
+            if (!currentDeviceFinal(db, device, id)) return s.fail('FOREIGN_OWNER');
         }
         if (
           c.operation === 'RETURN_SETUP' &&
@@ -1233,6 +1904,47 @@ function commit(db: Db, device: string, c: Command, guard: Guard) {
             : c.operation === 'ACK'
               ? h.state.pending?.target
               : null;
+        const source = c.operation === 'ACK' ? h.state.pending?.source : h.state.active;
+        if (
+          (c.operation === 'BEGIN' || c.operation === 'ACK') &&
+          target?.kind === 'GM' &&
+          ((source?.kind === 'CANDIDATE' && source.basis === 'EXISTING_OWNER_LIBRARY') ||
+            (c.operation === 'ACK' && h.cancelledLibraryReturnId === c.handoffId))
+        ) {
+          verifyCurrentCampaign(db, device, target.origin);
+          if (
+            target.destinationFormId === 'CMP-009' &&
+            !hostLocalCampaignBoundarySafe(db, device, target.origin.campaignId)
+          )
+            return s.fail('UNAVAILABLE');
+        }
+        if (
+          c.operation === 'BEGIN' &&
+          c.target.kind === 'GM' &&
+          c.target.destinationFormId === 'CMP-009' &&
+          source?.kind === 'CANDIDATE' &&
+          source.basis === 'EXISTING_OWNER_LIBRARY'
+        ) {
+          for (const id of h.state.candidateSelectionOrNull?.selectedSourceUuids ?? []) {
+            if (
+              h.characters.get(id) !== source.profile.targetLocalOwnerId ||
+              !currentDeviceFinal(db, device, id)
+            )
+              return s.fail('FOREIGN_OWNER');
+          }
+        }
+        if (target?.kind === 'CANDIDATE' && target.basis === 'EXISTING_OWNER_LIBRARY') {
+          const profileId = target.profile.targetLocalOwnerId;
+          if (!profileCanReenter(db, device, h, profileId, target.origin.campaignId))
+            return s.fail('FOREIGN_OWNER');
+          verifyCurrentCampaign(db, device, target.origin);
+          if (c.operation === 'BEGIN')
+            r = {
+              ...r,
+              ownerLibraryInstallationId:
+                readDeviceInstallationIdentity(db, device)?.keyFingerprintSha256 ?? s.fail(),
+            };
+        }
         if (
           target?.kind === 'PLAYER' &&
           !readHostLocalRoster(db, device, target.origin.campaignId).some(
@@ -1248,6 +1960,7 @@ function commit(db: Db, device: string, c: Command, guard: Guard) {
           c.commandId,
           r.receiptId,
           ...(c.operation === 'ACK' ? [] : [r.handoffId]),
+          ...(r.binding ? [r.binding.grantId, r.binding.pendingContinuationId] : []),
         ])
           s.assertUnused(db, id);
         const body: HostBody = {
@@ -1281,6 +1994,14 @@ export const cancelHostLocalCandidateCurtain = (
   c: CancelCurtain,
   guard: Guard,
 ) => commit(db, device, { ...c, operation: 'CANCEL_CURTAIN' }, guard);
+export const selectHostBindingFinals = (db: Db, device: string, c: SelectBinding, guard: Guard) =>
+  commit(db, device, { ...c, operation: 'SELECT_BINDING' }, guard);
+export const bindHostLocalFinals = (db: Db, device: string, c: Bind, guard: Guard) =>
+  commit(db, device, { ...c, operation: 'BIND' }, guard);
+export const deferHostLocalBinding = (db: Db, device: string, c: DeferBinding, guard: Guard) =>
+  commit(db, device, { ...c, operation: 'DEFER_BINDING' }, guard);
+export const resumeHostLocalBinding = (db: Db, device: string, c: ResumeBinding, guard: Guard) =>
+  commit(db, device, { ...c, operation: 'RESUME_BINDING' }, guard);
 export const createHostSeatProfile = (db: Db, device: string, c: Create, guard: Guard) =>
   commit(db, device, { ...c, operation: 'PROFILE' }, guard);
 export const selectHostSeatProfile = (
