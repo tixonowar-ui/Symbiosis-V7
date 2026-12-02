@@ -454,11 +454,7 @@ export function seatRoster(frames: readonly string[]) {
   return view;
 }
 
-export async function verifyNeutralSurface(
-  page: Page,
-  frames: readonly string[],
-  forbidden: readonly string[],
-) {
+export async function seatSurfaces(page: Page, frames: readonly string[]) {
   const cached = await page.evaluate(async () => {
     // The fixture is compiled for Node, but this callback runs in Chrome.
     const { caches } = globalThis as typeof globalThis & {
@@ -489,7 +485,7 @@ export async function verifyNeutralSurface(
   expect(
     cached.filter((entry) => new URL(entry.url).pathname.startsWith('/campaign-art/')),
   ).toEqual([]);
-  const values = {
+  return {
     transport: frames.join('\n'),
     dom: await page.content(),
     accessibility: await page.locator('body').ariaSnapshot(),
@@ -497,6 +493,14 @@ export async function verifyNeutralSurface(
     sessionStorage: await page.evaluate(() => JSON.stringify(sessionStorage)),
     cachedResponses: JSON.stringify(cached),
   };
+}
+
+export async function verifyNeutralSurface(
+  page: Page,
+  frames: readonly string[],
+  forbidden: readonly string[],
+) {
+  const values = await seatSurfaces(page, frames);
   for (const [surface, content] of Object.entries(values)) {
     for (const value of forbidden)
       expect(content, surface + ' contains private seat data').not.toContain(value);

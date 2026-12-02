@@ -40,6 +40,11 @@ import {
 import { networkGmRequestProjectionValue } from '@shared/network-application-codec.js';
 import { type ConfirmedProjectionSnapshot } from '../../ws-client.js';
 import { campaignReadyReceiptValue } from '@shared/campaign-lobby.js';
+import {
+  hostAdmittedCopyProjectionValue,
+  isHostAdmittedCopyProjection,
+} from '@shared/host-admitted-copy.js';
+import { ownerReconnectCheck } from './owner-reconnect-witness.js';
 
 export type OwnerBrowserCommand = AdmissionOwnerCommand | CampaignReadyBrowserRequest;
 export type AdmissionBrowserRequest = WorkflowCommandRequestMessage<
@@ -217,6 +222,8 @@ export function admissionOwnerDecisionDestination(
       return (
         copy !== undefined &&
         campaignOwnerMatchesCopy(next, copy) &&
+        (!isHostAdmittedCopyProjection(next.projection) ||
+          next.projection['admissionReceiptId'] === remote.receiptId) &&
         next.revisions.stateRevision >= confirmedReceipt.revisions.stateRevision &&
         next.revisions.projectionRevision >= confirmedReceipt.revisions.projectionRevision
       );
@@ -579,6 +586,14 @@ export function campaignOwnerMonotonic(
   previous: ConfirmedProjectionSnapshot,
   reconnecting = false,
 ): boolean {
+  if (
+    isHostAdmittedCopyProjection(next.projection) ||
+    isHostAdmittedCopyProjection(previous.projection)
+  )
+    return (
+      (reconnecting || next.projection['contextId'] === previous.projection['contextId']) &&
+      ownerReconnectCheck(previous)(next)
+    );
   if (previous.formId === 'NET-005' && isCampaignOwnerProjection(next.projection)) {
     const p = previous.projection,
       n = next.projection;
@@ -681,6 +696,8 @@ export function campaignOwnerContinuesAdmission(
   current: ConfirmedProjectionSnapshot,
   admission: ConfirmedProjectionSnapshot,
 ): boolean {
+  if (isHostAdmittedCopyProjection(current.projection))
+    return ownerReconnectCheck(admission)(current);
   if (!isCampaignOwnerProjection(current.projection) || !isAdmissionOwnerForm(admission.formId))
     return false;
   const old = admissionOwnerProjectionValue(admission.formId, admission.projection),
@@ -729,6 +746,8 @@ export function campaignOwnerMatchesCopy(
   current: ConfirmedProjectionSnapshot,
   copy: AdmissionPlayerCopyResult,
 ): boolean {
+  if (isHostAdmittedCopyProjection(current.projection))
+    return lobbyJsonEqual(hostAdmittedCopyProjectionValue(current.projection).selectedCopy, copy);
   if (!isCampaignOwnerProjection(current.projection)) return false;
   const p = current.projection,
     peace = p['projectionVariant'] === 'PEACE_SNAPSHOT';
@@ -817,9 +836,11 @@ export function lobbyReadyDestination(
       next.projection['pendingCommandIdOrNull'] === null &&
       (next.formId === 'PLY-001' ||
         (next.formId === 'NET-027' &&
-          admissionOwnerProjectionValue('NET-027', next.projection)['receiptOrNull'] !== null) ||
-        campaignLobbyPlayerProjectionValue(next.projection).lobby.readinessRevision >=
-          remote.readinessRevision) &&
+          (isHostAdmittedCopyProjection(next.projection) ||
+            admissionOwnerProjectionValue('NET-027', next.projection)['receiptOrNull'] !== null)) ||
+        (next.projection['projectionVariant'] === 'LOBBY_SNAPSHOT' &&
+          campaignLobbyPlayerProjectionValue(next.projection).lobby.readinessRevision >=
+            remote.readinessRevision)) &&
       (['stateRevision', 'projectionRevision', 'actorVisibilityRevision'] as const).every(
         (key) => next.revisions[key] >= receipt.revisions[key],
       )
@@ -831,6 +852,10 @@ export function lobbyReadyDestination(
   );
 }
 export function campaignOwnerSnapshotValue(form: string, projection: JsonObject) {
+  if (isHostAdmittedCopyProjection(projection)) {
+    if (form !== 'NET-027' && form !== 'NET-006') throw Error('Invalid admitted copy form');
+    return hostAdmittedCopyProjectionValue(projection);
+  }
   if (form === 'PLY-001') return campaignPeaceProjectionValue(projection);
   if (form === 'NET-006') return campaignLobbyPlayerProjectionValue(projection);
   throw Error('Unknown campaign owner form');

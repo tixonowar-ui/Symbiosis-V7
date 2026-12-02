@@ -5136,6 +5136,17 @@ function decodeNativeSnapshot(
     try {
       const p = campaignOwnerSnapshotValue(base.formId, base.roleFilteredPayload);
       if (
+        (activeHost &&
+          (activeHost.target.kind !== 'PLAYER' ||
+            p.contextId !== activeHost.target.targetLocalOwnerId)) ||
+        (p.projectionVariant === 'HOST_ADMITTED_COPY' &&
+          (activeHost?.target.kind !== 'PLAYER' ||
+            p.targetLocalOwnerId !== activeHost.target.targetLocalOwnerId ||
+            base.routeBindings.length !== 1 ||
+            base.routeBindings[0]?.source !== 'inherited' ||
+            base.routeBindings[0]?.parameterIndex !== 0)) ||
+        (p.projectionVariant === 'LOBBY_SNAPSHOT' &&
+          p.targetLocalOwnerId !== (activeHost ? p.contextId : undefined)) ||
         (message.presentation.layers.length !== 0 && base.formId !== 'PLY-001') ||
         base.routeBindings[0]?.value !== p.campaignId ||
         !sameNetworkRevisions(message.revisions, p) ||
@@ -5145,15 +5156,21 @@ function decodeNativeSnapshot(
       )
         return unrecognized('$.presentation', null);
       const expected =
-        base.formId === 'PLY-001'
-          ? base.availableActionKeys.includes('PLY-001::CTA::015') &&
-            executableWorkflowCommandIds.includes(ORDINARY_SEAT_ACK)
-            ? ['PLY-001::CTA::015' as const]
-            : []
-          : campaignLobbyPlayerActions(
-              campaignLobbyPlayerProjectionValue(base.roleFilteredPayload),
-              executableWorkflowCommandIds,
-            );
+        p.projectionVariant === 'HOST_ADMITTED_COPY'
+          ? [
+              base.formId === 'NET-006'
+                ? ('NET-006::CTA::001' as const)
+                : ('NET-027::CTA::001' as const),
+            ]
+          : base.formId === 'PLY-001'
+            ? base.availableActionKeys.includes('PLY-001::CTA::015') &&
+              executableWorkflowCommandIds.includes(ORDINARY_SEAT_ACK)
+              ? ['PLY-001::CTA::015' as const]
+              : []
+            : campaignLobbyPlayerActions(
+                campaignLobbyPlayerProjectionValue(base.roleFilteredPayload),
+                executableWorkflowCommandIds,
+              );
       const actions = exactSymbiontActionKeys(
         base.availableActionKeys,
         expected,
@@ -5168,6 +5185,8 @@ function decodeNativeSnapshot(
     try {
       const p = admissionOwnerProjectionValue(base.formId, base.roleFilteredPayload);
       if (
+        activeHost?.target.kind === 'PLAYER' ||
+        (activeHost && p['decision'] === 'ACCEPT') ||
         message.presentation.layers.length !== 0 ||
         base.routeBindings.length !== 1 ||
         base.routeBindings[0]?.parameterIndex !== 0 ||

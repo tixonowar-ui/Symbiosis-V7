@@ -34,8 +34,11 @@ import { readEmptySeatReturn } from './forms/ply/ordinary-seat-client.js';
 import { NETWORK_CONTEXT_STORAGE_KEY } from './forms/net/network-application.js';
 import {
   admissionBrowserReceipt,
+  admissionOwnerBrowserCommand,
+  admissionOwnerDecisionDestination,
   type AdmissionBrowserRequest,
 } from './forms/net/admission-client.js';
+import { ownerCommandWitness, ownerReconnectCheck } from './forms/net/owner-reconnect-witness.js';
 import type { ConfirmedProjectionSnapshot } from './ws-client.js';
 import { GM_CONTEXT_STORAGE_KEY } from './forms/cmp/campaign-create.js';
 import { presentedFormDefinition } from './forms/index.js';
@@ -436,7 +439,7 @@ function receipt(
 }
 
 describe('host-local admitted player Ready delivery', () => {
-  const p = lobbyFixture.lobbySource;
+  const p = { ...lobbyFixture.lobbySource, targetLocalOwnerId: lobbyFixture.lobbySource.contextId };
   const v = {
     stateRevision: p.stateRevision,
     projectionRevision: p.projectionRevision,
@@ -464,11 +467,11 @@ describe('host-local admitted player Ready delivery', () => {
       revisions: v,
     });
   function frame(
-    reason: 'RECONNECT' | 'HOST_SYSTEM_EVENT' | 'COMMAND_DESTINATION',
+    reason: 'RECONNECT' | 'HOST_SYSTEM_EVENT' | 'COMMAND_DESTINATION' | 'FORM_ACTION',
     correlationId: string,
-    body = p,
-    grant: JsonObject = player,
-    withReturn = true,
+    body: typeof lobbyFixture.lobbySource = p,
+    grant: JsonObject | null = player,
+    withReturn = grant !== null,
   ): ProjectionSnapshotV2Message {
     return {
       messageType: 'projection.snapshot',
@@ -493,19 +496,251 @@ describe('host-local admitted player Ready delivery', () => {
           ],
           roleFilteredPayload: body,
         },
-        layers: [
-          {
-            formId: 'PLY-029',
-            formType: 'component',
-            routeTemplate: '@component/ply-029',
-            routeBindings: [],
-            availableActionKeys: [],
-            roleFilteredPayload: grant,
-          },
-        ],
+        layers:
+          grant === null
+            ? []
+            : [
+                {
+                  formId: 'PLY-029',
+                  formType: 'component',
+                  routeTemplate: '@component/ply-029',
+                  routeBindings: [],
+                  availableActionKeys: [],
+                  roleFilteredPayload: grant,
+                },
+              ],
       },
     };
   }
+  function selectedProjection() {
+    const source = lobbyFixture.admissionSource,
+      receipt = lobbyFixture.admissionReceipt.receipt.result.remoteReceipt,
+      diff = source.fullCampaignCopyDiffs[0]!,
+      items = new Set(
+        [diff.beforeSheet, diff.afterSheet].flatMap((sheet) =>
+          sheet.inventoryReview.entries.flatMap(({ item }) =>
+            item.kind === 'CATALOG' ? [item.itemTypeId] : [],
+          ),
+        ),
+      );
+    return {
+      ...v,
+      projectionVariant: 'HOST_ADMITTED_COPY',
+      contextId: p.contextId,
+      targetLocalOwnerId: p.contextId,
+      deviceId: p.deviceId,
+      networkScopeId: p.networkScopeId,
+      campaignId: p.campaignId,
+      controllerSeat: p.controllerSeat,
+      requestIdOrNull: p.requestIdOrNull,
+      admissionBatchId: p.admissionBatchId,
+      admissionReceiptId: receipt.receiptId,
+      proposalRevision: receipt.proposalRevision,
+      proposalChecksum: receipt.proposalChecksum,
+      selectedDiff: diff,
+      selectedCopy: receipt.copies[0]!,
+      campaignStatus: p.campaignStatus,
+      groupLabels: source.publication.groupLabels,
+      itemLabels: source.itemLabels.filter(({ itemTypeId }) => items.has(itemTypeId)),
+      technicalSessionAvailable: true,
+      pendingCommandIdOrNull: null,
+    };
+  }
+  it('binds the first admitted copy to the exact decision after losing the lobby observation', () => {
+    const before = {
+      formId: 'NET-027',
+      path: '/',
+      layers: [],
+      projection: lobbyFixture.admissionSource,
+      revisions: {
+        stateRevision: lobbyFixture.admissionSource.stateRevision,
+        projectionRevision: lobbyFixture.admissionSource.projectionRevision,
+        actorVisibilityRevision: lobbyFixture.admissionSource.actorVisibilityRevision,
+      },
+      availableActionKeys: ['NET-027::CTA::003'],
+      executableWorkflowCommandIds: ['UI-CMD-ADMISSION-PLAYER-DECIDE'],
+    } as const;
+    const terminal = lobbyFixture.admissionReceipt.receipt,
+      request = admissionOwnerBrowserCommand(before, 'NET-027::CTA::003', terminal.commandId),
+      witness = ownerCommandWitness(before, request),
+      proof = witness.checkReceipt(terminal),
+      selected = selectedProjection();
+    for (const [payload, expected] of [
+      [selected, true],
+      [{ ...selected, admissionReceiptId: SESSION }, false],
+      [{ ...selected, proposalRevision: selected.proposalRevision + 1 }, false],
+      [{ ...selected, selectedDiff: { ...selected.selectedDiff, sourceUuid: SESSION } }, false],
+    ] as const) {
+      const next = { ...before, formId: 'NET-006', revisions: v, projection: payload } as const;
+      expect(witness.matchesDestination(next, proof, true)).toBe(expected);
+      expect(admissionOwnerDecisionDestination(next, request, before, terminal, true)).toBe(
+        expected,
+      );
+    }
+    const reading = { ...before, revisions: v, projection: selected };
+    const peace = {
+      ...reading,
+      formId: 'PLY-001',
+      revisions: lobbyFixture.peace,
+      projection: lobbyFixture.peace,
+    } as const;
+    expect(ownerReconnectCheck(reading)(peace)).toBe(true);
+    expect(
+      ownerReconnectCheck(peace)({
+        ...reading,
+        revisions: {
+          stateRevision: peace.revisions.stateRevision + 1,
+          projectionRevision: peace.revisions.projectionRevision + 1,
+          actorVisibilityRevision: peace.revisions.actorVisibilityRevision,
+        },
+        projection: { ...selected, campaignStatus: 'HOSTING' },
+      }),
+    ).toBe(false);
+  });
+  it('opens and resumes the admitted copy and returns to the same controller lobby', async () => {
+    writeHostDelivery({
+      kind: 'ACTIVE',
+      key: 'a'.repeat(64),
+      receiptId: player.receiptId,
+      revision: player.revision,
+      targetFingerprint: reconnectFingerprint(player.target),
+    });
+    const { socket, states, connection } = await openNetworkTransport(p.deviceId);
+    const publish = (s: Socket, message: ProjectionSnapshotV2Message) => {
+      if (message.presentation.assignment.reason === 'RECONNECT')
+        s.message({
+          messageType: 'session.reconnect.capabilities',
+          protocolVersion: 2,
+          reconnectRequestId: message.presentation.assignment.correlationId,
+          revisions: message.revisions,
+          executableWorkflowCommandIds: [HOST_SEAT_ACK, readyCommand],
+        });
+      s.message(message);
+    };
+    publish(socket, frame('RECONNECT', sent(socket)['requestId'] as string));
+    expect(connection.requestFormAction('NET-006::CTA::001')).toEqual({ ok: true });
+    const selected = selectedProjection(),
+      revisions = {
+        ...v,
+        stateRevision: v.stateRevision + 1,
+        projectionRevision: v.projectionRevision + 1,
+      },
+      details = { ...selected, ...revisions };
+    const review = (reason: 'FORM_ACTION' | 'RECONNECT', id: string) => {
+      const origin = frame(reason, id);
+      return {
+        ...origin,
+        revisions,
+        presentation: {
+          ...origin.presentation,
+          base: {
+            ...origin.presentation.base,
+            formId: 'NET-027',
+            routeTemplate: presentedFormDefinition('NET-027')!.route,
+            availableActionKeys: ['NET-027::CTA::001'],
+            roleFilteredPayload: details,
+          },
+        },
+      } satisfies ProjectionSnapshotV2Message;
+    };
+    publish(socket, review('FORM_ACTION', sent(socket)['navigationRequestId'] as string));
+    expect(states.at(-1)).toMatchObject({
+      kind: 'ready',
+      snapshot: { formId: 'NET-027', projection: details },
+    });
+    socket.drop();
+    expect(states.at(-1)).toMatchObject({ kind: 'disconnected', snapshot: null });
+    expect(connection.reconnect()).toEqual({ ok: true });
+    const retry = Socket.instances.at(-1)!;
+    retry.open();
+    publish(retry, review('RECONNECT', sent(retry)['requestId'] as string));
+    expect(connection.requestFormAction('NET-027::CTA::001')).toEqual({ ok: true });
+    publish(
+      retry,
+      frame('FORM_ACTION', sent(retry)['navigationRequestId'] as string, {
+        ...p,
+        stateRevision: revisions.stateRevision + 1,
+        projectionRevision: revisions.projectionRevision + 1,
+      }),
+    );
+    const state = states.at(-1);
+    expect(state).toMatchObject({
+      kind: 'ready',
+      snapshot: { formId: 'NET-006', hostSeat: player },
+    });
+    if (state?.kind !== 'ready') throw Error('Missing acknowledged player lobby');
+    const witness = ownerReconnectCheck(state.snapshot);
+    expect(
+      witness({
+        ...state.snapshot,
+        formId: 'NET-027',
+        revisions: {
+          ...state.snapshot.revisions,
+          stateRevision: state.snapshot.revisions.stateRevision + 1,
+          projectionRevision: state.snapshot.revisions.projectionRevision + 1,
+        },
+        projection: {
+          ...details,
+          selectedCopy: { ...details.selectedCopy, groupIdOrNull: SESSION },
+        },
+      }),
+    ).toBe(false);
+  });
+  it.each([
+    ['ordinary device', false, false, true],
+    ['profile data without a local seat', false, true, false],
+    ['device data with a local player seat', true, false, false],
+    ['addressed profile and matching player seat', true, true, true],
+  ] as const)(
+    'checks the named lobby roster against the receiver on reconnect (%s)',
+    async (_case, physical, scoped, accepted) => {
+      if (physical)
+        writeHostDelivery({
+          kind: 'ACTIVE',
+          key: 'a'.repeat(64),
+          receiptId: player.receiptId,
+          revision: player.revision,
+          targetFingerprint: reconnectFingerprint(player.target),
+        });
+      else window.sessionStorage.setItem(NETWORK_CONTEXT_STORAGE_KEY, p.networkScopeId);
+      const { states, socket } = await openNetworkTransport(p.deviceId);
+      const id = sent(socket)[physical ? 'requestId' : 'reconnectRequestId'] as string;
+      const foreign = {
+        ...p.lobby.ownCopies[0]!,
+        campaignCharacterId: SESSION,
+        name: 'Чужой лист',
+      };
+      const includedCampaignCharacterIds = [
+        ...p.lobby.includedCampaignCharacterIds,
+        SESSION,
+      ].sort();
+      const body = {
+        ...(scoped ? p : lobbyFixture.lobbySource),
+        lobby: {
+          ...p.lobby,
+          ownCopies: scoped ? p.lobby.ownCopies : [...p.lobby.ownCopies, foreign],
+          includedCampaignCharacterIds,
+        },
+      };
+      socket.message({
+        messageType: 'session.reconnect.capabilities',
+        protocolVersion: 2,
+        reconnectRequestId: id,
+        revisions: v,
+        executableWorkflowCommandIds: physical ? [HOST_SEAT_ACK, readyCommand] : [readyCommand],
+      });
+      socket.message(frame('RECONNECT', id, body, physical ? player : null));
+      if (accepted) {
+        expect(states.at(-1)).toMatchObject({
+          kind: 'ready',
+          snapshot: { formId: 'NET-006', projection: body },
+        });
+      } else {
+        expect(states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
+        expect(states.some((state) => state.kind === 'ready')).toBe(false);
+      }
+    },
+  );
   it.each([
     ['same Ready', true, true, 0, 0, true],
     ['new Not ready', true, false, 2, 1, true],

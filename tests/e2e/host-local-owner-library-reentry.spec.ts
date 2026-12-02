@@ -16,6 +16,7 @@ import {
   deferAndReturn,
   manage,
   selectOriginals,
+  submitBoundOwner,
 } from '../fixtures/host-local-owner-browser.js';
 import { atlasControl, networkForm } from '../fixtures/network-admission-browser.js';
 import { verifyNeutralSurface } from '../fixtures/local-seat-browser.js';
@@ -248,25 +249,6 @@ async function bind(master: Page, owner: Page, ids: readonly string[]) {
   await click(owner, 'APP-003::CTA::008');
 }
 
-async function submitBoundOwner(master: Page, participant: Page, name: string, host: Host) {
-  const previous = host.inspect().requests.map((row) => row['request_id']);
-  await participant.getByRole('checkbox', { name, exact: true }).check();
-  for (const key of [
-    'APP-004::CTA::002',
-    'APP-003::CTA::009',
-    'NET-003::CTA::001',
-    'NET-004::CTA::002',
-  ])
-    await click(participant, key);
-  await click(master, 'PLY-030::CTA::001');
-  await expect(networkForm(master, 'NET-017')).toBeVisible();
-  const added = host.inspect().requests.filter((row) => !previous.includes(row['request_id']));
-  expect(added).toHaveLength(1);
-  const id = added[0]!['request_id'];
-  if (typeof id !== 'string') throw Error('Missing submitted owner request');
-  return id;
-}
-
 async function finishRejectedOwner(master: Page, participant: Page, requestId: string, host: Host) {
   await master.getByRole('radio', { name: 'Выбрать заявку ' + requestId, exact: true }).check();
   for (const key of [
@@ -346,7 +328,7 @@ test('two existing owners re-enter their own libraries in campaign B after the s
     expect(y.targetLocalOwnerId).not.toBe(x.targetLocalOwnerId);
     await bind(master, participant, [third]);
     await click(participant, 'PLY-030::CTA::004');
-    const yRequest = await submitBoundOwner(master, participant, names.get(third)!, host);
+    const yRequest = await submitBoundOwner(master, participant, [names.get(third)!], host);
     await host.assertOpenOwnerRequestBlocksRelease(firstCampaign);
     await finishRejectedOwner(master, participant, yRequest, host);
     await click(master, 'NET-017::CTA::006');
@@ -356,7 +338,7 @@ test('two existing owners re-enter their own libraries in campaign B after the s
     await click(master, 'CMP-009::CTA::006');
     await click(participant, 'PLY-030::CTA::004');
     await expect(networkForm(participant, 'APP-004')).toBeVisible();
-    const xRequest = await submitBoundOwner(master, participant, names.get(first)!, host);
+    const xRequest = await submitBoundOwner(master, participant, [names.get(first)!], host);
     await finishRejectedOwner(master, participant, xRequest, host);
     expect(host.inspectAdmissionPublication().gmDecisions).toMatchObject([
       { decision: 'REJECT' },

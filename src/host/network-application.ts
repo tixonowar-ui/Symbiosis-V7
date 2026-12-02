@@ -5745,11 +5745,21 @@ export function createGmNetworkRuntime(d: {
     let paired = sourceForPresentation(c, includeHistory);
     let source = paired.source;
     if (source.viewOrNull !== null && campaignPanelForm(source.viewOrNull.formId)) {
-      const own = source.scope;
-      const facts = (verified = source) => ({
-        kind: 'CAMPAIGN_PANEL',
-        ...lifecycleFacts(verified),
-      });
+      const own = source.scope,
+        formId = source.viewOrNull.formId;
+      const facts = (verified = source) => {
+        // An idle peer can disconnect without changing any lobby action or handoff prerequisite.
+        if (isCampaignLobbyGmForm(formId))
+          return {
+            kind: 'CAMPAIGN_LOBBY',
+            conflictingOperationPending:
+              pendingOperations(own.campaignId).pendingOperationCount > 0,
+            activeListenerEndpointOrNull: d.campaignNetwork.heldNetworkConfiguration(
+              own.campaignId,
+            ),
+          };
+        return { kind: 'CAMPAIGN_PANEL', ...lifecycleFacts(verified) };
+      };
       const currentFacts = facts(),
         connectionFactsSha256 = postSaveSha256(canonicalPostSaveJson(currentFacts));
       if (source.connectionFactsSha256OrNull !== connectionFactsSha256) {
@@ -5772,6 +5782,7 @@ export function createGmNetworkRuntime(d: {
           (actual) => {
             exact(authorityScope(c), own);
             exact(actual.scope, own);
+            exact(actual.viewOrNull?.formId, formId);
             exact(facts(actual), currentFacts);
           },
         );

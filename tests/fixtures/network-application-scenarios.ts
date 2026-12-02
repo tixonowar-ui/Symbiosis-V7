@@ -5730,6 +5730,76 @@ const preStartPanelCases = () => {
   beforeEach(async () => {
     await nav('CMP-006', 'CMP-006::CTA::001');
   });
+  it('keeps NET-016 navigation current after peer loss and invalidates it for pending work', async () => {
+    const { p, batch } = await submittedPlayer(h);
+    await nav('CMP-007', 'CMP-007::CTA::001');
+    gm.runtime.unwatch(gm.c);
+    const connected = () =>
+      h.runtime.requestConnectionFacts(h.campaignId, [batch.requestId])[0]!.connected;
+    const endpoint = h.runtime.heldNetworkConfiguration(h.campaignId);
+    expect(endpoint).not.toBeNull();
+    expect(connected()).toBe(true);
+    gm.runtime.refreshConnectionPresentation(gm.c);
+    const original = await gm.runtime.project(gm.c);
+    expect(original.base.availableActionKeys).toContain('NET-016::CTA::001');
+    const back = (revision: number) =>
+      ({
+        messageType: 'navigation.form-action',
+        protocolVersion: 2,
+        navigationRequestId: randomUUID(),
+        sourceFormId: 'NET-016',
+        actionKey: 'NET-016::CTA::001',
+        expectedProjectionRevision: revision,
+      }) as const;
+
+    p.disconnect();
+    await expect.poll(connected).toBe(false);
+    expect(h.runtime.heldNetworkConfiguration(h.campaignId)).toEqual(endpoint);
+    expect(h.runtime.operationCounts(h.campaignId).pendingOperationCount).toBe(0);
+    gm.runtime.refreshConnectionPresentation(gm.c);
+    const lost = await gm.runtime.project(gm.c);
+    expect(lost.revisions).toEqual(original.revisions);
+    expect(lost.base).toEqual(original.base);
+    const currentNavigation = back(original.revisions.projectionRevision);
+    await gm.send(currentNavigation);
+    expect(gm.sent[0]).toMatchObject({
+      messageType: 'projection.snapshot',
+      presentation: {
+        assignment: { correlationId: currentNavigation.navigationRequestId, reason: 'FORM_ACTION' },
+        base: { formId: 'CMP-007' },
+      },
+    });
+
+    const idle = await nav('CMP-007', 'CMP-007::CTA::001');
+    gm.runtime.unwatch(gm.c);
+    const stale = back(idle.revisions.projectionRevision);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const pending = gm.gmScheduler.wire(gm.c, () => gate);
+    try {
+      gm.runtime.refreshConnectionPresentation(gm.c);
+      const blocked = await gm.runtime.project(gm.c);
+      expect(blocked.revisions).toEqual({
+        ...idle.revisions,
+        projectionRevision: idle.revisions.projectionRevision + 1,
+      });
+      expect(blocked.base.roleFilteredPayload['conflictingOperationPending']).toBe(true);
+      expect(blocked.base.availableActionKeys).toEqual([]);
+    } finally {
+      release();
+      await pending;
+    }
+    gm.runtime.refreshConnectionPresentation(gm.c);
+    await gm.send(stale);
+    expect(gm.sent[0]).toMatchObject({
+      messageType: 'navigation.form-action.refusal',
+      navigationRequestId: stale.navigationRequestId,
+      refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+    });
+    expect((await gm.runtime.project(gm.c)).base.formId).toBe('NET-016');
+  }, 30000);
   it('opens the same GM context before admission and returns to QR/queue without inventing groups or a scene', async () => {
     const initial = await gm.runtime.project(gm.c);
     expect(initial.base).toMatchObject({

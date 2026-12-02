@@ -48,3 +48,27 @@ export async function deferAndReturn(master: Page, target: Page) {
   await click(master, 'PLY-030::CTA::006');
   await expect(networkForm(master, 'CMP-009')).toBeVisible();
 }
+
+export async function submitBoundOwner(
+  master: Page,
+  participant: Page,
+  names: readonly string[],
+  host: Host,
+) {
+  const previous = host.inspect().requests.map((row) => row['request_id']);
+  for (const name of names) await participant.getByRole('checkbox', { name, exact: true }).check();
+  for (const key of [
+    'APP-004::CTA::002',
+    'APP-003::CTA::009',
+    'NET-003::CTA::001',
+    'NET-004::CTA::002',
+  ])
+    await click(participant, key);
+  await click(master, 'PLY-030::CTA::001');
+  await expect(networkForm(master, 'NET-017')).toBeVisible({ timeout: host.operationTimeoutMs });
+  const added = host.inspect().requests.filter((row) => !previous.includes(row['request_id']));
+  expect(added).toHaveLength(1);
+  const id = added[0]!['request_id'];
+  if (typeof id !== 'string') throw Error('Missing submitted owner request');
+  return id;
+}
