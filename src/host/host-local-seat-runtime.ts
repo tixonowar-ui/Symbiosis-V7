@@ -82,6 +82,7 @@ import type {
   createLocalNetworkRuntime,
 } from './network-application.js';
 import {
+  hostPlayerPayload,
   hostSeatLayer,
   hostSeatRecipient,
   hostSeatSnapshot,
@@ -883,7 +884,11 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     if (
       t?.kind !== 'CANDIDATE' ||
       !t.networkScopeIdOrNull ||
-      !['NET-006', 'PLY-001'].includes(view.presentation.base.formId)
+      (!['NET-006', 'PLY-001'].includes(view.presentation.base.formId) &&
+        !(
+          view.presentation.base.formId === 'NET-027' &&
+          view.presentation.base.roleFilteredPayload['decision'] === 'ACCEPT'
+        ))
     )
       return s;
     const row = readHostLocalRoster(db, owner(), t.origin.campaignId).find(
@@ -984,6 +989,14 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     if (grant.role === 'CANDIDATE') s = promote(c, s, view);
     const active = s.active ?? denied(),
       origin = active.origin;
+    if (
+      active.kind === 'PLAYER' &&
+      (p['campaignId'] !== origin.campaignId ||
+        p['contextId'] !== active.profile.targetLocalOwnerId ||
+        p['networkScopeId'] !== active.networkScopeId ||
+        p['controllerSeat'] !== active.localControllerSeatId)
+    )
+      return null;
     if (active.kind === 'CANDIDATE') {
       if (base.formId === 'CHR-040') keys.delete('CHR-040::CTA::002');
       if (base.formId === 'NET-007') keys.delete('NET-007::CTA::003');
@@ -1110,7 +1123,11 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       ...view,
       presentation: {
         ...view.presentation,
-        base: { ...base, availableActionKeys: [...keys] },
+        base: {
+          ...base,
+          roleFilteredPayload: active.kind === 'PLAYER' ? hostPlayerPayload(base, active) : p,
+          availableActionKeys: [...keys],
+        },
         layers: [...view.presentation.layers, ...badges],
       },
     };
@@ -1464,7 +1481,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       }
       if (
         t.kind === 'PLAYER' &&
-        (!['PLY-001', 'NET-006', 'NET-007'].includes(native.presentation.base.formId) ||
+        (!['PLY-001', 'NET-006', 'NET-027'].includes(native.presentation.base.formId) ||
           native.presentation.base.roleFilteredPayload['networkScopeId'] !== scopeId)
       )
         return denied();

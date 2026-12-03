@@ -1,4 +1,8 @@
 import {
+  hostAdmittedCopyProjectionValue,
+  isHostAdmittedCopyProjection,
+} from '@shared/host-admitted-copy.js';
+import {
   campaignLobbyPlayerProjectionValue,
   campaignPeaceProjectionValue,
 } from '@shared/campaign-lobby-presentation.js';
@@ -1982,6 +1986,39 @@ export function CampaignOwnerFields({
   readonly formId: string;
   readonly projection: JsonObject;
 }): ReactElement {
+  if (isHostAdmittedCopyProjection(projection)) {
+    const p = hostAdmittedCopyProjectionValue(projection);
+    return (
+      <section aria-label="Принятый персонаж">
+        <p>
+          {p.selectedCopy.lifecycleState === 'ACTIVE'
+            ? 'Персонаж допущен.'
+            : 'Персонаж остаётся в лобби до устранения препятствий.'}
+        </p>
+        {p.technicalSessionAvailable ? null : (
+          <p role="status">Связь с мастером потеряна. Показана сохранённая копия.</p>
+        )}
+        {formId === 'NET-027' ? (
+          <AdmissionDiff diff={p.selectedDiff} items={p.itemLabels} groups={p.groupLabels} />
+        ) : (
+          <>
+            <h3>{p.selectedDiff.characterName}</h3>
+            {p.selectedDiff.blockers.map((blocker, i) => (
+              <p key={i}>{blocker.message}</p>
+            ))}
+            <details>
+              <summary>Кампанийный лист</summary>
+              <AdmissionSheet
+                sheet={p.selectedDiff.afterSheet}
+                items={p.itemLabels}
+                groups={p.groupLabels}
+              />
+            </details>
+          </>
+        )}
+      </section>
+    );
+  }
   if (formId === 'PLY-001') {
     const p = campaignPeaceProjectionValue(projection),
       day = Math.floor(p.campaignTimestamp / 1440) + 1,
@@ -2029,7 +2066,9 @@ export function CampaignOwnerFields({
             ? 'Ваше устройство готово.'
             : 'Ваше устройство не готово.'}
       </p>
-      <h3>Герои этого устройства</h3>
+      <h3>
+        {p.targetLocalOwnerId === undefined ? 'Герои этого устройства' : 'Герои вашей заявки'}
+      </h3>
       <ul>
         {v.ownCopies.map((copy) => (
           <li key={copy.campaignCharacterId}>
@@ -2048,7 +2087,7 @@ export function CampaignOwnerFields({
         ))}
       </ul>
       <p>
-        «Готов» подтверждает весь перечисленный активный состав устройства. Изменение состава,
+        «Готов» подтверждает готовность всех активных героев этого устройства. Изменение состава,
         механики, назначений или начального времени отменяет прежнее подтверждение.
       </p>
       {v.initialCampaignTimeOrNull === null ? (

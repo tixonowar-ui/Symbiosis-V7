@@ -16,6 +16,13 @@ import { loadNetworkApplicationConfig } from '../../src/host/network-application
 import { loadNetworkInstallation } from '../../src/host/network-installation.js';
 import { readLocalNetworkApplicationEvent } from '../../src/persistence/network-local-application.js';
 import {
+  localLobbyState,
+  readLocalAdmission,
+} from '../../src/persistence/local-campaign-admission.js';
+import { readHostLocalRoster } from '../../src/persistence/local-seat-roster.js';
+import { readCampaignCreationCursor } from '../../src/persistence/campaign-creation.js';
+import { readCampaignLobbyLedger } from '../../src/persistence/campaign-lobby.js';
+import {
   readHostLocalCharacterOwner,
   readHostLocalSeatHandoff,
 } from '../../src/persistence/host-local-seat.js';
@@ -217,6 +224,71 @@ export async function createNetworkBrowserProcess(finalCount: number) {
           db.close();
         }
       },
+      inspectAdmissionHistory() {
+        const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+        try {
+          return db
+            .transaction(() => {
+              const publications = db
+                .prepare<
+                  [],
+                  {
+                    requestId: string;
+                    ownerDeviceId: string;
+                    networkScopeId: string;
+                    recordSha256: string;
+                  }
+                >(
+                  `SELECT request_id AS requestId, owner_device_id AS ownerDeviceId,
+              network_scope_id AS networkScopeId, record_sha256 AS recordSha256
+              FROM local_admission_publication ORDER BY request_id`,
+                )
+                .all();
+              const eventHashes = db.prepare<[string], { eventId: string; sha256: string }>(
+                'SELECT event_id AS eventId, record_sha256 AS sha256 FROM local_admission_event WHERE request_id=? ORDER BY event_index',
+              );
+              const journals = publications.map(({ requestId, ownerDeviceId, networkScopeId }) => {
+                // The production reader verifies each document, its previous hash and the published head.
+                const verified = readLocalAdmission(
+                  db,
+                  { ownerDeviceId, networkScopeId },
+                  requestId,
+                );
+                if (!verified?.receiptOrNull)
+                  throw Error('Missing confirmed admission for ' + requestId);
+                return {
+                  requestId,
+                  receipt: verified.receiptOrNull,
+                  events: eventHashes.all(requestId),
+                  lastEvent: verified.events.at(-1),
+                  observations: localLobbyState(verified).observations,
+                };
+              });
+              return {
+                publications,
+                gmDecisions: db
+                  .prepare(
+                    'SELECT admission_batch_id, command_id, receipt_id, decision, player_command_id, player_record_sha256, record_sha256 FROM campaign_admission_gm_decision ORDER BY admission_batch_id',
+                  )
+                  .all(),
+                playerDecisions: db
+                  .prepare(
+                    'SELECT admission_batch_id, command_id, receipt_id, decision, record_sha256 FROM campaign_admission_player_decision ORDER BY admission_batch_id',
+                  )
+                  .all(),
+                identities: db
+                  .prepare(
+                    'SELECT identity_id, admission_batch_id, kind, record_sha256 FROM campaign_admission_identity ORDER BY identity_id',
+                  )
+                  .all(),
+                journals,
+              };
+            })
+            .deferred();
+        } finally {
+          db.close();
+        }
+      },
       inspectOwnerBinding() {
         const db = new Database(databasePath, { readonly: true, fileMustExist: true });
         try {
@@ -269,6 +341,59 @@ export async function createNetworkBrowserProcess(finalCount: number) {
           );
           if (!event) throw Error('Application head has no verified journal event');
           return event;
+        } finally {
+          db.close();
+        }
+      },
+      inspectHostLocalRoster(campaignId: string) {
+        const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+        try {
+          return readHostLocalRoster(db, ready!.deviceId, campaignId).map(
+            ({ binding, diff, profileOwnerId }) => ({
+              ...binding,
+              profileOwnerId,
+              diff,
+              sourceUuid: diff.sourceUuid,
+              location: diff.afterSheet.locationAssignmentOrNull?.location,
+              sheet: diff.afterSheet,
+            }),
+          );
+        } finally {
+          db.close();
+        }
+      },
+      inspectLobbyReceipt(campaignId: string, commandId: string) {
+        const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+        try {
+          return readCampaignLobbyLedger(db, campaignId).find(
+            (event) => event.request.commandId === commandId,
+          )?.receipt;
+        } finally {
+          db.close();
+        }
+      },
+      inspectHostSwitch(campaignId: string) {
+        const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+        try {
+          return db.transaction(() => {
+            const ref = db
+              .prepare<[string], { context_id: string }>(
+                'SELECT context_id FROM campaign_creation_cursor WHERE target_id = ?',
+              )
+              .get(campaignId);
+            const cursor = ref && readCampaignCreationCursor(db, ref.context_id);
+            const lastBegin = db
+              .prepare<[], { revision: number; command_id: string; handoff_id: string }>(
+                "SELECT revision, command_id, handoff_id FROM local_seat_handoff_event WHERE kind = 'BEGIN' ORDER BY revision DESC LIMIT 1",
+              )
+              .get();
+            return {
+              gmCursor: cursor
+                ? { form: cursor.formId, revision: cursor.revisions.projectionRevision }
+                : null,
+              lastBegin: lastBegin ?? null,
+            };
+          })();
         } finally {
           db.close();
         }

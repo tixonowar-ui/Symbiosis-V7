@@ -295,7 +295,7 @@ export async function prepareHostLocalCandidateSite(count: number, installation?
       return view();
     }
     async function acceptHandoff(
-      expected: 'GM' | 'CANDIDATE',
+      expected: 'GM' | 'CANDIDATE' | 'PLAYER',
       decision: 'ACTIVATE_TARGET' | 'RETURN_INITIATOR' = 'ACTIVATE_TARGET',
     ) {
       const neutral = await resume(null);
@@ -352,6 +352,25 @@ export async function prepareHostLocalCandidateSite(count: number, installation?
           expectedProjectionRevision: current.revisions.projectionRevision,
         });
         return view();
+      },
+      async selectSeat(targetSeatId: string) {
+        const current = view();
+        const requestId = randomUUID();
+        messages.length = 0;
+        await runtime.handle(socket, {
+          messageType: 'host.seat.control',
+          protocolVersion: 3,
+          operation: 'SELECT_SEAT',
+          requestId,
+          targetSeatId,
+          expectedProjectionRevision: current.revisions.projectionRevision,
+        });
+        const destination = view();
+        expect(destination.presentation.assignment).toEqual({
+          reason: 'FORM_ACTION',
+          correlationId: requestId,
+        });
+        return destination;
       },
       async navigate(form: FormId, key: ActionKey) {
         const v = view();
@@ -534,37 +553,41 @@ export async function submitPreparedHostLocalRequestSite(
       requestOrNull: request,
     });
   }
+  async function openPublicationDecision(decision: 'ACCEPT' | 'DECLINE') {
+    const key = addressApplicant().key,
+      control = coordinator();
+    const received = await control.resume(key),
+      payload = received.presentation.base.roleFilteredPayload;
+    expect(received.presentation.base.formId).toBe('NET-027');
+    const command = {
+      messageType: 'command.request',
+      protocolVersion: 1,
+      commandKind: 'workflow-command',
+      workflowCommandId: 'UI-CMD-ADMISSION-PLAYER-DECIDE',
+      role: 'player',
+      commandId: randomUUID(),
+      expectedRevisions: received.revisions,
+      payload: {
+        contextId: p.c.contextId!,
+        networkScopeId,
+        campaignId: h.campaignId,
+        requestId: batch.requestId,
+        admissionBatchId: payload['admissionBatchId']!,
+        proposalRevision: payload['proposalRevision']!,
+        proposalChecksum: payload['proposalChecksum']!,
+        expectedCampaignRevision: payload['campaignRevisionOrNull']!,
+        decision,
+      },
+    } as const;
+    return { key, control, command };
+  }
   async function decidePublication(decision: 'ACCEPT' | 'DECLINE', diagnosticPhase?: string) {
     const measured = <T>(name: string, operation: () => Promise<T>): Promise<T> =>
       diagnosticPhase ? net.measure(diagnosticPhase + '.' + name, operation) : operation();
-    const key = addressApplicant().key,
-      control = coordinator();
-    const received = await measured('open-proposal', () => control.resume(key)),
-      payload = received.presentation.base.roleFilteredPayload;
-    expect(received.presentation.base.formId).toBe('NET-027');
-    const commandId = randomUUID();
-    await measured('owner-decision', () =>
-      p.send({
-        messageType: 'command.request',
-        protocolVersion: 1,
-        commandKind: 'workflow-command',
-        workflowCommandId: 'UI-CMD-ADMISSION-PLAYER-DECIDE',
-        role: 'player',
-        commandId,
-        expectedRevisions: received.revisions,
-        payload: {
-          contextId: p.c.contextId!,
-          networkScopeId,
-          campaignId: h.campaignId,
-          requestId: batch.requestId,
-          admissionBatchId: payload['admissionBatchId']!,
-          proposalRevision: payload['proposalRevision']!,
-          proposalChecksum: payload['proposalChecksum']!,
-          expectedCampaignRevision: payload['campaignRevisionOrNull']!,
-          decision,
-        },
-      }),
+    const { key, control, command } = await measured('open-proposal', () =>
+      openPublicationDecision(decision),
     );
+    await measured('owner-decision', () => p.send(command));
     const first = p.sent[0];
     const reason =
       first?.messageType === 'protocol.refusal'
@@ -574,7 +597,7 @@ export async function submitPreparedHostLocalRequestSite(
           : first?.messageType;
     expect(first, JSON.stringify(reason)).toMatchObject({
       messageType: 'command.result',
-      receipt: { commandId },
+      receipt: { commandId: command.commandId },
     });
     expect(
       (await measured('authenticated-resume', () => control.resume(key))).presentation.base.formId,
@@ -594,6 +617,7 @@ export async function submitPreparedHostLocalRequestSite(
     hand,
     coordinator,
     addressApplicant,
+    openPublicationDecision,
     gmDelivery,
     batch,
     networkScopeId,

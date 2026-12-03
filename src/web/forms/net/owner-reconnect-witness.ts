@@ -8,6 +8,10 @@ import {
   type AdmissionPlayerCopyResult,
 } from '@shared/campaign-admission-proposal.js';
 import { campaignReadyReceiptValue } from '@shared/campaign-lobby.js';
+import {
+  hostAdmittedCopyProjectionValue,
+  isHostAdmittedCopyProjection,
+} from '@shared/host-admitted-copy.js';
 import { admissionCodecReaders as r } from '@shared/campaign-admission-codec.js';
 import {
   campaignLobbyPlayerProjectionValue,
@@ -22,10 +26,15 @@ import type { OwnerBrowserCommand } from './admission-client.js';
 type Copy = { readonly id: string; readonly sheet: string; readonly assignment: string };
 type Admission = {
   readonly kind: 'ADMISSION';
-  readonly diffs: readonly { id: string | null; sheet: string; blocked: boolean }[];
+  readonly diffs: readonly { id: string | null; sheet: string; blocked: boolean; full: string }[];
+  readonly proposal: string;
   readonly receipt:
     | null
-    | { readonly state: AdmissionPlayerCopyResult['lifecycleState']; readonly assignment: string }
+    | {
+        readonly id: string;
+        readonly state: AdmissionPlayerCopyResult['lifecycleState'];
+        readonly assignment: string;
+      }
     | 'NO_MATCH';
 };
 type Lobby = {
@@ -39,7 +48,16 @@ type Lobby = {
   readonly started: boolean;
 };
 type Peace = { readonly kind: 'PEACE'; readonly copy: Copy; readonly fixed: string };
-type Detail = Admission | Lobby | Peace;
+type Admitted = {
+  readonly kind: 'ADMITTED';
+  readonly copy: Copy;
+  readonly active: boolean;
+  readonly diff: string;
+  readonly proposal: string;
+  readonly receipt: string;
+  readonly fixed: string;
+};
+type Detail = Admission | Lobby | Peace | Admitted;
 type Witness =
   | { readonly kind: 'OTHER'; readonly owner: boolean }
   | {
@@ -56,6 +74,8 @@ type Witness =
       readonly revisions: RevisionVector;
       readonly requestBinding: string;
       readonly identity: string;
+      readonly context: string;
+      readonly hosting: boolean;
       readonly durable: string;
       readonly detail: Detail;
     };
@@ -94,20 +114,24 @@ function admission(
               ? null
               : fingerprint(diff['campaignCharacterIdOrNull']),
           sheet: fingerprint(diff['afterSheet']),
+          full: fingerprint(diff),
           blocked: (diff['blockers'] as readonly unknown[]).length > 0,
         }));
   const receipt = checked['receiptOrNull'] as JsonObject | null;
-  if (receipt === null) return { kind: 'ADMISSION', diffs, receipt: null };
+  const proposalProof = fingerprint([checked['proposalRevision'], checked['proposalChecksum']]);
+  if (receipt === null) return { kind: 'ADMISSION', diffs, proposal: proposalProof, receipt: null };
   const copy = (receipt['copies'] as unknown as readonly AdmissionPlayerCopyResult[]).find(
     (c) => c.controllerBindingOrNull?.localControllerSeatId === checked['controllerSeat'],
   );
   return {
     kind: 'ADMISSION',
     diffs,
+    proposal: proposalProof,
     receipt:
       copy === undefined
         ? 'NO_MATCH'
         : {
+            id: fingerprint(receipt['receiptId']),
             state: copy.lifecycleState,
             assignment: assignment(
               copy.campaignCharacterId,
@@ -184,6 +208,27 @@ function capture(snapshot: ConfirmedProjectionSnapshot): Witness {
         ),
       },
     };
+  } else if (isHostAdmittedCopyProjection(p)) {
+    const admitted = hostAdmittedCopyProjectionValue(p),
+      copy = admitted.selectedCopy;
+    detail = {
+      kind: 'ADMITTED',
+      copy: {
+        id: fingerprint(copy.campaignCharacterId),
+        sheet: fingerprint(admitted.selectedDiff.afterSheet),
+        assignment: assignment(
+          copy.campaignCharacterId,
+          copy.groupIdOrNull,
+          copy.locationAssignmentOrNull,
+          copy.controllerBindingOrNull,
+        ),
+      },
+      active: copy.lifecycleState === 'ACTIVE',
+      diff: fingerprint(admitted.selectedDiff),
+      proposal: fingerprint([admitted.proposalRevision, admitted.proposalChecksum]),
+      receipt: fingerprint(admitted.admissionReceiptId),
+      fixed: excluding(p, [...absentFromPeace, 'campaignStatus']),
+    };
   } else if (isAdmissionOwnerForm(snapshot.formId)) detail = admission(snapshot.formId, p);
   else return { kind: 'OTHER', owner };
   const binding = requestBinding(p, false);
@@ -194,19 +239,28 @@ function capture(snapshot: ConfirmedProjectionSnapshot): Witness {
     revisions,
     requestBinding: binding,
     identity: fingerprint([binding, p['admissionBatchId']]),
+    context: fingerprint(p['contextId']),
+    hosting: p['campaignStatus'] === 'HOSTING' || detail.kind === 'PEACE',
     durable: excluding(p, absentFromDurable),
     detail,
   };
 }
 
-function continues(scene: Lobby | Peace, admitted: Admission): boolean {
+function continues(scene: Lobby | Peace | Admitted, admitted: Admission): boolean {
   const diff = admitted.diffs.find((d) => d.id === scene.copy.id);
   if (!diff || diff.sheet !== scene.copy.sheet) return false;
+  if (
+    scene.kind === 'ADMITTED' &&
+    (diff.full !== scene.diff || admitted.proposal !== scene.proposal)
+  )
+    return false;
   const receipt = admitted.receipt;
   if (receipt === null)
     return diff === admitted.diffs[0] && (scene.kind !== 'PEACE' || !diff.blocked);
   return (
     receipt !== 'NO_MATCH' &&
+    (scene.kind !== 'ADMITTED' ||
+      (scene.receipt === receipt.id && scene.active === (receipt.state === 'ACTIVE'))) &&
     receipt.assignment === scene.copy.assignment &&
     (scene.kind === 'PEACE' ? receipt.state === 'ACTIVE' : receipt.state !== 'DECLINED')
   );
@@ -243,6 +297,18 @@ function matchesEvidence(before: Witness, after: Witness): boolean {
     return false;
   const a = after.detail,
     b = before.detail;
+  if (a.kind === 'ADMITTED' || b.kind === 'ADMITTED') {
+    if (before.context !== after.context || (before.hosting && !after.hosting)) return false;
+    if (a.kind === 'ADMISSION') return false;
+    if (b.kind === 'ADMISSION') return a.kind === 'ADMITTED' && continues(a, b);
+    if (a.kind === 'ADMITTED' && b.kind === 'ADMITTED') return a.fixed === b.fixed;
+    return (
+      a.copy.id === b.copy.id &&
+      a.copy.sheet === b.copy.sheet &&
+      a.copy.assignment === b.copy.assignment &&
+      (a.kind === 'PEACE' || a.active) === (b.kind === 'PEACE' || b.active)
+    );
+  }
   if (a.kind === 'ADMISSION') return b.kind !== 'ADMISSION' && continues(b, a);
   if (b.kind === 'ADMISSION') return continues(a, b);
   if (a.kind === 'PEACE' && b.kind === 'PEACE') return a.fixed === b.fixed;
@@ -269,6 +335,7 @@ export function ownerReconnectCheck(previous: ConfirmedProjectionSnapshot) {
 type ReceiptCopy = {
   readonly state: AdmissionPlayerCopyResult['lifecycleState'];
   readonly assignment: string;
+  readonly receipt: string;
 };
 export interface OwnerReceiptWitness {
   readonly fingerprint: string;
@@ -395,6 +462,7 @@ function checkOwnerReceipt(
     if (bound)
       copy = {
         state: bound.lifecycleState,
+        receipt: fingerprint(remote.receiptId),
         assignment: assignment(
           bound.campaignCharacterId,
           bound.groupIdOrNull,
@@ -454,8 +522,10 @@ function destination(
       p['pendingCommandIdOrNull'] === null &&
       (next.formId === 'PLY-001' ||
         (next.formId === 'NET-027' &&
-          admissionOwnerProjectionValue('NET-027', p)['receiptOrNull'] !== null) ||
-        (receipt.readinessRevision !== null &&
+          (isHostAdmittedCopyProjection(p) ||
+            admissionOwnerProjectionValue('NET-027', p)['receiptOrNull'] !== null)) ||
+        (p['projectionVariant'] === 'LOBBY_SNAPSHOT' &&
+          receipt.readinessRevision !== null &&
           campaignLobbyPlayerProjectionValue(p).lobby.readinessRevision >=
             receipt.readinessRevision)) &&
       n.stateRevision >= receipt.revisions.stateRevision &&
@@ -474,6 +544,7 @@ function destination(
       after.detail.kind !== 'ADMISSION' &&
       receipt.copy !== null &&
       receipt.copy.assignment === after.detail.copy.assignment &&
+      (after.detail.kind !== 'ADMITTED' || after.detail.receipt === receipt.copy.receipt) &&
       (after.detail.kind === 'PEACE'
         ? receipt.copy.state === 'ACTIVE'
         : receipt.copy.state !== 'DECLINED') &&

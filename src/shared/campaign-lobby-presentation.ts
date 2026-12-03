@@ -741,6 +741,12 @@ function ownerBlockers(value: unknown, id: string): readonly AdmissionBlocker[] 
   return w.validated(blockers);
 }
 export function campaignLobbyOwnerObservationValue(value: unknown): CampaignLobbyOwnerObservation {
+  return ownerObservation(value, false);
+}
+function ownerObservation(
+  value: unknown,
+  profileSummaries: boolean,
+): CampaignLobbyOwnerObservation {
   const row = r.exact(
     value,
     'schemaVersion campaignId ownerDeviceId campaignRevision lobbyEventRevision lobbySnapshotRevision readinessRevision initialCampaignTimeOrNull campaignStarted ownCopies includedCampaignCharacterIds ready selectedCopy groupNameOrNull peaceOrNull',
@@ -785,12 +791,24 @@ export function campaignLobbyOwnerObservationValue(value: unknown): CampaignLobb
   }
   r.unique(allIds, '$.ownCopies');
   equal(allIds, [...allIds].sort(), '$.ownCopies');
-  equal(
-    ids(row['includedCampaignCharacterIds'], '$.includedCampaignCharacterIds'),
-    activeIds,
-    '$.includedCampaignCharacterIds',
-  );
-  if (activeIds.length === 0 && row['ready'] !== false)
+  const includedIds = ids(row['includedCampaignCharacterIds'], '$.includedCampaignCharacterIds');
+  if (profileSummaries) {
+    // Ready attests the whole device. Its opaque IDs need no names or blockers from another profile.
+    equal(includedIds, [...includedIds].sort(), '$.includedCampaignCharacterIds');
+    // ADR 0010 counts up to three player seats on the host device, including PROPOSED copies.
+    if (new Set([...allIds, ...includedIds]).size > 3)
+      r.invalid(
+        '$.includedCampaignCharacterIds',
+        'at most three admitted player seats on this device',
+        null,
+      );
+    equal(
+      includedIds.filter((id) => allIds.includes(id)),
+      activeIds,
+      '$.includedCampaignCharacterIds',
+    );
+  } else equal(includedIds, activeIds, '$.includedCampaignCharacterIds');
+  if (includedIds.length === 0 && row['ready'] !== false)
     r.invalid('$.ready', 'nonempty included device set', null);
   const copy = r.exact(
     row['selectedCopy'],
@@ -831,7 +849,7 @@ export function campaignLobbyOwnerObservationValue(value: unknown): CampaignLobb
     started = row['campaignStarted'] === true;
   if (started && time === null)
     r.invalid('$.initialCampaignTimeOrNull', 'confirmed Start time', null);
-  if (started && activeIds.length > 0 && row['ready'] !== true)
+  if (started && includedIds.length > 0 && row['ready'] !== true)
     r.invalid('$.ready', 'device proof at Start', null);
   if (!started || !included) w.literal(row['peaceOrNull'], null, '$.peaceOrNull');
   else {
@@ -877,6 +895,7 @@ export function campaignReadyBrowserRequestValue(value: unknown): CampaignReadyB
 export interface CampaignLobbyPlayerProjection extends RevisionVector {
   readonly requestIdOrNull: string;
   readonly contextId: string;
+  readonly targetLocalOwnerId?: string;
   readonly networkScopeId: string;
   readonly deviceId: string;
   readonly controllerSeat: string;
@@ -894,9 +913,12 @@ export interface CampaignLobbyPlayerProjection extends RevisionVector {
   readonly technicalSessionAvailable: boolean;
 }
 export function campaignLobbyPlayerProjectionValue(value: unknown): CampaignLobbyPlayerProjection {
+  const profileSummaries =
+    typeof value === 'object' && value !== null && Object.hasOwn(value, 'targetLocalOwnerId');
   const row = r.exact(
     value,
-    'requestIdOrNull contextId networkScopeId deviceId controllerSeat campaignId admissionBatchId projectionVariant ownCampaignCopies controllerBindings blockers campaignStatus readyStatus startStatus lobby pendingCommandIdOrNull technicalSessionAvailable stateRevision projectionRevision actorVisibilityRevision',
+    'requestIdOrNull contextId networkScopeId deviceId controllerSeat campaignId admissionBatchId projectionVariant ownCampaignCopies controllerBindings blockers campaignStatus readyStatus startStatus lobby pendingCommandIdOrNull technicalSessionAvailable stateRevision projectionRevision actorVisibilityRevision' +
+      (profileSummaries ? ' targetLocalOwnerId' : ''),
     '$.playerLobby',
   );
   common(row);
@@ -909,7 +931,8 @@ export function campaignLobbyPlayerProjectionValue(value: unknown): CampaignLobb
   ])
     r.uuid(row[key], '$.' + key);
   w.literal(row['projectionVariant'], 'LOBBY_SNAPSHOT', '$.projectionVariant');
-  const lobby = campaignLobbyOwnerObservationValue(row['lobby']);
+  if (profileSummaries) equal(row['targetLocalOwnerId'], row['contextId'], '$.targetLocalOwnerId');
+  const lobby = ownerObservation(row['lobby'], profileSummaries);
   equal(row['campaignId'], lobby.campaignId, '$.campaignId');
   equal(row['deviceId'], lobby.ownerDeviceId, '$.deviceId');
   equal(
@@ -979,6 +1002,12 @@ export function campaignLobbyPlayerProjectionValue(value: unknown): CampaignLobb
     }
   }
   r.unique(copyIds, '$.ownCampaignCopies');
+  if (profileSummaries)
+    equal(
+      lobby.ownCopies.map((copy) => copy.campaignCharacterId),
+      [...copyIds].sort(),
+      '$.lobby.ownCopies',
+    );
   if (!copyIds.includes(lobby.selectedCopy.campaignCharacterId))
     r.invalid('$.ownCampaignCopies', 'selected admitted copy', null);
   equal(row['controllerBindings'], bindings, '$.controllerBindings');
@@ -1003,7 +1032,8 @@ export function campaignLobbyPlayerActions(
 
 export const isCampaignOwnerProjection = (value: JsonObject): boolean =>
   value['projectionVariant'] === 'LOBBY_SNAPSHOT' ||
-  value['projectionVariant'] === 'PEACE_SNAPSHOT';
+  value['projectionVariant'] === 'PEACE_SNAPSHOT' ||
+  value['projectionVariant'] === 'HOST_ADMITTED_COPY';
 
 /** Fresh current messages must carry both fields. Old stored observations retain their exact absent keyset. */
 export function campaignLobbyGmCurrentProjectionValue(

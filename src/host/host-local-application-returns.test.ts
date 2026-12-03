@@ -18,12 +18,15 @@ import {
 import { openPersistenceDatabase } from '../persistence/database.js';
 import { readHostLocalTerminalApplicant } from '../persistence/host-local-seat.js';
 import { readHostLocalRoster } from '../persistence/local-seat-roster.js';
-import { readLocalCampaignConnection } from '../persistence/local-campaign-connection.js';
+import { readCampaignCreationCursor } from '../persistence/campaign-creation.js';
 import { readLocalNetworkRequestDeliverySnapshot } from '../persistence/network-local-application.js';
 import { campaignLobbyPlayerProjectionValue } from '../shared/campaign-lobby-presentation.js';
+import { hostAdmittedCopyProjectionValue } from '../shared/host-admitted-copy.js';
 import { HOST_SEAT_ACK } from '../shared/host-seat.js';
+import type { CommandReceipt } from '../shared/wire-protocol.js';
 import {
   commitLocalLobbyEvent,
+  localLobbyState,
   readLocalAdmission,
 } from '../persistence/local-campaign-admission.js';
 
@@ -413,6 +416,9 @@ describe.each([
     });
     beforeLobbyPhase('ready-sibling-seat', () => ready(true));
     let activeKey: string;
+    let activeChannel: NonNullable<ReturnType<typeof site.p.peerForTest.current>>;
+    let returnedGmKey: string;
+    let peaceRoster: ReturnType<typeof readHostLocalRoster>;
     beforeEach(async () => {
       const { gm, h, origin, p, profile } = site;
       const view = await gm.runtime.project(gm.c),
@@ -432,15 +438,15 @@ describe.each([
         },
       });
       expect(gm.sent[0]).toMatchObject({ messageType: 'command.result' });
-      const roster = readHostLocalRoster(p.db, site.device, h.campaignId);
-      expect(roster.map((x) => x.profileOwnerId)).toEqual([
+      peaceRoster = readHostLocalRoster(p.db, site.device, h.campaignId);
+      expect(peaceRoster.map((x) => x.profileOwnerId)).toEqual([
         profile.targetLocalOwnerId,
         profile.targetLocalOwnerId,
       ]);
       expect(gm.runtime.hostSeatScene(origin)?.included).toEqual([
-        roster[0]!.binding.campaignCharacterId,
+        peaceRoster[0]!.binding.campaignCharacterId,
       ]);
-      const blocked = roster[1]!.binding,
+      const blocked = peaceRoster[1]!.binding,
         control = ownerControl,
         snapshot = await owner();
       expect(snapshot.presentation.base.formId).toBe('NET-006');
@@ -461,6 +467,7 @@ describe.each([
         destinationFormId: 'GM-001',
       });
       const returned = await control.acceptGmReturn();
+      returnedGmKey = returned.key;
       expect(returned.snapshot).toMatchObject({
         projectionRole: 'gm',
         presentation: {
@@ -470,55 +477,115 @@ describe.each([
       expect((await control.resume(rootKey)).presentation.base.roleFilteredPayload).toMatchObject({
         hostSeatView: 'WAITING',
       });
-      const active = roster[0]!.binding;
-      activeKey = site.hand({
+    }, 30_000);
+    beforeLobbyPhase('gm-selects-first-peace-seat', async () => {
+      const { gm, h, origin, p, profile } = site;
+      const control = ownerControl,
+        active = peaceRoster[0]!.binding;
+      const confirmedGm = await net.measure('mixed-start.peace.resume-gm', () =>
+        control.resume(returnedGmKey),
+      );
+      const cursor = () => readCampaignCreationCursor(p.db, origin.gmContextId);
+      const gmCursor = cursor();
+      expect(gmCursor).toMatchObject({
+        formId: 'GM-001',
+        targetId: h.campaignId,
+        revisions: { projectionRevision: confirmedGm.revisions.projectionRevision },
+      });
+      const switching = await control.navigate('GM-001', 'GM-001::CTA::012');
+      expect(switching.presentation.layers.at(-1)).toMatchObject({
+        formId: 'PLY-027',
+        availableActionKeys: ['PLY-027::CTA::004'],
+      });
+      const choosing = await control.navigate('PLY-027', 'PLY-027::CTA::004');
+      expect(choosing.presentation.layers.at(-1)).toMatchObject({
+        formId: 'PLY-028',
+        roleFilteredPayload: {
+          hostSeatView: 'ROSTER',
+          seats: peaceRoster.map(({ binding }) => ({
+            targetLocalOwnerId: profile.targetLocalOwnerId,
+            localControllerSeatId: binding.localControllerSeatId,
+          })),
+        },
+      });
+      expect(choosing.revisions.projectionRevision).toBe(site.state().revision);
+      expect(cursor()).toEqual(gmCursor);
+      const curtain = await net.measure('mixed-start.peace.select-seat', () =>
+        control.selectSeat(active.localControllerSeatId),
+      );
+      expect(curtain.presentation.layers.at(-1)).toMatchObject({
+        formId: 'PLY-030',
+        roleFilteredPayload: {
+          hostSeatView: 'CURTAIN',
+          target: { kind: 'PLAYER', localControllerSeatId: active.localControllerSeatId },
+        },
+      });
+      expect(site.state().pending?.target).toMatchObject({
         kind: 'PLAYER',
-        origin,
-        profile,
-        networkScopeId: active.networkScopeId,
-        localControllerSeatId: active.localControllerSeatId,
         admissionReceiptId: active.admissionReceiptId,
+        networkScopeId: active.networkScopeId,
         destinationFormId: 'PLY-001',
         sceneIdOrNull: gm.runtime.hostSeatScene(origin)!.sceneId,
-      }).key;
-      expect(readHostLocalRoster(p.db, site.device, h.campaignId)).toEqual(roster);
-    }, 30_000);
+      });
+      const acknowledged = await net.measure('mixed-start.peace.ack-seat', () =>
+        control.acceptHandoff('PLAYER'),
+      );
+      activeKey = acknowledged.key;
+      expect(acknowledged.snapshot.presentation.base).toMatchObject({
+        formId: 'PLY-001',
+        roleFilteredPayload: {
+          campaignCharacterId: active.campaignCharacterId,
+          controllerSeat: active.localControllerSeatId,
+          networkScopeId: active.networkScopeId,
+        },
+      });
+      expect(readHostLocalRoster(p.db, site.device, h.campaignId)).toEqual(peaceRoster);
+      const channel = p.peerForTest.current(site.networkScopeId);
+      if (!channel) throw Error('The acknowledged PEACE seat has no authenticated root channel');
+      activeChannel = channel;
+      // The new browser coordinator resumes the addressed seat over the same installation transport.
+      p.runtimeForTest.disconnect(p.c);
+    });
     // All three fault paths share this budget. The closed channel also requires recovery of the original SUBMIT receipt.
-    it('retains the blocked local seat in NET-006 and recovers the addressed first PEACE only after losing the original read channel', async () => {
+    it('selects the first PEACE seat through the GM roster and recovers its addressed view after losing the original read channel', async () => {
       await net.measure('mixed-start.recovery-all', async () => {
-        const { p, device, networkScopeId, h } = site;
+        const { p, device, networkScopeId } = site;
         const root = { ownerDeviceId: device, networkScopeId };
         const submit = readLocalNetworkRequestDeliverySnapshot(p.db, root).outbox;
-        if (submit?.intent.operation !== 'SUBMIT') throw Error('Missing signed original SUBMIT');
-        const endpoint = readLocalCampaignConnection(p.db, root).lastAuthenticatedEndpoint;
+        if (
+          submit?.intent.operation !== 'SUBMIT' ||
+          submit.acknowledgementOrNull?.operation !== 'SUBMIT'
+        )
+          throw Error('Missing signed original SUBMIT');
+        const ack = submit.acknowledgementOrNull;
         const peer = p.peerForTest;
         const read = peer.checkLobbyObservation.bind(peer);
         const originalAck = {
           outcome: 'ACK',
           operation: 'DEVICE_REQUEST_RECOVER',
-          receipt: { commandId: submit.intent.commandId },
+          receipt: {
+            operation: 'SUBMIT',
+            commandId: submit.intent.commandId,
+            receiptId: ack.request.submitReceiptId,
+            semanticBodySha256: ack.semanticBodySha256,
+            request: ack.request,
+          },
         };
-        let authenticated: ReturnType<typeof peer.current> = null;
+        let authenticated = activeChannel;
+        expect(peer.current(networkScopeId)).toBe(authenticated);
+        expect(
+          await net.measure('mixed-start.recovery.original-submit', () =>
+            peer.recover(root, submit, authenticated),
+          ),
+        ).toMatchObject(originalAck);
         for (const fault of ['CLOSED', 'WRONG_SEAT', 'REVOKED'] as const) {
           const phase = 'mixed-start.recovery.' + fault;
           await net.measure(phase, async () => {
             const control = site.coordinator();
             const send = vi.spyOn(control.socket, 'send');
             const trust = vi.spyOn(control.socket, 'trusted');
-            if (authenticated === null || peer.current(networkScopeId) !== authenticated) {
-              authenticated = await net.measure(phase + '.reconnect', () =>
-                peer.reconnect(root, endpoint, h.campaignId),
-              );
-              expect(
-                await net.measure(phase + '.recover-submit', () => peer.recover(root, submit)),
-              ).toMatchObject(originalAck);
-            } else {
-              const confirmed = authenticated;
-              await net.measure(phase + '.reuse', () => {
-                expect(peer.current(networkScopeId)).toBe(confirmed);
-              });
-            }
             const pinned = authenticated;
+            expect(peer.current(networkScopeId)).toBe(pinned);
             const responsesBefore = p.responses.length;
             const before = p.reconnectCount();
             const check = vi
@@ -569,7 +636,11 @@ describe.each([
                     .find((response) => response.operation === 'DEVICE_REQUEST_RECOVER'),
                 ).toMatchObject(originalAck);
                 // The remaining faults start on the channel that proved this very SUBMIT.
-                authenticated = peer.current(networkScopeId);
+                const recovered = peer.current(networkScopeId);
+                if (!recovered)
+                  throw Error('PEACE recovery did not authenticate a replacement channel');
+                expect(recovered).not.toBe(pinned);
+                authenticated = recovered;
                 expect(frames[0]).toMatchObject({
                   reconnectRequestId: id,
                   revisions: view.revisions,
@@ -705,8 +776,74 @@ describe('three host-local seats on one physical installation', () => {
   }, 60_000);
   review('MIXED', () => first);
   beforeEach(async () => {
-    // Both owners go through a proposal read, a signed decision and a separate lobby resume.
-    admitted = await first.acceptPublication('three-seats.accept-first');
+    const { p } = first;
+    const { key, control, command } = await first.openPublicationDecision('ACCEPT');
+    const fetchAdmission = p.peerForTest.fetchAdmission.bind(p.peerForTest);
+    const read = vi
+      .spyOn(p.peerForTest, 'fetchAdmission')
+      .mockImplementation((...args) =>
+        args[1] === undefined
+          ? fetchAdmission(...args)
+          : Promise.reject(new Error('First lobby observation unavailable')),
+      );
+    try {
+      let receipt: CommandReceipt | undefined;
+      for (const outcome of ['command.result', 'command.replay'] as const) {
+        await p.send(command);
+        const result = p.sent[0];
+        if (result?.messageType !== outcome) throw Error('Missing admission ' + outcome);
+        if (outcome === 'command.result') receipt = result.receipt;
+        else expect(result.receipt).toEqual(receipt);
+        const durable = readLocalAdmission(p.db, p.scope(), first.batch.requestId)!;
+        expect(result.receipt.result['remoteReceipt']).toEqual(durable.receiptOrNull);
+        expect(localLobbyState(durable).observations).toEqual([]);
+        const [selected, sibling] = readHostLocalRoster(
+          p.db,
+          first.device,
+          first.origin.campaignId,
+        );
+        if (!selected || !sibling) throw Error('Missing accepted pair');
+        const native = p.sent.findLast(
+          (m) => m.messageType === 'projection.snapshot' && m.protocolVersion === 2,
+        );
+        if (native?.messageType !== 'projection.snapshot' || native.protocolVersion !== 2)
+          throw Error('Missing admission command destination');
+        const physical = control.runtime.decorate(control.socket, native);
+        expect(physical?.presentation.base.formId).toBe('NET-006');
+        const view = hostAdmittedCopyProjectionValue(
+          physical!.presentation.base.roleFilteredPayload,
+        );
+        expect(view.selectedDiff).toEqual(selected.diff);
+        expect(view.selectedCopy).toEqual(durable.receiptOrNull!.copies[0]);
+        expect(view.controllerSeat).toBe(selected.binding.localControllerSeatId);
+        const wire = JSON.stringify(physical);
+        expect(wire).not.toContain(sibling.diff.sourceUuid);
+        expect(wire).not.toContain(sibling.binding.campaignCharacterId);
+        expect(wire).not.toContain(sibling.binding.localControllerSeatId);
+        expect(wire).not.toContain('"fullCampaignCopyDiffs":');
+        if (outcome === 'command.result') {
+          for (const incorrect of [
+            { selectedDiff: sibling.diff },
+            { selectedCopy: durable.receiptOrNull!.copies[1] },
+            { controllerSeat: sibling.binding.localControllerSeatId },
+            { contextId: first.origin.gmContextId },
+            { fullCampaignCopyDiffs: [selected.diff, sibling.diff] },
+            { itemLabels: [...view.itemLabels, { itemTypeId: 'other-item', name: 'Other item' }] },
+          ])
+            expect(() => hostAdmittedCopyProjectionValue({ ...view, ...incorrect })).toThrow();
+        }
+      }
+      expect(read.mock.calls.some((args) => args[1] !== undefined)).toBe(true);
+    } finally {
+      read.mockRestore();
+    }
+    const restored = await control.resume(key);
+    expect(restored.presentation.base.formId).toBe('NET-006');
+    const lobby = campaignLobbyPlayerProjectionValue(
+      restored.presentation.base.roleFilteredPayload,
+    );
+    expect(lobby.lobby.selectedCopy.controller.localControllerSeatId).toBe(p.state().tabId);
+    admitted = { key, control };
   }, 60_000);
   beforeEach(async () => {
     await admitted.control.navigate('NET-006', 'NET-006::CTA::005');
@@ -727,6 +864,76 @@ describe('three host-local seats on one physical installation', () => {
     // This includes the authenticated proposal read, decision and lobby reopen
     // after the first two controllers have already populated the shared database.
     admitted = await second.acceptPublication('three-seats.accept-second');
+  }, 60_000);
+  beforeEach(async () => {
+    const view = await admitted.control.resume(admitted.key),
+      visible = campaignLobbyPlayerProjectionValue(view.presentation.base.roleFilteredPayload),
+      frame = JSON.stringify(view.presentation.base.roleFilteredPayload),
+      selected = visible.lobby.selectedCopy.campaignCharacterId,
+      included = [initial[0]!.binding.campaignCharacterId, selected].sort();
+    expect(visible.targetLocalOwnerId).toBe(second.profile.targetLocalOwnerId);
+    expect(visible.lobby.ownCopies.map((copy) => copy.campaignCharacterId)).toEqual([selected]);
+    expect(visible.lobby.includedCampaignCharacterIds).toEqual(included);
+    for (const { binding, diff } of initial) {
+      expect(frame).not.toContain(diff.sourceUuid);
+      expect(frame).not.toContain(binding.localControllerSeatId);
+    }
+    expect(frame).not.toContain(initial[1]!.binding.campaignCharacterId);
+    const command = {
+      messageType: 'command.request',
+      protocolVersion: 1,
+      commandKind: 'workflow-command',
+      role: 'player',
+      commandId: randomUUID(),
+      workflowCommandId: 'UI-CMD-CAMPAIGN-READY-SET',
+      expectedRevisions: view.revisions,
+      payload: {
+        campaignId: second.h.campaignId,
+        expectedLobbySnapshotRevision: visible.lobby.lobbySnapshotRevision,
+        ready: true,
+      },
+    } as const;
+    await second.p.send(command);
+    const result = second.p.sent[0];
+    if (result?.messageType !== 'command.result') throw Error('Missing device Ready result');
+    expect(result.receipt.result['remoteReceipt']).toMatchObject({
+      includedCampaignCharacterIds: included,
+    });
+    await second.p.send(command);
+    expect(second.p.sent[0]).toMatchObject({
+      messageType: 'command.replay',
+      receipt: result.receipt,
+    });
+    const confirmed = campaignLobbyPlayerProjectionValue(
+      (await admitted.control.resume(admitted.key)).presentation.base.roleFilteredPayload,
+    );
+    expect(confirmed.lobby).toMatchObject({
+      ownCopies: visible.lobby.ownCopies,
+      includedCampaignCharacterIds: included,
+      ready: true,
+    });
+    // The durable device observation remains complete for exact Ready replay across a file reopen.
+    const reopened = openPersistenceDatabase(second.p.path);
+    try {
+      const record = readLocalAdmission(
+        reopened,
+        {
+          ownerDeviceId: second.device,
+          networkScopeId: second.networkScopeId,
+        },
+        second.batch.requestId,
+      )!;
+      const durable = localLobbyState(record).observations.find(
+        (observation) => observation.selectedCopy.campaignCharacterId === selected,
+      )!;
+      expect(durable.ownCopies.map((copy) => copy.campaignCharacterId)).toEqual(
+        [...initial.map(({ binding }) => binding.campaignCharacterId), selected].sort(),
+      );
+      expect(durable.includedCampaignCharacterIds).toEqual(included);
+      expect(record.events.filter((event) => event.payload.kind === 'READY_ACK')).toHaveLength(1);
+    } finally {
+      reopened.close();
+    }
   }, 60_000);
   it('binds two separate owner admissions and all three controller seats to their exact FINALs', async () => {
     const ordered = readHostLocalRoster(second.p.db, second.device, second.origin.campaignId);

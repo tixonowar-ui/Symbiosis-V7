@@ -9,6 +9,7 @@ import source from '../../../../tests/fixtures/campaign-lobby-owner.json';
 import type { JsonObject, CommandReceipt } from '@shared/wire-protocol.js';
 import {
   campaignLobbyGmProjectionValue,
+  campaignLobbyOwnerObservationValue,
   campaignLobbyPlayerProjectionValue,
   campaignPeaceProjectionValue,
   campaignLobbyPlayerActions,
@@ -77,6 +78,58 @@ describe('closed #173 owner and shared GM projections', () => {
       expect(() => campaignLobbyGmProjectionValue(p)).not.toThrow();
     expect(campaignOwnerMonotonic(peace(), lobby())).toBe(true);
     expect(campaignOwnerMonotonic(peace(), snapshot('NET-027', source.admissionSource))).toBe(true);
+  });
+  it('keeps device Ready evidence separate from the addressed profile summaries', () => {
+    const p = source.lobbySource,
+      included = [...p.lobby.includedCampaignCharacterIds, id].sort(),
+      lobby = { ...p.lobby, includedCampaignCharacterIds: included },
+      scoped = { ...p, targetLocalOwnerId: p.contextId, lobby };
+    expect(() => campaignLobbyPlayerProjectionValue(scoped)).not.toThrow();
+    expect(() => campaignLobbyOwnerObservationValue(lobby)).toThrow();
+    expect(() => campaignLobbyPlayerProjectionValue({ ...p, lobby })).toThrow();
+    expect(() =>
+      campaignLobbyPlayerProjectionValue({ ...scoped, targetLocalOwnerId: id }),
+    ).toThrow();
+    for (const includedCampaignCharacterIds of [[id], [...included, id], [...included].reverse()])
+      expect(() =>
+        campaignLobbyPlayerProjectionValue({
+          ...scoped,
+          lobby: { ...lobby, includedCampaignCharacterIds },
+        }),
+      ).toThrow();
+    const extra = { ...lobby.ownCopies[0]!, campaignCharacterId: id, name: 'Other player' },
+      disclosed = { ...lobby, ownCopies: [extra, ...lobby.ownCopies] };
+    expect(() => campaignLobbyOwnerObservationValue(disclosed)).not.toThrow();
+    expect(() => campaignLobbyPlayerProjectionValue({ ...scoped, lobby: disclosed })).toThrow();
+  });
+  it('accepts three device seats and rejects a fourth in an addressed host lobby', () => {
+    const player = campaignLobbyPlayerProjectionValue(source.lobbySource);
+    const included = [
+      ...player.lobby.includedCampaignCharacterIds,
+      id,
+      '00000000-0000-4000-8000-000000000174',
+    ].sort();
+    const scoped = {
+      ...player,
+      targetLocalOwnerId: player.contextId,
+      lobby: { ...player.lobby, includedCampaignCharacterIds: included },
+    };
+    expect(included).toHaveLength(3);
+    expect(campaignLobbyPlayerProjectionValue(scoped).lobby.includedCampaignCharacterIds).toEqual(
+      included,
+    );
+    expect(() =>
+      campaignLobbyPlayerProjectionValue({
+        ...scoped,
+        lobby: {
+          ...scoped.lobby,
+          includedCampaignCharacterIds: [
+            ...included,
+            '00000000-0000-4000-8000-000000000175',
+          ].sort(),
+        },
+      }),
+    ).toThrow();
   });
   it.each([
     'combatId',
