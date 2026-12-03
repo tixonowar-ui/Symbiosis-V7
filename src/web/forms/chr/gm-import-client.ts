@@ -150,7 +150,9 @@ export function gmImportDestinationMatches(
     next.projection['selectedFileOrNull'] === null &&
     admissionJsonEqual(next.projection['committedReceiptOrNull'], receipt.result) &&
     admissionJsonEqual(next.projection['reportOrNull'], source.projection['reportOrNull']) &&
-    admissionJsonEqual(next.revisions, receipt.revisions)
+    next.revisions.stateRevision >= receipt.revisions.stateRevision &&
+    next.revisions.projectionRevision >= receipt.revisions.projectionRevision &&
+    next.revisions.actorVisibilityRevision >= receipt.revisions.actorVisibilityRevision
   );
 }
 
@@ -229,7 +231,7 @@ export function gmImportResumeProof(source: ConfirmedProjectionSnapshot) {
   const importId = p.formId === 'GM-002' ? null : p.importId;
   const committedProof =
     p.formId === 'CHR-045' && p.committedReceiptOrNull
-      ? reconnectFingerprint([p.committedReceiptOrNull, p.reportOrNull, source.revisions])
+      ? reconnectFingerprint([p.committedReceiptOrNull, p.reportOrNull])
       : null;
   const selectedId = p.formId === 'GM-002' ? p.selectedCampaignCharacterIdOrNull : null;
   const floor = source.revisions;
@@ -262,11 +264,9 @@ export function gmImportResumeProof(source: ConfirmedProjectionSnapshot) {
         ? restored.formId === 'CHR-043'
         : restored.formId === 'CHR-045' &&
           restored.committedReceiptOrNull !== null &&
-          reconnectFingerprint([
-            restored.committedReceiptOrNull,
-            restored.reportOrNull,
-            next.revisions,
-          ]) === committedProof)
+          next.revisions.projectionRevision >= floor.projectionRevision &&
+          reconnectFingerprint([restored.committedReceiptOrNull, restored.reportOrNull]) ===
+            committedProof)
     );
   };
 }

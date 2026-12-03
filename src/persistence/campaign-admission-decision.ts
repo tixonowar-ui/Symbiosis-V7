@@ -1,3 +1,4 @@
+import { campaignSourcesInUse } from './gm-character-import.js';
 import type { GmRequestReviewViewState } from './campaign-creation.js';
 import { campaignLobbySnapshotRevision } from './campaign-lobby-state.js';
 import type { InitialCampaignTime } from '@shared/campaign-lobby.js';
@@ -1196,26 +1197,6 @@ function readAvailabilityFromHistory(
   };
 }
 
-/** Ordinary admission and GM import reserve the same campaign-local source identity. */
-export function hasCampaignCharacterSource(
-  db: Database.Database,
-  campaignId: string,
-  sourceUuid: string,
-): boolean {
-  if (
-    db
-      .prepare('SELECT 1 FROM campaign_character_copy WHERE campaign_id=? AND source_uuid=?')
-      .get(campaignId, sourceUuid) !== undefined
-  )
-    return true;
-  if (db.prepare('SELECT 1 FROM schema_migration WHERE version=27').get() === undefined)
-    return false;
-  return (
-    db
-      .prepare('SELECT 1 FROM gm_import_candidate WHERE campaign_id=? AND source_uuid=?')
-      .get(campaignId, sourceUuid) !== undefined
-  );
-}
 /** A single publication freezes the whole working prefix; no source row is ever updated. */
 export function commitAdmissionGmDecision(
   db: Database.Database,
@@ -1318,9 +1299,14 @@ export function commitAdmissionGmDecision(
         if (preview.proposalChecksum !== request.previewChecksumOrNull)
           return s.fail('STALE_REVISION');
         verifyExistingGroups(preview, history);
-        for (const copy of review.current.copies)
-          if (hasCampaignCharacterSource(db, scope.campaignId, copy.sourceUuid))
-            return s.fail('IDEMPOTENCY_CONFLICT');
+        if (
+          campaignSourcesInUse(
+            db,
+            scope,
+            review.current.copies.map((copy) => copy.sourceUuid),
+          )
+        )
+          return s.fail('IDEMPOTENCY_CONFLICT');
         const allocated: string[] = [],
           copyIds: string[] = [];
         const inventories: { instanceId: string; profileIdOrNull: string | null }[][] = [];

@@ -266,9 +266,16 @@ function checkedHostTextV2(message: HostToClientV2Message): string {
 }
 
 describe('refused GM character import', () => {
-  it.each(['original picker', 'another import'])(
-    'drops the terminal command and checks the signed %s',
-    async (scenario) => {
+  it.each([
+    ['COMMIT', 'original picker'],
+    ['COMMIT', 'another import'],
+    ['FILE', 'original picker'],
+    ['FILE', 'another import'],
+    ['FILE', 'another authority'],
+    ['FILE', 'another context'],
+  ] as const)(
+    'recovers from a refused %s and checks the signed %s',
+    async (operation, scenario) => {
       const uuid = (n: number) => '45fc2336-e879-4afa-a376-' + String(n).padStart(12, '0');
       const [contextId, campaignId, importId] = [uuid(1), uuid(2), uuid(3)] as const;
       const checksum = '1'.repeat(64);
@@ -312,6 +319,8 @@ describe('refused GM character import', () => {
           correlationId: string,
           reason: 'RECONNECT' | 'FORM_ACTION',
           id: string = importId,
+          context = contextId,
+          authorityRevision = 1,
         ) => {
           const revisions = { stateRevision: 4, actorVisibilityRevision: 3, projectionRevision };
           const ws = currentSocket();
@@ -355,9 +364,9 @@ describe('refused GM character import', () => {
                         : ['CHR-045::CTA::004'],
                   roleFilteredPayload: {
                     formId,
-                    contextId,
+                    contextId: context,
                     campaignId,
-                    masterAuthorityRevision: 1,
+                    masterAuthorityRevision: authorityRevision,
                     safeBoundary: true,
                     ...revisions,
                     importId: id,
@@ -381,38 +390,54 @@ describe('refused GM character import', () => {
         ).toEqual({ ok: true });
         const ws = currentSocket(),
           lastSent = () => JSON.parse(ws.sent.at(-1)!) as Record<string, string>;
-        show('CHR-044', 9, lastSent()['operationId']!, 'FORM_ACTION');
-        expect(connection.requestFormAction('CHR-044::CTA::001')).toEqual({ ok: true });
-        show('CHR-045', 10, lastSent()['navigationRequestId']!, 'FORM_ACTION');
-        expect(connection.requestFormAction('CHR-045::CTA::004')).toEqual({ ok: true });
-        const terminalId = lastSent()['commandId'];
-        expect(terminalId).toBeTypeOf('string');
-        ws.message(
-          JSON.stringify({
-            messageType: 'command.refusal',
-            protocolVersion: 1,
-            commandId: terminalId,
-            revisions: { stateRevision: 4, projectionRevision: 10, actorVisibilityRevision: 3 },
-            lastLifecycleState: null,
-            refusal: { code: 'GUARD_REJECTED' },
-          }),
-        );
+        if (operation === 'FILE') {
+          ws.message(
+            JSON.stringify({
+              messageType: 'network.gm-import.refusal',
+              protocolVersion: 3,
+              operationId: lastSent()['operationId'],
+            }),
+          );
+        } else {
+          show('CHR-044', 9, lastSent()['operationId']!, 'FORM_ACTION');
+          expect(connection.requestFormAction('CHR-044::CTA::001')).toEqual({ ok: true });
+          show('CHR-045', 10, lastSent()['navigationRequestId']!, 'FORM_ACTION');
+          expect(connection.requestFormAction('CHR-045::CTA::004')).toEqual({ ok: true });
+          const terminalId = lastSent()['commandId'];
+          expect(terminalId).toBeTypeOf('string');
+          ws.message(
+            JSON.stringify({
+              messageType: 'command.refusal',
+              protocolVersion: 1,
+              commandId: terminalId,
+              revisions: { stateRevision: 4, projectionRevision: 10, actorVisibilityRevision: 3 },
+              lastLifecycleState: null,
+              refusal: { code: 'GUARD_REJECTED' },
+            }),
+          );
+        }
         expect(currentSocket()).not.toBe(ws);
         const resume = open();
         expect(resume.unacknowledgedCommandIds).toEqual([]);
         show(
           'CHR-043',
-          8,
+          operation === 'FILE' ? 13 : 8,
           resume.reconnectRequestId,
           'RECONNECT',
-          scenario === 'original picker' ? importId : uuid(9),
+          scenario === 'another import' ? uuid(9) : importId,
+          scenario === 'another context' ? uuid(10) : contextId,
+          scenario === 'another authority' ? 2 : 1,
         );
         if (scenario === 'original picker')
           expect(states.at(-1)).toMatchObject({
             kind: 'ready',
-            snapshot: { formId: 'CHR-043', projection: { importId, reportOrNull: null } },
+            snapshot: {
+              formId: 'CHR-043',
+              projection: { importId, reportOrNull: null },
+              ...(operation === 'FILE' ? { gmImportFileRefused: true } : {}),
+            },
           });
-        else expect(states.at(-1)?.kind).toBe('protocol-error');
+        else expect(states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
       } finally {
         window.sessionStorage.removeItem(GM_CONTEXT_STORAGE_KEY);
       }

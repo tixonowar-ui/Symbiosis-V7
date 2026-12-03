@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { expect, test, type Browser, type Page, type WebSocketRoute } from '@playwright/test';
 import { GM_IMPORT_CHECK_KEYS, gmImportReportValue } from '../../src/shared/gm-import-report.js';
@@ -74,8 +74,11 @@ async function upload(page: Page, filename: string, buffer: Buffer) {
 async function importWire(page: Page) {
   let serverSocket: WebSocketRoute | undefined, original: string | undefined;
   let withheld: JsonObject | undefined,
-    replay: JsonObject | undefined,
-    replaying = false;
+    heldCommit: string | undefined,
+    holdNext = false;
+  let replay: JsonObject | undefined,
+    replayCorrelation: string | undefined,
+    replayDestination: JsonObject | undefined;
   const snapshots = new Map<string, JsonObject>();
   const refused: string[] = [];
   await page.routeWebSocket('**/state', (route) => {
@@ -84,6 +87,11 @@ async function importWire(page: Page) {
     let cut = false;
     route.onMessage((message) => {
       const request = JSON.parse(String(message)) as JsonObject;
+      if (request['workflowCommandId'] === 'UI-CMD-CHAR-IMPORT-COMMIT' && holdNext) {
+        holdNext = false;
+        heldCommit = String(message);
+        return;
+      }
       if (request['workflowCommandId'] === 'UI-CMD-CHAR-IMPORT-COMMIT' && !original)
         original = String(message);
       server.send(message);
@@ -104,7 +112,7 @@ async function importWire(page: Page) {
       }
       if (cut) return;
       if (
-        replaying &&
+        replayCorrelation &&
         frame['messageType'] === 'command.replay' &&
         receipt?.['commandId'] === withheld?.['commandId']
       ) {
@@ -115,11 +123,15 @@ async function importWire(page: Page) {
         const presentation = frame['presentation'] as JsonObject;
         const assignment = presentation['assignment'] as JsonObject;
         if (
-          replaying &&
+          replayCorrelation &&
           assignment['reason'] === 'COMMAND_DESTINATION' &&
-          assignment['correlationId'] === withheld?.['commandId']
-        )
+          assignment['correlationId'] === replayCorrelation
+        ) {
+          replayDestination = (presentation['base'] as JsonObject)[
+            'roleFilteredPayload'
+          ] as JsonObject;
           return;
+        }
         const base = presentation['base'] as JsonObject;
         if (typeof base['formId'] === 'string')
           snapshots.set(base['formId'], base['roleFilteredPayload'] as JsonObject);
@@ -136,14 +148,54 @@ async function importWire(page: Page) {
     snapshot: (id: string) => snapshots.get(id),
     withheld: () => withheld,
     refusals: refused,
-    async replayAfterRestore() {
+    holdNextCommit() {
+      holdNext = true;
+    },
+    heldCommit: () => heldCommit,
+    deliverHeldCommit() {
+      if (!heldCommit || !serverSocket) throw new Error('Missing delayed GM command');
+      serverSocket.send(heldCommit);
+    },
+    async replayAfterRestore(alias?: string) {
       if (!serverSocket || !original || !withheld)
         throw new Error('Missing original import delivery');
-      replaying = true;
-      serverSocket.send(original);
+      const request = JSON.parse(original) as JsonObject;
+      const commandId = request['commandId'];
+      if (typeof commandId !== 'string') throw new Error('Missing original import command ID');
+      replayCorrelation = alias ?? commandId;
+      replay = undefined;
+      replayDestination = undefined;
+      serverSocket.send(alias ? JSON.stringify({ ...request, commandId: alias }) : original);
       await expect.poll(() => replay).toEqual(withheld);
+      await expect
+        .poll(() => replayDestination?.['committedReceiptOrNull'])
+        .toEqual(withheld['result']);
+      replayCorrelation = undefined;
     },
   };
+}
+
+async function expectImportRefresh(
+  wire: Awaited<ReturnType<typeof importWire>>,
+  form: 'CHR-044' | 'CHR-045',
+  before: JsonObject,
+  timeout: number,
+) {
+  await expect
+    .poll(() => wire.snapshot(form)?.['stateRevision'], { timeout })
+    .toBeGreaterThan(Number(before['stateRevision']));
+  const updated = wire.snapshot(form)!;
+  expect(updated['projectionRevision']).toBeGreaterThan(Number(before['projectionRevision']));
+  for (const key of [
+    'contextId',
+    'campaignId',
+    'masterAuthorityRevision',
+    'importId',
+    'selectedFileOrNull',
+    'reportOrNull',
+    'committedReceiptOrNull',
+  ])
+    expect(updated[key]).toEqual(before[key]);
 }
 
 async function assertPlayerPrivacy(
@@ -265,15 +317,59 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
     expect(gm.inspectGmImport()).toEqual(initial);
     await atlasControl(masterPage, 'GM-002::CTA::006').click();
     await upload(masterPage, 'external-final.json', bytes);
-    const passed = gmImportReportValue(wire.snapshot('CHR-044')?.['reportOrNull']);
+    const beforeCancel = wire.snapshot('CHR-044')!;
+    const passed = gmImportReportValue(beforeCancel['reportOrNull']);
     expect(passed.validationStatus).toBe('COMPATIBLE');
     for (const key of GM_IMPORT_CHECK_KEYS)
       await expect(
         networkForm(masterPage, 'CHR-044').getByText(passed.checks[key].reason),
       ).toBeVisible();
+    await playerPage.getByLabel('Причина отмены', { exact: true }).fill('Повторю выбор состава');
+    await atlasControl(playerPage, 'NET-005::CTA::001').click();
+    await expect(networkForm(playerPage, 'NET-003')).toBeVisible({
+      timeout: player.operationTimeoutMs,
+    });
+    expect(gm.inspect().requests[0]?.['closed']).toBe(1);
+    await expectImportRefresh(wire, 'CHR-044', beforeCancel, gm.operationTimeoutMs);
+    await expect(networkForm(masterPage, 'CHR-044')).toBeVisible();
     await atlasControl(masterPage, 'CHR-044::CTA::001').click();
     await expect(networkForm(masterPage, 'CHR-045')).toBeVisible();
-    expect(gm.inspectGmImport()).toEqual(initial);
+    // Hold the real command across a second remote queue mutation. Its revision was valid at click time.
+    const beforeSubmit = wire.snapshot('CHR-045')!;
+    wire.holdNextCommit();
+    await atlasControl(masterPage, 'CHR-045::CTA::004').click();
+    await expect.poll(wire.heldCommit).toBeDefined();
+    await atlasControl(playerPage, 'NET-003::CTA::002').click();
+    await atlasControl(playerPage, 'CHR-027::CTA::002').click();
+    await expect(networkForm(playerPage, 'CHR-040')).toBeVisible();
+    await connectOrdinaryPlayer(scenario);
+    await playerPage.getByRole('checkbox').check();
+    await atlasControl(playerPage, 'NET-003::CTA::001').click();
+    await atlasControl(playerPage, 'NET-004::CTA::002').click();
+    await expect(networkForm(playerPage, 'NET-005')).toBeVisible({
+      timeout: player.operationTimeoutMs,
+    });
+    expect(gm.inspect().requests).toHaveLength(2);
+    await expectImportRefresh(wire, 'CHR-045', beforeSubmit, gm.operationTimeoutMs);
+    wire.deliverHeldCommit();
+    await expect(networkForm(masterPage, 'CHR-043')).toBeVisible({
+      timeout: gm.operationTimeoutMs,
+    });
+    expect(wire.snapshot('CHR-043')).toMatchObject({
+      importId: beforeSubmit['importId'],
+      contextId: beforeSubmit['contextId'],
+      masterAuthorityRevision: beforeSubmit['masterAuthorityRevision'],
+      reportOrNull: null,
+      selectedFileOrNull: null,
+    });
+    expect(wire.refusals).toEqual(['command.refusal']);
+    const beforeCommit = gm.inspectGmImport();
+    expect(beforeCommit.authoritySha256).toBe(initial.authoritySha256);
+    expect(beforeCommit.candidates).toEqual([]);
+    expect(beforeCommit.commits).toEqual([]);
+    await upload(masterPage, 'external-final.json', bytes);
+    expect(wire.snapshot('CHR-044')?.['reportOrNull']).toEqual(passed);
+    await atlasControl(masterPage, 'CHR-044::CTA::001').click();
     await atlasControl(masterPage, 'CHR-045::CTA::004').click();
     await expect.poll(wire.withheld).toBeDefined();
     const receipt = wire.withheld()!;
@@ -284,7 +380,7 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
       documentChecksum: file['checksum'],
     });
     const committed = gm.inspectGmImport();
-    expect(committed.authoritySha256).toBe(initial.authoritySha256);
+    expect(committed.authoritySha256).toBe(beforeCommit.authoritySha256);
     expect(committed.candidates).toEqual([
       {
         candidateId: outcome['candidateId'],
@@ -323,6 +419,10 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
     await expect.poll(() => wire.snapshot('CHR-045')?.['committedReceiptOrNull']).toEqual(outcome);
     await wire.replayAfterRestore();
     expect(gm.inspectGmImport()).toEqual(committed);
+    const freshCommandId = randomUUID();
+    expect(freshCommandId).not.toBe(receipt['commandId']);
+    await wire.replayAfterRestore(freshCommandId);
+    expect(gm.inspectGmImport()).toEqual(committed);
     await atlasControl(masterPage, 'CHR-045::CTA::003').click();
     await expect(networkForm(masterPage, 'GM-002')).toBeVisible();
     expect(wire.snapshot('GM-002')).toMatchObject({
@@ -339,7 +439,7 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
     await expect.poll(() => playerFrames.length).toBeGreaterThan(frameCount);
     await assertPlayerPrivacy(playerPage, playerFrames, forbidden);
     expect(player.inspect().sources).toEqual(playerSources);
-    expect(wire.refusals).toEqual([]);
+    expect(wire.refusals).toEqual(['command.refusal']);
     expect(errors).toEqual([]);
   } catch (error) {
     failure = error;

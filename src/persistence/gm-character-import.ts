@@ -7,14 +7,17 @@ import {
   readLocalGmProfile,
   type GmRequestReviewScope,
 } from './campaign-creation.js';
-import { hasCampaignCharacterSource } from './campaign-admission-decision.js';
 import { readDeviceInstallationIdentity } from './network-installation-identity.js';
-import { networkApplicationStorage as s } from './network-local-application.js';
+import {
+  NetworkApplicationStoreError,
+  networkApplicationStorage as s,
+} from './network-local-application.js';
 
 export interface GmImportAuthority extends GmRequestReviewScope {
   readonly masterProfileId: string;
   readonly masterAuthorityRevision: number;
   readonly revisions: RevisionVector;
+  readonly parentEntryIdOrNull: string | null;
   readonly selectedCampaignCharacterIdOrNull?: string | null;
 }
 
@@ -75,6 +78,7 @@ interface Event {
 }
 
 type EventRow = {
+  gm_context_id: string;
   request_id: string;
   opened_import_id: string | null;
   revision: number;
@@ -142,6 +146,137 @@ function checkSeal(
 const EVENT_PURPOSE = 'SYMBIOSIS_GM_IMPORT_EVENT_V1';
 const ORIGIN_PURPOSE = 'SYMBIOSIS_GM_IMPORT_ORIGIN_V1';
 
+function readImportJournal(db: Database.Database, a: GmRequestReviewScope) {
+  const rows = db
+    .prepare<[string], EventRow>(
+      'SELECT * FROM gm_import_event WHERE campaign_id=? ORDER BY revision',
+    )
+    .all(a.campaignId);
+  let digest: string | null = null;
+  const events: Event[] = [];
+  if (rows.length) {
+    const pub = createPublicKey({
+      key: Buffer.from(identity(db, a.ownerDeviceId).publicKeySpkiBase64, 'base64'),
+      format: 'der',
+      type: 'spki',
+    });
+    for (const row of rows) {
+      const event = JSON.parse(row.record_json) as Event;
+      if (
+        row.record_json !== s.canonical(event) ||
+        s.sha(row.record_json) !== row.record_sha256 ||
+        row.revision !== events.length + 1 ||
+        event.revision !== row.revision ||
+        event.requestId !== row.request_id ||
+        event.previousSha256 !== digest ||
+        event.authority.ownerDeviceId !== a.ownerDeviceId ||
+        row.gm_context_id !== a.gmLocalContextId ||
+        event.authority.gmLocalContextId !== a.gmLocalContextId ||
+        event.authority.campaignId !== a.campaignId ||
+        (event.cursor !== null && event.cursor.revision !== event.revision) ||
+        row.opened_import_id !==
+          (event.operation.kind === 'BEGIN' ? event.cursor?.origin?.importId : null)
+      )
+        unavailable();
+      checkSeal(pub, EVENT_PURPOSE, event, row.signature);
+      if (event.operation.kind === 'BEGIN') {
+        const { signature, ...origin } = event.cursor?.origin ?? unavailable();
+        checkSeal(pub, ORIGIN_PURPOSE, origin, signature);
+      }
+      events.push(event);
+      digest = row.record_sha256;
+    }
+  }
+  const last = events.at(-1);
+  const heads = db
+    .prepare<[string], { gm_context_id: string; revision: number; record_sha256: string }>(
+      'SELECT gm_context_id,revision,record_sha256 FROM gm_import_head WHERE campaign_id=?',
+    )
+    .all(a.campaignId);
+  const head = heads[0];
+  if (
+    heads.length !== (last ? 1 : 0) ||
+    (last &&
+      (head?.gm_context_id !== a.gmLocalContextId ||
+        head.revision !== last.revision ||
+        head.record_sha256 !== digest))
+  )
+    unavailable();
+  // The relational queue and signed journal are co-owned. A missing candidate must never free its source UUID.
+  const saved = db
+    .prepare<[string], CandidateIndex>(
+      'SELECT candidate_id,import_id,receipt_id,command_id,source_uuid FROM gm_import_candidate WHERE campaign_id=?',
+    )
+    .all(a.campaignId);
+  const byCommand = new Map(saved.map((row) => [row.command_id, row]));
+  const reserved = new Set<string>();
+  for (const event of events) {
+    if (event.operation.kind !== 'COMMIT') continue;
+    const receipt = event.cursor?.receipt ?? unavailable();
+    const row = byCommand.get(event.requestId) ?? unavailable();
+    if (
+      row.candidate_id !== receipt.candidateId ||
+      row.import_id !== receipt.importId ||
+      row.receipt_id !== receipt.receiptId ||
+      row.source_uuid !== receipt.sourceUuid
+    )
+      unavailable();
+    reserved.add(receipt.sourceUuid);
+    byCommand.delete(event.requestId);
+  }
+  if (byCommand.size !== 0) unavailable();
+  return { events, digest, reserved };
+}
+
+function copyOrCandidateExists(
+  db: Database.Database,
+  campaignId: string,
+  ids: readonly string[],
+  reserved: ReadonlySet<string>,
+) {
+  return ids.some(
+    (id) =>
+      reserved.has(id) ||
+      db
+        .prepare('SELECT 1 FROM campaign_character_copy WHERE campaign_id=? AND source_uuid=?')
+        .get(campaignId, id) !== undefined,
+  );
+}
+
+/** The ordinary publication transaction only learns whether any source is occupied. */
+export function campaignSourcesInUse(
+  db: Database.Database,
+  scope: GmRequestReviewScope,
+  ids: readonly string[],
+) {
+  const hasImports =
+    db.prepare('SELECT 1 FROM schema_migration WHERE version=27').get() !== undefined;
+  if (
+    !hasImports &&
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE name IN ('gm_import_event','gm_import_head','gm_import_candidate') LIMIT 1",
+      )
+      .get()
+  )
+    unavailable();
+  const reserved = hasImports ? readImportJournal(db, scope).reserved : new Set<string>();
+  return copyOrCandidateExists(db, scope.campaignId, ids, reserved);
+}
+
+export class GmImportReplayConflict extends Error {}
+
+function rejectUsedAlias(db: Database.Database, original: string, alias: string) {
+  if (original === alias) return;
+  try {
+    s.assertUnused(db, alias);
+  } catch (error) {
+    if (error instanceof NetworkApplicationStoreError && error.code === 'IDEMPOTENCY_CONFLICT')
+      throw new GmImportReplayConflict();
+    throw error;
+  }
+}
+
 /** readAuthority derives its values from the connected sole GM and the verified parent GM view. */
 export function createGmImportStore(db: Database.Database, readAuthority: () => GmImportAuthority) {
   function authority() {
@@ -155,6 +290,7 @@ export function createGmImportStore(db: Database.Database, readAuthority: () => 
       s.uuid(id);
     s.integer(current.masterAuthorityRevision);
     s.vector(current.revisions);
+    if (current.parentEntryIdOrNull !== null) s.text(current.parentEntryIdOrNull);
     const active = readActiveLocalGmContext(db, current.ownerDeviceId);
     if (
       active?.gmLocalContextId !== current.gmLocalContextId ||
@@ -172,82 +308,22 @@ export function createGmImportStore(db: Database.Database, readAuthority: () => 
     return current;
   }
 
-  const history = (a: GmImportAuthority) => {
-    const rows = db
-      .prepare<[string, string], EventRow>(
-        'SELECT * FROM gm_import_event WHERE campaign_id=? AND gm_context_id=? ORDER BY revision',
-      )
-      .all(a.campaignId, a.gmLocalContextId);
-    let digest: string | null = null;
-    const events: Event[] = [];
-    if (rows.length) {
-      const pub = createPublicKey({
-        key: Buffer.from(identity(db, a.ownerDeviceId).publicKeySpkiBase64, 'base64'),
-        format: 'der',
-        type: 'spki',
-      });
-      for (const row of rows) {
-        const event = JSON.parse(row.record_json) as Event;
-        if (
-          row.record_json !== s.canonical(event) ||
-          s.sha(row.record_json) !== row.record_sha256 ||
-          row.revision !== events.length + 1 ||
-          event.revision !== row.revision ||
-          event.requestId !== row.request_id ||
-          event.previousSha256 !== digest ||
-          event.authority.ownerDeviceId !== a.ownerDeviceId ||
-          event.authority.gmLocalContextId !== a.gmLocalContextId ||
-          event.authority.campaignId !== a.campaignId ||
-          (event.cursor !== null && event.cursor.revision !== event.revision) ||
-          row.opened_import_id !==
-            (event.operation.kind === 'BEGIN' ? event.cursor?.origin?.importId : null)
-        )
-          unavailable();
-        checkSeal(pub, EVENT_PURPOSE, event, row.signature);
-        if (event.operation.kind === 'BEGIN') {
-          const { signature, ...origin } = event.cursor?.origin ?? unavailable();
-          checkSeal(pub, ORIGIN_PURPOSE, origin, signature);
-        }
-        events.push(event);
-        digest = row.record_sha256;
-      }
-    }
-    const last = events.at(-1);
-    const head = db
-      .prepare<[string, string], { revision: number; record_sha256: string }>(
-        'SELECT revision,record_sha256 FROM gm_import_head WHERE campaign_id=? AND gm_context_id=?',
-      )
-      .get(a.campaignId, a.gmLocalContextId);
-    if (
-      last ? head?.revision !== last.revision || head.record_sha256 !== digest : head !== undefined
-    )
-      unavailable();
-    // The relational queue and signed journal are co-owned. A missing candidate must never free its source UUID.
-    const saved = db
-      .prepare<[string], CandidateIndex>(
-        'SELECT candidate_id,import_id,receipt_id,command_id,source_uuid FROM gm_import_candidate WHERE campaign_id=?',
-      )
-      .all(a.campaignId);
-    const byCommand = new Map(saved.map((row) => [row.command_id, row]));
-    for (const event of events) {
-      if (event.operation.kind !== 'COMMIT') continue;
-      const receipt = event.cursor?.receipt ?? unavailable();
-      const row = byCommand.get(event.requestId) ?? unavailable();
-      if (
-        row.candidate_id !== receipt.candidateId ||
-        row.import_id !== receipt.importId ||
-        row.receipt_id !== receipt.receiptId ||
-        row.source_uuid !== receipt.sourceUuid
-      )
-        unavailable();
-      byCommand.delete(event.requestId);
-    }
-    if (byCommand.size !== 0) unavailable();
-    // Re-entering the parent after another GM navigation cannot revive a previous child.
-    const cursor = last && s.same(a, last.authority) ? last.cursor : null;
+  function history(a: GmImportAuthority) {
+    const journal = readImportJournal(db, a);
+    const last = journal.events.at(-1);
+    // Remote activity can advance the parent while the GM remains in this same visit to GM-001.
+    const cursor =
+      last &&
+      a.parentEntryIdOrNull !== null &&
+      a.parentEntryIdOrNull === last.authority.parentEntryIdOrNull &&
+      s.same(subject(a), subject(last.authority)) &&
+      (a.selectedCampaignCharacterIdOrNull ?? null) ===
+        (last.authority.selectedCampaignCharacterIdOrNull ?? null)
+        ? last.cursor
+        : null;
     if (cursor?.receipt && last) documentOf(a, last);
-    return { events, digest, cursor };
-  };
+    return { ...journal, cursor };
+  }
 
   function append(event: Event) {
     const json = s.canonical(event),
@@ -277,9 +353,6 @@ export function createGmImportStore(db: Database.Database, readAuthority: () => 
     s.assertUnused(db, id);
     return id;
   }
-  function collision(a: GmImportAuthority, id: string) {
-    return hasCampaignCharacterSource(db, a.campaignId, s.text(id));
-  }
 
   type State = ReturnType<typeof history>;
   function navigate(
@@ -305,7 +378,8 @@ export function createGmImportStore(db: Database.Database, readAuthority: () => 
         }
         s.uuid(requestId);
         s.assertUnused(db, requestId);
-        if ((state.cursor?.revision ?? null) !== expectedRevision) unavailable();
+        if (a.parentEntryIdOrNull === null || (state.cursor?.revision ?? null) !== expectedRevision)
+          unavailable();
         const revision = s.increment(state.events.length);
         const cursor = change(a, state.cursor, revision);
         const before = s.changes(db);
@@ -361,6 +435,29 @@ export function createGmImportStore(db: Database.Database, readAuthority: () => 
     return state.events.filter(
       (e) => e.operation.kind === 'COMMIT' && s.same(subject(e.authority), subject(a)),
     );
+  }
+  function committedRecord(commandId: string, importId?: string) {
+    return db
+      .transaction(() => {
+        const a = authority(),
+          state = history(a),
+          id = s.uuid(commandId);
+        const imported = importId === undefined ? undefined : s.uuid(importId);
+        const event = commits(state, a).find((e) =>
+          imported === undefined ? e.requestId === id : e.cursor?.receipt?.importId === imported,
+        );
+        if (!event || event.operation.kind !== 'COMMIT') return null;
+        rejectUsedAlias(db, event.requestId, id);
+        documentOf(a, event);
+        return {
+          receipt: event.cursor!.receipt!,
+          expectedRevisions: event.operation.expectedRevisions,
+          parentRevisions: event.authority.revisions,
+          commitRevision: event.revision,
+          origin: event.operation.origin,
+        };
+      })
+      .deferred();
   }
   const panel = (selected: string | null, revision: number): GmImportCursor => ({
     formId: 'GM-002',
@@ -421,8 +518,8 @@ export function createGmImportStore(db: Database.Database, readAuthority: () => 
       db
         .transaction(() => {
           const a = authority();
-          history(a);
-          return collision(a, id);
+          const state = history(a);
+          return copyOrCandidateExists(db, a.campaignId, [s.text(id)], state.reserved);
         })
         .deferred(),
     listCandidates: (readName: (documentText: string) => string) =>
@@ -439,23 +536,9 @@ export function createGmImportStore(db: Database.Database, readAuthority: () => 
           return result;
         })
         .deferred(),
-    committed: (commandId: string) =>
-      db
-        .transaction(() => {
-          const a = authority(),
-            state = history(a),
-            id = s.uuid(commandId);
-          const event = commits(state, a).find((e) => e.requestId === id);
-          if (!event || event.operation.kind !== 'COMMIT') return null;
-          documentOf(a, event);
-          return {
-            receipt: event.cursor!.receipt!,
-            expectedRevisions: event.operation.expectedRevisions,
-            commitRevision: event.revision,
-            origin: event.operation.origin,
-          };
-        })
-        .deferred(),
+    committed: (commandId: string) => committedRecord(commandId),
+    committedByImport: (importId: string, commandId: string) =>
+      committedRecord(commandId, importId),
     readCommittedDocument: (importId: string) =>
       db
         .transaction(() => {
@@ -473,6 +556,7 @@ export function createGmImportStore(db: Database.Database, readAuthority: () => 
       request: GmImportCommit,
       validate: (text: string) => { sourceUuid: string; documentChecksum: string },
       expectedRevision: number,
+      confirmedParentRevisions: RevisionVector = request.origin.revisions,
     ) =>
       db
         .transaction(() => {
@@ -495,23 +579,32 @@ export function createGmImportStore(db: Database.Database, readAuthority: () => 
           );
           if (old) {
             equal(subject(a), subject(old.authority));
-            equal(old.operation, operation);
-            equal(old.expectedRevision, expectedRevision);
-            if (old.requestId !== id || documentOf(a, old) !== request.documentText) unavailable();
+            if (!s.same(old.operation, operation) || old.expectedRevision !== expectedRevision)
+              throw new GmImportReplayConflict();
+            rejectUsedAlias(db, old.requestId, id);
+            if (documentOf(a, old) !== request.documentText) throw new GmImportReplayConflict();
             return old.cursor!.receipt!;
           }
           const c = state.cursor;
           if (c?.formId !== 'CHR-043' || c.revision !== expectedRevision || !c.origin)
             unavailable();
           equal(c.origin, request.origin);
-          s.vector(request.expectedRevisions);
+          equal(a.revisions, confirmedParentRevisions);
+          const expected = s.vector(request.expectedRevisions);
+          if (
+            expected.stateRevision !== a.revisions.stateRevision ||
+            expected.actorVisibilityRevision !== a.revisions.actorVisibilityRevision ||
+            expected.projectionRevision < a.revisions.projectionRevision
+          )
+            unavailable();
           s.assertUnused(db, id);
           const before = s.changes(db);
           const checked = validate(request.documentText);
           if (s.changes(db) !== before) unavailable();
           equal(checked.sourceUuid, operation.sourceUuid);
           equal(checked.documentChecksum, operation.documentChecksum);
-          if (collision(a, request.sourceUuid)) unavailable();
+          if (copyOrCandidateExists(db, a.campaignId, [request.sourceUuid], state.reserved))
+            unavailable();
           const candidateId = freshId(id, request.sourceUuid);
           const receipt: GmImportReceipt = {
             candidateId,

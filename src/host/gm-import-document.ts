@@ -1,11 +1,21 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   GM_IMPORT_CHECK_KEYS,
   GM_IMPORT_CHECKS,
   type GmImportCheck,
   type GmImportReport,
 } from '@shared/gm-import-report.js';
-import type { JsonObject } from '@shared/wire-protocol.js';
+import type { JsonObject, JsonValue } from '@shared/wire-protocol.js';
+import { recommendArmorQuality } from '../domain/rules/item-stage/armor-bundle.js';
+import {
+  recommendPositionQuality,
+  validateFiveStartingPositions,
+  type ValidatedFiveStartingPosition,
+} from '../domain/rules/item-stage/five-starting-positions.js';
+import { recommendStartingWealth } from '../domain/rules/item-stage/starting-money.js';
+import { recommendStartingWeaponQuality } from '../domain/rules/item-stage/starting-weapon.js';
 import { isApprovedBaselineLineagePair } from './baseline-lineage.js';
+import { canonicalFiveStartingPositionsCatalog } from './five-starting-positions-catalog.js';
 import {
   matchesCharacterExportProvenance,
   validateCharacterExportProjection,
@@ -16,6 +26,7 @@ import {
   resolveStoredLocalCharacterExportBaseline,
   type LocalCharacterExportBaseline,
 } from './local-character-export.js';
+import { canonicalStartingMoneyCatalog } from './starting-money-catalog.js';
 
 export type GmImportDocumentResult =
   | { readonly validationStatus: 'INCOMPATIBLE'; readonly report: GmImportReport }
@@ -89,6 +100,46 @@ const propertyReceiptKinds: Readonly<Record<string, string>> = {
   POSITION: 'FIVE_STARTING_POSITION_QUALITY',
 };
 
+/** The closed export schema has already bound each ordered reference to its physical D20 receipt. */
+function importPropertyMatches(property: JsonObject, refs: readonly JsonObject[]): boolean {
+  const positions = property[
+    'fivePositions'
+  ] as unknown as readonly (ValidatedFiveStartingPosition & {
+    readonly qualityRecommendation: JsonValue;
+  })[];
+  validateFiveStartingPositions(
+    canonicalFiveStartingPositionsCatalog(),
+    positions.map(
+      ({ positionId, itemTypeIdOrStoryType, quantity, storyDescriptionOrNull, kind, name }) => ({
+        positionId,
+        itemTypeIdOrStoryType,
+        quantity,
+        storyDescriptionOrNull,
+        kind,
+        name,
+      }),
+    ),
+  );
+  const face = (index: number) => refs[index]!['rawFace'] as number;
+  return (
+    isDeepStrictEqual(
+      (property['armorBundle'] as JsonObject)['qualityRecommendation'],
+      recommendArmorQuality(face(0)),
+    ) &&
+    isDeepStrictEqual(
+      (property['weapon'] as JsonObject)['qualityRecommendation'],
+      recommendStartingWeaponQuality(face(1)),
+    ) &&
+    isDeepStrictEqual(
+      (property['moneyRecommendation'] as JsonObject)['wealthRecommendation'],
+      recommendStartingWealth(face(2), canonicalStartingMoneyCatalog()),
+    ) &&
+    positions.every((position, index) =>
+      isDeepStrictEqual(position.qualityRecommendation, recommendPositionQuality(face(3 + index))),
+    )
+  );
+}
+
 /** The export derives all physical rolls from one dice mode and every property reference from
  * its owning operation. The shared archive validator also checks receipt IDs, requests and faces. */
 function importReceiptsMatch(document: JsonObject): boolean {
@@ -103,6 +154,7 @@ function importReceiptsMatch(document: JsonObject): boolean {
     refs.every(
       (r) => rollKinds.get(r['rollReceiptId']) === propertyReceiptKinds[r['block'] as string],
     ) &&
+    importPropertyMatches(property, refs) &&
     new Set(manufacturing.map((r) => r['receiptId'])).size === manufacturing.length &&
     new Set(manufacturing.map((r) => r['variable'])).size === manufacturing.length &&
     manufacturing.every(

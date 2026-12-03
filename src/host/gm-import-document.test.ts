@@ -152,6 +152,32 @@ function altered(file: string, change: (body: Record<string, unknown>) => void):
   return canonicalPostSaveJson({ ...body, checksum: postSaveSha256(canonicalPostSaveJson(body)) });
 }
 
+interface PropertyFixture {
+  armorBundle: { qualityRecommendation: { rawFace: number; label: string } };
+  weapon: PropertyFixture['armorBundle'];
+  moneyRecommendation: {
+    wealthRecommendation: PropertyFixture['armorBundle']['qualityRecommendation'];
+  };
+  fivePositions: (PropertyFixture['armorBundle'] & {
+    itemTypeIdOrStoryType: string;
+    kind: 'STORY' | 'CATALOGUE';
+    name: string;
+    storyDescriptionOrNull: string | null;
+  })[];
+}
+
+function expectRejectedProperty(file: string, change: (property: PropertyFixture) => void) {
+  const changed = altered(file, (body) =>
+    change((body['mechanicsSnapshot'] as { property: PropertyFixture }).property),
+  );
+  const result = validateGmImportDocument(changed, baseline, available);
+  expect(result).toMatchObject({
+    validationStatus: 'INCOMPATIBLE',
+    report: { checks: { schema: { status: 'FAIL' }, checksum: { status: 'PASS' } } },
+  });
+  expect(result).not.toHaveProperty('document');
+}
+
 describe('read-only GM import compatibility', () => {
   it('accepts both real v1 downloads and keeps the original baseline and source identity', () => {
     for (const file of [localText, historicalText, archiveText]) {
@@ -194,6 +220,53 @@ describe('read-only GM import compatibility', () => {
     ]);
     expect(gmImportReportValue(rejected.report)).toEqual(rejected.report);
     expect(JSON.stringify(rejected.report)).not.toContain('privateTrace');
+  });
+
+  it('checks all eight property recommendations against their own physical rolls in both downloads', () => {
+    for (const file of [localText, archiveText]) {
+      for (let index = 0; index < 8; index++) {
+        expectRejectedProperty(file, (property) => {
+          const recommendations = [
+            property.armorBundle.qualityRecommendation,
+            property.weapon.qualityRecommendation,
+            property.moneyRecommendation.wealthRecommendation,
+            ...property.fivePositions.map((p) => p.qualityRecommendation),
+          ];
+          const chosen = recommendations[index]!;
+          chosen.rawFace = chosen.rawFace === 20 ? 19 : chosen.rawFace + 1;
+        });
+      }
+      expectRejectedProperty(file, (property) => {
+        property.moneyRecommendation.wealthRecommendation.label += ' другое';
+      });
+    }
+  });
+
+  it('checks the source catalogue and the public description policy for each exported position', () => {
+    for (const file of [localText, archiveText]) {
+      expectRejectedProperty(file, (property) => {
+        property.fivePositions.find((p) => p.kind === 'STORY')!.storyDescriptionOrNull = null;
+      });
+      expectRejectedProperty(file, (property) => {
+        property.fivePositions.find((p) => p.kind === 'STORY')!.storyDescriptionOrNull = 'CORE-173';
+      });
+      expectRejectedProperty(file, (property) => {
+        property.fivePositions.find((p) => p.kind === 'CATALOGUE')!.storyDescriptionOrNull =
+          'Чужое описание';
+      });
+      expectRejectedProperty(file, (property) => {
+        const story = property.fivePositions.find((p) => p.kind === 'STORY')!;
+        story.kind = 'CATALOGUE';
+        story.storyDescriptionOrNull = null;
+      });
+      expectRejectedProperty(file, (property) => {
+        property.fivePositions[0]!.name = 'Другой предмет';
+      });
+      expectRejectedProperty(file, (property) => {
+        // This delivered resource has no inventory permission in the starting-position catalogue.
+        property.fivePositions[0]!.itemTypeIdOrStoryType = 'RES-MAG-001';
+      });
+    }
   });
 
   it('rejects coherent checksums over invalid schema, lineage and receipt bindings', () => {

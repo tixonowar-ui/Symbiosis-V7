@@ -1979,11 +1979,13 @@ describe('NET-027 whole-batch decision from a real immutable FINAL', () => {
         const { input, client } = bound('ACCEPT');
         const profile = readLocalGmProfile(f.db, f.scope.ownerDeviceId)!;
         initializeNetworkInstallation(f.db);
+        const parentEntryIdOrNull = randomUUID();
         const owner = createGmImportStore(f.db, () => ({
           ...f.scope,
           masterProfileId: profile.masterProfileId,
           masterAuthorityRevision: profile.masterAuthorityRevision,
           revisions: client.expectedRevisions,
+          parentEntryIdOrNull,
         }));
         const panel = owner.openPanel(randomUUID())!,
           picker = owner.beginImport(randomUUID(), panel.revision)!;
@@ -2016,6 +2018,25 @@ describe('NET-027 whole-batch decision from a real immutable FINAL', () => {
         expect(allocate).not.toHaveBeenCalled();
         expect(f.db.serialize().equals(before)).toBe(true);
         expect(owner.committed(receipt.commandId)?.receipt).toEqual(receipt);
+        for (const tamper of [
+          'UPDATE gm_import_candidate SET source_uuid=? WHERE import_id=?',
+          'DELETE FROM gm_import_candidate WHERE source_uuid=? AND import_id=?',
+        ]) {
+          expect(f.db.prepare(tamper).run('substituted-source', receipt.importId).changes).toBe(1);
+          const damaged = f.db.serialize();
+          expect(() =>
+            commitAdmissionGmDecision(f.db, f.scope, input, f.allow, f.rules, allocate, f.allow),
+          ).toThrow('CORRUPT_STORAGE');
+          expect(allocate).not.toHaveBeenCalled();
+          expect(f.db.serialize().equals(damaged)).toBe(true);
+        }
+        expect(f.db.prepare('DELETE FROM schema_migration WHERE version=27').run().changes).toBe(1);
+        const missingRegistry = f.db.serialize();
+        expect(() =>
+          commitAdmissionGmDecision(f.db, f.scope, input, f.allow, f.rules, allocate, f.allow),
+        ).toThrow();
+        expect(allocate).not.toHaveBeenCalled();
+        expect(f.db.serialize().equals(missingRegistry)).toBe(true);
       });
       it('rejects stale outer publication revisions before allocating copies', () => {
         const { input, client } = bound('ACCEPT');

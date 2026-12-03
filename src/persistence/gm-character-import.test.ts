@@ -6,11 +6,12 @@ import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type Database from 'better-sqlite3';
 import { initializeNetworkInstallation } from '../host/network-installation.js';
-import { hasCampaignCharacterSource } from './campaign-admission-decision.js';
 import { readLocalGmProfile, type GmRequestReviewScope } from './campaign-creation.js';
 import { openPersistenceDatabase } from './database.js';
 import {
   createGmImportStore,
+  campaignSourcesInUse,
+  GmImportReplayConflict,
   type GmImportAuthority,
   type GmImportCommit,
 } from './gm-character-import.js';
@@ -74,6 +75,7 @@ beforeEach(() => {
     ...scope,
     masterProfileId: profile.masterProfileId,
     masterAuthorityRevision: profile.masterAuthorityRevision,
+    parentEntryIdOrNull: randomUUID(),
     revisions,
   };
 });
@@ -161,6 +163,7 @@ it('restores a signed candidate, exact bytes and receipt after cold reopen and r
   expect(cold.committed(request.commandId)).toEqual({
     receipt,
     expectedRevisions: revisions,
+    parentRevisions: revisions,
     origin: request.origin,
     commitRevision: result.revision,
   });
@@ -171,8 +174,10 @@ it('restores a signed candidate, exact bytes and receipt after cold reopen and r
   expect(cold.listCandidates(name)).toEqual([{ ...receipt, name: 'Архив' }]);
   expect(name).toHaveBeenCalledOnce();
   expect(cold.hasSourceCollision(sourceUuid)).toBe(true);
-  expect(hasCampaignCharacterSource(db, authority.campaignId, sourceUuid)).toBe(true);
-  expect(hasCampaignCharacterSource(db, randomUUID(), sourceUuid)).toBe(false);
+  expect(campaignSourcesInUse(db, authority, [sourceUuid])).toBe(true);
+  expect(campaignSourcesInUse(db, { ...authority, campaignId: randomUUID() }, [sourceUuid])).toBe(
+    false,
+  );
   const panel = cold.returnToPanel(randomUUID(), receipt.importId, result.revision)!;
   const newer = cold.beginImport(randomUUID(), panel.revision)!;
   expect(newer.origin?.importId).not.toBe(receipt.importId);
@@ -188,21 +193,76 @@ it('restores a signed candidate, exact bytes and receipt after cold reopen and r
   const noValidation = vi.fn(() => {
     throw Error('replay must use the sealed result');
   });
-  expect(cold.readPanel()).toBeNull();
+  expect(cold.readPanel()).toEqual(newer);
   expect(cold.commit(request, noValidation, picker.revision)).toEqual(receipt);
+  const alias = randomUUID();
+  expect(cold.commit({ ...request, commandId: alias }, noValidation, picker.revision)).toEqual(
+    receipt,
+  );
+  expect(cold.committedByImport(receipt.importId, alias)).toEqual(
+    cold.committed(request.commandId),
+  );
+  expect(cold.committed(alias)).toBeNull();
+  expect(() => cold.committedByImport(receipt.importId, newer.origin!.importId)).toThrow(
+    GmImportReplayConflict,
+  );
   expect(cold.committed(request.commandId)?.receipt).toEqual(receipt);
   expect(noValidation).not.toHaveBeenCalled();
   for (const changed of [
-    { ...request, commandId: randomUUID() },
-    { ...request, documentText: documentText.trim() },
+    { ...request, commandId: newer.origin!.importId },
+    { ...request, commandId: alias, documentText: documentText.trim() },
+    { ...request, commandId: alias, documentChecksum: 'a'.repeat(64) },
     { ...request, expectedRevisions: authority.revisions },
     { ...request, origin: { ...request.origin, signature: 'wrong' } },
   ]) {
-    expect(() => cold.commit(changed, verified, picker.revision)).toThrow();
+    expect(() => cold.commit(changed, verified, picker.revision)).toThrow(GmImportReplayConflict);
   }
   expect(db.serialize().equals(preReplay)).toBe(true);
   expect(domainRows()).toEqual(before);
   expect(db.pragma('foreign_key_check')).toEqual([]);
+});
+
+it('preserves the current GM child across a background parent advance, rejects the stale apply and expires a child after navigation to a different visit', () => {
+  const { owner, picker, request } = openImport();
+  const original = authority;
+  authority = {
+    ...authority,
+    revisions: {
+      ...revisions,
+      stateRevision: revisions.stateRevision + 1,
+      projectionRevision: revisions.projectionRevision + 1,
+    },
+  };
+  expect(owner.readPanel()).toEqual(picker);
+  const noValidation = vi.fn(verified),
+    before = db.serialize();
+  expect(() => owner.commit(request, noValidation, picker.revision, original.revisions)).toThrow();
+  expect(() => owner.commit(request, noValidation, picker.revision, authority.revisions)).toThrow();
+  expect(noValidation).not.toHaveBeenCalled();
+  expect(db.serialize().equals(before)).toBe(true);
+  const live = {
+    ...request,
+    expectedRevisions: {
+      ...authority.revisions,
+      projectionRevision: authority.revisions.projectionRevision + picker.revision + 2,
+    },
+  };
+  const receipt = owner.commit(live, verified, picker.revision, authority.revisions);
+  const atCommit = authority.revisions;
+  expect(atCommit).not.toEqual(request.origin.revisions);
+  expect(atCommit).not.toEqual(live.expectedRevisions);
+  expect(owner.committed(live.commandId)?.parentRevisions).toEqual(atCommit);
+  authority = { ...authority, parentEntryIdOrNull: null };
+  expect(owner.readPanel()).toBeNull();
+  expect(() => owner.openPanel(randomUUID())).toThrow();
+  authority = { ...authority, parentEntryIdOrNull: randomUUID() };
+  expect(owner.readPanel()).toBeNull();
+  expect(owner.committedByImport(receipt.importId, randomUUID())).toMatchObject({
+    receipt,
+    parentRevisions: atCommit,
+    expectedRevisions: live.expectedRevisions,
+  });
+  expect(owner.openPanel(randomUUID())?.formId).toBe('GM-002');
 });
 
 it('rolls back event, head, document and receipt on write failures or a mutable validation callback and permits exact retry', () => {
@@ -258,6 +318,7 @@ it('requires the current GM for candidate, source and outcome reads and fails cl
     authority = foreign;
     expect(() => owner.listCandidates(() => 'private')).toThrow();
     expect(() => owner.committed(receipt.commandId)).toThrow();
+    expect(() => owner.committedByImport(receipt.importId, randomUUID())).toThrow();
     expect(() => owner.hasSourceCollision(sourceUuid)).toThrow();
     expect(() => owner.commit(request, verified, picker.revision)).toThrow();
   }

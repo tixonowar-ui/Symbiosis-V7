@@ -110,13 +110,26 @@ describe('GM character import browser confirmation', () => {
         source,
       ),
     ).toThrow();
-    const committed = (extra: JsonObject = {}) =>
-      view('CHR-045', receipt.revisions, {
+    const committed = (extra: JsonObject = {}, vector: RevisionVector = receipt.revisions) =>
+      view('CHR-045', vector, {
         selectedFileOrNull: null,
         committedReceiptOrNull: result,
         ...extra,
       });
     expect(gmImportDestinationMatches(source, committed(), receipt)).toBe(true);
+    // External player requests advance the live parent after this immutable receipt was produced.
+    const later = { stateRevision: 6, projectionRevision: 20, actorVisibilityRevision: 3 };
+    expect(gmImportDestinationMatches(source, committed({}, later), receipt)).toBe(true);
+    expect(
+      gmImportDestinationMatches(
+        source,
+        committed({}, { ...later, projectionRevision: 18 }),
+        receipt,
+      ),
+    ).toBe(false);
+    const restore = gmImportResumeProof(committed());
+    expect(restore(committed({}, later))).toBe(true);
+    expect(restore(committed({}, { ...later, actorVisibilityRevision: 2 }))).toBe(false);
     expect(
       gmImportDestinationMatches(
         source,

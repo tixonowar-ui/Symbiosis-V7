@@ -3710,6 +3710,7 @@ export function App(): ReactElement {
                       gmImportView.projectionRevision,
                     ].join(':')}
                     projection={gmImportView}
+                    fileRefused={snapshot.gmImportFileRefused === true}
                     uploadEnabled={
                       !peerBlocked && snapshot.availableActionKeys.includes('CHR-043::CTA::001')
                     }

@@ -116,11 +116,13 @@ function FilePicker({
 export function GmImportFields({
   projection: p,
   uploadEnabled,
+  fileRefused = false,
   upload,
   cancel,
 }: {
   projection: GmImportProjection;
   uploadEnabled: boolean;
+  fileRefused?: boolean;
   upload: (selection: FileInput) => void;
   cancel: () => void;
 }) {
@@ -202,7 +204,10 @@ export function GmImportFields({
   }
   if (p.formId === 'CHR-043') {
     return (
-      <FilePicker importId={p.importId} enabled={uploadEnabled} upload={upload} cancel={cancel} />
+      <>
+        {fileRefused && <p role="alert">Хост отклонил файл. Выберите файл персонажа ещё раз.</p>}
+        <FilePicker importId={p.importId} enabled={uploadEnabled} upload={upload} cancel={cancel} />
+      </>
     );
   }
   const report = p.reportOrNull;

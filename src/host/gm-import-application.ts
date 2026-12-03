@@ -2,10 +2,13 @@ import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 import {
   createGmImportStore,
+  GmImportReplayConflict,
   type GmImportAuthority,
   type GmImportCursor,
   type GmImportReceipt,
 } from '../persistence/gm-character-import.js';
+import type { StoredGmRequestQueueEvent } from '../persistence/campaign-creation.js';
+import type { GmRequestReviewSource } from '../persistence/network-device-request.js';
 import {
   GM_IMPORT_NAV_TARGETS,
   gmImportActions,
@@ -34,13 +37,28 @@ export const GM_IMPORT_COMMAND = 'UI-CMD-CHAR-IMPORT-COMMIT' as const;
 export interface GmImportPreview {
   current?: Review;
 }
-export class GmImportPayloadConflict extends Error {}
 
 function unavailable(): never {
   throw new Error('Current GM import source unavailable');
 }
 function same(actual: unknown, expected: unknown) {
   if (!isDeepStrictEqual(actual, expected)) unavailable();
+}
+
+/** Queue refreshes stay on GM-001. Leaving it and coming back creates a distinct parent entry. */
+export function gmImportParentEntry(
+  source: GmRequestReviewSource,
+  events: readonly StoredGmRequestQueueEvent[],
+): string | null {
+  if (
+    source.cursor.kind !== 'QUEUE' ||
+    source.cursor.formId !== 'GM-001' ||
+    source.viewOrNull?.formId !== 'GM-001'
+  )
+    return null;
+  if (events.at(-1)?.view.snapshotSha256 !== source.viewOrNull.snapshotSha256) unavailable();
+  const entry = events[events.findLastIndex((event) => event.view.formId !== 'GM-001') + 1];
+  return entry?.eventId ?? unavailable();
 }
 
 const routes = {
@@ -87,13 +105,25 @@ export function createGmImportApplication(d: {
     const committed = cursor.receipt
       ? (store.committed(cursor.receipt.commandId) ?? unavailable())
       : null;
-    const revisions: RevisionVector = committed
-      ? gmImportWireReceipt(committed.receipt, committed.expectedRevisions).revisions
-      : {
-          ...authority.revisions,
-          projectionRevision:
-            authority.revisions.projectionRevision + cursor.revision + (review?.sequence ?? 0),
-        };
+    const parent = authority.revisions;
+    if (
+      committed &&
+      (parent.stateRevision < committed.parentRevisions.stateRevision ||
+        parent.projectionRevision < committed.parentRevisions.projectionRevision ||
+        parent.actorVisibilityRevision < committed.parentRevisions.actorVisibilityRevision)
+    )
+      unavailable();
+    // The receipt keeps its original vector. A live result advances with its verified parent.
+    const offset = committed
+      ? committed.expectedRevisions.projectionRevision -
+        committed.parentRevisions.projectionRevision +
+        1
+      : cursor.revision + (review?.sequence ?? 0);
+    const revisions: RevisionVector = {
+      stateRevision: parent.stateRevision + (committed ? 1 : 0),
+      projectionRevision: parent.projectionRevision + offset,
+      actorVisibilityRevision: parent.actorVisibilityRevision,
+    };
     return { review, formId, committed, revisions };
   }
   function project(cursor: GmImportCursor) {
@@ -243,31 +273,30 @@ export function createGmImportApplication(d: {
   }
   function command(m: WorkflowCommandRequestMessage) {
     if (m.role !== 'gm' || m.workflowCommandId !== GM_IMPORT_COMMAND) unavailable();
-    same(Object.keys(m.payload).sort(), [
-      'campaignId',
-      'contextId',
-      'fileChecksum',
-      'importId',
-      'masterAuthorityRevision',
-    ]);
     const a = d.authority();
-    same(
-      [m.payload['campaignId'], m.payload['contextId'], m.payload['masterAuthorityRevision']],
-      [a.campaignId, a.gmLocalContextId, a.masterAuthorityRevision],
-    );
-    const previous = store.committed(m.commandId);
+    const importId = m.payload['importId'];
+    const previous =
+      store.committed(m.commandId) ??
+      (typeof importId === 'string' ? store.committedByImport(importId, m.commandId) : null);
+    const payloadScopeMatches =
+      Object.keys(m.payload).length === 5 &&
+      a.gmLocalContextId === m.payload['contextId'] &&
+      a.campaignId === m.payload['campaignId'] &&
+      a.masterAuthorityRevision === m.payload['masterAuthorityRevision'];
     if (previous) {
       if (
-        m.payload['importId'] !== previous.receipt.importId ||
+        !payloadScopeMatches ||
+        importId !== previous.receipt.importId ||
         m.payload['fileChecksum'] !== previous.receipt.documentChecksum ||
         !isDeepStrictEqual(m.expectedRevisions, previous.expectedRevisions)
       )
-        throw new GmImportPayloadConflict();
+        throw new GmImportReplayConflict();
       return {
         replayed: true,
         receipt: gmImportWireReceipt(previous.receipt, previous.expectedRevisions),
       };
     }
+    if (!payloadScopeMatches) unavailable();
     const { cursor, view } = checked(store.readPanel(), 'CHR-045');
     same(view.revisions, m.expectedRevisions);
     if (!view.base.availableActionKeys.includes('CHR-045::CTA::004')) unavailable();
@@ -296,6 +325,7 @@ export function createGmImportApplication(d: {
         return { sourceUuid: checked.sourceUuid, documentChecksum: checked.checksum };
       },
       cursor.revision,
+      a.revisions,
     );
     delete d.preview.current;
     return { replayed: false, receipt: gmImportWireReceipt(receipt, m.expectedRevisions) };

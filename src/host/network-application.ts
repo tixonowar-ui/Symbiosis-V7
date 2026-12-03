@@ -26,9 +26,10 @@ import type { EnemyAuthoringSourceCatalog } from './enemy-authoring-catalog.js';
 import {
   createGmImportApplication,
   GM_IMPORT_COMMAND,
-  GmImportPayloadConflict,
+  gmImportParentEntry,
   type GmImportPreview,
 } from './gm-import-application.js';
+import { GmImportReplayConflict } from '../persistence/gm-character-import.js';
 import { GM_IMPORT_NAV_TARGETS, isGmImportForm } from '../shared/gm-import.js';
 import { readAppliedMigrationVersion } from '../persistence/migrations/index.js';
 import { ENEMY_LIBRARY_NAV_TARGETS, isEnemyLibraryForm } from '../shared/enemy-library.js';
@@ -5336,7 +5337,7 @@ export function createGmNetworkRuntime(d: {
       preview: cached,
       authority() {
         exact(authorityScope(c), own);
-        const source = verifiedSource(c);
+        const { source, observed } = verifiedReview(c);
         if (source.context.masterProfileId !== source.privateOwner.masterProfileId) unavailable();
         const profile = readLocalGmProfile(db, own.ownerDeviceId) ?? unavailable();
         exact(profile.masterProfileId, source.context.masterProfileId);
@@ -5344,6 +5345,7 @@ export function createGmNetworkRuntime(d: {
           ...own,
           masterProfileId: profile.masterProfileId,
           masterAuthorityRevision: profile.masterAuthorityRevision,
+          parentEntryIdOrNull: gmImportParentEntry(source, observed),
           revisions: vector(source.cursor.revisions),
         };
       },
@@ -6484,7 +6486,7 @@ export function createGmNetworkRuntime(d: {
         lastLifecycleState: null,
         revisions,
         refusal:
-          error instanceof GmImportPayloadConflict
+          error instanceof GmImportReplayConflict
             ? { code: 'IDEMPOTENCY_CONFLICT', commandId: m.commandId, detail: 'PAYLOAD_MISMATCH' }
             : { code: 'GUARD_REJECTED' },
       });

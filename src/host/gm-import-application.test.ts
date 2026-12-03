@@ -10,13 +10,20 @@ import {
   readCampaignCreationCursor,
   readLocalGmProfile,
 } from '../persistence/campaign-creation.js';
+import { GmImportReplayConflict } from '../persistence/gm-character-import.js';
+import { commitGmRequestReviewConnectionRefresh } from '../persistence/network-device-request.js';
 import { gmImportProjectionValue } from '../shared/gm-import.js';
 import type { FormActionIntentV2Message } from '../shared/wire-v2-protocol.js';
-import { createGmImportApplication, type GmImportPreview } from './gm-import-application.js';
+import {
+  createGmImportApplication,
+  gmImportParentEntry,
+  type GmImportPreview,
+} from './gm-import-application.js';
 import { commitCreationFinalization } from './creation-finalization.js';
 import { loadEnemySourceCatalog } from './enemy-catalog.js';
 import {
   deriveLocalFinalExport,
+  postSaveSha256,
   loadLocalCharacterExportBaseline,
   type LocalCharacterExportBaseline,
 } from './local-character-export.js';
@@ -71,14 +78,20 @@ it('keeps the file review private to its GM connection and only advertises or ex
     const native = readCampaignCreationCursor(db, scope.gmLocalContextId);
     expect(native.formId).toBe('GM-001');
     const profile = readLocalGmProfile(db, scope.ownerDeviceId)!;
-    const authority = { ...scope, ...profile, revisions: native.revisions };
+    const authority = () => {
+      let parentEntryIdOrNull: string | null = null;
+      const source = site.readCurrent((current, state) => {
+        parentEntryIdOrNull = gmImportParentEntry(current, state.events);
+      });
+      return { ...scope, ...profile, revisions: source.cursor.revisions, parentEntryIdOrNull };
+    };
     let safe = true;
     const connect = (preview: GmImportPreview) =>
       createGmImportApplication({
         db,
         baseline,
         preview,
-        authority: () => authority,
+        authority,
         available: () => safe,
         panel: () => ({
           campaignStatus: 'PAUSED',
@@ -151,12 +164,13 @@ it('keeps the file review private to its GM connection and only advertises or ex
     expect(db.serialize().equals(before)).toBe(true);
     nav('CHR-044', 'CHR-044::CTA::002');
     const restored = owner.project()!;
+    const exportedFile = Buffer.from(await externalFinal(baseline), 'utf8').toString('base64');
     owner.technical({
       ...file,
       operationId: randomUUID(),
       expectedRevisions: restored.revisions,
       fileName: 'final.json',
-      fileBytesBase64: Buffer.from(await externalFinal(baseline), 'utf8').toString('base64'),
+      fileBytesBase64: exportedFile,
     });
     expect(owner.project()?.base.roleFilteredPayload['reportOrNull']).toMatchObject({
       validationStatus: 'COMPATIBLE',
@@ -217,6 +231,86 @@ it('keeps the file review private to its GM connection and only advertises or ex
     nav('GM-002', 'GM-002::CTA::005');
     expect(owner.project()).toBeNull();
     expect(readCampaignCreationCursor(db, scope.gmLocalContextId)).toEqual(native);
+
+    nav('GM-001', 'GM-001::CTA::001');
+    nav('GM-002', 'GM-002::CTA::006');
+    const newPicker = owner.project()!;
+    const next = gmImportProjectionValue(newPicker.base.roleFilteredPayload);
+    if (next.formId !== 'CHR-043') throw Error('Expected the new signed picker');
+    owner.technical({
+      ...file,
+      importId: next.importId,
+      operationId: randomUUID(),
+      expectedRevisions: newPicker.revisions,
+      fileBytesBase64: exportedFile,
+    });
+    nav('CHR-044', 'CHR-044::CTA::001');
+    const original = owner.project()!;
+    const request = {
+      ...commit,
+      commandId: randomUUID(),
+      payload: { ...commit.payload, importId: next.importId },
+      expectedRevisions: original.revisions,
+    };
+    const initialParentEntry = authority().parentEntryIdOrNull;
+    expect(initialParentEntry).toBeTruthy();
+    const refreshId = randomUUID();
+    // The isolated installation has no connected device applications.
+    commitGmRequestReviewConnectionRefresh(
+      db,
+      scope,
+      { eventId: refreshId, connectionFactsSha256: postSaveSha256('[]') },
+      () => undefined,
+      (current) => {
+        expect(current.scope).toEqual(scope);
+      },
+    );
+    const updated = owner.project()!;
+    expect(authority().parentEntryIdOrNull).toBe(initialParentEntry);
+    expect(updated.base.roleFilteredPayload).toEqual({
+      ...original.base.roleFilteredPayload,
+      projectionRevision: original.revisions.projectionRevision + 1,
+    });
+    const beforeCommit = db.serialize();
+    expect(() => owner.command(request)).toThrow();
+    expect(db.serialize().equals(beforeCommit)).toBe(true);
+    const currentRequest = { ...request, expectedRevisions: updated.revisions };
+    const created = owner.command(currentRequest);
+    expect(created.replayed).toBe(false);
+    const alias = { ...currentRequest, commandId: randomUUID() };
+    const afterCommit = db.serialize();
+    for (const repeat of [currentRequest, alias]) {
+      expect(reopened.command(repeat)).toEqual({ replayed: true, receipt: created.receipt });
+      expect(() => reopened.command({ ...repeat, expectedRevisions: original.revisions })).toThrow(
+        GmImportReplayConflict,
+      );
+      for (const changed of [
+        { contextId: randomUUID() },
+        { campaignId: randomUUID() },
+        { fileChecksum: postSaveSha256('changed') },
+        { masterAuthorityRevision: currentRequest.payload.masterAuthorityRevision + 1 },
+      ]) {
+        expect(() =>
+          reopened.command({ ...repeat, payload: { ...repeat.payload, ...changed } }),
+        ).toThrow(GmImportReplayConflict);
+      }
+    }
+    expect(() => reopened.command({ ...alias, commandId: refreshId })).toThrow(
+      GmImportReplayConflict,
+    );
+    expect(db.serialize().equals(afterCommit)).toBe(true);
+    nav('CHR-045', 'CHR-045::CTA::003');
+    expect(owner.project()?.base.roleFilteredPayload['pendingCandidates']).toEqual([
+      { ...created.receipt.result, name: 'Внешний персонаж' },
+    ]);
+    site.nav('GM-001::CTA::005');
+    expect(owner.project()).toBeNull();
+    site.nav('ENM-001::CTA::013');
+    expect(authority().parentEntryIdOrNull).not.toBe(initialParentEntry);
+    expect(owner.project()).toBeNull();
+    expect(reopened.command(alias).receipt).toEqual(created.receipt);
+    site.loseAuthority();
+    expect(() => reopened.command(alias)).toThrow();
   } finally {
     site.close();
   }

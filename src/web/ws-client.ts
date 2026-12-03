@@ -2117,6 +2117,8 @@ type SymbiontPresentationFormId =
   'CHR-017' | 'CHR-018' | 'CHR-019' | 'CHR-020' | 'CHR-041' | 'CHR-042';
 
 interface ConfirmedProjectionSnapshotBase {
+  /** Local delivery notice, released only with the original authenticated import picker. */
+  readonly gmImportFileRefused?: boolean;
   readonly currentCampaignLifecycle?: CampaignLifecycleGmAnchor;
   readonly availableActionKeys: readonly ActionKey[];
   readonly executableWorkflowCommandIds: readonly WorkflowCommandId[];
@@ -10824,12 +10826,14 @@ export function connectProjection(
   let pendingSetDecision: PendingSetDecision | null = null;
   let pendingRollCommit: PendingRollCommit | null = null;
   let pendingGmFile: {
+    pickerProof: ReturnType<typeof gmImportResumeProof>;
     operationId: string;
     importId: string;
     name: string;
     sizeBytes: number;
   } | null = null;
   let suspendedGmImport: ReturnType<typeof gmImportResumeProof> | null = null;
+  let showRefusedGmFileOnResume = false;
   let pendingEnemySelection: {
     request: EnemyLibrarySelectionRequest;
     acknowledged: boolean;
@@ -11595,6 +11599,7 @@ export function connectProjection(
     publishNetworkDraft();
   };
   const purgeHostScreen = () => {
+    showRefusedGmFileOnResume = false;
     suspendedGmImport = null;
     nativeGmArtwork = null;
     suspendedHostOwner = null;
@@ -12555,7 +12560,14 @@ export function connectProjection(
       typeof checkpointResult.compositionDraftRevision === 'number'
         ? checkpointResult.compositionDraftRevision
         : undefined;
+    if (
+      next.formId === 'CHR-043' &&
+      ((reconnect && showRefusedGmFileOnResume && suspendedGmImport?.(next)) ||
+        (!reconnect && previous?.gmImportFileRefused && gmImportRefreshMatches(previous, next)))
+    )
+      next = { ...next, gmImportFileRefused: true };
     if (reconnect) {
+      showRefusedGmFileOnResume = false;
       pendingEnemySelection = null;
       pendingGmFile = null;
       suspendedGmImport = null;
@@ -13495,16 +13507,23 @@ export function connectProjection(
           return;
         }
         if (message.messageType === 'network.gm-import.refusal') {
-          if (!pendingGmFile || pendingGmFile.operationId !== message.operationId) {
+          if (
+            !pendingGmFile ||
+            pendingGmFile.operationId !== message.operationId ||
+            !lastSnapshot ||
+            !pendingGmFile.pickerProof(lastSnapshot) ||
+            !deviceId
+          ) {
             failUnexpected('$.gmImport.file', null, 'Unsolicited file refusal.');
             return;
           }
+          suspendedGmImport = pendingGmFile.pickerProof;
+          showRefusedGmFileOnResume = true;
           pendingGmFile = null;
-          if (deviceId !== null) {
-            const old = socket;
-            openTransport(deviceId);
-            old?.close(1000, 'refresh refused character import');
-          }
+          hidePrivatePresentation();
+          const old = socket;
+          openTransport(deviceId);
+          old?.close(1000, 'refresh refused character import');
           return;
         }
         if (
@@ -16371,9 +16390,17 @@ export function connectProjection(
       const sizeBytes =
         (input.bytesBase64.length / 4) * 3 -
         (input.bytesBase64.endsWith('==') ? 2 : input.bytesBase64.endsWith('=') ? 1 : 0);
-      pendingGmFile = { operationId, importId: input.importId, name: input.name, sizeBytes };
+      pendingGmFile = {
+        operationId,
+        importId: input.importId,
+        name: input.name,
+        sizeBytes,
+        pickerProof: gmImportResumeProof(lastSnapshot),
+      };
       try {
         socket.send(encoded.text);
+        if (lastSnapshot.gmImportFileRefused)
+          lastSnapshot = { ...lastSnapshot, gmImportFileRefused: false };
         notifyReady();
         return { ok: true };
       } catch {

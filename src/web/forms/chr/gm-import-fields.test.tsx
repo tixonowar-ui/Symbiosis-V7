@@ -25,6 +25,22 @@ const picker: GmImportFileProjection = {
 };
 
 describe('GM character file picker', () => {
+  it('explains a refused upload when the host restores the original file picker', () => {
+    const render = (fileRefused: boolean) =>
+      renderToStaticMarkup(
+        <GmImportFields
+          projection={picker}
+          uploadEnabled
+          fileRefused={fileRefused}
+          upload={vi.fn()}
+          cancel={vi.fn()}
+        />,
+      );
+    const message = 'Хост отклонил файл. Выберите файл персонажа ещё раз.';
+    expect(render(true)).toContain('<p role="alert">' + message + '</p>');
+    expect(render(false)).not.toContain(message);
+  });
+
   it('only enables submission after a file is selected and returns on a native cancel', () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     const rootElement = document.createElement('div');
@@ -54,6 +70,46 @@ describe('GM character file picker', () => {
       expect(upload).not.toHaveBeenCalled();
     } finally {
       act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('discards an in-flight read when the confirmed picker is replaced', () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const abort = vi.spyOn(FileReader.prototype, 'abort');
+    const upload = vi.fn();
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const renderPicker = (revision: number) =>
+      root.render(
+        <GmImportFields
+          key={revision}
+          projection={{ ...picker, projectionRevision: revision }}
+          uploadEnabled
+          upload={upload}
+          cancel={vi.fn()}
+        />,
+      );
+    try {
+      act(() => renderPicker(3));
+      const input = container.querySelector('input');
+      const button = container.querySelector('button');
+      if (!input || !button) throw Error('Missing file picker controls');
+      Object.defineProperty(input, 'files', { value: [new File(['{}'], 'первый.json')] });
+      act(() => {
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      act(() => {
+        button.click();
+      });
+      act(() => renderPicker(4));
+      expect(abort).toHaveBeenCalledOnce();
+      expect(upload).not.toHaveBeenCalled();
+      expect(container.textContent).not.toContain('первый.json');
+      expect(container.querySelector('button')?.disabled).toBe(true);
+    } finally {
+      act(() => root.unmount());
+      abort.mockRestore();
       vi.unstubAllGlobals();
     }
   });
