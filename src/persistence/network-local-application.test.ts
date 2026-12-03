@@ -1669,7 +1669,7 @@ describe('local network application/outbox aggregate', () => {
     const before = p.db.serialize();
     // The current schema must retain the same unresolved-outbox close guard.
     expect(p.db.prepare('SELECT MAX(version) AS version FROM schema_migration').get()).toEqual({
-      version: 26,
+      version: 27,
     });
     expect(() => close(p, sent.current)).toThrow('CLOSE_UNAVAILABLE');
     expect(p.db.serialize().equals(before)).toBe(true);

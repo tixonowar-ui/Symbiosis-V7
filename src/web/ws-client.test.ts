@@ -29,6 +29,8 @@ import {
   writeHostDelivery,
 } from './forms/ply/host-seat-client.js';
 import { HOST_SEAT_ACK, hostSeatControlValue } from '@shared/host-seat.js';
+import { GM_IMPORT_CHECKS } from '@shared/gm-import-report.js';
+import { GM_CONTEXT_STORAGE_KEY } from './forms/cmp/campaign-create.js';
 import type {
   AdvisorSkillSelectionDraft,
   CharacterSkillSelectionDraft,
@@ -262,6 +264,161 @@ function checkedHostTextV2(message: HostToClientV2Message): string {
   if (!encoded.ok) throw new Error(`invalid host fixture: ${JSON.stringify(encoded.refusal)}`);
   return encoded.text;
 }
+
+describe('refused GM character import', () => {
+  it.each(['original picker', 'another import'])(
+    'drops the terminal command and checks the signed %s',
+    async (scenario) => {
+      const uuid = (n: number) => '45fc2336-e879-4afa-a376-' + String(n).padStart(12, '0');
+      const [contextId, campaignId, importId] = [uuid(1), uuid(2), uuid(3)] as const;
+      const checksum = '1'.repeat(64);
+      const report = {
+        validationStatus: 'COMPATIBLE',
+        declaredSchemaVersion: 1,
+        declaredBaselineVersion: 'sha256:' + checksum,
+        checksum,
+        sourceUuid: 'source',
+        sourceUuidCollision: false,
+        checks: {
+          schema: { ...GM_IMPORT_CHECKS.schema.valid },
+          baseline: { ...GM_IMPORT_CHECKS.baseline.valid },
+          checksum: { ...GM_IMPORT_CHECKS.checksum.valid },
+          provenance: { ...GM_IMPORT_CHECKS.provenance.valid },
+          sourceUuidCollision: { ...GM_IMPORT_CHECKS.sourceUuidCollision.clear },
+        },
+      };
+      vi.stubGlobal('WebSocket', DecoderFakeWebSocket);
+      vi.stubGlobal('fetch', () =>
+        Promise.resolve(new Response(JSON.stringify({ deviceId: uuid(4) }))),
+      );
+      window.sessionStorage.setItem(GM_CONTEXT_STORAGE_KEY, contextId);
+      const states: WebClientState[] = [];
+      const connection = connectProjection((s) => states.push(s));
+      decoderConnections.push(connection);
+      try {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        const currentSocket = () => DecoderFakeWebSocket.instances.at(-1)!;
+        const open = () => {
+          const ws = currentSocket();
+          ws.open();
+          const msg = decodeClientMessageV3(ws.sent[0]!, WEB_PROTOCOL_VOCABULARY);
+          if (!msg.ok || msg.value.messageType !== 'campaign.local-context.resume')
+            throw new Error('Expected native GM resume');
+          return msg.value;
+        };
+        const show = (
+          formId: 'CHR-043' | 'CHR-044' | 'CHR-045',
+          projectionRevision: number,
+          correlationId: string,
+          reason: 'RECONNECT' | 'FORM_ACTION',
+          id: string = importId,
+        ) => {
+          const revisions = { stateRevision: 4, actorVisibilityRevision: 3, projectionRevision };
+          const ws = currentSocket();
+          if (reason === 'RECONNECT')
+            ws.message(
+              checkedHostTextV2({
+                protocolVersion: 2,
+                messageType: 'session.reconnect.capabilities',
+                reconnectRequestId: correlationId,
+                revisions,
+                executableWorkflowCommandIds: ['UI-CMD-CHAR-IMPORT-COMMIT'],
+              }),
+            );
+          ws.message(
+            checkedHostTextV2({
+              protocolVersion: 2,
+              messageType: 'projection.snapshot',
+              projectionRole: 'gm',
+              revisions,
+              presentation: {
+                assignment: { reason, correlationId },
+                layers: [],
+                base: {
+                  formId,
+                  formType: 'screen',
+                  routeTemplate:
+                    formId === 'CHR-043'
+                      ? '/characters/import'
+                      : formId === 'CHR-044'
+                        ? '/characters/import/verify/:importId'
+                        : '/characters/import/result/:importId',
+                  routeBindings:
+                    formId === 'CHR-043'
+                      ? []
+                      : [{ parameterIndex: 0, source: 'inherited', value: id }],
+                  availableActionKeys:
+                    formId === 'CHR-043'
+                      ? ['CHR-043::CTA::001', 'CHR-043::CTA::004']
+                      : formId === 'CHR-044'
+                        ? ['CHR-044::CTA::001', 'CHR-044::CTA::002']
+                        : ['CHR-045::CTA::004'],
+                  roleFilteredPayload: {
+                    formId,
+                    contextId,
+                    campaignId,
+                    masterAuthorityRevision: 1,
+                    safeBoundary: true,
+                    ...revisions,
+                    importId: id,
+                    ownerContext: 'GM_IMPORT_CANDIDATE',
+                    originFormId: 'GM-002',
+                    returnFormId: 'GM-002',
+                    activeLocalOwnerIdOrNull: null,
+                    selectedFileOrNull:
+                      formId === 'CHR-043' ? null : { name: 'example.json', sizeBytes: 2 },
+                    reportOrNull: formId === 'CHR-043' ? null : report,
+                    committedReceiptOrNull: null,
+                  },
+                },
+              },
+            }),
+          );
+        };
+        show('CHR-043', 8, open().reconnectRequestId, 'RECONNECT');
+        expect(
+          connection.uploadGmImportFile({ name: 'example.json', importId, bytesBase64: 'e30=' }),
+        ).toEqual({ ok: true });
+        const ws = currentSocket(),
+          lastSent = () => JSON.parse(ws.sent.at(-1)!) as Record<string, string>;
+        show('CHR-044', 9, lastSent()['operationId']!, 'FORM_ACTION');
+        expect(connection.requestFormAction('CHR-044::CTA::001')).toEqual({ ok: true });
+        show('CHR-045', 10, lastSent()['navigationRequestId']!, 'FORM_ACTION');
+        expect(connection.requestFormAction('CHR-045::CTA::004')).toEqual({ ok: true });
+        const terminalId = lastSent()['commandId'];
+        expect(terminalId).toBeTypeOf('string');
+        ws.message(
+          JSON.stringify({
+            messageType: 'command.refusal',
+            protocolVersion: 1,
+            commandId: terminalId,
+            revisions: { stateRevision: 4, projectionRevision: 10, actorVisibilityRevision: 3 },
+            lastLifecycleState: null,
+            refusal: { code: 'GUARD_REJECTED' },
+          }),
+        );
+        expect(currentSocket()).not.toBe(ws);
+        const resume = open();
+        expect(resume.unacknowledgedCommandIds).toEqual([]);
+        show(
+          'CHR-043',
+          8,
+          resume.reconnectRequestId,
+          'RECONNECT',
+          scenario === 'original picker' ? importId : uuid(9),
+        );
+        if (scenario === 'original picker')
+          expect(states.at(-1)).toMatchObject({
+            kind: 'ready',
+            snapshot: { formId: 'CHR-043', projection: { importId, reportOrNull: null } },
+          });
+        else expect(states.at(-1)?.kind).toBe('protocol-error');
+      } finally {
+        window.sessionStorage.removeItem(GM_CONTEXT_STORAGE_KEY);
+      }
+    },
+  );
+});
 
 describe('host computer recipient bootstrap', () => {
   it.each([

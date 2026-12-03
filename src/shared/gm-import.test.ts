@@ -1,0 +1,190 @@
+import { describe, expect, it } from 'vitest';
+import { GM_IMPORT_CHECKS } from './gm-import-report.js';
+import { gmImportActions, gmImportFileRequestValue, gmImportProjectionValue } from './gm-import.js';
+
+const campaignId = 'c0000000-0000-4000-8000-000000000001';
+const contextId = 'c0000000-0000-4000-8000-000000000002';
+const importId = 'c0000000-0000-4000-8000-000000000003';
+const operationId = 'c0000000-0000-4000-8000-000000000004';
+const campaignCharacterId = 'c0000000-0000-4000-8000-000000000005';
+const revisions = { projectionRevision: 7, actorVisibilityRevision: 2, stateRevision: 4 };
+const context = {
+  campaignId,
+  contextId,
+  masterAuthorityRevision: 1,
+  safeBoundary: true,
+  ...revisions,
+};
+const panel = {
+  formId: 'GM-002',
+  ...context,
+  campaignStatus: 'PAUSED',
+  characterPanelVariant: 'EMPTY_NO_CHARACTER',
+  selectedCampaignCharacterIdOrNull: null,
+  selectedCharacterOrNull: null,
+  characters: [{ campaignCharacterId, name: 'Ива' }],
+  pendingCandidates: [],
+};
+const picker = {
+  formId: 'CHR-043',
+  ...context,
+  importId,
+  ownerContext: 'GM_IMPORT_CANDIDATE',
+  originFormId: 'GM-002',
+  returnFormId: 'GM-002',
+  activeLocalOwnerIdOrNull: null,
+  selectedFileOrNull: null,
+  reportOrNull: null,
+  committedReceiptOrNull: null,
+};
+
+describe('GM import projection boundaries', () => {
+  it('keeps an existing campaign character unselected until a complete selection is confirmed', () => {
+    expect(gmImportProjectionValue(panel)).toEqual(panel);
+    expect(() =>
+      gmImportProjectionValue({ ...panel, selectedCampaignCharacterIdOrNull: campaignCharacterId }),
+    ).toThrow();
+    expect(() => gmImportProjectionValue({ ...panel, sceneId: 'fabricated-scene' })).toThrow();
+    const selected = {
+      ...panel,
+      characterPanelVariant: 'SELECTED_CHARACTER',
+      selectedCampaignCharacterIdOrNull: campaignCharacterId,
+      selectedCharacterOrNull: {
+        currentHP: 11,
+        maxHP: 15,
+        derivedCondition: {
+          alive: true,
+          conscious: true,
+          stunned: false,
+          bound: false,
+          burning: false,
+          poisoned: false,
+          diseased: false,
+          wounds: [],
+          injuries: [],
+          bleeding: [],
+        },
+        symbiontInstanceId: 'c0000000-0000-4000-8000-000000000006',
+        currentOE: 2,
+        maxOE: 6,
+        groupId: 'c0000000-0000-4000-8000-000000000007',
+        location: 'Мост',
+        subLocationOrNull: null,
+        markerRevision: 4,
+        deviceId: 'c0000000-0000-4000-8000-000000000008',
+        controllerSeat: 'c0000000-0000-4000-8000-000000000009',
+        connectionState: 'CONNECTED',
+      },
+    };
+    expect(gmImportProjectionValue(selected)).toEqual(selected);
+    const unconscious = { ...selected.selectedCharacterOrNull.derivedCondition, conscious: false };
+    const injured = {
+      ...selected,
+      selectedCharacterOrNull: {
+        ...selected.selectedCharacterOrNull,
+        derivedCondition: unconscious,
+      },
+    };
+    expect(gmImportProjectionValue(injured)).toEqual(injured);
+    expect(() => gmImportProjectionValue({ ...selected, characters: [] })).toThrow();
+    expect(() =>
+      gmImportProjectionValue({ ...selected, selectedCharacterOrNull: { currentHP: 11 } }),
+    ).toThrow();
+  });
+
+  it('restores a committed archive source without retaining the file selection or allowing another commit', () => {
+    const sourceUuid = 'archive-copy';
+    const checksum = 'a'.repeat(64);
+    const report = {
+      validationStatus: 'COMPATIBLE',
+      declaredSchemaVersion: 1,
+      declaredBaselineVersion: 'sha256:' + 'b'.repeat(64),
+      checksum,
+      sourceUuid,
+      sourceUuidCollision: false,
+      checks: {
+        schema: GM_IMPORT_CHECKS.schema.valid,
+        baseline: GM_IMPORT_CHECKS.baseline.valid,
+        checksum: GM_IMPORT_CHECKS.checksum.valid,
+        provenance: GM_IMPORT_CHECKS.provenance.valid,
+        sourceUuidCollision: GM_IMPORT_CHECKS.sourceUuidCollision.clear,
+      },
+    };
+    const receipt = {
+      importId,
+      candidateId: 'c0000000-0000-4000-8000-000000000010',
+      commandId: 'c0000000-0000-4000-8000-000000000011',
+      receiptId: 'c0000000-0000-4000-8000-000000000012',
+      sourceUuid,
+      documentChecksum: checksum,
+      status: 'PENDING_OWNER_LINK',
+    };
+    const restored = {
+      ...picker,
+      formId: 'CHR-045',
+      reportOrNull: report,
+      committedReceiptOrNull: receipt,
+    };
+    expect(gmImportActions(gmImportProjectionValue(restored))).toEqual(['CHR-045::CTA::003']);
+    expect(() =>
+      gmImportProjectionValue({
+        ...restored,
+        selectedFileOrNull: { name: 'stale.json', sizeBytes: 2 },
+      }),
+    ).toThrow();
+    expect(() =>
+      gmImportProjectionValue({
+        ...restored,
+        committedReceiptOrNull: { ...receipt, importId: operationId },
+      }),
+    ).toThrow();
+    expect(() =>
+      gmImportProjectionValue({
+        ...restored,
+        committedReceiptOrNull: { ...receipt, sourceUuid: 'another-copy' },
+      }),
+    ).toThrow();
+  });
+
+  it('requires the empty picker to retain the GM origin, return and owner boundary', () => {
+    expect(gmImportActions(gmImportProjectionValue(picker))).toEqual([
+      'CHR-043::CTA::001',
+      'CHR-043::CTA::004',
+    ]);
+    expect(gmImportActions(gmImportProjectionValue({ ...picker, safeBoundary: false }))).toEqual(
+      [],
+    );
+    for (const change of [
+      { activeLocalOwnerIdOrNull: campaignCharacterId },
+      { ownerContext: 'PLAYER_LOCAL' },
+      { returnFormId: 'CHR-001' },
+      { selectedFileOrNull: { name: 'stale.json', sizeBytes: 1 } },
+      { sourceSnapshot: {} },
+    ])
+      expect(() => gmImportProjectionValue({ ...picker, ...change })).toThrow();
+  });
+
+  it('allows the exact bytes of an empty file and rejects noncanonical base64 and extra fields', () => {
+    const file = {
+      messageType: 'network.gm-import.file',
+      protocolVersion: 3,
+      contextId,
+      campaignId,
+      masterAuthorityRevision: 1,
+      importId,
+      operationId,
+      expectedRevisions: revisions,
+      fileName: 'персонаж.json',
+      fileBytesBase64: '',
+    };
+    for (const bytes of ['', 'AA==', 'AAA=', 'AAAA', '/w==', '//8=']) {
+      expect(gmImportFileRequestValue({ ...file, fileBytesBase64: bytes }).fileBytesBase64).toBe(
+        bytes,
+      );
+    }
+    for (const bytes of ['A', 'AB==', 'AAB=', 'AA=A', 'AA==\n', 'C===']) {
+      expect(() => gmImportFileRequestValue({ ...file, fileBytesBase64: bytes })).toThrow();
+    }
+    expect(() => gmImportFileRequestValue({ ...file, activeLocalOwnerId: contextId })).toThrow();
+  });
+});

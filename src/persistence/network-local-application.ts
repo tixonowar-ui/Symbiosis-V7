@@ -1,4 +1,5 @@
 import { NPC_TABLES } from './migrations/0015-persistent-npc.js';
+import { GM_IMPORT_IDENTITIES } from './migrations/0027-gm-character-import.js';
 import { LOCAL_SEAT_HANDOFF_IDENTITIES } from './migrations/0026-local-seat-handoff.js';
 import { npcIdentityInUse, campaignEnemyIdentityInUse } from './npc-identities.js';
 import {
@@ -933,7 +934,8 @@ function schema(db: Database.Database): void {
     row['version'] !== 23 &&
     row['version'] !== 24 &&
     row['version'] !== 25 &&
-    row['version'] !== 26
+    row['version'] !== 26 &&
+    row['version'] !== 27
   )
     return fail();
   if (
@@ -950,7 +952,8 @@ function schema(db: Database.Database): void {
     row['version'] === 23 ||
     row['version'] === 24 ||
     row['version'] === 25 ||
-    row['version'] === 26
+    row['version'] === 26 ||
+    row['version'] === 27
   )
     probeSchemaTables(db, CAMPAIGN_LOBBY_TABLES);
   if (db.prepare('SELECT 1 FROM schema_migration WHERE version=14').get() !== undefined)
@@ -967,7 +970,8 @@ function schema(db: Database.Database): void {
     row['version'] === 23 ||
     row['version'] === 24 ||
     row['version'] === 25 ||
-    row['version'] === 26
+    row['version'] === 26 ||
+    row['version'] === 27
   )
     probeSchemaTables(db, NPC_TABLES);
   probeSchemaTables(db, NETWORK_APPLICATION_TABLES);
@@ -987,7 +991,8 @@ function schema(db: Database.Database): void {
     row['version'] === 23 ||
     row['version'] === 24 ||
     row['version'] === 25 ||
-    row['version'] === 26
+    row['version'] === 26 ||
+    row['version'] === 27
   )
     probeSchemaTables(db, DEVICE_REQUEST_REVIEW_TABLES);
   if (
@@ -1005,7 +1010,8 @@ function schema(db: Database.Database): void {
     row['version'] === 23 ||
     row['version'] === 24 ||
     row['version'] === 25 ||
-    row['version'] === 26
+    row['version'] === 26 ||
+    row['version'] === 27
   )
     probeSchemaTables(db, CAMPAIGN_ADMISSION_TABLES);
 }
@@ -1030,7 +1036,8 @@ function hasRequestReviewSchema(db: Database.Database): boolean {
     version !== 23 &&
     version !== 24 &&
     version !== 25 &&
-    version !== 26
+    version !== 26 &&
+    version !== 27
   )
     return fail();
   return (
@@ -1049,7 +1056,8 @@ function hasRequestReviewSchema(db: Database.Database): boolean {
     version === 23 ||
     version === 24 ||
     version === 25 ||
-    version === 26
+    version === 26 ||
+    version === 27
   );
 }
 function owner(db: Database.Database, id: string): void {
@@ -2513,7 +2521,8 @@ function readHistory(
     version === 23 ||
     version === 24 ||
     version === 25 ||
-    version === 26
+    version === 26 ||
+    version === 27
   ) {
     for (const [table, records, key] of [
       ['local_network_lane_binding', review.lanes, 'request_id'],
@@ -2935,6 +2944,10 @@ function assertUnused(db: Database.Database, id: string): void {
 }
 /** Existing non-NPC namespace checks, shared with immutable NPC child recovery. */
 function assertUnusedOutsideNpc(db: Database.Database, id: string): void {
+  if (hasStoredIdentity(db, 'schema_migration', 'version', '27'))
+    for (const [table, columns] of GM_IMPORT_IDENTITIES)
+      for (const column of columns)
+        if (hasStoredIdentity(db, table, column, id)) return fail('IDEMPOTENCY_CONFLICT');
   if (hasStoredIdentity(db, 'schema_migration', 'version', '26'))
     for (const [table, columns] of LOCAL_SEAT_HANDOFF_IDENTITIES)
       for (const column of columns)

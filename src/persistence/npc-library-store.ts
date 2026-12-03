@@ -1,3 +1,4 @@
+import { migration0027 } from './migrations/0027-gm-character-import.js';
 import { migration0026 } from './migrations/0026-local-seat-handoff.js';
 import { migration0022 } from './migrations/0022-custom-monster-v1.js';
 import { migration0023 } from './migrations/0023-enemy-template-versions.js';
@@ -160,7 +161,8 @@ function schema(db: Database.Database): boolean {
     version !== 23 &&
     version !== 24 &&
     version !== 25 &&
-    version !== 26
+    version !== 26 &&
+    version !== 27
   )
     return s.fail();
   const expectedMigration =
@@ -186,7 +188,9 @@ function schema(db: Database.Database): boolean {
                         ? migration0024
                         : version === 25
                           ? migration0025
-                          : migration0026;
+                          : version === 26
+                            ? migration0026
+                            : migration0027;
   const row = db
     .prepare(
       'SELECT version,name,checksum_sha256 FROM schema_migration ORDER BY version DESC LIMIT 1',

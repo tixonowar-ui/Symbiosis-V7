@@ -1,0 +1,207 @@
+import { describe, expect, it } from 'vitest';
+import { GM_IMPORT_CHECKS } from '@shared/gm-import-report.js';
+import type { CommandReceipt, JsonObject, RevisionVector } from '@shared/wire-protocol.js';
+import type { FormActionIntentV2Message } from '@shared/wire-v2-protocol.js';
+import type { ConfirmedProjectionSnapshot } from '../../ws-client.js';
+import {
+  GM_IMPORT_COMMAND,
+  gmImportCommitRequest,
+  gmImportDestinationMatches,
+  gmImportNavigationMatches,
+  gmImportReadAdvanced,
+  gmImportReceiptMatches,
+  gmImportRefreshMatches,
+  gmImportResumeProof,
+} from './gm-import-client.js';
+
+const uuid = (suffix: number) => '7d948223-4caa-4825-8454-' + String(suffix).padStart(12, '0');
+const revisions = { stateRevision: 4, projectionRevision: 18, actorVisibilityRevision: 3 };
+const p = {
+  contextId: uuid(1),
+  campaignId: uuid(2),
+  masterAuthorityRevision: 5,
+  safeBoundary: true,
+  importId: uuid(3),
+  ownerContext: 'GM_IMPORT_CANDIDATE',
+  originFormId: 'GM-002',
+  returnFormId: 'GM-002',
+  activeLocalOwnerIdOrNull: null,
+  selectedFileOrNull: { name: 'character.json', sizeBytes: 379 },
+  committedReceiptOrNull: null,
+};
+const checksum = '1'.repeat(64),
+  sourceUuid = 'archive-copy';
+const report = {
+  validationStatus: 'COMPATIBLE',
+  declaredSchemaVersion: 1,
+  declaredBaselineVersion: 'sha256:' + checksum,
+  checksum,
+  sourceUuid,
+  sourceUuidCollision: false,
+  checks: {
+    schema: { ...GM_IMPORT_CHECKS.schema.valid },
+    baseline: { ...GM_IMPORT_CHECKS.baseline.valid },
+    checksum: { ...GM_IMPORT_CHECKS.checksum.valid },
+    provenance: { ...GM_IMPORT_CHECKS.provenance.valid },
+    sourceUuidCollision: { ...GM_IMPORT_CHECKS.sourceUuidCollision.clear },
+  },
+};
+const result = {
+  importId: p.importId,
+  candidateId: uuid(4),
+  commandId: uuid(5),
+  receiptId: uuid(6),
+  sourceUuid,
+  documentChecksum: checksum,
+  status: 'PENDING_OWNER_LINK',
+};
+const receipt: CommandReceipt = {
+  commandId: result.commandId,
+  receiptId: result.receiptId,
+  revisions: { ...revisions, stateRevision: 5, projectionRevision: 19 },
+  result,
+};
+function view(
+  formId: 'CHR-043' | 'CHR-044' | 'CHR-045',
+  vector: RevisionVector = revisions,
+  fields: JsonObject = {},
+): ConfirmedProjectionSnapshot {
+  return {
+    formId,
+    projection: {
+      ...p,
+      formId,
+      ...vector,
+      reportOrNull: formId === 'CHR-043' ? null : report,
+      selectedFileOrNull: formId === 'CHR-043' ? null : p.selectedFileOrNull,
+      ...fields,
+    },
+    revisions: vector,
+    availableActionKeys:
+      formId === 'CHR-045'
+        ? ['CHR-045::CTA::004']
+        : formId === 'CHR-044'
+          ? ['CHR-044::CTA::001', 'CHR-044::CTA::002']
+          : ['CHR-043::CTA::001', 'CHR-043::CTA::004'],
+    executableWorkflowCommandIds: [GM_IMPORT_COMMAND],
+    layers: [],
+    path: '/characters/import',
+  };
+}
+
+describe('GM character import browser confirmation', () => {
+  it('binds the commit and destination to one exact receipt, document, authority and revision vector', () => {
+    const source = view('CHR-045'),
+      request = gmImportCommitRequest(source, result.commandId);
+    expect(request.payload).toEqual({
+      contextId: p.contextId,
+      campaignId: p.campaignId,
+      masterAuthorityRevision: p.masterAuthorityRevision,
+      importId: p.importId,
+      fileChecksum: checksum,
+    });
+    expect(gmImportReceiptMatches(receipt, request, source)).toBe(true);
+    expect(gmImportReceiptMatches({ ...receipt, receiptId: uuid(7) }, request, source)).toBe(false);
+    expect(gmImportReceiptMatches({ ...receipt, revisions }, request, source)).toBe(false);
+    expect(() =>
+      gmImportReceiptMatches(
+        { ...receipt, result: { ...result, sourceUuid: 'other' } },
+        request,
+        source,
+      ),
+    ).toThrow();
+    const committed = (extra: JsonObject = {}) =>
+      view('CHR-045', receipt.revisions, {
+        selectedFileOrNull: null,
+        committedReceiptOrNull: result,
+        ...extra,
+      });
+    expect(gmImportDestinationMatches(source, committed(), receipt)).toBe(true);
+    expect(
+      gmImportDestinationMatches(
+        source,
+        committed({ selectedFileOrNull: p.selectedFileOrNull }),
+        receipt,
+      ),
+    ).toBe(false);
+    expect(
+      gmImportDestinationMatches(source, committed({ masterAuthorityRevision: 6 }), receipt),
+    ).toBe(false);
+    expect(
+      gmImportDestinationMatches(
+        source,
+        committed({ committedReceiptOrNull: { ...result, candidateId: uuid(7) } }),
+        receipt,
+      ),
+    ).toBe(false);
+  });
+  it('correlates a review transition with the next read revision and the same selected file', () => {
+    const source = view('CHR-044');
+    const action: FormActionIntentV2Message = {
+      messageType: 'navigation.form-action',
+      protocolVersion: 2,
+      navigationRequestId: uuid(8),
+      sourceFormId: 'CHR-044',
+      actionKey: 'CHR-044::CTA::001',
+      expectedProjectionRevision: 18,
+    };
+    const next = (fields: JsonObject = {}) =>
+      view('CHR-045', { ...revisions, projectionRevision: 19 }, fields);
+    expect(gmImportNavigationMatches(source, next(), action)).toBe(true);
+    expect(gmImportNavigationMatches(source, view('CHR-045'), action)).toBe(false);
+    expect(
+      gmImportNavigationMatches(
+        source,
+        next({ selectedFileOrNull: { name: 'other', sizeBytes: 379 } }),
+        action,
+      ),
+    ).toBe(false);
+    expect(gmImportNavigationMatches(source, next({ importId: uuid(7) }), action)).toBe(false);
+    expect(gmImportReadAdvanced(source, view('CHR-045', { ...receipt.revisions }))).toBe(false);
+    expect(
+      gmImportRefreshMatches(source, view('CHR-044', { ...revisions, projectionRevision: 19 })),
+    ).toBe(true);
+    expect(
+      gmImportRefreshMatches(
+        source,
+        view('CHR-044', revisions, { reportOrNull: { ...report, sourceUuid: 'other' } }),
+      ),
+    ).toBe(false);
+  });
+  it('recovers the signed durable picker after a refused or absent precommit, and pins an already committed receipt', () => {
+    const before = gmImportResumeProof(view('CHR-045'));
+    const picker = (fields: JsonObject = {}) =>
+      view('CHR-043', { ...revisions, projectionRevision: 14 }, fields);
+    expect(before(picker())).toBe(true);
+    for (const other of [
+      { campaignId: uuid(8) },
+      { contextId: uuid(8) },
+      { importId: uuid(8) },
+      { masterAuthorityRevision: 6 },
+    ])
+      expect(before(picker(other))).toBe(false);
+    expect(
+      before(
+        view('CHR-045', receipt.revisions, {
+          selectedFileOrNull: null,
+          committedReceiptOrNull: result,
+        }),
+      ),
+    ).toBe(false);
+    const committed = view('CHR-045', receipt.revisions, {
+      selectedFileOrNull: null,
+      committedReceiptOrNull: result,
+    });
+    const after = gmImportResumeProof(committed);
+    expect(after(committed)).toBe(true);
+    expect(after(picker())).toBe(false);
+    expect(
+      after(
+        view('CHR-045', receipt.revisions, {
+          committedReceiptOrNull: { ...result, receiptId: uuid(8) },
+          selectedFileOrNull: null,
+        }),
+      ),
+    ).toBe(false);
+  });
+});

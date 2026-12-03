@@ -1131,7 +1131,8 @@ export function readCampaignAdmissionAvailability(
       version !== 23 &&
       version !== 24 &&
       version !== 25 &&
-      version !== 26
+      version !== 26 &&
+      version !== 27
     )
       return s.fail();
     return readGmRequestReviewSourceWith(db, scope, validate, (source) => {
@@ -1195,6 +1196,26 @@ function readAvailabilityFromHistory(
   };
 }
 
+/** Ordinary admission and GM import reserve the same campaign-local source identity. */
+export function hasCampaignCharacterSource(
+  db: Database.Database,
+  campaignId: string,
+  sourceUuid: string,
+): boolean {
+  if (
+    db
+      .prepare('SELECT 1 FROM campaign_character_copy WHERE campaign_id=? AND source_uuid=?')
+      .get(campaignId, sourceUuid) !== undefined
+  )
+    return true;
+  if (db.prepare('SELECT 1 FROM schema_migration WHERE version=27').get() === undefined)
+    return false;
+  return (
+    db
+      .prepare('SELECT 1 FROM gm_import_candidate WHERE campaign_id=? AND source_uuid=?')
+      .get(campaignId, sourceUuid) !== undefined
+  );
+}
 /** A single publication freezes the whole working prefix; no source row is ever updated. */
 export function commitAdmissionGmDecision(
   db: Database.Database,
@@ -1298,13 +1319,7 @@ export function commitAdmissionGmDecision(
           return s.fail('STALE_REVISION');
         verifyExistingGroups(preview, history);
         for (const copy of review.current.copies)
-          if (
-            db
-              .prepare(
-                'SELECT 1 FROM campaign_character_copy WHERE campaign_id=? AND source_uuid=?',
-              )
-              .get(scope.campaignId, copy.sourceUuid) !== undefined
-          )
+          if (hasCampaignCharacterSource(db, scope.campaignId, copy.sourceUuid))
             return s.fail('IDEMPOTENCY_CONFLICT');
         const allocated: string[] = [],
           copyIds: string[] = [];

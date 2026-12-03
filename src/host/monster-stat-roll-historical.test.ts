@@ -26,6 +26,7 @@ import { readAppliedMigrationVersion } from '../persistence/migrations/index.js'
 import { migration0024 } from '../persistence/migrations/0024-monster-stat-roll-once.js';
 import { migration0025 } from '../persistence/migrations/0025-enemy-art-upload.js';
 import { migration0026 } from '../persistence/migrations/0026-local-seat-handoff.js';
+import { migration0027 } from '../persistence/migrations/0027-gm-character-import.js';
 
 vi.mock('node:crypto', async (original) => {
   const actual = await original<typeof NodeCrypto>();
@@ -66,7 +67,7 @@ for (const [kind, gzipSha256, inflatedSha256] of [
     'bf668fce4379cd3b941279065dabd000bd07c9ef4634dd235fb77cfa4d49fe93',
   ],
 ] as const)
-  it(`preserves genuine delivered259 ${kind} schema23 V1/V2/open attempt and exact original receipts through26 and physical reopen`, () => {
+  it(`preserves genuine delivered259 ${kind} schema23 V1/V2/open attempt and exact original receipts through27 and physical reopen`, () => {
     const root = join(process.cwd(), 'tests/fixtures/enemy-versioned-v2'),
       metadata = r.record(
         JSON.parse(readFileSync(join(root, 'metadata.json'), 'utf8')),
@@ -116,6 +117,9 @@ for (const [kind, gzipSha256, inflatedSha256] of [
         campaign_enemy_art_upload: [],
         local_seat_handoff_event: [],
         local_seat_handoff_head: [],
+        gm_import_event: [],
+        gm_import_head: [],
+        gm_import_candidate: [],
         schema_migration: [
           ...(before['schema_migration'] ?? []),
           {
@@ -132,6 +136,11 @@ for (const [kind, gzipSha256, inflatedSha256] of [
             version: migration0026.version,
             name: migration0026.name,
             checksum_sha256: hash(migration0026.sql),
+          },
+          {
+            version: migration0027.version,
+            name: migration0027.name,
+            checksum_sha256: hash(migration0027.sql),
           },
         ],
       };
@@ -163,7 +172,7 @@ for (const [kind, gzipSha256, inflatedSha256] of [
           readCurrent,
           validateOwner: () => undefined,
         });
-      expect(readAppliedMigrationVersion(database())).toBe(26);
+      expect(readAppliedMigrationVersion(database())).toBe(27);
       expect(rows(database())).toEqual(expected);
       const originalResult = r.record(f['originalCommitResult'], '$.originalResult'),
         newResult = r.record(f['newVersionResult'], '$.newResult');

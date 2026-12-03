@@ -1143,6 +1143,7 @@ export function projectGmCampaignLobby(input: {
   readonly currentCampaign: CurrentPausedCampaignHeader;
   readonly npcFields?: NpcLobbyProjectionFields;
   readonly enemyLibraryAvailable?: boolean;
+  readonly gmImportAvailable?: boolean;
   readonly view: GmRequestReviewView;
   readonly history: AdmissionHistory;
   readonly origin: CampaignCreationOrigin;
@@ -1185,6 +1186,7 @@ export function projectGmCampaignLobby(input: {
   const payload: CampaignLobbyGmProjection = {
     ...(input.npcFields ?? {}),
     ...(input.enemyLibraryAvailable === true ? { enemyLibraryAvailable: true as const } : {}),
+    ...(input.gmImportAvailable === true ? { gmImportAvailable: true as const } : {}),
     contextId: view.gmLocalContextId,
     campaignId: view.campaignId,
     stateRevision: view.stateRevision,

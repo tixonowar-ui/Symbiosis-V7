@@ -245,17 +245,25 @@ const creationReceipt: Check = (r) =>
       f.every(face),
   });
 
-/** This is an explicit export-fixture schema, never an interpreter for arbitrary campaign JSON. */
-export function validateArchivedLocalExportDocument(
+const exportProvenance = (p: unknown): p is JsonObject & { readonly sourceChecksum: string } =>
+  exact(p, {
+    registryVersion: text,
+    catalogVersion: text,
+    builtAgainstTuple: text,
+    sourceUuid: text,
+    sourceSnapshotId: text,
+    metadataRevision: integer,
+    sourceChecksum: hash,
+    finalSaveReceiptId: text,
+    finalSnapshotVersion: integer,
+  });
+
+/** Shared closed projection of the two documents produced by character export v1. */
+export function validateCharacterExportProjection(
   value: unknown,
-  currentBaseline: LocalCharacterExportBaseline,
-): JsonObject {
-  canonicalPostSaveJson(value);
-  if (!object(value) || !text(value['baselineVersion'])) return fail('missing baseline version');
-  const baseline = resolveStoredLocalCharacterExportBaseline(
-    currentBaseline,
-    value['baselineVersion'],
-  );
+  baseline: LocalCharacterExportBaseline,
+  sourceKind: 'LOCAL_FINAL' | 'COMPLETED_CAMPAIGN_COPY',
+): asserts value is JsonObject {
   const skill: Check = (s) =>
     exact(s, {
       skillId: text,
@@ -372,8 +380,8 @@ export function validateArchivedLocalExportDocument(
       baselineVersion: one(baseline.baselineVersion),
       sourceUuid: text,
       sourceSnapshotId: text,
-      sourceKind: one('LOCAL_FINAL'),
-      ownerContext: one('PLAYER_LOCAL'),
+      sourceKind: one(sourceKind),
+      ownerContext: one(sourceKind === 'LOCAL_FINAL' ? 'PLAYER_LOCAL' : 'GM_ARCHIVE_EXPORT'),
       metadataRevision: integer,
       metadata: (m) =>
         exact(m, {
@@ -395,33 +403,11 @@ export function validateArchivedLocalExportDocument(
         }),
       mechanicsSnapshot: mechanics,
       creationRandomReceipts: (r) => rows(r, creationReceipt),
-      provenance: (p) =>
-        exact(p, {
-          registryVersion: one(baseline.registryVersion),
-          catalogVersion: one(baseline.catalogVersion),
-          builtAgainstTuple: one(baseline.builtAgainstTuple),
-          sourceUuid: text,
-          sourceSnapshotId: text,
-          metadataRevision: integer,
-          sourceChecksum: hash,
-          finalSaveReceiptId: text,
-          finalSnapshotVersion: integer,
-        }),
+      provenance: exportProvenance,
       checksum: hash,
     })
   )
     return fail('unrecognized completed export document schema');
-  const { checksum, ...body } = value;
-  if (checksum !== postSaveSha256(canonicalPostSaveJson(body)))
-    return fail('completed export checksum differs');
-  const p = value['provenance'] as JsonObject;
-  if (
-    p['sourceUuid'] !== value['sourceUuid'] ||
-    p['sourceSnapshotId'] !== value['sourceSnapshotId'] ||
-    p['finalSaveReceiptId'] !== value['sourceSnapshotId'] ||
-    p['metadataRevision'] !== value['metadataRevision']
-  )
-    return fail('completed export provenance differs');
   const metadata = value['metadata'] as unknown as PostSaveMetadata;
   const canonical = canonicalizeIdentityDraftValues(
     { ...metadata, age: null, sex: null, massKg: null },
@@ -455,6 +441,47 @@ export function validateArchivedLocalExportDocument(
       )
     )
       return fail('completed property receipt differs');
+}
+
+export function matchesCharacterExportProvenance(
+  value: JsonObject,
+  baseline: LocalCharacterExportBaseline,
+): boolean {
+  const p = value['provenance'];
+  return (
+    exportProvenance(p) &&
+    p['registryVersion'] === baseline.registryVersion &&
+    p['catalogVersion'] === baseline.catalogVersion &&
+    p['builtAgainstTuple'] === baseline.builtAgainstTuple &&
+    p['sourceUuid'] === value['sourceUuid'] &&
+    p['sourceSnapshotId'] === value['sourceSnapshotId'] &&
+    p['metadataRevision'] === value['metadataRevision'] &&
+    ((value['sourceKind'] === 'LOCAL_FINAL' &&
+      value['ownerContext'] === 'PLAYER_LOCAL' &&
+      p['finalSaveReceiptId'] === value['sourceSnapshotId']) ||
+      (value['sourceKind'] === 'COMPLETED_CAMPAIGN_COPY' &&
+        value['ownerContext'] === 'GM_ARCHIVE_EXPORT' &&
+        value['sourceSnapshotId'] === `sha256:${p['sourceChecksum']}`))
+  );
+}
+
+/** The archive marker specifically embeds a local FINAL, even when it will be exported by a GM. */
+export function validateArchivedLocalExportDocument(
+  value: unknown,
+  currentBaseline: LocalCharacterExportBaseline,
+): JsonObject {
+  canonicalPostSaveJson(value);
+  if (!object(value) || !text(value['baselineVersion'])) return fail('missing baseline version');
+  const baseline = resolveStoredLocalCharacterExportBaseline(
+    currentBaseline,
+    value['baselineVersion'],
+  );
+  validateCharacterExportProjection(value, baseline, 'LOCAL_FINAL');
+  const { checksum, ...body } = value;
+  if (checksum !== postSaveSha256(canonicalPostSaveJson(body)))
+    return fail('completed export checksum differs');
+  if (!matchesCharacterExportProvenance(value, baseline))
+    return fail('completed export provenance differs');
   return structuredClone(value);
 }
 

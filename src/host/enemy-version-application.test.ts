@@ -312,13 +312,20 @@ for (const [folder, file, kind, variant] of [
             ),
           ).toBe(true);
           expect(db.prepare('SELECT MAX(version) n FROM schema_migration').get()).toEqual({
-            n: 26,
+            n: 27,
           });
           expect(
             structural.events.some(
               (event) => event.view.enemyAuthoring?.monsterStatRoll !== undefined,
             ),
           ).toBe(false);
+          expect(db.prepare('SELECT * FROM gm_import_candidate').all()).toEqual([]);
+          expect(db.prepare('SELECT * FROM gm_import_head').all()).toEqual([]);
+          expect(db.prepare('SELECT * FROM gm_import_event').all()).toEqual([]);
+          db.exec(
+            'DROP TABLE gm_import_candidate; DROP TABLE gm_import_head; DROP TABLE gm_import_event',
+          );
+          expect(db.prepare('DELETE FROM schema_migration WHERE version=27').run().changes).toBe(1);
           expect(db.prepare('SELECT * FROM local_seat_handoff_head').all()).toEqual([]);
           expect(db.prepare('SELECT * FROM local_seat_handoff_event').all()).toEqual([]);
           db.exec('DROP TABLE local_seat_handoff_head; DROP TABLE local_seat_handoff_event');

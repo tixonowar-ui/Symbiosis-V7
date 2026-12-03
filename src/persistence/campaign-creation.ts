@@ -1,3 +1,4 @@
+import { GM_IMPORT_IDENTITIES } from './migrations/0027-gm-character-import.js';
 import { LOCAL_SEAT_HANDOFF_IDENTITIES } from './migrations/0026-local-seat-handoff.js';
 import {
   ENEMY_AUTHORING_FORMS,
@@ -676,7 +677,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 23 ||
     version === 24 ||
     version === 25 ||
-    version === 26
+    version === 26 ||
+    version === 27
       ? ([
           ['local_network_application_event', ['event_id', 'receipt_id']],
           ['hosted_network_command', ['command_id', 'receipt_id']],
@@ -703,7 +705,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 23 ||
     version === 24 ||
     version === 25 ||
-    version === 26
+    version === 26 ||
+    version === 27
       ? ([
           ['hosted_device_request_decision', ['command_id', 'receipt_id']],
           ['hosted_device_request_lane_binding', ['command_id', 'receipt_id']],
@@ -726,8 +729,13 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 23 ||
     version === 24 ||
     version === 25 ||
-    version === 26
-      ? [...CAMPAIGN_ADMISSION_IDENTITIES, ...(version === 26 ? LOCAL_SEAT_HANDOFF_IDENTITIES : [])]
+    version === 26 ||
+    version === 27
+      ? [
+          ...CAMPAIGN_ADMISSION_IDENTITIES,
+          ...(version === 26 || version === 27 ? LOCAL_SEAT_HANDOFF_IDENTITIES : []),
+          ...(version === 27 ? GM_IMPORT_IDENTITIES : []),
+        ]
       : [];
   if (
     version === 13 ||
@@ -743,7 +751,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 23 ||
     version === 24 ||
     version === 25 ||
-    version === 26
+    version === 26 ||
+    version === 27
   )
     for (const [table, columns] of [
       ...CAMPAIGN_LOBBY_IDENTITIES,
@@ -3130,7 +3139,8 @@ function queueSchema(db: Database.Database): void {
     row['version'] !== 23 &&
     row['version'] !== 24 &&
     row['version'] !== 25 &&
-    row['version'] !== 26
+    row['version'] !== 26 &&
+    row['version'] !== 27
   )
     return fail();
   for (const table of DEVICE_REQUEST_REVIEW_TABLES)
@@ -3150,7 +3160,8 @@ function queueSchema(db: Database.Database): void {
     row['version'] === 23 ||
     row['version'] === 24 ||
     row['version'] === 25 ||
-    row['version'] === 26
+    row['version'] === 26 ||
+    row['version'] === 27
   )
     for (const table of CAMPAIGN_ADMISSION_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();

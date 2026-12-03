@@ -36,6 +36,8 @@ import {
 } from './forms/cmp/campaign-lifecycle-fields.js';
 import { isCampaignOwnerProjection } from '@shared/campaign-lobby-presentation.js';
 import { isCampaignLobbyGmForm, type InitialCampaignTimeInput } from '@shared/campaign-lobby.js';
+import { gmImportProjectionValue, isGmImportForm } from '@shared/gm-import.js';
+import { GmImportFields } from './forms/chr/gm-import-fields.js';
 import type { NetworkGmRequestDraftClientState } from './ws-client.js';
 import {
   CampaignLobbyFields,
@@ -289,6 +291,7 @@ function displayValue(key: string, value: unknown): string {
 
 function HostProjection({ snapshot }: { readonly snapshot: ConfirmedProjectionSnapshot }) {
   if (
+    isGmImportForm(snapshot.formId) ||
     snapshot.formId === 'APP-004' ||
     (snapshot.formId === 'CHR-001' &&
       (Object.hasOwn(snapshot.projection, 'identityDraftScope') ||
@@ -2830,6 +2833,10 @@ export function App(): ReactElement {
   }, []);
 
   const snapshot = confirmedSnapshot(state);
+  const gmImportView =
+    snapshot && isGmImportForm(snapshot.formId)
+      ? gmImportProjectionValue(snapshot.projection)
+      : null;
   const peerBlocked =
     campaignPeerScope(snapshot) !== null &&
     (campaignPeerState === null ||
@@ -2857,6 +2864,7 @@ export function App(): ReactElement {
       : snapshot?.availableActionKeys
   )?.filter(
     (actionKey) =>
+      actionKey !== 'CHR-043::CTA::001' &&
       actionKey !== CHR_017_MANUAL_CARD_ACTION_KEY &&
       actionKey !== CHR_018_MANUAL_BINDING_ACTION_KEY &&
       actionKey !== CHR_041_MANUAL_IW_ACTION_KEY &&
@@ -3690,7 +3698,38 @@ export function App(): ReactElement {
               </>
             ) : null}
             <AtlasForm
+              projectionContent={
+                gmImportView ? (
+                  <GmImportFields
+                    key={[
+                      gmImportView.formId,
+                      gmImportView.contextId,
+                      gmImportView.campaignId,
+                      gmImportView.masterAuthorityRevision,
+                      gmImportView.formId === 'GM-002' ? null : gmImportView.importId,
+                      gmImportView.projectionRevision,
+                    ].join(':')}
+                    projection={gmImportView}
+                    uploadEnabled={
+                      !peerBlocked && snapshot.availableActionKeys.includes('CHR-043::CTA::001')
+                    }
+                    upload={(input) => {
+                      const result = connectionRef.current?.uploadGmImportFile(input);
+                      setActionNotice(
+                        result?.ok ? null : (result?.detail ?? 'Нет соединения с мастером.'),
+                      );
+                    }}
+                    cancel={() => {
+                      const result = connectionRef.current?.requestFormAction('CHR-043::CTA::004');
+                      setActionNotice(
+                        result?.ok ? null : (result?.detail ?? 'Нет соединения с мастером.'),
+                      );
+                    }}
+                  />
+                ) : null
+              }
               playerContentOnly={
+                isGmImportForm(snapshot.formId) ||
                 correction ||
                 snapshot.formId === 'CHR-032' ||
                 snapshot.formId === 'CHR-025' ||

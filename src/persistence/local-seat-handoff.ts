@@ -304,7 +304,7 @@ function handoffJournalPresent(db: Database.Database, currentDeviceOnly: boolean
       if (!registered) return count === 0 ? false : s.fail();
       const version = readAppliedMigrationVersion(db);
       if (version < 26) return count === 0 ? false : s.fail();
-      if (version !== 26 || count !== 2) return s.fail();
+      if ((version !== 26 && version !== 27) || count !== 2) return s.fail();
       const row = db
         .prepare<[], { present: number; orphan: number }>(
           `SELECT EXISTS(SELECT 1 FROM local_seat_handoff_head) AS present,

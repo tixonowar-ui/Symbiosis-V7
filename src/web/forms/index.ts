@@ -1,5 +1,6 @@
 import { ENEMY_AUTHORING_FORMS } from '@shared/enemy-authoring.js';
 import { ENEMY_LIBRARY_FORMS } from '@shared/enemy-library.js';
+import { GM_IMPORT_FORMS } from '@shared/gm-import.js';
 import { NPC_CONTROL_FORM_IDS } from '@shared/npc-presentation.js';
 import { CAMPAIGN_PEER_FORMS } from '@shared/campaign-lifecycle.js';
 import { CAMPAIGN_LIFECYCLE_FORMS } from '@shared/campaign-lifecycle.js';
@@ -27,6 +28,7 @@ export const LOCAL_SEAT_COMPONENTS = [
 ] as const satisfies readonly FormId[];
 
 export const IMPLEMENTED_FORM_IDS = [
+  ...GM_IMPORT_FORMS,
   ...ENEMY_LIBRARY_FORMS,
   ...ENEMY_AUTHORING_FORMS,
   ...NPC_CONTROL_FORM_IDS,
@@ -45,6 +47,7 @@ export const IMPLEMENTED_FORM_IDS = [
   'NET-017',
 ] as const;
 export type ImplementedFormId =
+  | (typeof GM_IMPORT_FORMS)[number]
   | (typeof ENEMY_AUTHORING_FORMS)[number]
   | (typeof ENEMY_LIBRARY_FORMS)[number]
   | (typeof NPC_CONTROL_FORM_IDS)[number]
@@ -62,6 +65,7 @@ export type ImplementedFormId =
   | NetworkApplicationFormId
   | 'NET-017';
 export type SupportedPresentationFormId =
+  | (typeof GM_IMPORT_FORMS)[number]
   | (typeof ENEMY_AUTHORING_FORMS)[number]
   | (typeof ENEMY_LIBRARY_FORMS)[number]
   | (typeof NPC_CONTROL_FORM_IDS)[number]
@@ -127,6 +131,7 @@ export type SupportedPresentationFormId =
 
 const IMPLEMENTED = new Set<string>(IMPLEMENTED_FORM_IDS);
 const SUPPORTED = new Set<FormId>([
+  ...GM_IMPORT_FORMS,
   ...ENEMY_LIBRARY_FORMS,
   ...ENEMY_AUTHORING_FORMS,
   ...NPC_CONTROL_FORM_IDS,

@@ -560,6 +560,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
                 (id === 'UI-CMD-NPC-COMMIT-V1' || id === 'UI-CMD-NPC-NEW-VERSION')) ||
               id === 'UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW' ||
               id === HOST_OWNER_PROFILE_CREATE ||
+              id === 'UI-CMD-CHAR-IMPORT-COMMIT' ||
               id === HOST_SEAT_ACK ||
               id === 'UI-CMD-DEVICE-REQUEST-REJECT' ||
               id === 'UI-CMD-ADMISSION-REVIEW-OPEN' ||
@@ -1105,6 +1106,15 @@ export function createCampaignCreationRuntime(d: Dependencies) {
             )
           )
             d.requestReview?.refreshConnectionPresentation(c);
+          // A recovered file review may have returned to its signed picker. Its current
+          // projection revision is distinct from the physically retained GM-001 cursor.
+          const importTarget =
+            message.unacknowledgedCommandIds.length !== 0 &&
+            c.executableReview?.includes('UI-CMD-CHAR-IMPORT-COMMIT') &&
+            readCampaignCreationCursor(db, resumed.gmLocalContextId).formId === 'GM-001'
+              ? await snapshot(c, message.reconnectRequestId, 'RECONNECT')
+              : null;
+          if (importTarget) context(c);
           for (const id of message.unacknowledgedCommandIds) {
             const known = commandAt(resumed, id);
             const reviewed =
@@ -1128,11 +1138,14 @@ export function createCampaignCreationRuntime(d: Dependencies) {
                 protocolVersion: 1,
                 commandId: id,
                 lastLifecycleState: null,
-                revisions: readCampaignCreationCursor(db, message.gmLocalContextId).revisions,
+                revisions:
+                  importTarget?.revisions ??
+                  readCampaignCreationCursor(db, message.gmLocalContextId).revisions,
                 refusal: { code: 'GUARD_REJECTED' },
               });
           }
-          const target = await snapshot(c, message.reconnectRequestId, 'RECONNECT');
+          const target =
+            importTarget ?? (await snapshot(c, message.reconnectRequestId, 'RECONNECT'));
           send({
             messageType: 'session.reconnect.capabilities',
             protocolVersion: 2,
