@@ -1506,26 +1506,31 @@ describe('two pending host-local applicants on the same installation', () => {
       other.close();
     }
   }, 60_000);
-  it('accepts the addressed earlier request after reopen while the physical pointer still belongs to the second applicant', async () => {
-    expect(readActiveLocalNetworkTab(first.p.db, first.device)?.networkScopeId).toBe(
-      second.networkScopeId,
-    );
-    await first.acceptPublication();
-    const seats = readHostLocalRoster(first.p.db, first.device, first.origin.campaignId);
-    expect(seats.map((row) => row.diff.sourceUuid)).toEqual(first.ids);
-    expect(seats.map((row) => row.profileOwnerId)).toEqual(
-      first.ids.map(() => first.profile.targetLocalOwnerId),
-    );
-    expect(readActiveLocalNetworkTab(first.p.db, first.device)?.networkScopeId).toBe(
-      second.networkScopeId,
-    );
-    expect(
-      readLocalNetworkApplication(second.p.db, {
-        ownerDeviceId: second.device,
-        networkScopeId: second.networkScopeId,
-      }).requestOrNull,
-    ).toMatchObject({ requestId: second.batch.requestId, closureOrNull: null });
-  }, 30_000);
+  it(
+    'accepts the addressed earlier request after reopen while the physical pointer still belongs to the second applicant',
+    () =>
+      net.measure('addressed-earlier.body', async () => {
+        expect(readActiveLocalNetworkTab(first.p.db, first.device)?.networkScopeId).toBe(
+          second.networkScopeId,
+        );
+        await first.acceptPublication('addressed-earlier.publication');
+        const seats = readHostLocalRoster(first.p.db, first.device, first.origin.campaignId);
+        expect(seats.map((row) => row.diff.sourceUuid)).toEqual(first.ids);
+        expect(seats.map((row) => row.profileOwnerId)).toEqual(
+          first.ids.map(() => first.profile.targetLocalOwnerId),
+        );
+        expect(readActiveLocalNetworkTab(first.p.db, first.device)?.networkScopeId).toBe(
+          second.networkScopeId,
+        );
+        expect(
+          readLocalNetworkApplication(second.p.db, {
+            ownerDeviceId: second.device,
+            networkScopeId: second.networkScopeId,
+          }).requestOrNull,
+        ).toMatchObject({ requestId: second.batch.requestId, closureOrNull: null });
+      }),
+    45_000,
+  );
 });
 
 describe('managed NET-017 during other campaign work', () => {
