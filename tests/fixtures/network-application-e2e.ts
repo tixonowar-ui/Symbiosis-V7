@@ -166,7 +166,8 @@ export async function createNetworkBrowserProcess(finalCount: number) {
       sourceIds,
       errors,
       operationTimeoutMs: config.transfer.timeoutMs + config.channel.rpcTimeoutMs,
-      inspectGmImport: () => inspectGmImportCandidate(databasePath),
+      inspectGmImport: (includeJournal = false) =>
+        inspectGmImportCandidate(databasePath, includeJournal),
       get baseURL() {
         return ready!.address;
       },

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 
 /** Separate read-only connection. Diagnostics identify the imported bytes without copying them. */
-export function inspectGmImportCandidate(databasePath: string) {
+export function inspectGmImportCandidate(databasePath: string, includeJournal = false) {
   const db = new Database(databasePath, { readonly: true, fileMustExist: true });
   try {
     const candidates = db
@@ -44,7 +44,20 @@ export function inspectGmImportCandidate(databasePath: string) {
         JSON.stringify([table, db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()]),
       );
     }
-    return { candidates, commits, authoritySha256: authority.digest('hex') };
+    const journal = createHash('sha256');
+    if (includeJournal) {
+      for (const table of ['gm_import_event', 'gm_import_head', 'gm_import_candidate']) {
+        journal.update(
+          JSON.stringify([table, db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()]),
+        );
+      }
+    }
+    return {
+      candidates,
+      commits,
+      authoritySha256: authority.digest('hex'),
+      ...(includeJournal ? { journalSha256: journal.digest('hex') } : {}),
+    };
   } finally {
     db.close();
   }

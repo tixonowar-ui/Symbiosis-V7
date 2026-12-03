@@ -273,8 +273,17 @@ describe('refused GM character import', () => {
     ['FILE', 'another import'],
     ['FILE', 'another authority'],
     ['FILE', 'another context'],
+    ['ALIAS', 'live correlated delivery'],
+    ['ALIAS', 'lost reply and original receipt lookup'],
+    ['ALIAS', 'signed poll before the reply'],
+    ['ALIAS', 'uncommitted picker after lost delivery'],
+    ['ALIAS', 'ordinary result with a different command'],
+    ['ALIAS', 'foreign destination authority'],
+    ['ALIAS', 'changed document checksum'],
+    ['ALIAS', 'destination correlated with the original command'],
+    ['ALIAS', 'changed original receipt on lookup'],
   ] as const)(
-    'recovers from a refused %s and checks the signed %s',
+    'resolves %s for %s using the pending browser request and the currently owned signed import view',
     async (operation, scenario) => {
       const uuid = (n: number) => '45fc2336-e879-4afa-a376-' + String(n).padStart(12, '0');
       const [contextId, campaignId, importId] = [uuid(1), uuid(2), uuid(3)] as const;
@@ -317,12 +326,17 @@ describe('refused GM character import', () => {
           formId: 'CHR-043' | 'CHR-044' | 'CHR-045',
           projectionRevision: number,
           correlationId: string,
-          reason: 'RECONNECT' | 'FORM_ACTION',
+          reason: 'RECONNECT' | 'FORM_ACTION' | 'COMMAND_DESTINATION' | 'HOST_SYSTEM_EVENT',
           id: string = importId,
           context = contextId,
           authorityRevision = 1,
+          committed: JsonObject | null = null,
         ) => {
-          const revisions = { stateRevision: 4, actorVisibilityRevision: 3, projectionRevision };
+          const revisions = {
+            stateRevision: committed ? 5 : 4,
+            actorVisibilityRevision: 3,
+            projectionRevision,
+          };
           const ws = currentSocket();
           if (reason === 'RECONNECT')
             ws.message(
@@ -361,7 +375,9 @@ describe('refused GM character import', () => {
                       ? ['CHR-043::CTA::001', 'CHR-043::CTA::004']
                       : formId === 'CHR-044'
                         ? ['CHR-044::CTA::001', 'CHR-044::CTA::002']
-                        : ['CHR-045::CTA::004'],
+                        : committed
+                          ? ['CHR-045::CTA::003']
+                          : ['CHR-045::CTA::004'],
                   roleFilteredPayload: {
                     formId,
                     contextId: context,
@@ -375,9 +391,11 @@ describe('refused GM character import', () => {
                     returnFormId: 'GM-002',
                     activeLocalOwnerIdOrNull: null,
                     selectedFileOrNull:
-                      formId === 'CHR-043' ? null : { name: 'example.json', sizeBytes: 2 },
+                      formId === 'CHR-043' || committed
+                        ? null
+                        : { name: 'example.json', sizeBytes: 2 },
                     reportOrNull: formId === 'CHR-043' ? null : report,
-                    committedReceiptOrNull: null,
+                    committedReceiptOrNull: committed,
                   },
                 },
               },
@@ -405,6 +423,171 @@ describe('refused GM character import', () => {
           expect(connection.requestFormAction('CHR-045::CTA::004')).toEqual({ ok: true });
           const terminalId = lastSent()['commandId'];
           expect(terminalId).toBeTypeOf('string');
+          if (operation === 'ALIAS') {
+            const originalId = uuid(21);
+            expect(terminalId).not.toBe(originalId);
+            const result = {
+              importId,
+              candidateId: uuid(22),
+              receiptId: uuid(23),
+              commandId: originalId,
+              sourceUuid: report.sourceUuid,
+              documentChecksum: checksum,
+              status: 'PENDING_OWNER_LINK',
+            };
+            const receipt = {
+              commandId: originalId,
+              receiptId: result.receiptId,
+              result,
+              revisions: { stateRevision: 5, projectionRevision: 11, actorVisibilityRevision: 3 },
+            };
+            const deliver = (
+              messageType: 'command.replay' | 'command.result' = 'command.replay',
+              value: CommandReceipt = receipt,
+            ) =>
+              currentSocket().message(
+                JSON.stringify({
+                  messageType,
+                  protocolVersion: 1,
+                  lifecycleState:
+                    messageType === 'command.replay' ? 'IDEMPOTENT_REPLAY' : 'COMMITTED',
+                  receipt: value,
+                }),
+              );
+            if (
+              scenario === 'ordinary result with a different command' ||
+              scenario === 'changed document checksum'
+            ) {
+              if (scenario === 'ordinary result with a different command')
+                deliver('command.result');
+              else
+                deliver('command.replay', {
+                  ...receipt,
+                  result: { ...result, documentChecksum: '2'.repeat(64) },
+                });
+              expect(states.at(-1)?.kind).toBe('protocol-error');
+              return;
+            }
+            if (
+              scenario === 'live correlated delivery' ||
+              scenario === 'signed poll before the reply' ||
+              scenario === 'foreign destination authority' ||
+              scenario === 'destination correlated with the original command'
+            ) {
+              if (scenario === 'signed poll before the reply') {
+                show(
+                  'CHR-045',
+                  11,
+                  'network-gm-view:' + '3'.repeat(64),
+                  'HOST_SYSTEM_EVENT',
+                  importId,
+                  contextId,
+                  1,
+                  result,
+                );
+                expect(states.at(-1)).toMatchObject({
+                  kind: 'ready',
+                  snapshot: {
+                    projection: { committedReceiptOrNull: null },
+                    availableActionKeys: [],
+                  },
+                });
+              }
+              deliver();
+              expect(states.at(-1)?.kind).not.toBe('protocol-error');
+              show(
+                'CHR-045',
+                11,
+                scenario === 'destination correlated with the original command'
+                  ? originalId
+                  : terminalId!,
+                'COMMAND_DESTINATION',
+                importId,
+                contextId,
+                scenario === 'foreign destination authority' ? 2 : 1,
+                result,
+              );
+              if (
+                scenario === 'foreign destination authority' ||
+                scenario === 'destination correlated with the original command'
+              ) {
+                expect(states.at(-1)?.kind).toBe('protocol-error');
+                return;
+              }
+            } else {
+              ws.serverClose(1006, 'alias acknowledgement lost');
+              expect(connection.reconnect()).toEqual({ ok: true });
+              const missing = open();
+              expect(missing.unacknowledgedCommandIds).toEqual([terminalId]);
+              currentSocket().message(
+                JSON.stringify({
+                  messageType: 'command.refusal',
+                  protocolVersion: 1,
+                  commandId: terminalId,
+                  revisions: receipt.revisions,
+                  lastLifecycleState: null,
+                  refusal: { code: 'GUARD_REJECTED' },
+                }),
+              );
+              const firstLookup = currentSocket();
+              if (scenario === 'uncommitted picker after lost delivery') {
+                show('CHR-043', 8, missing.reconnectRequestId, 'RECONNECT');
+                expect(currentSocket()).toBe(firstLookup);
+                expect(states.at(-1)).toMatchObject({
+                  kind: 'ready',
+                  snapshot: { formId: 'CHR-043', projection: { importId, reportOrNull: null } },
+                });
+                expect(
+                  firstLookup.sent.filter(
+                    (text) => (JSON.parse(text) as JsonObject)['messageType'] === 'command.request',
+                  ),
+                ).toEqual([]);
+                return;
+              }
+              show(
+                'CHR-045',
+                11,
+                missing.reconnectRequestId,
+                'RECONNECT',
+                importId,
+                contextId,
+                1,
+                result,
+              );
+              expect(states.at(-1)?.kind).not.toBe('protocol-error');
+              expect(currentSocket()).not.toBe(firstLookup);
+              const original = open();
+              expect(original.unacknowledgedCommandIds).toEqual([originalId]);
+              if (scenario === 'changed original receipt on lookup') {
+                deliver('command.replay', {
+                  ...receipt,
+                  result: { ...result, candidateId: uuid(32) },
+                });
+                expect(states.at(-1)?.kind).toBe('protocol-error');
+                return;
+              }
+              deliver();
+              show(
+                'CHR-045',
+                11,
+                original.reconnectRequestId,
+                'RECONNECT',
+                importId,
+                contextId,
+                1,
+                result,
+              );
+            }
+            expect(states.at(-1)).toMatchObject({
+              kind: 'ready',
+              snapshot: {
+                formId: 'CHR-045',
+                availableActionKeys: ['CHR-045::CTA::003'],
+                projection: { committedReceiptOrNull: result },
+              },
+            });
+            return;
+          }
           ws.message(
             JSON.stringify({
               messageType: 'command.refusal',

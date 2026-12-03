@@ -6,7 +6,11 @@ import {
   gmImportProjectionValue,
   isGmImportForm,
 } from '@shared/gm-import.js';
-import type { CommandReceipt, WorkflowCommandRequestMessage } from '@shared/wire-protocol.js';
+import type {
+  CommandReceipt,
+  RevisionVector,
+  WorkflowCommandRequestMessage,
+} from '@shared/wire-protocol.js';
 import type { FormActionIntentV2Message } from '@shared/wire-v2-protocol.js';
 import type { ConfirmedProjectionSnapshot } from '../../ws-client.js';
 
@@ -58,10 +62,19 @@ export function gmImportCommitRequest(
   };
 }
 
+function gmImportReceiptRevisions(request: GmImportCommitRequest): RevisionVector {
+  return {
+    ...request.expectedRevisions,
+    stateRevision: request.expectedRevisions.stateRevision + 1,
+    projectionRevision: request.expectedRevisions.projectionRevision + 1,
+  };
+}
+
 export function gmImportReceiptMatches(
   receipt: CommandReceipt,
   request: GmImportCommitRequest,
   source: ConfirmedProjectionSnapshot,
+  delivery: 'command.result' | 'command.replay' = 'command.result',
 ) {
   const p = gmImportProjectionValue({
     ...source.projection,
@@ -72,14 +85,10 @@ export function gmImportReceiptMatches(
   return (
     result !== null &&
     admissionJsonEqual(request, gmImportCommitRequest(source, request.commandId)) &&
-    result.commandId === request.commandId &&
+    (delivery === 'command.replay' || result.commandId === request.commandId) &&
     receipt.commandId === result.commandId &&
     receipt.receiptId === result.receiptId &&
-    admissionJsonEqual(receipt.revisions, {
-      ...request.expectedRevisions,
-      stateRevision: request.expectedRevisions.stateRevision + 1,
-      projectionRevision: request.expectedRevisions.projectionRevision + 1,
-    })
+    admissionJsonEqual(receipt.revisions, gmImportReceiptRevisions(request))
   );
 }
 
@@ -137,10 +146,10 @@ export function gmImportRefreshMatches(
   );
 }
 
-export function gmImportDestinationMatches(
+function gmImportCommittedViewMatches(
   source: ConfirmedProjectionSnapshot,
   next: ConfirmedProjectionSnapshot,
-  receipt: CommandReceipt,
+  floor: RevisionVector,
 ) {
   return (
     source.formId === 'CHR-045' &&
@@ -148,12 +157,44 @@ export function gmImportDestinationMatches(
     gmImportScopeMatches(source, next) &&
     next.projection['importId'] === source.projection['importId'] &&
     next.projection['selectedFileOrNull'] === null &&
-    admissionJsonEqual(next.projection['committedReceiptOrNull'], receipt.result) &&
     admissionJsonEqual(next.projection['reportOrNull'], source.projection['reportOrNull']) &&
-    next.revisions.stateRevision >= receipt.revisions.stateRevision &&
-    next.revisions.projectionRevision >= receipt.revisions.projectionRevision &&
-    next.revisions.actorVisibilityRevision >= receipt.revisions.actorVisibilityRevision
+    next.revisions.stateRevision >= floor.stateRevision &&
+    next.revisions.projectionRevision >= floor.projectionRevision &&
+    next.revisions.actorVisibilityRevision >= floor.actorVisibilityRevision
   );
+}
+
+export function gmImportDestinationMatches(
+  source: ConfirmedProjectionSnapshot,
+  next: ConfirmedProjectionSnapshot,
+  receipt: CommandReceipt,
+) {
+  return (
+    gmImportCommittedViewMatches(source, next, receipt.revisions) &&
+    admissionJsonEqual(next.projection['committedReceiptOrNull'], receipt.result)
+  );
+}
+
+/** A committed view identifies a receipt to read. Its outer vector is current, while
+ * the original receipt must still match the exact precommit vector supplied in the request. */
+export function gmImportCommitObservation(
+  source: ConfirmedProjectionSnapshot,
+  request: GmImportCommitRequest,
+  next: ConfirmedProjectionSnapshot,
+) {
+  if (
+    !next.projection['committedReceiptOrNull'] ||
+    !gmImportCommittedViewMatches(source, next, gmImportReceiptRevisions(request))
+  )
+    return null;
+  const view = gmImportProjectionValue(next.projection);
+  if (view.formId !== 'CHR-045' || !view.committedReceiptOrNull) return null;
+  const receipt = view.committedReceiptOrNull;
+  return {
+    originalCommandId: receipt.commandId,
+    matchesReceipt: (result: CommandReceipt['result']) => admissionJsonEqual(result, receipt),
+    matchesSnapshot: gmImportResumeProof(next),
+  };
 }
 
 export function gmImportNavigationMatches(
