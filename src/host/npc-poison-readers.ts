@@ -123,6 +123,7 @@ export function createNpcPoisonReaders(
     catalog: NpcFormalPoisonCatalog | null;
     publication: NpcInventoryPublicationCatalog;
     read: (attempt: NpcAttempt, calendar: NpcCalendarReadContext) => NpcPoisonReadBasis;
+    guard: <T>(attempt: NpcAttempt, calendar: NpcCalendarReadContext, run: () => T) => T;
     composition: (attempt: NpcAttempt, calendar: NpcCalendarReadContext) => unknown;
     life: (
       attempt: NpcAttempt,
@@ -204,10 +205,10 @@ export function createNpcPoisonReaders(
     attempt: NpcAttempt,
     operationId: string,
     calendar: NpcCalendarReadContext,
-    commit: Commit | null = null,
+    commit: Commit | null,
+    current: NpcPoisonReadBasis,
   ): NpcTaipanModeContribution {
     const original = originalMode(attempt, operationId, calendar);
-    const current = options.read(attempt, calendar);
     const own = current.evidence.current.poisonOperations.some(
       (row) => row.operation.operationId === operationId,
     );
@@ -228,42 +229,44 @@ export function createNpcPoisonReaders(
       const stored =
         reservation.origin.committedOrNull ?? fail('retained mode has no committed origin');
       const originCalendar = options.historicalCalendar(stored.operation, calendar);
-      const originalToken = mode(
-        reservation.origin.current.openAttempt,
-        operationId,
+      const originAttempt = reservation.origin.current.openAttempt;
+      const originBasis = options.read(originAttempt, originCalendar);
+      if (
+        reservation.operationId !== operationId ||
+        !originBasis.evidence.current.poisonOperations.some(
+          (row) => row.operation.operationId === operationId,
+        )
+      )
+        return fail('retained mode preparation absent at origin');
+      // The full original roster already derives the selected mode. A second
+      // independent recursion for that same operation is unnecessary.
+      const publishedModes = modesFromBasis(
+        originAttempt,
         originCalendar,
-        {
-          operationId: stored.operation.operationId,
-          committedAt: stored.operation.committedAt,
-        },
+        { operationId: stored.operation.operationId, committedAt: stored.operation.committedAt },
+        originBasis,
       );
       const saved = s.object(s.object(s.object(stored.record['snapshot'])['sheet'])['input']);
       const states = s.object(saved['initialState'])['sourceSpecificStates'];
       if (!Array.isArray(states)) return fail('original saved source states missing');
       const expected =
-        deriveNpcInitialTaipanModeStates(
-          catalogs().source,
-          options.read(reservation.origin.current.openAttempt, originCalendar).compositionProof,
-          {
-            campaignId: attempt.scope.campaignId,
-            npcUuid: attempt.candidateNpcUuid,
-            campaignTimestampOrNull: originCalendar.currentClock.campaignTimestampOrNull,
-            targetCommitOperationIdOrNull: stored.operation.operationId,
-            previousVersionCompositionProofOrNull:
-              original.before.previousVersionCompositionProofOrNull,
-            modes: modes(reservation.origin.current.openAttempt, originCalendar, {
-              operationId: stored.operation.operationId,
-              committedAt: stored.operation.committedAt,
-            }),
-            coatingContext: null,
-          },
-        ).find((row) => row.anchor.modeOperationId === operationId) ??
+        deriveNpcInitialTaipanModeStates(catalogs().source, originBasis.compositionProof, {
+          campaignId: attempt.scope.campaignId,
+          npcUuid: attempt.candidateNpcUuid,
+          campaignTimestampOrNull: originCalendar.currentClock.campaignTimestampOrNull,
+          targetCommitOperationIdOrNull: stored.operation.operationId,
+          previousVersionCompositionProofOrNull:
+            original.before.previousVersionCompositionProofOrNull,
+          modes: publishedModes,
+          coatingContext: null,
+        }).find((row) => row.anchor.modeOperationId === operationId) ??
         fail('mode absent at original publication');
       const candidates = states.filter(
         (row: unknown) => s.object(row)['effectInstanceId'] === original.history.effectInstanceId,
       );
       equal(candidates, [expected], 'original saved mode state');
-      origin = readNpcTaipanModeContribution(catalogs().source, originalToken).origin;
+      equal(expected.anchor, original.history, 'original mode preparation');
+      origin = expected.origin;
     }
     return deriveNpcTaipanModeContribution(catalogs().source, original.history, {
       campaignId: attempt.scope.campaignId,
@@ -290,7 +293,7 @@ export function createNpcPoisonReaders(
   ) {
     const ids = modeIds(basis.draft);
     if (ids === null) return [];
-    const tokens = ids.map((id) => mode(attempt, id, calendar, commit));
+    const tokens = ids.map((id) => mode(attempt, id, calendar, commit, basis));
     const bySource = new Set<string>();
     for (const token of tokens) {
       const value = readNpcTaipanModeContribution(catalogs().source, token);
@@ -331,11 +334,12 @@ export function createNpcPoisonReaders(
     preparationOperationId: string,
     calendar: NpcCalendarReadContext,
     commit: Commit | null,
+    current: NpcPoisonReadBasis,
   ): readonly NpcPoisonSourceObservation[] {
     const result: NpcPoisonSourceObservation[] = [];
     let found = false,
       knownLife = false;
-    for (const segment of timeline(attempt, calendar, commit)) {
+    for (const segment of timeline(attempt, calendar, commit, current)) {
       const relevant = [
         ...segment.prefix.poisonOperations
           .filter((row) => row.operation.operationId === preparationOperationId)
@@ -439,7 +443,15 @@ export function createNpcPoisonReaders(
     calendar: NpcCalendarReadContext,
     commit: Commit | null = null,
   ): NpcPoisonCoatingContribution {
-    const current = options.read(attempt, calendar);
+    return coatingFromBasis(attempt, id, calendar, commit, options.read(attempt, calendar));
+  }
+  function coatingFromBasis(
+    attempt: NpcAttempt,
+    id: string,
+    calendar: NpcCalendarReadContext,
+    commit: Commit | null,
+    current: NpcPoisonReadBasis,
+  ): NpcPoisonCoatingContribution {
     const own = current.evidence.current.poisonOperations.find(
       (row) =>
         'format' in row.event &&
@@ -555,7 +567,7 @@ export function createNpcPoisonReaders(
       campaignTimestamp: minute(calendar),
       origin,
       targetCommitOperationIdOrNull: commit?.operationId ?? null,
-      observations: observations(attempt, operationId, calendar, commit),
+      observations: observations(attempt, operationId, calendar, commit, current),
       ...(commit !== null
         ? {}
         : {
@@ -774,7 +786,7 @@ export function createNpcPoisonReaders(
       return row.coatingInstanceIds;
     });
     if (new Set(ids).size !== ids.length) return fail('coating selected on multiple items');
-    return ids;
+    return { ids, current };
   }
   function selectedCoatings(
     attempt: NpcAttempt,
@@ -789,8 +801,8 @@ export function createNpcPoisonReaders(
     commit: Commit | null,
     basis: NpcPoisonReadBasis | undefined,
   ) {
-    const ids = selectedCoatingIds(attempt, calendar, basis);
-    return ids.map((id) => coating(attempt, id, calendar, commit));
+    const { ids, current } = selectedCoatingIds(attempt, calendar, basis);
+    return ids.map((id) => coatingFromBasis(attempt, id, calendar, commit, current));
   }
   function preparationSelection(attempt: NpcAttempt, calendar: NpcCalendarReadContext) {
     const coatings: NpcPoisonCoatingContribution[] = [];
@@ -802,9 +814,10 @@ export function createNpcPoisonReaders(
         explanation: string;
       }>
     > = [];
-    for (const id of selectedCoatingIds(attempt, calendar)) {
+    const { ids, current } = selectedCoatingIds(attempt, calendar);
+    for (const id of ids) {
       try {
-        coatings.push(coating(attempt, id, calendar));
+        coatings.push(coatingFromBasis(attempt, id, calendar, null, current));
       } catch (error) {
         if (!(error instanceof NpcPoisonPreparationClockChangedError)) throw error;
         staleCoatings.push({
@@ -902,7 +915,11 @@ export function createNpcPoisonReaders(
     calendar: NpcCalendarReadContext,
     commit: Commit | null = null,
   ) {
-    return inventoryContextFromBasis(attempt, calendar, commit, undefined);
+    if (!Object.hasOwn(s.object(s.object(attempt.values)['initialState']), 'poisonModeFactIds'))
+      return null;
+    return options.guard(attempt, calendar, () =>
+      inventoryContextFromBasis(attempt, calendar, commit, undefined),
+    );
   }
   function inventoryContextFromBasis(
     attempt: NpcAttempt,
@@ -910,8 +927,6 @@ export function createNpcPoisonReaders(
     commit: Commit | null,
     basis: NpcPoisonReadBasis | undefined,
   ) {
-    if (!Object.hasOwn(s.object(s.object(attempt.values)['initialState']), 'poisonModeFactIds'))
-      return null;
     const selected = selectedCoatingsFromBasis(attempt, calendar, commit, basis);
     const history = preparationHistory(attempt, calendar, basis);
     const removed = history.flatMap((row) => (row.kind === 'REMOVE' ? [row.removal] : []));
@@ -937,6 +952,13 @@ export function createNpcPoisonReaders(
   ) {
     if (!Object.hasOwn(s.object(s.object(attempt.values)['initialState']), 'poisonModeFactIds'))
       return null;
+    return options.guard(attempt, calendar, () => checkedContext(attempt, calendar, commit));
+  }
+  function checkedContext(
+    attempt: NpcAttempt,
+    calendar: NpcCalendarReadContext,
+    commit: Commit | null,
+  ) {
     // Share only this invocation's checked current prefix. Historical mode/coating reads
     // still rebuild their own attempt and calendar; no cross-call cache is introduced.
     const basis = options.read(attempt, calendar);
@@ -1180,14 +1202,21 @@ export function createNpcPoisonReaders(
     );
   }
   return {
-    modes,
-    coating,
-    selectedCoatings,
-    preparationSelection,
+    modes: (...args: Parameters<typeof modes>) =>
+      options.guard(args[0], args[1], () => modes(...args)),
+    coating: (...args: Parameters<typeof coating>) =>
+      options.guard(args[0], args[2], () => coating(...args)),
+    selectedCoatings: (...args: Parameters<typeof selectedCoatings>) =>
+      options.guard(args[0], args[1], () => selectedCoatings(...args)),
+    preparationSelection: (attempt: NpcAttempt, calendar: NpcCalendarReadContext) =>
+      options.guard(attempt, calendar, () => preparationSelection(attempt, calendar)),
     firstPublishedCoating,
     inventoryContext,
     context,
-    validateCandidate,
+    validateCandidate: (candidate: NpcPoisonCandidate) =>
+      options.guard(candidate.basis.attempt, candidate.calendar, () =>
+        validateCandidate(candidate),
+      ),
     validateEditorSelection,
   };
 }
