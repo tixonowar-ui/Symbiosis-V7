@@ -5,6 +5,7 @@ import * as npcLibraryStoreModule from '../../src/persistence/npc-library-store.
 import * as npcPoisonReadersModule from '../../src/host/npc-poison-readers.js';
 import * as npcDomainReadersModule from '../../src/host/npc-domain-readers.js';
 import { readNpcPoisonCoatingContribution } from '../../src/domain/rules/npc-authoring/formal-poison-coating.js';
+import { readNpcTaipanModeContribution } from '../../src/domain/rules/npc-authoring/formal-poison-source.js';
 import {
   createEmptyNpcTraumaEditorRow,
   type NpcTraumaEditorRow,
@@ -7013,6 +7014,79 @@ export function registerNpcRuntimeEffects(
     }
 
     if (group === 'ordinary') {
+      it('rejects a changed or restored V1 event after the current mode basis was read', () => {
+        const x = poisonSetup();
+        const { h } = x;
+        const mode = x.setMode(x.sourceInstanceId ?? unavailable(), 'Подтверждён исходный вид яда');
+        // Change a later revision, leaving the SET and its own historical prefix intact.
+        x.next('NPC-016::CTA::002');
+        const target = x.attempt();
+        const calendar = h.db.transaction(() => h.calendar()).deferred();
+        const bytes = h.db.serialize();
+        const factory = vi.spyOn(npcPoisonReadersModule, 'createNpcPoisonReaders');
+        const options = (() => {
+          try {
+            createNpcOrdinaryDomainReaders(h.db, fullSource, catalog, artCatalog);
+            return factory.mock.calls[0]?.[0] ?? unavailable();
+          } finally {
+            factory.mockRestore();
+          }
+        })();
+        const update = h.db.prepare(
+          'UPDATE npc_attempt_event SET record_sha256=? WHERE operation_id=?',
+        );
+        const lookup = h.db.prepare(
+          'SELECT record_sha256 FROM npc_attempt_event WHERE operation_id=?',
+        );
+        const changes: number[] = [];
+        let fault: 'CHANGE' | 'ABA' | null = null;
+        const kernel = npcPoisonReadersModule.createNpcPoisonReaders({
+          ...options,
+          read(attempt, clock) {
+            const basis = options.read(attempt, clock);
+            if (attempt === target && fault !== null && changes.length === 0) {
+              const id = basis.evidence.current.openOperationId;
+              expect(id).not.toBe(mode.request.operationId);
+              const hash = s.hash(s.object(lookup.get(id))['record_sha256']);
+              const changed = hash === '0'.repeat(64) ? '1'.repeat(64) : '0'.repeat(64);
+              changes.push(update.run(changed, id).changes);
+              if (fault === 'ABA') changes.push(update.run(hash, id).changes);
+            }
+            return basis;
+          },
+        });
+        const read = h.db.transaction(() => {
+          const tokens = kernel.modes(target, calendar);
+          if (fault !== null) throw Error('A changed mode source was accepted');
+          return tokens.map((token) =>
+            readNpcTaipanModeContribution(fullSource.poisonSource ?? unavailable(), token),
+          );
+        });
+        for (const kind of ['ABA', 'CHANGE'] as const) {
+          changes.length = 0;
+          fault = kind;
+          let refusal: unknown;
+          try {
+            read.deferred();
+          } catch (error) {
+            refusal = error;
+          }
+          expect(changes).toEqual(kind === 'ABA' ? [1, 1] : [1]);
+          expect(refusal).toBeInstanceOf(NetworkApplicationStoreError);
+          expect(refusal).toMatchObject({ code: 'SOURCE_CHANGED' });
+          expect(h.db.inTransaction).toBe(false);
+          expect(h.db.serialize().equals(bytes)).toBe(true);
+          fault = null;
+          expect(read.deferred()).toMatchObject([
+            {
+              modeOperationId: mode.request.operationId,
+              origin: { kind: 'PREPARED', preparationOperationId: mode.request.operationId },
+            },
+          ]);
+          expect(h.db.serialize().equals(bytes)).toBe(true);
+        }
+      });
+
       // Full clean01 recorded 184.146s at 180s; 300s is finite case-only headroom.
       it('keeps a non-last prepared Taipan mode in position across actual source removal, COMMIT, OPEN and replay', () => {
         const x = poisonSetup(),
@@ -7192,6 +7266,68 @@ export function registerNpcRuntimeEffects(
         const calendar = h.db.transaction(() => h.calendar()).deferred();
         const stableBytes = h.db.serialize();
         const savedSnapshot = s.canonical(version.snapshot);
+        // A genuine reservation and operation cannot replace proof of the saved mode payload.
+        const retained = h.db.transaction(() => issued.modes(x.attempt(), calendar));
+        const reservation = npcGmSourceModule.readNpcRuntimeEffectReservationEvidenceInTransaction;
+        let changedOrigins = 0;
+        const altered = vi
+          .spyOn(npcGmSourceModule, 'readNpcRuntimeEffectReservationEvidenceInTransaction')
+          .mockImplementation((...args) => {
+            const actual = reservation(...args);
+            if (
+              args[0] !== h.db ||
+              args[4] !== undefined ||
+              actual.operationId !== revised.request.operationId
+            )
+              return actual;
+            const stored = actual.origin.committedOrNull ?? unavailable();
+            const record = json(stored.record);
+            const sheet = s.object(s.object(record['snapshot'])['sheet']);
+            const initial = s.object(s.object(sheet['input'])['initialState']);
+            const states = initial['sourceSpecificStates'];
+            if (!Array.isArray(states)) throw Error('Actual retained states required');
+            const matches = states.filter((value: unknown) => {
+              const row = s.object(value);
+              return (
+                row['kind'] === 'GM_FORMAL_INITIAL_TAIPAN_MODE_STATE' &&
+                row['effectInstanceId'] === actual.effectInstanceId
+              );
+            });
+            expect(matches).toHaveLength(1);
+            const selected = s.object(matches[0]);
+            expect(s.object(selected['anchor'])['modeOperationId']).toBe(
+              revised.request.operationId,
+            );
+            const origin = s.object(selected['origin']);
+            expect(origin['originCommitOperationId']).toBe(command.commandId);
+            origin['originCommitOperationId'] = open.commandId;
+            changedOrigins++;
+            return {
+              ...actual,
+              origin: { ...actual.origin, committedOrNull: { ...stored, record } },
+            };
+          });
+        try {
+          expect(() => retained.deferred()).toThrow(
+            'NPC poison owning proof: original saved mode state',
+          );
+          expect(changedOrigins).toBe(1);
+        } finally {
+          altered.mockRestore();
+        }
+        expect(h.db.inTransaction).toBe(false);
+        expect(h.db.serialize().equals(stableBytes)).toBe(true);
+        const source = fullSource.poisonSource ?? unavailable();
+        const recoveredModes = retained
+          .deferred()
+          .map((token) => readNpcTaipanModeContribution(source, token));
+        expect(recoveredModes).toMatchObject(
+          ordered.map((modeOperationId) => ({
+            modeOperationId,
+            origin: { kind: 'COMMITTED', originCommitOperationId: command.commandId },
+          })),
+        );
+        expect(h.db.serialize().equals(stableBytes)).toBe(true);
         function stack() {
           const limit = Error.stackTraceLimit;
           try {

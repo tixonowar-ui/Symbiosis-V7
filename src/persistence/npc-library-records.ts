@@ -962,13 +962,18 @@ export function npcAttemptEventEnvelopeValue(value: unknown): NpcAttemptEvent {
 // Only intrinsic storage grammar is reusable. SQL, scope, causes and domain readers stay fresh.
 let attemptEnvelopeCalculations: {
   values: Map<string, NpcAttemptEvent>;
+  operations: Map<string, NpcOperation>;
   remaining: number;
 } | null = null;
 /** Share completed immutable envelopes only within an existing synchronous NPC store call. */
 export function withNpcAttemptEnvelopeCalculations<T>(body: () => T): T {
   const outer = attemptEnvelopeCalculations;
   // Technical retention limits, not NPC rules; full decoding remains valid on a capacity miss.
-  attemptEnvelopeCalculations ??= { values: new Map(), remaining: 2 * 1024 * 1024 };
+  attemptEnvelopeCalculations ??= {
+    values: new Map(),
+    operations: new Map(),
+    remaining: 2 * 1024 * 1024,
+  };
   try {
     return s.withCanonicalCalculations(body);
   } finally {
@@ -985,11 +990,52 @@ export function npcFrozenAttemptEventEnvelopeText(value: string): NpcAttemptEven
     npcAttemptEventEnvelopeValue(s.parseCanonicalObject(text)),
   );
   const bytes = text.length * 2;
-  if (calculations !== null && calculations.values.size < 256 && bytes <= calculations.remaining) {
+  if (
+    calculations !== null &&
+    calculations.values.size + calculations.operations.size < 256 &&
+    bytes <= calculations.remaining
+  ) {
     calculations.values.set(text, envelope);
     calculations.remaining -= bytes;
   }
   return envelope;
+}
+/**
+ * A cold session must still validate the current stage, allocation and fact grammars.
+ * Only the opaque JSON values are intrinsic to the exact checked text.
+ */
+export function npcSessionAttemptEventEnvelopeText(text: string): NpcAttemptEvent {
+  const fresh = npcAttemptEventEnvelopeValue(s.parseCanonicalObject(text));
+  const values = attemptEnvelopeCalculations?.values.get(text)?.attempt.values;
+  return values === undefined ? fresh : { ...fresh, attempt: { ...fresh.attempt, values } };
+}
+/**
+ * Only intrinsic operation fields are reusable by the immutable derivation prefix.
+ * The caller still checks the exact SQL text/hash. Run the live request decoder
+ * on a detached document before consulting the current GM source forms.
+ * Only retained values are frozen here; the prefix reader owns its final result.
+ */
+export function npcPrefixOperationText(value: string, readers: NpcRequestReader): NpcOperation {
+  const text = s.text(value);
+  const calculations = attemptEnvelopeCalculations;
+  const cached = calculations?.operations.get(text);
+  if (cached !== undefined) {
+    closedDocument(cached.request, (v) => readers.request(cached.kind, v));
+    npcGmSourceValue(cached.beforeGmSource);
+    return cached;
+  }
+  const operation = npcOperationValue(s.parseCanonicalObject(text), readers);
+  const bytes = text.length * 2;
+  if (
+    calculations !== null &&
+    !calculations.operations.has(text) &&
+    calculations.values.size + calculations.operations.size < 256 &&
+    bytes <= calculations.remaining
+  ) {
+    calculations.operations.set(text, freezeNpcReadEvidence(operation));
+    calculations.remaining -= bytes;
+  }
+  return operation;
 }
 export function npcAttemptEventValue(
   value: unknown,

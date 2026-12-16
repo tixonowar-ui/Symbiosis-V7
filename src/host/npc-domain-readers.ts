@@ -2444,6 +2444,22 @@ export function createNpcOrdinaryDomainReaders(
     catalog: sources.poisonCoatings,
     publication: sources.inventoryPublication,
     read: poisonReadBasis,
+    guard(attempt, calendar, run) {
+      // Even V1 can share a checked basis within a single call, before any completed
+      // inventory prefix exists. Reject writes (including write-and-restore), swapped
+      // readers or changed inputs even when the caller can recover a stale dose.
+      const guard = capturePriorLifeReadGuard(calendar);
+      const request = priorLifeCallable(NPC_GM_REQUEST_READERS, 'request');
+      const inputs = captureReadGraph([{ value: attempt }]);
+      try {
+        return run();
+      } finally {
+        assertPriorLifeReadGuard(guard, calendar);
+        assertPriorLifeInputs(inputs);
+        if (priorLifeCallable(NPC_GM_REQUEST_READERS, 'request') !== request)
+          s.fail('SOURCE_CHANGED');
+      }
+    },
     composition(attempt, calendar) {
       // Historical observations may request an older predecessor than the surrounding frame.
       // Capture before the first evidence read; share only this call's fully checked history.

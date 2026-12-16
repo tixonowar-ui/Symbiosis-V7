@@ -31,6 +31,8 @@ import {
   npcGmSourceValue,
   npcAttemptEventEnvelopeValue,
   npcFrozenAttemptEventEnvelopeText,
+  npcPrefixOperationText,
+  npcSessionAttemptEventEnvelopeText,
   npcEventOrdinaryFact,
   npcEventLifeStateFact,
   verifyNpcOrdinaryFactBinding,
@@ -349,13 +351,23 @@ interface CheckedAttemptRow {
 }
 function checkedAttemptRow(row: Row, scope: NpcScope): CheckedAttemptRow {
   const envelope = npcFrozenAttemptEventEnvelopeText(checkedText(row));
-  return freezeEvidence({ row: { ...row }, envelope, header: attemptHeader(row, scope, envelope) });
+  // Only this decoder's own event and its values are already deeply immutable.
+  // A shallow freeze on an arbitrary caller object would not justify skipping children.
+  const header = attemptHeader(row, scope, envelope);
+  return Object.freeze({
+    row: freezeEvidence({ ...row }),
+    envelope,
+    header: freezeEvidence(header, envelope.attempt.values),
+  });
 }
 function liveAttemptHeader(
   row: Row | undefined,
   scope: NpcScope,
-  checkedRow: CheckedAttemptRow | null | undefined,
+  checkedRow: 'SESSION' | CheckedAttemptRow | null | undefined,
 ): AttemptHeader {
+  // A session owns frozen proofs. Keep the cold check of SQL, scope and envelope grammar.
+  if (checkedRow === 'SESSION')
+    return attemptHeader(row, scope, npcSessionAttemptEventEnvelopeText(checkedText(row)));
   // A parsed header is reusable only when every freshly read SQL column still matches.
   if (
     checkedRow !== null &&
@@ -388,6 +400,35 @@ export function readNpcCalculationMutationStamp(db: Database.Database): string {
     '/' +
     String(db.pragma('user_version', { simple: true }))
   );
+}
+// Both STRICT tables contain only TEXT (migration 0015). Their statements, unlike
+// numeric queries, are independent of the lazy connection integer mode. A long
+// synchronous publication would otherwise retain thousands of native prepares.
+const TEXT_CAUSE_SQL = {
+  operation: 'SELECT * FROM npc_operation WHERE operation_id=?',
+  identity: 'SELECT * FROM npc_identity_reservation WHERE campaign_id=? AND draft_id=?',
+} as const;
+type TextCauseQuery = keyof typeof TEXT_CAUSE_SQL;
+const textCauseStatements = new WeakMap<
+  Database.Database,
+  {
+    prepareIdentity: unknown;
+    statements: Partial<Record<TextCauseQuery, WeakRef<Database.Statement>>>;
+  }
+>();
+function textCauseStatement(db: Database.Database, kind: TextCauseQuery): Database.Statement {
+  const prepareIdentity: unknown = Reflect.get(db, 'prepare');
+  let cache = textCauseStatements.get(db);
+  if (cache === undefined || cache.prepareIdentity !== prepareIdentity) {
+    cache = { prepareIdentity, statements: {} };
+    textCauseStatements.set(db, cache);
+  }
+  let statement = cache.statements[kind]?.deref();
+  if (statement === undefined || !db.open) {
+    statement = db.prepare(TEXT_CAUSE_SQL[kind]);
+    cache.statements[kind] = new WeakRef(statement);
+  }
+  return statement;
 }
 const NUMERIC_CAUSE_SQL = {
   event: 'SELECT * FROM npc_attempt_event WHERE operation_id=?',
@@ -423,20 +464,13 @@ function numericCauseStatement(db: Database.Database, kind: NumericCauseQuery): 
   return statement;
 }
 function causeQueries(db: Database.Database) {
-  const statements = new Map<string, Database.Statement>();
-  const row = (sql: string, ...args: (string | number)[]): Row | undefined => {
-    let statement = statements.get(sql);
-    if (statement === undefined) {
-      statement = db.prepare(sql);
-      statements.set(sql, statement);
-    }
-    return statement.get(...args) as Row | undefined;
-  };
+  let operationQuery: Database.Statement | undefined;
   let eventQuery: Database.Statement | undefined;
   let previousQuery: Database.Statement | undefined;
   let versionQuery: Database.Statement | undefined;
   return {
-    operation: (id: string) => row('SELECT * FROM npc_operation WHERE operation_id=?', id),
+    operation: (id: string) =>
+      (operationQuery ??= textCauseStatement(db, 'operation')).get(id) as Row | undefined,
     event: (id: string) =>
       (eventQuery ??= numericCauseStatement(db, 'event')).get(id) as Row | undefined,
     previous: (campaign: string, draft: string, revision: number) =>
@@ -554,7 +588,7 @@ class NpcGmCauseReadSession {
         return cached.proof;
     }
     this.#cache.delete(c.operationId);
-    const checked = verifyNpcGmPrimitiveCause(db, own, c, queries);
+    const checked = verifyNpcGmPrimitiveCause(db, own, c, queries, 'SESSION');
     const proof = freezeEvidence(checked.proof);
     this.#cache.set(c.operationId, { hash: c.recordSha256, proof, rows: checked.rows });
     return proof;
@@ -614,13 +648,17 @@ function verifyNpcGmPrimitiveCause(
   scope: NpcScope,
   cause: NpcSourceCause,
   queries: ReturnType<typeof causeQueries>,
-  checkedEvents?: Readonly<{ current: CheckedAttemptRow; previous: CheckedAttemptRow | null }>,
+  checkedEvents?:
+    'SESSION' | Readonly<{ current: CheckedAttemptRow; previous: CheckedAttemptRow | null }>,
 ) {
   if (!db.inTransaction) return s.fail('INVALID_INPUT');
   const c = npcSourceCauseValue(cause),
     own = npcScopeValue(scope);
   const row = queries.operation(c.operationId);
-  const operation = npcOperationValue(checked(row), NPC_GM_REQUEST_READERS);
+  const operation =
+    checkedEvents === undefined || checkedEvents === 'SESSION'
+      ? npcOperationValue(checked(row), NPC_GM_REQUEST_READERS)
+      : npcPrefixOperationText(checkedText(row), NPC_GM_REQUEST_READERS);
   equal(
     [
       row?.['campaign_id'],
@@ -633,7 +671,11 @@ function verifyNpcGmPrimitiveCause(
     [own.campaignId, operation.kind, operation.receiptId, c.recordSha256, c.operationId, own],
   );
   const eventRow = queries.event(c.operationId);
-  const event = liveAttemptHeader(eventRow, own, checkedEvents?.current);
+  const event = liveAttemptHeader(
+    eventRow,
+    own,
+    checkedEvents === 'SESSION' ? checkedEvents : checkedEvents?.current,
+  );
   equal(event.sha256, operation.attemptEventSha256);
   verifyNpcOrdinaryFactBinding(event.ordinaryFactOrNull, operation, {
     stage: event.ref.stage,
@@ -648,7 +690,13 @@ function verifyNpcGmPrimitiveCause(
       ? undefined
       : queries.previous(own.campaignId, event.ref.npcDraftId, event.ref.revision - 1);
   const previous =
-    event.ref.revision === 0 ? null : liveAttemptHeader(previousRow, own, checkedEvents?.previous);
+    event.ref.revision === 0
+      ? null
+      : liveAttemptHeader(
+          previousRow,
+          own,
+          checkedEvents === 'SESSION' ? checkedEvents : checkedEvents?.previous,
+        );
   let versionRow: Row | undefined;
   equal(event.previousSha256OrNull, previous?.sha256 ?? null);
   if (previous !== null) {
@@ -2857,9 +2905,13 @@ function readDerivationPrefix(
             },
             session,
           );
-    // An identical deeply frozen header already passed the fresh SQL row and scope check.
-    // A separately decoded header still requires the original complete equality check.
-    if (cause.event !== event) equal(cause.event, event);
+    // A separately decoded header must still match in full. Only the very same
+    // deeply frozen values from the checked envelope need no second encoding.
+    if (cause.event !== event) {
+      if (cause.event.values === event.values)
+        equal({ ...cause.event, values: null }, { ...event, values: null });
+      else equal(cause.event, event);
+    }
     if (event.ordinaryFactOrNull !== null) {
       if (last === null) return s.fail();
       ordinaryFacts.push({
@@ -3408,9 +3460,9 @@ function storedDerivationVersion(
     art: { ...art, assetKey: s.text(artRef['assetKey']) },
   };
 }
-function freezeEvidence<T>(value: T): T {
-  if (value !== null && typeof value === 'object') {
-    for (const child of Object.values(value)) freezeEvidence(child);
+function freezeEvidence<T>(value: T, frozenValues?: unknown): T {
+  if (value !== null && typeof value === 'object' && value !== frozenValues) {
+    for (const child of Object.values(value)) freezeEvidence(child, frozenValues);
     Object.freeze(value);
   }
   return value;
@@ -3479,9 +3531,10 @@ function derivationOrigins(
       ? committedOrNull
       : storedDerivationVersion(db, target.scope, target.npcUuid, 1, session);
   const initialPrefix = initialOrNull?.prefix ?? current;
-  const reservation = db
-    .prepare('SELECT * FROM npc_identity_reservation WHERE campaign_id=? AND draft_id=?')
-    .get(target.scope.campaignId, initialPrefix.openAttempt.npcDraftId) as Row | undefined;
+  const reservation = textCauseStatement(db, 'identity').get(
+    target.scope.campaignId,
+    initialPrefix.openAttempt.npcDraftId,
+  ) as Row | undefined;
   equal(
     [reservation?.['candidate_npc_uuid'], reservation?.['create_operation_id']],
     [target.npcUuid, initialPrefix.rootOperationId],

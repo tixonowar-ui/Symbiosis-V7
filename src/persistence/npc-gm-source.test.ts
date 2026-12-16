@@ -11,6 +11,7 @@ import {
 import type { GmRequestReviewView, StoredGmRequestQueueEvent } from './campaign-creation.js';
 import {
   npcFrozenAttemptEventEnvelopeText,
+  npcPrefixOperationText,
   withNpcAttemptEnvelopeCalculations,
 } from './npc-library-records.js';
 import type {
@@ -273,6 +274,44 @@ describe('NPC GM primitive source and existing QUEUE bridge', () => {
       };
     }
 
+    it('reuses TEXT statements within one connection while rereading reservations and operations', () => {
+      const saved = derivationFixture();
+      const bytes = db.serialize();
+      const operation = 'SELECT * FROM npc_operation WHERE operation_id=?';
+      const identity = 'SELECT * FROM npc_identity_reservation WHERE campaign_id=? AND draft_id=?';
+      const initial = saved.read();
+      for (let invocation = 0; invocation < 2; invocation++) {
+        const prepare = vi.spyOn(db, 'prepare');
+        try {
+          const count = (sql: string) => prepare.mock.calls.filter(([text]) => text === sql).length;
+          expect(saved.read()).toEqual(initial);
+          expect(saved.read()).toEqual(initial);
+          expect(count(operation)).toBe(1);
+          expect(count(identity)).toBe(1);
+          for (const statement of [
+            'UPDATE npc_identity_reservation SET create_operation_id=?',
+            'UPDATE npc_operation SET receipt_id=?',
+          ]) {
+            db.exec('SAVEPOINT text_fault');
+            try {
+              expect(db.prepare(statement).run(id(83)).changes).toBe(1);
+              const damaged = db.serialize();
+              expect(saved.read).toThrow(new NetworkApplicationStoreError('CORRUPT_STORAGE'));
+              expect(db.serialize().equals(damaged)).toBe(true);
+            } finally {
+              db.exec('ROLLBACK TO text_fault; RELEASE text_fault');
+            }
+            expect(saved.read()).toEqual(initial);
+            expect(db.serialize().equals(bytes)).toBe(true);
+          }
+          expect(count(operation)).toBe(1);
+          expect(count(identity)).toBe(1);
+        } finally {
+          prepare.mockRestore();
+        }
+      }
+    });
+
     it('shares only frozen envelope data while the public derivation and request reader run again', () => {
       const saved = derivationFixture(),
         before = db.serialize();
@@ -424,6 +463,161 @@ describe('NPC GM primitive source and existing QUEUE bridge', () => {
           request.mockRestore();
         }
       });
+    });
+
+    it('shares only immutable event values with session proofs and still checks live columns', () => {
+      const saved = derivationFixture(),
+        bytes = db.serialize();
+      const sessionRead = () =>
+        withNpcGmPrimitiveReadSession(db, scope, (session) =>
+          readNpcGmPrimitiveCause(db, scope, saved.cause, session),
+        );
+      const escaped = withNpcAttemptEnvelopeCalculations(() => {
+        const values = saved.read().current.openAttempt.values;
+        expect(readNpcGmPrimitiveCause(db, scope, saved.cause).event.values).not.toBe(values);
+        return withNpcGmPrimitiveReadSession(db, scope, (session) => {
+          const read = () => readNpcGmPrimitiveCause(db, scope, saved.cause, session);
+          const first = read();
+          expect(first.event.values).toBe(values);
+          const nested = sessionRead();
+          expect(nested).not.toBe(first);
+          expect(nested.event.values).toBe(values);
+          db.exec('SAVEPOINT changed_revision');
+          try {
+            expect(db.prepare('UPDATE npc_attempt_event SET revision=1').run().changes).toBe(1);
+            expect(read).toThrow(NetworkApplicationStoreError);
+            expect(sessionRead).toThrow(NetworkApplicationStoreError);
+          } finally {
+            db.exec('ROLLBACK TO changed_revision; RELEASE changed_revision');
+          }
+          const recovered = read();
+          expect(recovered).not.toBe(first);
+          expect(recovered.event.values).toBe(values);
+          expect(recovered).toEqual(first);
+          return recovered;
+        });
+      });
+      const fresh = withNpcAttemptEnvelopeCalculations(sessionRead);
+      expect(fresh).toEqual(escaped);
+      expect(fresh.event.values).not.toBe(escaped.event.values);
+      expect(db.serialize().equals(bytes)).toBe(true);
+    });
+
+    it('revalidates a detached request with the current decoder after an operation hit', () => {
+      const saved = derivationFixture(),
+        before = db.serialize();
+      const decode = NPC_GM_REQUEST_READERS.request;
+      const inputs: unknown[] = [];
+      const request = vi
+        .spyOn(NPC_GM_REQUEST_READERS, 'request')
+        .mockImplementation((kind, value) => {
+          inputs.push(value);
+          return decode(kind, value);
+        });
+      try {
+        withNpcAttemptEnvelopeCalculations(() => {
+          const first = saved.read();
+          const cold = s.object(inputs[0]);
+          expect(cold).toEqual(saved.o.request);
+          // Retaining the decoder input must not expose the operation kept for another read.
+          const revision = vector.projectionRevision;
+          expect(Reflect.set(cold, 'expectedProjectionRevision', revision + 1)).toBe(true);
+          request.mockImplementationOnce((kind, value) => {
+            inputs.push(value);
+            const changed = s.object(value);
+            Reflect.set(changed, 'expectedProjectionRevision', revision + 2);
+            // Still valid navigation grammar, but no longer the stored document.
+            return decode(kind, changed);
+          });
+          expect(saved.read).toThrow(new NetworkApplicationStoreError('CORRUPT_STORAGE'));
+          expect(db.serialize().equals(before)).toBe(true);
+          expect(saved.read()).toEqual(first);
+          expect(inputs).toHaveLength(3);
+          expect(new Set(inputs).size).toBe(3);
+          expect(inputs[1]).toEqual({
+            ...saved.o.request,
+            expectedProjectionRevision: revision + 2,
+          });
+          expect(inputs[2]).toEqual(saved.o.request);
+          expect(db.serialize().equals(before)).toBe(true);
+        });
+      } finally {
+        request.mockRestore();
+      }
+    });
+
+    it.each(['hash', 'receipt', 'owner', 'checkpoint', 'noncanonical'] as const)(
+      'rechecks operation %s on a warm prefix and recovers after rollback',
+      (fault) => {
+        const saved = derivationFixture(),
+          before = db.serialize();
+        withNpcAttemptEnvelopeCalculations(() => {
+          const first = saved.read();
+          db.exec('SAVEPOINT operation_fault');
+          try {
+            if (fault === 'hash') {
+              expect(
+                db.prepare('UPDATE npc_operation SET record_sha256=?').run('0'.repeat(64)).changes,
+              ).toBe(1);
+            } else if (fault === 'receipt') {
+              const update = db.prepare('UPDATE npc_operation SET receipt_id=?');
+              expect(update.run(id(81)).changes).toBe(1);
+            } else {
+              const changed =
+                fault === 'owner'
+                  ? { ...saved.o, scope: { ...scope, ownerDeviceId: id(81) } }
+                  : fault === 'checkpoint'
+                    ? { ...saved.o, beforeCheckpoint: { ...saved.o.beforeCheckpoint, extra: true } }
+                    : saved.o;
+              const text = s.canonical(changed) + (fault === 'noncanonical' ? ' ' : '');
+              expect(
+                db
+                  .prepare('UPDATE npc_operation SET record_json=?,record_sha256=?')
+                  .run(text, s.sha(text)).changes,
+              ).toBe(1);
+            }
+            const damaged = db.serialize();
+            expect(saved.read).toThrow(NetworkApplicationStoreError);
+            expect(db.serialize().equals(damaged)).toBe(true);
+          } finally {
+            db.exec('ROLLBACK TO operation_fault; RELEASE operation_fault');
+          }
+          expect(saved.read()).toEqual(first);
+          expect(db.serialize().equals(before)).toBe(true);
+        });
+      },
+    );
+
+    it('keeps frozen operations in the shared envelope budget only for the owning call', () => {
+      const saved = save({ old: view('NPC-001', empty) });
+      const read = (o: NpcOperation) =>
+        npcPrefixOperationText(s.canonical(o), NPC_GM_REQUEST_READERS);
+      let escaped: NpcOperation | undefined;
+      expect(() =>
+        withNpcAttemptEnvelopeCalculations(() => {
+          const first = read(saved.o);
+          escaped = first;
+          expect(withNpcAttemptEnvelopeCalculations(() => read(saved.o))).toBe(first);
+          expect(Object.isFrozen(first)).toBe(true);
+          expect(Object.isFrozen(first.request)).toBe(true);
+          expect(Reflect.set(first.beforeGmSource.queuePrefix, 'eventId', 'changed')).toBe(false);
+          // One operation and 255 distinct envelopes fill the same 256-entry bound.
+          for (let n = 1; n < 256; n++)
+            npcFrozenAttemptEventEnvelopeText(s.canonical({ ...saved.e, operationId: id(n) }));
+          const other = { ...saved.o, receiptId: id(80) };
+          const uncached = read(other);
+          expect(uncached).toEqual(other);
+          expect(read(other)).not.toBe(uncached);
+          expect(read(saved.o)).toBe(first);
+          expect(() => read({ ...other, receiptId: 'invalid' })).toThrow(
+            NetworkApplicationStoreError,
+          );
+          throw Error('operation owner stopped');
+        }),
+      ).toThrow('operation owner stopped');
+      const fresh = withNpcAttemptEnvelopeCalculations(() => read(saved.o));
+      expect(fresh).toEqual(escaped);
+      expect(fresh).not.toBe(escaped);
     });
 
     it('fully decodes over-capacity inputs and never admits a failed envelope', () => {
