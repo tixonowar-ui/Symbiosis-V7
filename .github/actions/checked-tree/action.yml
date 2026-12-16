@@ -1,0 +1,20 @@
+name: Identify the checked tree
+description: Bind a checkout to the actual event SHA and record its Git tree
+outputs:
+  sha:
+    description: Checked commit
+    value: ${{ steps.tree.outputs.sha }}
+  tree:
+    description: Git tree of the checked commit
+    value: ${{ steps.tree.outputs.tree }}
+runs:
+  using: composite
+  steps:
+    - id: tree
+      shell: bash
+      run: |
+        sha=$(git rev-parse --verify HEAD)
+        tree=$(git rev-parse --verify 'HEAD^{tree}')
+        test "$sha" = "$GITHUB_SHA"
+        echo "sha=$sha" | tee -a "$GITHUB_OUTPUT"
+        echo "tree=$tree" | tee -a "$GITHUB_OUTPUT"

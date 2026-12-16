@@ -89,6 +89,10 @@
 ## 7. Проверка, что всё встало
 
 - [ ] Открыть тестовый PR из ветки в `main` — CI должен запуститься
+- [ ] В `vitest` и `e2e` на Windows сверить проверяемый SHA и дерево.
+      Оба задания готовят зависимости и импорт независимо
+- [ ] Убедиться, что `verify` требует успеха `vitest`, `e2e`, `markers`
+      и `size`. Список обязательных статусов из раздела 1 сохраняется
 - [ ] Убедиться, что прямой push в `main` отклоняется:
 
 ```bash
@@ -105,7 +109,7 @@ git push origin main
 |                      |                                                                            |
 | -------------------- | -------------------------------------------------------------------------- |
 | CI                   | [.github/workflows/ci.yml](../../.github/workflows/ci.yml)                 |
-| Guard по объёму PR   | [.github/workflows/pr-size.yml](../../.github/workflows/pr-size.yml)       |
+| Guard по объёму PR   | [Действие pr-size](../../.github/actions/pr-size/action.yml)               |
 | Шаблон PR            | [.github/pull_request_template.md](../../.github/pull_request_template.md) |
 | Шаблоны issue        | [.github/ISSUE_TEMPLATE/](../../.github/ISSUE_TEMPLATE/)                   |
 | CODEOWNERS           | [.github/CODEOWNERS](../../.github/CODEOWNERS) — нужен только логин        |
