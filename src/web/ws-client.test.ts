@@ -273,6 +273,11 @@ describe('refused GM character import', () => {
     ['FILE', 'another import'],
     ['FILE', 'another authority'],
     ['FILE', 'another context'],
+    ['FILE', 'reselected file refused'],
+    ['FILE', 'reselected file after poll'],
+    ['FILE', 'reselected file with wrong operation'],
+    ['FILE', 'reselected file stale recovery'],
+    ['FILE', 'reselected file stale reads'],
     ['ALIAS', 'live correlated delivery'],
     ['ALIAS', 'lost reply and original receipt lookup'],
     ['ALIAS', 'signed poll before the reply'],
@@ -423,6 +428,7 @@ describe('refused GM character import', () => {
                     contextId: context,
                     campaignId,
                     masterAuthorityRevision: authorityRevision,
+                    importJournalRevision: committed ? 3 : 2,
                     safeBoundary: true,
                     ...revisions,
                     importId: id,
@@ -451,13 +457,64 @@ describe('refused GM character import', () => {
         const ws = currentSocket(),
           lastSent = () => JSON.parse(ws.sent.at(-1)!) as Record<string, string>;
         if (operation === 'FILE') {
+          const first = lastSent()['operationId']!;
+          if (scenario.startsWith('reselected file')) {
+            show('CHR-044', 9, first, 'FORM_ACTION');
+            expect(connection.requestFormAction('CHR-044::CTA::002')).toEqual({ ok: true });
+            show(
+              'CHR-043',
+              10,
+              lastSent()['navigationRequestId']!,
+              'FORM_ACTION',
+              importId,
+              contextId,
+              1,
+              null,
+              8,
+            );
+            expect(
+              connection.uploadGmImportFile({ name: 'second.json', importId, bytesBase64: 'e30=' }),
+            ).toEqual({ ok: true });
+            expect(lastSent()['operationId']).not.toBe(first);
+            if (
+              scenario === 'reselected file after poll' ||
+              scenario === 'reselected file stale recovery'
+            ) {
+              show(
+                'CHR-043',
+                11,
+                'network-gm-view:' + '4'.repeat(64),
+                'HOST_SYSTEM_EVENT',
+                importId,
+                contextId,
+                1,
+                null,
+                9,
+              );
+              expect(states.at(-1)).toMatchObject({
+                kind: 'ready',
+                snapshot: {
+                  formId: 'CHR-043',
+                  revisions: { projectionRevision: 11 },
+                  availableActionKeys: [],
+                },
+              });
+            }
+          }
           ws.message(
             JSON.stringify({
               messageType: 'network.gm-import.refusal',
               protocolVersion: 3,
-              operationId: lastSent()['operationId'],
+              operationId:
+                scenario === 'reselected file with wrong operation'
+                  ? first
+                  : lastSent()['operationId'],
             }),
           );
+          if (scenario === 'reselected file with wrong operation') {
+            expect(states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
+            return;
+          }
         } else {
           show('CHR-044', 9, lastSent()['operationId']!, 'FORM_ACTION');
           if (scenario !== 'idle verification') {
@@ -562,6 +619,7 @@ describe('refused GM character import', () => {
                         availableActionKeys: ['GM-002::CTA::005', 'GM-002::CTA::006'],
                         roleFilteredPayload: {
                           formId: 'GM-002',
+                          importJournalRevision: 4,
                           ...frame,
                           safeBoundary: true,
                           campaignId: campaign,
@@ -912,14 +970,28 @@ describe('refused GM character import', () => {
         expect(resume.unacknowledgedCommandIds).toEqual([]);
         show(
           'CHR-043',
-          operation === 'FILE' ? 13 : 8,
+          scenario.startsWith('reselected file')
+            ? scenario === 'reselected file after poll'
+              ? 9
+              : scenario === 'reselected file stale reads'
+                ? 10
+                : 8
+            : operation === 'FILE'
+              ? 13
+              : 8,
           resume.reconnectRequestId,
           'RECONNECT',
           scenario === 'another import' ? uuid(9) : importId,
           scenario === 'another context' ? uuid(10) : contextId,
           scenario === 'another authority' ? 2 : 1,
+          null,
+          scenario === 'reselected file stale reads' ? 8 : undefined,
         );
-        if (scenario === 'original picker')
+        if (
+          scenario === 'original picker' ||
+          scenario === 'reselected file refused' ||
+          scenario === 'reselected file after poll'
+        )
           expect(states.at(-1)).toMatchObject({
             kind: 'ready',
             snapshot: {

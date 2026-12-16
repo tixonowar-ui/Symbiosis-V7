@@ -10,6 +10,7 @@ import {
   gmImportDestinationMatches,
   gmImportNavigationMatches,
   gmImportPeerCommit,
+  gmImportPeerNavigation,
   gmImportReadAdvanced,
   gmImportReceiptMatches,
   gmImportRefreshMatches,
@@ -74,6 +75,7 @@ function view(
     projection: {
       ...p,
       formId,
+      importJournalRevision: fields['committedReceiptOrNull'] ? 3 : 2,
       ...vector,
       pickerProjectionRevision:
         formId === 'CHR-043'
@@ -158,6 +160,7 @@ describe('GM character import browser confirmation', () => {
         revisions: current,
         projection: {
           formId: 'GM-002',
+          importJournalRevision: hasCandidate ? 4 : 3,
           contextId: p.contextId,
           campaignId: p.campaignId,
           masterAuthorityRevision: p.masterAuthorityRevision,
@@ -186,6 +189,96 @@ describe('GM character import browser confirmation', () => {
     expect(gmImportNavigationMatches(picker, cancelled(-1), cancel)).toBe(true);
     expect(gmImportNavigationMatches(picker, cancelled(-2), cancel)).toBe(false);
     expect(gmImportNavigationMatches(picker, returned(0), cancel)).toBe(false);
+    const blank = gmImportResumeProof(picker, true);
+    expect(blank(cancelled(-1))).toBe(true);
+    expect(blank(cancelled(-2))).toBe(false);
+    expect(blank(committed)).toBe(true);
+    expect(blank(returned(0))).toBe(true);
+    expect(gmImportResumeProof(picker)(committed)).toBe(false);
+    expect(gmImportResumeProof(picker)(cancelled(-1))).toBe(false);
+    expect(gmImportResumeProof(preview, true)(cancelled(-1))).toBe(true);
+    expect(gmImportResumeProof(committed, true)(cancelled(-1))).toBe(false);
+    const nextPicker = view(
+      'CHR-043',
+      { ...revisions, projectionRevision: pickerProjectionRevision + 2 },
+      { importId: uuid(23), importJournalRevision: 4 },
+    );
+    expect(gmImportResumeProof(cancelled(-1), true)(nextPicker)).toBe(true);
+    expect(gmImportResumeProof(cancelled(-1))(nextPicker)).toBe(false);
+    const empty = cancelled(-1);
+    const change = (
+      snapshot: ConfirmedProjectionSnapshot,
+      fields: JsonObject,
+    ): ConfirmedProjectionSnapshot => {
+      const { formId } = snapshot;
+      if (
+        formId !== 'GM-001' &&
+        formId !== 'GM-002' &&
+        formId !== 'CHR-043' &&
+        formId !== 'CHR-045'
+      )
+        throw Error('Expected a GM import navigation fixture');
+      return { ...snapshot, formId, projection: { ...snapshot.projection, ...fields } };
+    };
+    const lobby: ConfirmedProjectionSnapshot = {
+      ...empty,
+      formId: 'GM-001',
+      projection: {
+        contextId: p.contextId,
+        campaignId: p.campaignId,
+        masterAuthorityRevision: p.masterAuthorityRevision,
+        gmImportAvailable: true,
+      },
+      revisions: { ...revisions, projectionRevision: pickerProjectionRevision - 2 },
+    };
+    expect(gmImportPeerNavigation(empty, lobby)).toBe(true);
+    expect(gmImportPeerNavigation(lobby, empty)).toBe(true);
+    expect(gmImportResumeProof(empty, true)(lobby)).toBe(true);
+    expect(gmImportResumeProof(empty)(lobby)).toBe(false);
+    expect(gmImportPeerNavigation(empty, nextPicker)).toBe(true);
+    expect(gmImportPeerNavigation(nextPicker, empty)).toBe(false);
+    expect(gmImportPeerNavigation(empty, preview)).toBe(false);
+    expect(gmImportPeerNavigation(empty, change(nextPicker, { importJournalRevision: 3 }))).toBe(
+      false,
+    );
+    expect(gmImportPeerNavigation(empty, change(nextPicker, { importJournalRevision: 5 }))).toBe(
+      false,
+    );
+    expect(
+      gmImportPeerNavigation(
+        empty,
+        change(nextPicker, { pickerProjectionRevision: pickerProjectionRevision }),
+      ),
+    ).toBe(false);
+    expect(blank(change(returned(0), { pendingCandidates: [] }))).toBe(false);
+    expect(() => blank(change(committed, { importId: uuid(21) }))).toThrow();
+    expect(
+      blank(
+        change(committed, {
+          importId: uuid(21),
+          committedReceiptOrNull: { ...result, importId: uuid(21) },
+        }),
+      ),
+    ).toBe(false);
+    expect(blank(change(committed, { importJournalRevision: 4 }))).toBe(false);
+    expect(gmImportPeerNavigation(empty, change(lobby, { gmImportAvailable: false }))).toBe(false);
+    expect(
+      gmImportPeerNavigation(empty, {
+        ...lobby,
+        revisions: { ...lobby.revisions, projectionRevision: pickerProjectionRevision - 3 },
+      }),
+    ).toBe(false);
+    for (const other of [
+      { contextId: uuid(22) },
+      { campaignId: uuid(22) },
+      { masterAuthorityRevision: 6 },
+    ]) {
+      expect(gmImportPeerNavigation(empty, change(lobby, other))).toBe(false);
+      expect(gmImportPeerNavigation(lobby, change(empty, other))).toBe(false);
+      expect(gmImportPeerNavigation(empty, change(nextPicker, other))).toBe(false);
+      expect(blank(change(committed, other))).toBe(false);
+      expect(blank(change(empty, other))).toBe(false);
+    }
     for (const delta of [-1, 0, 1]) {
       expect(resume(returned(delta))).toBe(delta >= 0);
       expect(gmImportPeerCommit(preview, returned(delta))).toBe(delta >= 0);

@@ -163,6 +163,9 @@ async function importWire(page: Page, delivery: ImportDelivery = 'lose-original'
         const payload = base['roleFilteredPayload'] as JsonObject;
         snapshots.set(wireText(base, 'formId'), payload);
         const reason = wireText(assignment, 'reason');
+        const journal = payload['importJournalRevision'];
+        if (reason === 'HOST_SYSTEM_EVENT' && typeof journal === 'number')
+          events.push({ type: 'journal-' + wireText(base, 'formId'), id: String(journal) });
         if (base['formId'] === 'GM-002' && reason === 'HOST_SYSTEM_EVENT')
           events.push({ type: 'panel-system-event', id: wireText(assignment, 'correlationId') });
         const committed = payload['committedReceiptOrNull'] as JsonObject | null | undefined;
@@ -757,5 +760,214 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
     });
   } finally {
     await scenario.close(failure);
+  }
+});
+
+test('GM tabs follow a shared panel, cancellation and commit without sharing local preview reads', async ({
+  browser,
+}, testInfo) => {
+  test.setTimeout(180_000);
+  const { bytes, file, sourceDeviceId } = await downloadExternalFinal(browser);
+  const scenario = await createNetworkBrowserScenario(browser, 0);
+  const { gm, masterPage } = scenario;
+  const timeout = gm.operationTimeoutMs;
+  const traces: Record<string, Awaited<ReturnType<typeof importWire>>['diagnostics']> = {};
+  const errors: string[] = [];
+  let phase = 'empty campaign';
+  let failure: unknown;
+  try {
+    expect(gm.deviceId).not.toBe(sourceDeviceId);
+    masterPage.on('pageerror', (error) => errors.push('master/' + error.name));
+    const master = await importWire(masterPage, 'idle');
+    traces['master'] = master.diagnostics;
+    await createNetworkCampaign(masterPage, gm.baseURL);
+    await atlasControl(masterPage, 'CMP-006::CTA::001').click();
+    await atlasControl(masterPage, 'CMP-007::CTA::004').click();
+    await expect(networkForm(masterPage, 'GM-001')).toBeVisible({ timeout });
+    expect(gm.inspect().requests).toEqual([]);
+    expect(gm.inspect().copies).toEqual([]);
+
+    phase = 'second GM-001';
+    const opening = masterPage.waitForEvent('popup', { timeout });
+    await masterPage.evaluate("void window.open('about:blank', '_blank')");
+    const peerPage = await opening;
+    peerPage.on('pageerror', (error) => errors.push('peer/' + error.name));
+    const peer = await importWire(peerPage, 'idle');
+    traces['peer'] = peer.diagnostics;
+    const both = async (form: string, action: string) => {
+      for (const page of [masterPage, peerPage]) {
+        await expect(networkForm(page, form)).toBeVisible({ timeout });
+        await expect(atlasControl(page, action)).toBeEnabled({ timeout });
+      }
+    };
+    await peerPage.goto(gm.baseURL);
+    await both('GM-001', 'GM-001::CTA::001');
+    const parent = master.snapshot('GM-001')!;
+    const scope = {
+      contextId: wireText(parent, 'contextId'),
+      campaignId: wireText(parent, 'campaignId'),
+    };
+    expect(peer.snapshot('GM-001')).toMatchObject({ ...scope, gmImportAvailable: true });
+    const resumeCount = master.resumes.length;
+    const setupCommands = master.diagnostics.commands.length;
+    expect(peer.resumes.map((resume) => resume.commands)).toEqual([[]]);
+    const initial = gm.inspectGmImport();
+    expect(initial.candidates).toEqual([]);
+    expect(initial.commits).toEqual([]);
+
+    const checkPanel = (pendingCandidates: readonly JsonObject[]) => {
+      const current = master.snapshot('GM-002')!;
+      expect(current).toMatchObject({
+        ...scope,
+        characterPanelVariant: 'EMPTY_NO_CHARACTER',
+        selectedCampaignCharacterIdOrNull: null,
+        selectedCharacterOrNull: null,
+        characters: [],
+        pendingCandidates,
+      });
+      expect(peer.snapshot('GM-002')).toEqual(current);
+    };
+    const panel = async (pendingCandidates: readonly JsonObject[]) => {
+      await both('GM-002', 'GM-002::CTA::006');
+      checkPanel(pendingCandidates);
+    };
+    const begin = async () => {
+      await atlasControl(masterPage, 'GM-002::CTA::006').click();
+      await expect(networkForm(masterPage, 'CHR-043')).toBeVisible({ timeout });
+      const picker = master.snapshot('CHR-043')!;
+      await expect.poll(() => peer.snapshot('CHR-043'), { timeout }).toEqual(picker);
+      await both('CHR-043', 'CHR-043::CTA::004');
+      checkPanel([]);
+      expect(picker).toMatchObject({
+        ...scope,
+        ownerContext: 'GM_IMPORT_CANDIDATE',
+        originFormId: 'GM-002',
+        returnFormId: 'GM-002',
+        selectedFileOrNull: null,
+        reportOrNull: null,
+        committedReceiptOrNull: null,
+      });
+      expect(peer.snapshot('CHR-043')).toEqual(picker);
+      return wireText(picker, 'importId');
+    };
+    phase = 'open empty panel';
+    await atlasControl(masterPage, 'GM-001::CTA::001').click();
+    // Click through before waiting for a peer. A periodic poll can miss the whole panel.
+    phase = 'first picker';
+    const cancelled = await begin();
+    phase = 'cancel without a file';
+    await atlasControl(masterPage, 'CHR-043::CTA::004').click();
+    phase = 'new picker';
+    const importId = await begin();
+    expect(importId).not.toBe(cancelled);
+    expect(gm.inspectGmImport()).toEqual(initial);
+    expect(peer.diagnostics.events.filter((entry) => entry.type.startsWith('journal-'))).toEqual([
+      { type: 'journal-GM-002', id: '1' },
+      { type: 'journal-CHR-043', id: '2' },
+      { type: 'journal-GM-002', id: '3' },
+      { type: 'journal-CHR-043', id: '4' },
+    ]);
+    const before = gm.inspectGmImport(true);
+    const localOnly = async () => {
+      await expect(networkForm(peerPage, 'CHR-043')).toBeVisible();
+      await expect(peerPage.getByLabel('Файл персонажа', { exact: true })).toHaveValue('');
+      expect(peer.snapshot('CHR-043')).toMatchObject({
+        importId,
+        selectedFileOrNull: null,
+        reportOrNull: null,
+      });
+      expect(peer.snapshot('CHR-044')).toBeUndefined();
+      expect(peer.snapshot('CHR-045')).toBeUndefined();
+      const html = await peerPage.content();
+      const markers = ['private-preview.json', wireText(file, 'checksum')];
+      expect(markers.some((value) => html.includes(value))).toBe(false);
+      expect(gm.inspectGmImport(true)).toEqual(before);
+    };
+    phase = 'local report';
+    await upload(masterPage, 'private-preview.json', bytes);
+    const report = gmImportReportValue(master.snapshot('CHR-044')?.['reportOrNull']);
+    expect(report.validationStatus).toBe('COMPATIBLE');
+    await localOnly();
+    phase = 'local confirmation';
+    await atlasControl(masterPage, 'CHR-044::CTA::001').click();
+    await expect(atlasControl(masterPage, 'CHR-045::CTA::004')).toBeEnabled();
+    await localOnly();
+
+    phase = 'commit while peer has no file';
+    await atlasControl(masterPage, 'CHR-045::CTA::004').click();
+    await both('CHR-045', 'CHR-045::CTA::003');
+    const committed = master.snapshot('CHR-045')!;
+    const receipt = committed['committedReceiptOrNull'] as JsonObject;
+    expect(receipt).toMatchObject({
+      importId,
+      sourceUuid: file['sourceUuid'],
+      documentChecksum: file['checksum'],
+      status: 'PENDING_OWNER_LINK',
+    });
+    const commandId = wireText(receipt, 'commandId');
+    expect(master.destinations.get(commandId)).toEqual(committed);
+    expect(peer.committedRefresh()).toMatchObject({ role: 'gm', payload: committed });
+    expect(peer.snapshot('CHR-045')).toEqual(committed);
+    expect(committed).toMatchObject({ selectedFileOrNull: null, reportOrNull: report });
+    for (const page of [masterPage, peerPage]) {
+      const form = networkForm(page, 'CHR-045');
+      for (const key of ['candidateId', 'receiptId'])
+        await expect(form.getByText(wireText(receipt, key), { exact: true })).toBeVisible();
+      await expect(atlasControl(page, 'CHR-045::CTA::004')).toHaveCount(0);
+    }
+    const saved = gm.inspectGmImport();
+    expect(saved.authoritySha256).toBe(initial.authoritySha256);
+    expect(saved.candidates).toEqual([
+      {
+        importId,
+        commandId,
+        candidateId: receipt['candidateId'],
+        receiptId: receipt['receiptId'],
+        sourceUuid: file['sourceUuid'],
+        fileSha256: createHash('sha256').update(bytes).digest('hex'),
+      },
+    ]);
+    expect(saved.commits).toEqual([{ commandId, recordSha256: expect.any(String) }]);
+
+    phase = 'return to panel';
+    const queue = [{ ...receipt, name }];
+    await atlasControl(masterPage, 'CHR-045::CTA::003').click();
+    await panel(queue);
+    phase = 'close panel';
+    await atlasControl(masterPage, 'GM-002::CTA::005').click();
+    await both('GM-001', 'GM-001::CTA::001');
+    phase = 'reopen panel';
+    await atlasControl(masterPage, 'GM-001::CTA::001').click();
+    await panel(queue);
+    for (const page of [masterPage, peerPage])
+      await expect(networkForm(page, 'GM-002').getByText(name)).toBeVisible();
+    expect(gm.inspectGmImport()).toEqual(saved);
+    expect(gm.inspect().copies).toEqual([]);
+    expect(gm.inspect().requests).toEqual([]);
+    expect(master.diagnostics.commands.slice(setupCommands)).toEqual([commandId]);
+    expect(master.resumes).toHaveLength(resumeCount);
+    expect(peer.resumes.map((resume) => resume.commands)).toEqual([[]]);
+    expect(peer.diagnostics.commands).toEqual([]);
+    expect(peer.destinations.size).toBe(0);
+    for (const wire of [master, peer]) {
+      expect(wire.refusals).toEqual([]);
+      expect(wire.replays).toEqual([]);
+      expect(wire.diagnostics.events).not.toContainEqual(
+        expect.objectContaining({ type: 'browser-refusal' }),
+      );
+    }
+    expect(errors).toEqual([]);
+    phase = 'complete';
+  } catch (error) {
+    failure = error;
+  } finally {
+    try {
+      await testInfo.attach('gm-import-peer', {
+        contentType: 'application/json',
+        body: Buffer.from(JSON.stringify({ phase, traces, errors })),
+      });
+    } finally {
+      await scenario.close(failure);
+    }
   }
 });

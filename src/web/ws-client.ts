@@ -398,6 +398,7 @@ import type {
 import { isImplementedFormActionKey, presentedFormDefinition } from './forms/index.js';
 import {
   GM_IMPORT_NAV_TARGETS,
+  gmImportReturnPrefix,
   gmImportActions,
   gmImportProjectionValue,
   isGmImportForm,
@@ -410,6 +411,7 @@ import {
   gmImportDestinationMatches,
   gmImportNavigationMatches,
   gmImportPeerCommit,
+  gmImportPeerNavigation,
   gmImportPickerRestored,
   gmImportReadAdvanced,
   gmImportReceiptMatches,
@@ -10839,7 +10841,7 @@ export function connectProjection(
   let pendingSetDecision: PendingSetDecision | null = null;
   let pendingRollCommit: PendingRollCommit | null = null;
   let pendingGmFile: {
-    pickerProof: ReturnType<typeof gmImportResumeProof>;
+    picker: ConfirmedProjectionSnapshot;
     operationId: string;
     importId: string;
     name: string;
@@ -13558,13 +13560,16 @@ export function connectProjection(
             !pendingGmFile ||
             pendingGmFile.operationId !== message.operationId ||
             !lastSnapshot ||
-            !pendingGmFile.pickerProof(lastSnapshot) ||
+            !gmImportRefreshMatches(pendingGmFile.picker, lastSnapshot) ||
+            !gmQueueMonotonic(lastSnapshot, pendingGmFile.picker) ||
             !deviceId
           ) {
             failUnexpected('$.gmImport.file', null, 'Unsolicited file refusal.');
             return;
           }
-          suspendedGmImport = pendingGmFile.pickerProof;
+          // A live picker can include earlier FILE/Back reads. The new connection
+          // restores only the durable picker, including any intervening parent poll.
+          suspendedGmImport = gmImportResumeProof(lastSnapshot);
           showRefusedGmFileOnResume = true;
           pendingGmFile = null;
           hidePrivatePresentation();
@@ -15062,14 +15067,15 @@ export function connectProjection(
               return;
             }
           }
-          const peerCommit =
+          const peerImport =
             !commandPending() &&
             pendingFormAction === null &&
-            (candidate.value.formId === 'GM-002' ||
-              !lastSnapshot.projection['committedReceiptOrNull']) &&
-            gmImportPeerCommit(lastSnapshot, candidate.value);
+            (gmImportPeerNavigation(lastSnapshot, candidate.value) ||
+              ((candidate.value.formId === 'GM-002' ||
+                !lastSnapshot.projection['committedReceiptOrNull']) &&
+                gmImportPeerCommit(lastSnapshot, candidate.value)));
           const gm =
-            (peerCommit ||
+            (peerImport ||
               gmImportRefreshMatches(lastSnapshot, candidate.value) ||
               ((lastSnapshot.formId === 'NET-017' ||
                 isAdmissionGmForm(lastSnapshot.formId) ||
@@ -15087,7 +15093,7 @@ export function connectProjection(
                   isCampaignLifecycleForm(candidate.value.formId)))) &&
             /^network-gm-view:[0-9a-f]{64}$/u.test(message.presentation.assignment.correlationId) &&
             ownGmQueue(candidate.value) &&
-            (peerCommit || gmQueueMonotonic(candidate.value, lastSnapshot));
+            (peerImport || gmQueueMonotonic(candidate.value, lastSnapshot));
           const player =
             /^network-owner-view:[0-9a-f]{64}$/u.test(
               message.presentation.assignment.correlationId,
@@ -15275,6 +15281,11 @@ export function connectProjection(
             gmQueueScope(snapshot.value)?.campaignId === gmQueueScope(lastSnapshot)?.campaignId &&
             !gmImportPickerRestored(lastSnapshot, snapshot.value) &&
             !gmImportPeerCommit(lastSnapshot, snapshot.value) &&
+            !(
+              !commandPending() &&
+              pendingFormAction === null &&
+              gmImportPeerNavigation(lastSnapshot, snapshot.value)
+            ) &&
             !gmQueueMonotonic(snapshot.value, lastSnapshot)
           )
             snapshot = unrecognized('$.revisions', null);
@@ -16545,7 +16556,7 @@ export function connectProjection(
         importId: input.importId,
         name: input.name,
         sizeBytes,
-        pickerProof: gmImportResumeProof(lastSnapshot),
+        picker: lastSnapshot,
       };
       try {
         socket.send(encoded.text);
@@ -20219,15 +20230,19 @@ export function connectProjection(
           ? emptyReturn
           : null;
       // CREATE binds its operation to the composition journal, whose domain reader requires UUID.
-      const navigationRequestId =
+      const requestId =
         Object.hasOwn(GM_IMPORT_NAV_TARGETS, actionKey) ||
         Object.hasOwn(NPC_NAV_TARGETS, actionKey) ||
         Object.hasOwn(ENEMY_AUTHORING_NAV_TARGETS, actionKey) ||
         actionKey === 'ENM-001::CTA::008'
           ? createNetworkCommandId()
           : (returning?.request?.requestId ?? createRequestId('navigation'));
-      if (navigationRequestId === null)
+      if (requestId === null)
         return { ok: false, detail: 'Не удалось создать идентификатор перехода НПС.' };
+      const navigationRequestId =
+        actionKey === 'CHR-043::CTA::004' || actionKey === 'CHR-045::CTA::003'
+          ? gmImportReturnPrefix(lastSnapshot.projection['importId']) + requestId
+          : requestId;
       const request = {
         actionKey,
         expectedProjectionRevision:

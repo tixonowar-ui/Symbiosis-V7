@@ -16,6 +16,7 @@ const context = {
   ...revisions,
 };
 const panel = {
+  importJournalRevision: 1,
   formId: 'GM-002',
   ...context,
   campaignStatus: 'PAUSED',
@@ -26,6 +27,7 @@ const panel = {
   pendingCandidates: [],
 };
 const picker = {
+  importJournalRevision: 2,
   formId: 'CHR-043',
   ...context,
   importId,
@@ -123,12 +125,22 @@ describe('GM import projection boundaries', () => {
     };
     const restored = {
       ...picker,
+      importJournalRevision: 3,
       formId: 'CHR-045',
       projectionRevision: revisions.projectionRevision + 3,
       reportOrNull: report,
       committedReceiptOrNull: receipt,
     };
     expect(gmImportActions(gmImportProjectionValue(restored))).toEqual(['CHR-045::CTA::003']);
+    for (const invalid of [
+      { ...panel, importJournalRevision: 0 },
+      { ...panel, importJournalRevision: 8 },
+      { ...picker, importJournalRevision: 1 },
+      { ...restored, importJournalRevision: 2 },
+      { ...restored, importJournalRevision: 9 },
+      { ...restored, stateRevision: 0 },
+    ])
+      expect(() => gmImportProjectionValue(invalid)).toThrow();
     for (const delta of [0, 1, 2, 4])
       expect(() =>
         gmImportProjectionValue({

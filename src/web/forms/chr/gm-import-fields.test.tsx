@@ -6,6 +6,7 @@ import type { GmImportFileProjection } from '@shared/gm-import.js';
 import { GmImportFields } from './gm-import-fields.js';
 
 const picker: GmImportFileProjection = {
+  importJournalRevision: 2,
   formId: 'CHR-043',
   importId: '60000000-0000-4000-8000-000000000001',
   campaignId: '60000000-0000-4000-8000-000000000002',
@@ -131,6 +132,7 @@ describe('GM character file picker', () => {
           projectionRevision: 2,
           safeBoundary: true,
           formId: 'GM-002',
+          importJournalRevision: 1,
           campaignStatus: 'PAUSED',
           characterPanelVariant: 'EMPTY_NO_CHARACTER',
           selectedCampaignCharacterIdOrNull: null,

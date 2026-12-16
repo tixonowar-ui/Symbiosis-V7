@@ -82,6 +82,7 @@ export function gmImportReceiptMatches(
   const p = gmImportProjectionValue({
     ...source.projection,
     ...gmImportReceiptRevisions(request),
+    importJournalRevision: importPosition(source).journal + 1,
     selectedFileOrNull: null,
     committedReceiptOrNull: receipt.result,
   });
@@ -96,26 +97,107 @@ export function gmImportReceiptMatches(
   );
 }
 
+// Parent polls and connection-local file reads are independent of durable panel navigation.
+// A RETURN can lower the visible vector while the journal advances. Compare each axis separately.
+function importPosition(s: ConfirmedProjectionSnapshot) {
+  const panel = s.formId === 'GM-002';
+  const lobby = s.formId === 'GM-001';
+  const committed = !!s.projection['committedReceiptOrNull'];
+  const journal = lobby ? 0 : Number(s.projection['importJournalRevision']);
+  const durable =
+    panel || lobby
+      ? s.revisions.projectionRevision
+      : Number(s.projection['pickerProjectionRevision']);
+  return {
+    journal,
+    state: s.revisions.stateRevision - Number(committed),
+    projection: durable - journal + Number(committed),
+    visibility: s.revisions.actorVisibilityRevision,
+  };
+}
+
+function importScopeProof(source: ConfirmedProjectionSnapshot) {
+  const floor = importPosition(source);
+  const lifecycle = source.currentCampaignLifecycle;
+  const contextId = source.projection['contextId'],
+    campaignId = source.projection['campaignId'],
+    masterAuthorityRevision = source.projection['masterAuthorityRevision'],
+    selected = source.projection['selectedCampaignCharacterIdOrNull'] ?? null;
+  const valid =
+    isGmImportForm(source.formId) ||
+    (source.formId === 'GM-001' && source.projection['gmImportAvailable'] === true);
+  return (next: ConfirmedProjectionSnapshot) => {
+    if (
+      !valid ||
+      (!isGmImportForm(next.formId) &&
+        !(next.formId === 'GM-001' && next.projection['gmImportAvailable'] === true))
+    )
+      return false;
+    const position = importPosition(next);
+    return (
+      next.projection['contextId'] === contextId &&
+      next.projection['campaignId'] === campaignId &&
+      next.projection['masterAuthorityRevision'] === masterAuthorityRevision &&
+      (next.projection['selectedCampaignCharacterIdOrNull'] ?? null) === selected &&
+      position.state >= floor.state &&
+      position.projection >= floor.projection &&
+      position.visibility >= floor.visibility &&
+      (!lifecycle ||
+        (!!next.currentCampaignLifecycle &&
+          campaignLifecycleGmAnchorMonotonic(next.currentCampaignLifecycle, lifecycle) &&
+          (position.state > floor.state ||
+            next.currentCampaignLifecycle.campaignRevision === lifecycle.campaignRevision)))
+    );
+  };
+}
+
+/** An idle tab may observe another GM connection's journal moves. Never transfer its
+ * private FILE or preview, nor infer a successful command from a bare panel. */
+function peerNavigationProof(source: ConfirmedProjectionSnapshot) {
+  const inScope = importScopeProof(source);
+  const { journal } = importPosition(source);
+  const form = source.formId;
+  const importId = source.projection['importId'];
+  const committed = !!source.projection['committedReceiptOrNull'];
+  return (next: ConfirmedProjectionSnapshot) => {
+    if (committed || !inScope(next)) return false;
+    const delta = importPosition(next).journal - journal;
+    if (form === 'GM-001') return next.formId === 'GM-002';
+    if (form === 'GM-002')
+      return (
+        next.formId === 'GM-001' ||
+        (next.formId === 'CHR-043' &&
+          delta === 1 &&
+          next.revisions.projectionRevision === next.projection['pickerProjectionRevision'])
+      );
+    if (typeof importId !== 'string') return false;
+    if (next.formId === 'GM-002') {
+      const row = panelReceipt(next, importId);
+      // A cancellation appends exactly one RETURN. COMMIT + RETURN requires its row.
+      return row === null ? delta === 1 : form === 'CHR-043' && delta === 2;
+    }
+    return (
+      form === 'CHR-043' &&
+      next.formId === 'CHR-045' &&
+      delta === 1 &&
+      next.projection['importId'] === importId &&
+      !!next.projection['committedReceiptOrNull']
+    );
+  };
+}
+
+export function gmImportPeerNavigation(
+  source: ConfirmedProjectionSnapshot,
+  next: ConfirmedProjectionSnapshot,
+) {
+  return peerNavigationProof(source)(next);
+}
+
 export function gmImportScopeMatches(
   source: ConfirmedProjectionSnapshot,
   next: ConfirmedProjectionSnapshot,
 ) {
-  return (
-    source.projection['contextId'] === next.projection['contextId'] &&
-    source.projection['campaignId'] === next.projection['campaignId'] &&
-    (!isGmImportForm(source.formId) ||
-      !isGmImportForm(next.formId) ||
-      (source.projection['masterAuthorityRevision'] ===
-        next.projection['masterAuthorityRevision'] &&
-        source.projection['selectedCampaignCharacterIdOrNull'] ===
-          next.projection['selectedCampaignCharacterIdOrNull'])) &&
-    (!source.currentCampaignLifecycle ||
-      (!!next.currentCampaignLifecycle &&
-        campaignLifecycleGmAnchorMonotonic(
-          next.currentCampaignLifecycle,
-          source.currentCampaignLifecycle,
-        )))
-  );
+  return importScopeProof(source)(next);
 }
 
 export function gmImportReadAdvanced(
@@ -126,6 +208,8 @@ export function gmImportReadAdvanced(
     next.revisions.stateRevision === source.revisions.stateRevision &&
     next.revisions.actorVisibilityRevision === source.revisions.actorVisibilityRevision &&
     next.revisions.projectionRevision === source.revisions.projectionRevision + 1 &&
+    importPosition(next).journal ===
+      importPosition(source).journal + Number(source.formId === 'GM-002') &&
     next.projection['pickerProjectionRevision'] ===
       (source.formId === 'GM-002'
         ? next.revisions.projectionRevision
@@ -144,11 +228,9 @@ export function gmImportRefreshMatches(
   )
     return false;
   if (source.formId === 'GM-002')
-    return (
-      next.projection['selectedCampaignCharacterIdOrNull'] ===
-      source.projection['selectedCampaignCharacterIdOrNull']
-    );
+    return importPosition(next).journal >= importPosition(source).journal;
   return (
+    importPosition(next).journal === importPosition(source).journal &&
     next.projection['importId'] === source.projection['importId'] &&
     next.revisions.projectionRevision - Number(next.projection['pickerProjectionRevision']) ===
       source.revisions.projectionRevision - Number(source.projection['pickerProjectionRevision']) &&
@@ -174,42 +256,19 @@ function committedProof(source: ConfirmedProjectionSnapshot, sentId?: string) {
   if (source.formId !== 'CHR-044' && source.formId !== 'CHR-045') return null;
   const p = gmImportProjectionValue(source.projection);
   if (p.formId === 'GM-002' || p.reportOrNull?.validationStatus !== 'COMPATIBLE') return null;
-  const {
-    contextId,
-    campaignId,
-    masterAuthorityRevision,
-    selectedCampaignCharacterIdOrNull,
-    importId,
-    pickerProjectionRevision,
-    actorVisibilityRevision,
-  } = p;
+  const { importId, pickerProjectionRevision, importJournalRevision } = p;
+  const inScope = importScopeProof(source);
   const { checksum, sourceUuid } = p.reportOrNull;
   const report = reconnectFingerprint(p.reportOrNull);
   const receipt = p.committedReceiptOrNull && reconnectFingerprint(p.committedReceiptOrNull);
-  const parentState = p.stateRevision - (receipt ? 1 : 0);
+  const commitRevision = importJournalRevision + (receipt ? 0 : 1);
   const resultOffset = p.projectionRevision - pickerProjectionRevision + (receipt ? 0 : 1);
   const expectedResult = pickerProjectionRevision + resultOffset;
-  const lifecycle = source.currentCampaignLifecycle;
   return (next: ConfirmedProjectionSnapshot): GmImportReceipt | null => {
-    if (
-      (next.formId !== 'CHR-045' && next.formId !== 'GM-002') ||
-      next.projection['contextId'] !== contextId ||
-      next.projection['campaignId'] !== campaignId ||
-      next.projection['masterAuthorityRevision'] !== masterAuthorityRevision ||
-      next.projection['selectedCampaignCharacterIdOrNull'] !== selectedCampaignCharacterIdOrNull ||
-      next.revisions.actorVisibilityRevision < actorVisibilityRevision ||
-      (lifecycle &&
-        (!next.currentCampaignLifecycle ||
-          !campaignLifecycleGmAnchorMonotonic(next.currentCampaignLifecycle, lifecycle)))
-    )
-      return null;
+    if ((next.formId !== 'CHR-045' && next.formId !== 'GM-002') || !inScope(next)) return null;
     let result: GmImportReceipt | null;
     if (next.formId === 'GM-002') {
-      if (
-        next.revisions.stateRevision < parentState ||
-        next.revisions.projectionRevision < pickerProjectionRevision + 2
-      )
-        return null;
+      if (importPosition(next).journal <= commitRevision) return null;
       result = panelReceipt(next, importId);
     } else {
       const picker = Number(next.projection['pickerProjectionRevision']);
@@ -217,8 +276,7 @@ function committedProof(source: ConfirmedProjectionSnapshot, sentId?: string) {
         next.projection['importId'] !== importId ||
         next.projection['selectedFileOrNull'] !== null ||
         !next.projection['committedReceiptOrNull'] ||
-        next.revisions.stateRevision < parentState + 1 ||
-        picker < pickerProjectionRevision ||
+        importPosition(next).journal !== commitRevision ||
         (sentId !== undefined && next.revisions.projectionRevision < expectedResult) ||
         reconnectFingerprint(next.projection['reportOrNull']) !== report
       )
@@ -332,13 +390,11 @@ export function gmImportNavigationMatches(
     return gmImportPeerCommit(source, next);
   }
   if (next.formId === 'GM-002' && (source.formId === 'CHR-043' || source.formId === 'CHR-045')) {
-    const picker = gmImportProjectionValue(source.projection);
+    const importId = source.projection['importId'];
     return (
-      picker.formId !== 'GM-002' &&
-      next.revisions.stateRevision >= picker.stateRevision &&
-      next.revisions.actorVisibilityRevision >= picker.actorVisibilityRevision &&
-      next.revisions.projectionRevision >= picker.pickerProjectionRevision + 1 &&
-      panelReceipt(next, picker.importId) === null
+      typeof importId === 'string' &&
+      importPosition(next).journal === importPosition(source).journal + 1 &&
+      panelReceipt(next, importId) === null
     );
   }
   return true;
@@ -354,6 +410,7 @@ export function gmImportPickerRestored(
     next.formId === 'CHR-043' &&
     !source.projection['committedReceiptOrNull'] &&
     source.projection['importId'] === next.projection['importId'] &&
+    importPosition(next).journal === importPosition(source).journal &&
     next.revisions.projectionRevision === next.projection['pickerProjectionRevision'] &&
     next.revisions.projectionRevision >= Number(source.projection['pickerProjectionRevision']) &&
     gmImportScopeMatches(source, next) &&
@@ -365,45 +422,29 @@ export function gmImportPickerRestored(
 /** Transport loss drops filenames, reports and candidate rows. Keep only the identity of the durable cursor. */
 export function gmImportResumeProof(source: ConfirmedProjectionSnapshot, idle = false) {
   const p = gmImportProjectionValue(source.projection);
-  const contextId = p.contextId,
-    campaignId = p.campaignId,
-    authority = p.masterAuthorityRevision,
-    lifecycle = source.currentCampaignLifecycle;
+  const inScope = importScopeProof(source);
+  const peerNavigation = idle ? peerNavigationProof(source) : null;
+  const journal = p.importJournalRevision;
   const importId = p.formId === 'GM-002' ? null : p.importId;
   const committed = p.formId === 'CHR-045' && p.committedReceiptOrNull !== null;
   const matchCommit = committed || idle ? committedProof(source) : null;
-  const selectedId = p.selectedCampaignCharacterIdOrNull;
   const picker = p.formId === 'GM-002' ? null : p.pickerProjectionRevision;
   const panel = p.formId === 'GM-002' ? reconnectFingerprint(p) : null;
   const floor = source.revisions;
   return (next: ConfirmedProjectionSnapshot) => {
-    if (matchCommit?.(next)) return true;
-    if (
-      committed ||
-      !isGmImportForm(next.formId) ||
-      (lifecycle &&
-        (!next.currentCampaignLifecycle ||
-          !campaignLifecycleGmAnchorMonotonic(next.currentCampaignLifecycle, lifecycle)))
-    )
-      return false;
+    if (matchCommit?.(next) || peerNavigation?.(next)) return true;
+    if (committed || !isGmImportForm(next.formId) || !inScope(next)) return false;
     const restored = gmImportProjectionValue(next.projection);
-    if (
-      restored.contextId !== contextId ||
-      restored.campaignId !== campaignId ||
-      restored.masterAuthorityRevision !== authority ||
-      restored.selectedCampaignCharacterIdOrNull !== selectedId ||
-      next.revisions.stateRevision < floor.stateRevision ||
-      next.revisions.actorVisibilityRevision < floor.actorVisibilityRevision
-    )
-      return false;
     if (restored.formId === 'GM-002')
       return (
         importId === null &&
+        restored.importJournalRevision >= journal &&
         next.revisions.projectionRevision >= floor.projectionRevision &&
         (!admissionJsonEqual(next.revisions, floor) || reconnectFingerprint(restored) === panel)
       );
     return (
       restored.importId === importId &&
+      restored.importJournalRevision === journal &&
       restored.formId === 'CHR-043' &&
       picker !== null &&
       restored.pickerProjectionRevision >= picker &&

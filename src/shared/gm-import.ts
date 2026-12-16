@@ -20,6 +20,12 @@ export const GM_IMPORT_NAV_TARGETS = {
   'CHR-045::CTA::003': 'GM-002',
 } as const;
 
+/** A RETURN can arrive after another tab has cancelled and begun a different import
+ * at exactly the old socket's projection revision. Carry the signed origin's ID. */
+export function gmImportReturnPrefix(importId: unknown) {
+  return 'gm-import-return/' + r.uuid(importId, '$.importId') + '/';
+}
+
 export interface GmImportFileRequest {
   readonly messageType: 'network.gm-import.file';
   readonly protocolVersion: 3;
@@ -83,6 +89,8 @@ export interface GmImportReceipt {
 }
 
 interface GmImportContext extends RevisionVector {
+  /** Position in the GM import journal, independent of parent updates and local reads. */
+  readonly importJournalRevision: number;
   readonly contextId: string;
   readonly campaignId: string;
   readonly masterAuthorityRevision: number;
@@ -147,7 +155,7 @@ export interface GmImportFileProjection extends GmImportContext {
 
 export type GmImportProjection = GmImportCharacterPanel | GmImportFileProjection;
 const contextKeys =
-  'formId contextId campaignId masterAuthorityRevision safeBoundary stateRevision projectionRevision actorVisibilityRevision';
+  'formId contextId campaignId masterAuthorityRevision importJournalRevision safeBoundary stateRevision projectionRevision actorVisibilityRevision';
 const receiptKeys = 'importId candidateId commandId receiptId sourceUuid documentChecksum status';
 
 function requireReceipt(row: Record<string, unknown>, path: string) {
@@ -229,6 +237,9 @@ export function gmImportProjectionValue(value: unknown): GmImportProjection {
   ])
     r.integer(row[key], '$.' + key, 0);
   if (typeof row['safeBoundary'] !== 'boolean') r.invalid('$.safeBoundary', 'boolean', null);
+  const journal = r.integer(row['importJournalRevision'], '$.importJournalRevision', 1);
+  if (journal > (row['projectionRevision'] as number))
+    r.invalid('$.importJournalRevision', 'position within the current projection', null);
   if (formId === 'GM-002') {
     r.oneOf(row['campaignStatus'], ['PAUSED', 'HOSTING'], '$.campaignStatus');
     const characters = r.list(row['characters'], '$.characters').map((entry) => {
@@ -259,6 +270,10 @@ export function gmImportProjectionValue(value: unknown): GmImportProjection {
     const picker = r.integer(row['pickerProjectionRevision'], '$.pickerProjectionRevision', 0);
     // Each reselection adds FILE and Back. COMMIT advances the reviewed projection once.
     const steps = (row['projectionRevision'] as number) - picker;
+    const committed = row['committedReceiptOrNull'] !== null;
+    const begin = journal - (committed ? 1 : 0);
+    if (begin < 2 || begin > picker || (committed && row['stateRevision'] === 0))
+      r.invalid('$.importJournalRevision', 'panel and BEGIN within the picker vector', null);
     const minimum =
       formId === 'CHR-043'
         ? 0

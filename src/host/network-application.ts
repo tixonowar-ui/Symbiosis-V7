@@ -5175,10 +5175,15 @@ export function createGmNetworkRuntime(d: {
         return projectGmCampaignLobby({
           currentCampaign: source.currentCampaign,
           enemyLibraryAvailable: d.enemyCatalog !== undefined,
-          gmImportAvailable:
-            view.formId === 'GM-001' &&
-            importStorageAvailable &&
-            (c.executableReview ?? []).includes(GM_IMPORT_COMMAND),
+          ...(view.formId === 'GM-001' &&
+          importStorageAvailable &&
+          (c.executableReview ?? []).includes(GM_IMPORT_COMMAND)
+            ? {
+                gmImportAuthorityRevision: (
+                  readLocalGmProfile(db, source.scope.ownerDeviceId) ?? unavailable()
+                ).masterAuthorityRevision,
+              }
+            : {}),
           view,
           origin: source.creationOrigin,
           history,
@@ -6506,6 +6511,7 @@ export function createGmNetworkRuntime(d: {
   ): Promise<boolean> {
     if (!gmImportRelevant(m)) return false;
     let applied = false;
+    let publish: GmRequestReviewScope | null = null;
     try {
       if (!importStorageAvailable || !c.executableReview?.includes(GM_IMPORT_COMMAND))
         unavailable();
@@ -6519,6 +6525,8 @@ export function createGmNetworkRuntime(d: {
         if (m.messageType === 'navigation.form-action') app.navigation(m);
         else app.technical(m);
         applied = true;
+        if (m.messageType === 'navigation.form-action' && m.sourceFormId !== 'CHR-044')
+          publish = own;
         await sendNavigationSnapshot(
           c,
           own,
@@ -6532,6 +6540,7 @@ export function createGmNetworkRuntime(d: {
       ) {
         const result = app.command(m);
         applied = true;
+        if (!result.replayed) publish = own;
         const latest = await snapshot(c, m.commandId, 'COMMAND_DESTINATION');
         exact(scope(c), own);
         send(
@@ -6555,6 +6564,10 @@ export function createGmNetworkRuntime(d: {
       // A transport/publication failure after a commit cannot be reported as a rejected command.
       if (applied) throw error;
       sendImportRefusal(m, c, send, error);
+    } finally {
+      // The next queued BEGIN may overtake a periodic poll. Publish each durable move
+      // inside this serialized turn, even when the originating socket lost its reply.
+      if (publish) await refreshGmWatchers({ actor: c, scope: publish });
     }
     return true;
   }
@@ -7184,25 +7197,38 @@ export function createGmNetworkRuntime(d: {
     gmTimer = setTimeout(pollGm, 1000);
     gmTimer.unref();
   }
+  async function refreshGmWatchers(change?: {
+    actor: CampaignConnection;
+    scope: GmRequestReviewScope;
+  }) {
+    for (const [c, w] of watchers) {
+      if (
+        change &&
+        (c === change.actor ||
+          c.gmLocalContextId !== change.scope.gmLocalContextId ||
+          !c.executableReview?.includes(GM_IMPORT_COMMAND))
+      )
+        continue;
+      try {
+        if (!c.trusted() || c.gmLocalContextId === null) {
+          watchers.delete(c);
+          continue;
+        }
+        if (change) exact(authorityScope(c), change.scope);
+        // Rebuild each watcher's own projection. Never forward another socket's FILE.
+        await refresh(c, w.send);
+      } catch {
+        /* A refused source never emits a partial or foreign queue. */
+      }
+    }
+  }
   function pollGm(): void {
     if (closed) return;
     if (watchers.size === 0) {
       scheduleGmPoll();
       return;
     }
-    const next = schedule(async () => {
-      for (const [c, w] of watchers) {
-        if (!c.trusted() || c.gmLocalContextId === null) {
-          watchers.delete(c);
-          continue;
-        }
-        try {
-          await refresh(c, w.send);
-        } catch {
-          /* A refused source never emits a partial or foreign queue. */
-        }
-      }
-    });
+    const next = schedule(() => refreshGmWatchers());
     void next.then(scheduleGmPoll, scheduleGmPoll);
   }
   scheduleGmPoll();

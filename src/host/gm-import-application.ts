@@ -11,6 +11,7 @@ import type { StoredGmRequestQueueEvent } from '../persistence/campaign-creation
 import type { GmRequestReviewSource } from '../persistence/network-device-request.js';
 import {
   GM_IMPORT_NAV_TARGETS,
+  gmImportReturnPrefix,
   gmImportActions,
   gmImportProjectionValue,
 } from '../shared/gm-import.js';
@@ -134,6 +135,7 @@ export function createGmImportApplication(d: {
       contextId: authority.gmLocalContextId,
       campaignId: authority.campaignId,
       masterAuthorityRevision: authority.masterAuthorityRevision,
+      importJournalRevision: cursor.revision,
       safeBoundary: d.available(),
       ...revisions,
     };
@@ -257,9 +259,13 @@ export function createGmImportApplication(d: {
         store.beginImport(id, current.revision);
         break;
       case 'CHR-043::CTA::004':
-      case 'CHR-045::CTA::003':
-        store.returnToPanel(id, (current.origin ?? unavailable()).importId, current.revision);
+      case 'CHR-045::CTA::003': {
+        const { importId } = current.origin ?? unavailable();
+        const prefix = gmImportReturnPrefix(importId);
+        if (!id.startsWith(prefix)) unavailable();
+        store.returnToPanel(id.slice(prefix.length), importId, current.revision);
         break;
+      }
       case 'CHR-044::CTA::001': {
         const file = currentReview(current)?.file;
         if (file?.report.validationStatus !== 'COMPATIBLE') unavailable();

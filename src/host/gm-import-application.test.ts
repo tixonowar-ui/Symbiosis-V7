@@ -12,7 +12,7 @@ import {
 } from '../persistence/campaign-creation.js';
 import { GmImportReplayConflict } from '../persistence/gm-character-import.js';
 import { commitGmRequestReviewConnectionRefresh } from '../persistence/network-device-request.js';
-import { gmImportProjectionValue } from '../shared/gm-import.js';
+import { gmImportProjectionValue, gmImportReturnPrefix } from '../shared/gm-import.js';
 import type { FormActionIntentV2Message } from '../shared/wire-v2-protocol.js';
 import {
   createGmImportApplication,
@@ -109,7 +109,11 @@ it('keeps the file review private to its GM connection and only advertises or ex
       owner.navigation({
         messageType: 'navigation.form-action',
         protocolVersion: 2,
-        navigationRequestId: randomUUID(),
+        navigationRequestId:
+          actionKey === 'CHR-045::CTA::003'
+            ? gmImportReturnPrefix(owner.project()!.base.roleFilteredPayload['importId']) +
+              randomUUID()
+            : randomUUID(),
         sourceFormId,
         actionKey,
         expectedProjectionRevision:
@@ -168,6 +172,14 @@ it('keeps the file review private to its GM connection and only advertises or ex
     expect(db.serialize().equals(before)).toBe(true);
     nav('CHR-044', 'CHR-044::CTA::002');
     const restored = owner.project()!;
+    const delayedCancel = {
+      messageType: 'navigation.form-action',
+      protocolVersion: 2,
+      navigationRequestId: gmImportReturnPrefix(p.importId) + randomUUID(),
+      sourceFormId: 'CHR-043',
+      actionKey: 'CHR-043::CTA::004',
+      expectedProjectionRevision: restored.revisions.projectionRevision,
+    } as const;
     const exportedFile = Buffer.from(await externalFinal(baseline), 'utf8').toString('base64');
     owner.technical({
       ...file,
@@ -226,7 +238,7 @@ it('keeps the file review private to its GM connection and only advertises or ex
     reopened.navigation({
       messageType: 'navigation.form-action',
       protocolVersion: 2,
-      navigationRequestId: randomUUID(),
+      navigationRequestId: gmImportReturnPrefix(p.importId) + randomUUID(),
       sourceFormId: 'CHR-043',
       actionKey: 'CHR-043::CTA::004',
       expectedProjectionRevision: reopened.project()!.revisions.projectionRevision,
@@ -235,6 +247,43 @@ it('keeps the file review private to its GM connection and only advertises or ex
       formId: 'GM-002',
       characterPanelVariant: 'EMPTY_NO_CHARACTER',
       pendingCandidates: [],
+    });
+    // Two journal events (RETURN/BEGIN) cost the same as FILE/Back on the old socket.
+    const peer = connect({});
+    peer.navigation({
+      ...delayedCancel,
+      navigationRequestId: randomUUID(),
+      sourceFormId: 'GM-002',
+      actionKey: 'GM-002::CTA::006',
+      expectedProjectionRevision: peer.project()!.revisions.projectionRevision,
+    });
+    const another = peer.project()!;
+    const other = gmImportProjectionValue(another.base.roleFilteredPayload);
+    if (other.formId !== 'CHR-043') throw Error('Expected the next picker');
+    expect(other.importId).not.toBe(p.importId);
+    expect(another.revisions).toEqual(restored.revisions);
+    peer.technical({
+      ...file,
+      operationId: randomUUID(),
+      importId: other.importId,
+      expectedRevisions: another.revisions,
+    });
+    const reviewing = peer.project()!;
+    expect(reviewing.base.formId).toBe('CHR-044');
+    const active = db.serialize();
+    expect(() => owner.navigation(delayedCancel)).toThrow();
+    for (const navigationRequestId of [
+      randomUUID(),
+      gmImportReturnPrefix(other.importId),
+      gmImportReturnPrefix(other.importId) + randomUUID() + '/extra',
+    ])
+      expect(() => owner.navigation({ ...delayedCancel, navigationRequestId })).toThrow();
+    expect(db.serialize().equals(active)).toBe(true);
+    expect(peer.project()).toEqual(reviewing);
+    expect(owner.project()).toEqual(another);
+    owner.navigation({
+      ...delayedCancel,
+      navigationRequestId: gmImportReturnPrefix(other.importId) + randomUUID(),
     });
     nav('GM-002', 'GM-002::CTA::005');
     expect(owner.project()).toBeNull();
@@ -310,6 +359,15 @@ it('keeps the file review private to its GM connection and only advertises or ex
     expect(() => reopened.command({ ...alias, commandId: refreshId })).toThrow(
       GmImportReplayConflict,
     );
+    expect(db.serialize().equals(afterCommit)).toBe(true);
+    expect(() =>
+      owner.navigation({
+        ...delayedCancel,
+        sourceFormId: 'CHR-045',
+        actionKey: 'CHR-045::CTA::003',
+        expectedProjectionRevision: owner.project()!.revisions.projectionRevision,
+      }),
+    ).toThrow();
     expect(db.serialize().equals(afterCommit)).toBe(true);
     nav('CHR-045', 'CHR-045::CTA::003');
     expect(owner.project()?.revisions).toEqual(updated.revisions);
