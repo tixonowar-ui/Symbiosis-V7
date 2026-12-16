@@ -120,6 +120,10 @@ it('keeps the file review private to its GM connection and only advertises or ex
     const picker = owner.project()!;
     const p = gmImportProjectionValue(picker.base.roleFilteredPayload);
     if (p.formId !== 'CHR-043') throw Error('Expected the signed picker');
+    expect(p).toMatchObject({
+      pickerProjectionRevision: picker.revisions.projectionRevision,
+      selectedCampaignCharacterIdOrNull: null,
+    });
     const file = {
       messageType: 'network.gm-import.file',
       protocolVersion: 3,
@@ -185,6 +189,10 @@ it('keeps the file review private to its GM connection and only advertises or ex
     });
     nav('CHR-044', 'CHR-044::CTA::001');
     const preview = owner.project()!;
+    expect(preview.revisions.projectionRevision).toBe(picker.revisions.projectionRevision + 4);
+    expect(preview.base.roleFilteredPayload['pickerProjectionRevision']).toBe(
+      picker.revisions.projectionRevision,
+    );
     const confirmation = gmImportProjectionValue(preview.base.roleFilteredPayload);
     if (confirmation.formId !== 'CHR-045' || !confirmation.reportOrNull?.checksum)
       throw Error('Expected the compatible commit preview');
@@ -269,6 +277,7 @@ it('keeps the file review private to its GM connection and only advertises or ex
     expect(authority().parentEntryIdOrNull).toBe(initialParentEntry);
     expect(updated.base.roleFilteredPayload).toEqual({
       ...original.base.roleFilteredPayload,
+      pickerProjectionRevision: newPicker.revisions.projectionRevision + 1,
       projectionRevision: original.revisions.projectionRevision + 1,
     });
     const beforeCommit = db.serialize();
@@ -276,6 +285,9 @@ it('keeps the file review private to its GM connection and only advertises or ex
     expect(db.serialize().equals(beforeCommit)).toBe(true);
     const currentRequest = { ...request, expectedRevisions: updated.revisions };
     const created = owner.command(currentRequest);
+    expect(owner.project()?.base.roleFilteredPayload['pickerProjectionRevision']).toBe(
+      newPicker.revisions.projectionRevision + 1,
+    );
     expect(created.replayed).toBe(false);
     const alias = { ...currentRequest, commandId: randomUUID() };
     const afterCommit = db.serialize();
@@ -300,6 +312,7 @@ it('keeps the file review private to its GM connection and only advertises or ex
     );
     expect(db.serialize().equals(afterCommit)).toBe(true);
     nav('CHR-045', 'CHR-045::CTA::003');
+    expect(owner.project()?.revisions).toEqual(updated.revisions);
     expect(owner.project()?.base.roleFilteredPayload['pendingCandidates']).toEqual([
       { ...created.receipt.result, name: 'Внешний персонаж' },
     ]);

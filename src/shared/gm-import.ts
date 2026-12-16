@@ -136,6 +136,9 @@ export interface GmImportFileProjection extends GmImportContext {
   readonly ownerContext: 'GM_IMPORT_CANDIDATE';
   readonly originFormId: 'GM-002';
   readonly returnFormId: 'GM-002';
+  readonly selectedCampaignCharacterIdOrNull: string | null;
+  /** Current parent projection plus the durable BEGIN revision, without this socket's reads. */
+  readonly pickerProjectionRevision: number;
   readonly activeLocalOwnerIdOrNull: null;
   readonly selectedFileOrNull: { readonly name: string; readonly sizeBytes: number } | null;
   readonly reportOrNull: GmImportReport | null;
@@ -214,7 +217,7 @@ export function gmImportProjectionValue(value: unknown): GmImportProjection {
     contextKeys +
       (formId === 'GM-002'
         ? ' campaignStatus characterPanelVariant selectedCampaignCharacterIdOrNull selectedCharacterOrNull characters pendingCandidates'
-        : ' importId ownerContext originFormId returnFormId activeLocalOwnerIdOrNull selectedFileOrNull reportOrNull committedReceiptOrNull'),
+        : ' importId ownerContext originFormId returnFormId selectedCampaignCharacterIdOrNull pickerProjectionRevision activeLocalOwnerIdOrNull selectedFileOrNull reportOrNull committedReceiptOrNull'),
     '$',
   );
   for (const key of ['campaignId', 'contextId']) r.uuid(row[key], '$.' + key);
@@ -239,14 +242,37 @@ export function gmImportProjectionValue(value: unknown): GmImportProjection {
       const candidate = r.exact(entry, receiptKeys + ' name', '$.pendingCandidates[]');
       r.text(candidate['name'], '$.pendingCandidates[].name');
       requireReceipt(candidate, '$.pendingCandidates[]');
-      return candidate['candidateId'] as string;
+      return candidate;
     });
-    r.unique(candidates, '$.pendingCandidates');
+    for (const key of ['candidateId', 'importId', 'commandId', 'receiptId', 'sourceUuid'])
+      r.unique(
+        candidates.map((candidate) => candidate[key] as string),
+        '$.pendingCandidates[].' + key,
+      );
   } else {
     r.uuid(row['importId'], '$.importId');
     w.literal(row['ownerContext'], 'GM_IMPORT_CANDIDATE', '$.ownerContext');
     w.literal(row['originFormId'], 'GM-002', '$.originFormId');
     w.literal(row['returnFormId'], 'GM-002', '$.returnFormId');
+    if (row['selectedCampaignCharacterIdOrNull'] !== null)
+      r.uuid(row['selectedCampaignCharacterIdOrNull'], '$.selectedCampaignCharacterIdOrNull');
+    const picker = r.integer(row['pickerProjectionRevision'], '$.pickerProjectionRevision', 0);
+    // Each reselection adds FILE and Back. COMMIT advances the reviewed projection once.
+    const steps = (row['projectionRevision'] as number) - picker;
+    const minimum =
+      formId === 'CHR-043'
+        ? 0
+        : formId === 'CHR-044'
+          ? 1
+          : row['committedReceiptOrNull'] === null
+            ? 2
+            : 3;
+    if (steps < minimum || (steps - minimum) % 2 !== 0)
+      r.invalid(
+        '$.pickerProjectionRevision',
+        'durable picker followed by valid file review steps',
+        null,
+      );
     w.literal(row['activeLocalOwnerIdOrNull'], null, '$.activeLocalOwnerIdOrNull');
     const file = row['selectedFileOrNull'];
     if (file !== null) {

@@ -31,6 +31,8 @@ const picker = {
   importId,
   ownerContext: 'GM_IMPORT_CANDIDATE',
   originFormId: 'GM-002',
+  selectedCampaignCharacterIdOrNull: null,
+  pickerProjectionRevision: revisions.projectionRevision,
   returnFormId: 'GM-002',
   activeLocalOwnerIdOrNull: null,
   selectedFileOrNull: null,
@@ -122,10 +124,36 @@ describe('GM import projection boundaries', () => {
     const restored = {
       ...picker,
       formId: 'CHR-045',
+      projectionRevision: revisions.projectionRevision + 3,
       reportOrNull: report,
       committedReceiptOrNull: receipt,
     };
     expect(gmImportActions(gmImportProjectionValue(restored))).toEqual(['CHR-045::CTA::003']);
+    for (const delta of [0, 1, 2, 4])
+      expect(() =>
+        gmImportProjectionValue({
+          ...restored,
+          projectionRevision: revisions.projectionRevision + delta,
+        }),
+      ).toThrow();
+    const first = { ...receipt, name: 'Ива' };
+    const second = {
+      ...first,
+      candidateId: campaignCharacterId,
+      commandId: contextId,
+      receiptId: campaignId,
+      sourceUuid: 'different-source',
+      importId: operationId,
+      documentChecksum: 'b'.repeat(64),
+    };
+    const candidates = (other: typeof second) =>
+      gmImportProjectionValue({
+        ...panel,
+        pendingCandidates: [first, other],
+      });
+    expect(() => candidates(second)).not.toThrow();
+    for (const key of ['candidateId', 'commandId', 'receiptId', 'sourceUuid', 'importId'] as const)
+      expect(() => candidates({ ...second, [key]: first[key] })).toThrow();
     expect(() =>
       gmImportProjectionValue({
         ...restored,

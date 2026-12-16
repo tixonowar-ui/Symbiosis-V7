@@ -409,6 +409,7 @@ import {
   gmImportCommitRequest,
   gmImportDestinationMatches,
   gmImportNavigationMatches,
+  gmImportPeerCommit,
   gmImportPickerRestored,
   gmImportReadAdvanced,
   gmImportReceiptMatches,
@@ -10426,7 +10427,7 @@ export function gmDecisionDestination(
 ): boolean {
   const workflow = receipt.result['workflowCommandId'];
   if (request?.workflowCommandId === GM_IMPORT_COMMAND)
-    return gmImportDestinationMatches(source, next, receipt);
+    return gmImportDestinationMatches(source, next, receipt, request.commandId);
   if (ENEMY_AUTHORING_WORKFLOWS.some((id) => id === workflow)) {
     try {
       return (
@@ -10712,13 +10713,14 @@ export function connectProjection(
     receipt: CommandReceipt | null;
     source: ConfirmedProjectionSnapshot;
     replay: boolean;
-    importLookup?: 'ABSENT' | 'READ_ORIGINAL';
+    readOriginalImport?: boolean;
+    importRefresh?: ReturnType<typeof gmImportResumeProof>;
     importObservation?: NonNullable<ReturnType<typeof gmImportCommitObservation>>;
   } | null = null;
   const pendingGmLookupId = (): string | undefined => {
     if (pendingGmCommand?.request.workflowCommandId !== GM_IMPORT_COMMAND)
       return pendingGmCommand?.request.commandId;
-    if (pendingGmCommand.importLookup === 'READ_ORIGINAL')
+    if (pendingGmCommand.readOriginalImport)
       return pendingGmCommand.importObservation?.originalCommandId;
     return pendingGmCommand.receipt?.commandId ?? pendingGmCommand.request.commandId;
   };
@@ -12005,11 +12007,11 @@ export function connectProjection(
     if (
       lastSnapshot &&
       isGmImportForm(lastSnapshot.formId) &&
-      !pendingFormAction &&
+      (!pendingFormAction || pendingFormAction.actionKey === 'CHR-045::CTA::003') &&
       !pendingGmCommand &&
       !pendingGmRefusal
     )
-      suspendedGmImport = gmImportResumeProof(lastSnapshot);
+      suspendedGmImport = gmImportResumeProof(lastSnapshot, true);
     pendingGmFile = null;
     nativeGmArtwork = null;
     hostReplayReceiptId = null;
@@ -12768,6 +12770,8 @@ export function connectProjection(
     resumedNetworkScopeId: string | null,
   ): void => {
     let expectingCapabilities = true;
+    // A reply belongs to this resume only. Losing its paired cursor requires a fresh lookup.
+    let importLookupReply: RevisionVector | 'REPLAY' | null = null;
     const bindingProbe = hostDelivery?.kind === 'ACTIVE' ? hostDelivery.pendingBinding : undefined;
     let recoveredBinding = false;
     const hostResumeRevision =
@@ -12950,8 +12954,8 @@ export function connectProjection(
               pendingGmCommand.request.workflowCommandId === GM_IMPORT_COMMAND &&
               ((expectingCapabilities &&
                 (message.messageType !== 'command.replay' ||
-                  message.receipt.commandId !== pendingGmLookupId())) ||
-                pendingGmCommand.importLookup === 'ABSENT' ||
+                  message.receipt.commandId !== pendingGmLookupId() ||
+                  importLookupReply !== null)) ||
                 (pendingGmCommand.importObservation &&
                   !pendingGmCommand.importObservation.matchesReceipt(message.receipt.result)))
             ) {
@@ -12986,6 +12990,11 @@ export function connectProjection(
               failUnexpected('$.receipt', null, 'Host changed the original GM decision receipt.');
               return;
             }
+            if (
+              expectingCapabilities &&
+              pendingGmCommand.request.workflowCommandId === GM_IMPORT_COMMAND
+            )
+              importLookupReply = 'REPLAY';
             pendingGmCommand = {
               ...pendingGmCommand,
               receipt: receipt.value,
@@ -13299,10 +13308,13 @@ export function connectProjection(
           if (matchesGm) {
             if (pendingGmCommand?.request.workflowCommandId === GM_IMPORT_COMMAND) {
               if (
-                expectingCapabilities &&
-                (message.refusal.code !== 'GUARD_REJECTED' ||
-                  message.lastLifecycleState !== null ||
-                  pendingGmCommand.importLookup === 'READ_ORIGINAL')
+                pendingGmCommand.receipt !== null ||
+                (!expectingCapabilities && pendingGmCommand.importObservation !== undefined) ||
+                (expectingCapabilities &&
+                  (message.refusal.code !== 'GUARD_REJECTED' ||
+                    message.lastLifecycleState !== null ||
+                    importLookupReply !== null ||
+                    pendingGmCommand.readOriginalImport))
               ) {
                 failUnexpected('$.commandId', null, 'Invalid character import recovery refusal.');
                 return;
@@ -13310,10 +13322,10 @@ export function connectProjection(
               // An unused retry ID has no durable row. Its paired authenticated cursor
               // distinguishes an uncommitted picker from another command for this import.
               if (expectingCapabilities) {
-                pendingGmCommand.importLookup = 'ABSENT';
+                importLookupReply = message.revisions;
                 return;
               }
-              suspendedGmImport = gmImportResumeProof(pendingGmCommand.source);
+              suspendedGmImport = gmImportResumeProof(lastSnapshot ?? pendingGmCommand.source);
               pendingGmCommand = null;
               if (!expectingCapabilities && deviceId !== null) {
                 if (lastSnapshot)
@@ -14526,6 +14538,10 @@ export function connectProjection(
                 hostDelivery?.kind !== 'SETUP') ||
               (recipient !== null && !matchesHostRecipient(recipientGrant, recipient)) ||
               (resumed &&
+                suspendedGmImport !== null &&
+                (nativeSetupGm || (v?.hostSeatView === 'ACTIVE' && v.target.kind === 'GM')) &&
+                !suspendedGmImport(next)) ||
+              (resumed &&
                 suspendedHostOwner !== null &&
                 recipient !== null &&
                 !acceptsIdleHostOwner(suspendedHostOwner, next, recipient)) ||
@@ -15020,7 +15036,8 @@ export function connectProjection(
                   message.presentation.assignment.correlationId,
                 ) ||
                 !ownGmQueue(candidate.value) ||
-                !gmQueueMonotonic(candidate.value, lastSnapshot) ||
+                (pendingGmCommand.importRefresh &&
+                  !pendingGmCommand.importRefresh(candidate.value)) ||
                 (pendingGmCommand.receipt &&
                   !observation.matchesReceipt(pendingGmCommand.receipt.result)) ||
                 (pendingGmCommand.importObservation &&
@@ -15036,9 +15053,24 @@ export function connectProjection(
               pendingGmCommand.importObservation = observation;
               return;
             }
+            if (pendingGmCommand.importObservation || pendingGmCommand.receipt) {
+              failUnexpected(
+                '$.gmImport.refresh',
+                null,
+                'Import preview cannot replace a known commit.',
+              );
+              return;
+            }
           }
+          const peerCommit =
+            !commandPending() &&
+            pendingFormAction === null &&
+            (candidate.value.formId === 'GM-002' ||
+              !lastSnapshot.projection['committedReceiptOrNull']) &&
+            gmImportPeerCommit(lastSnapshot, candidate.value);
           const gm =
-            (gmImportRefreshMatches(lastSnapshot, candidate.value) ||
+            (peerCommit ||
+              gmImportRefreshMatches(lastSnapshot, candidate.value) ||
               ((lastSnapshot.formId === 'NET-017' ||
                 isAdmissionGmForm(lastSnapshot.formId) ||
                 isCampaignLobbyGmForm(lastSnapshot.formId) ||
@@ -15055,7 +15087,7 @@ export function connectProjection(
                   isCampaignLifecycleForm(candidate.value.formId)))) &&
             /^network-gm-view:[0-9a-f]{64}$/u.test(message.presentation.assignment.correlationId) &&
             ownGmQueue(candidate.value) &&
-            gmQueueMonotonic(candidate.value, lastSnapshot);
+            (peerCommit || gmQueueMonotonic(candidate.value, lastSnapshot));
           const player =
             /^network-owner-view:[0-9a-f]{64}$/u.test(
               message.presentation.assignment.correlationId,
@@ -15070,6 +15102,10 @@ export function connectProjection(
               'System refresh changed the active family or owner.',
             );
             return;
+          }
+          if (gm && pendingGmCommand?.request.workflowCommandId === GM_IMPORT_COMMAND) {
+            // A later poll advances the live view only. Preserve the command's original vector.
+            pendingGmCommand.importRefresh = gmImportResumeProof(candidate.value, true);
           }
           if (pendingOwnerCommand !== null) {
             // A poll can publish the complete original lobby while Ready is in flight.
@@ -15194,13 +15230,19 @@ export function connectProjection(
           if (snapshot.ok && pendingGmCommand?.request.workflowCommandId === GM_IMPORT_COMMAND) {
             const pending = pendingGmCommand;
             if (
-              pending.importObservation &&
-              !pending.importObservation.matchesSnapshot(snapshot.value)
+              (pending.importRefresh && !pending.importRefresh(snapshot.value)) ||
+              (pending.importObservation &&
+                !pending.importObservation.matchesSnapshot(snapshot.value))
             )
               snapshot = unrecognized('$.gmImport.original', null);
-            else if (pending.importLookup === 'READ_ORIGINAL' && !pending.receipt)
+            else if (
+              importLookupReply === null ||
+              (importLookupReply === 'REPLAY'
+                ? !pending.receipt
+                : !sameCampaignRevisions(importLookupReply, snapshot.value.revisions))
+            )
               snapshot = unrecognized('$.gmImport.originalReceipt', null);
-            else if (pending.importLookup === 'ABSENT') {
+            else if (importLookupReply !== 'REPLAY') {
               if (gmImportResumeProof(pending.source)(snapshot.value)) pendingGmCommand = null;
               else {
                 const observation = gmImportCommitObservation(
@@ -15216,7 +15258,7 @@ export function connectProjection(
                   snapshot = unrecognized('$.gmImport.recovery', null);
                 else {
                   pending.importObservation = observation;
-                  pending.importLookup = 'READ_ORIGINAL';
+                  pending.readOriginalImport = true;
                   const old = socket;
                   openTransport(deviceId);
                   old?.close(1000, 'read original character import receipt');
@@ -15232,6 +15274,7 @@ export function connectProjection(
             gmQueueScope(lastSnapshot) !== null &&
             gmQueueScope(snapshot.value)?.campaignId === gmQueueScope(lastSnapshot)?.campaignId &&
             !gmImportPickerRestored(lastSnapshot, snapshot.value) &&
+            !gmImportPeerCommit(lastSnapshot, snapshot.value) &&
             !gmQueueMonotonic(snapshot.value, lastSnapshot)
           )
             snapshot = unrecognized('$.revisions', null);
@@ -15259,7 +15302,9 @@ export function connectProjection(
             if (
               !ownGmQueue(snapshot.value) ||
               !(source
-                ? gmQueueMonotonic(snapshot.value, source)
+                ? (pendingGmCommand?.request.workflowCommandId === GM_IMPORT_COMMAND &&
+                    pendingGmCommand.receipt !== null) ||
+                  gmQueueMonotonic(snapshot.value, source)
                 : gmReconnectMatches(snapshot.value, suspendedGm)) ||
               (pendingGmCommand?.receipt !== null &&
                 pendingGmCommand?.receipt !== undefined &&
@@ -15461,9 +15506,12 @@ export function connectProjection(
             (message.presentation.assignment.reason !== 'COMMAND_DESTINATION' ||
               message.presentation.assignment.correlationId !== pending.request.commandId ||
               !ownGmQueue(snapshot.value) ||
-              !gmQueueMonotonic(snapshot.value, pending.source) ||
+              (pendingGmCommand?.request.workflowCommandId !== GM_IMPORT_COMMAND &&
+                !gmQueueMonotonic(snapshot.value, pending.source)) ||
               (pendingGmCommand !== null &&
                 (pendingGmCommand.receipt === null ||
+                  (pendingGmCommand.importRefresh &&
+                    !pendingGmCommand.importRefresh(snapshot.value)) ||
                   (pendingGmCommand.importObservation &&
                     !pendingGmCommand.importObservation.matchesSnapshot(snapshot.value)) ||
                   !gmDecisionDestination(

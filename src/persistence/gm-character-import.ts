@@ -72,6 +72,8 @@ interface Event {
   readonly authority: GmImportAuthority;
   readonly expectedRevision: number | null;
   readonly operation: ImportOperation;
+  // Earlier signed imports have no wall time. It is never part of replay identity or the receipt.
+  readonly committedAt?: string;
   readonly revision: number;
   readonly previousSha256: string | null;
   readonly cursor: GmImportCursor | null;
@@ -101,6 +103,16 @@ function unavailable(): never {
 const equal = (actual: unknown, expected: unknown) => {
   if (!s.same(actual, expected)) unavailable();
 };
+
+function auditTime(value: unknown): string {
+  if (
+    typeof value !== 'string' ||
+    !Number.isFinite(Date.parse(value)) ||
+    new Date(value).toISOString() !== value
+  )
+    unavailable();
+  return value;
+}
 
 function subject(authority: GmImportAuthority) {
   return [
@@ -179,6 +191,10 @@ function readImportJournal(db: Database.Database, a: GmRequestReviewScope) {
       )
         unavailable();
       checkSeal(pub, EVENT_PURPOSE, event, row.signature);
+      if (Object.hasOwn(event, 'committedAt')) {
+        if (event.operation.kind !== 'COMMIT') unavailable();
+        auditTime(event.committedAt);
+      }
       if (event.operation.kind === 'BEGIN') {
         const { signature, ...origin } = event.cursor?.origin ?? unavailable();
         checkSeal(pub, ORIGIN_PURPOSE, origin, signature);
@@ -278,7 +294,11 @@ function rejectUsedAlias(db: Database.Database, original: string, alias: string)
 }
 
 /** readAuthority derives its values from the connected sole GM and the verified parent GM view. */
-export function createGmImportStore(db: Database.Database, readAuthority: () => GmImportAuthority) {
+export function createGmImportStore(
+  db: Database.Database,
+  readAuthority: () => GmImportAuthority,
+  readHostTime: () => string,
+) {
   function authority() {
     const current = readAuthority();
     for (const id of [
@@ -618,6 +638,7 @@ export function createGmImportStore(db: Database.Database, readAuthority: () => 
           const revision = s.increment(state.events.length);
           const cursor: GmImportCursor = { ...c, revision, formId: 'CHR-045', receipt };
           const event: Event = {
+            committedAt: auditTime(readHostTime()),
             authority: a,
             requestId: id,
             revision,

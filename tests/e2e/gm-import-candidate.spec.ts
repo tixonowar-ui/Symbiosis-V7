@@ -72,7 +72,7 @@ async function upload(page: Page, filename: string, buffer: Buffer) {
   await expect(networkForm(page, 'CHR-044')).toBeVisible();
 }
 
-type ImportDelivery = 'lose-original' | 'live-alias' | 'lose-alias';
+type ImportDelivery = 'lose-original' | 'live-alias' | 'lose-alias' | 'idle';
 
 function wireText(frame: JsonObject, key: string): string {
   return wireCodecPrimitives.string(frame[key], `$.${key}`);
@@ -85,6 +85,9 @@ async function importWire(page: Page, delivery: ImportDelivery = 'lose-original'
   let onOriginalCommit: (() => void) | undefined;
   const snapshots = new Map<string, JsonObject>();
   const destinations = new Map<string, JsonObject>();
+  const commands: string[] = [];
+  let committedRefresh:
+    { correlationId: string; role: string; revisions: unknown; payload: JsonObject } | undefined;
   const resumes: { id: string; commands: readonly string[] }[] = [];
   const reconnects = new Map<string, JsonObject>();
   const replays: JsonObject[] = [],
@@ -98,6 +101,8 @@ async function importWire(page: Page, delivery: ImportDelivery = 'lose-original'
     let cut = false;
     route.onMessage((message) => {
       const request = JSON.parse(String(message)) as JsonObject;
+      if (request['messageType'] === 'command.request')
+        commands.push(wireText(request, 'commandId'));
       if (request['messageType'] === 'protocol.refusal') {
         const reason = request['refusal'] as JsonObject;
         events.push({ type: 'browser-refusal', id: wireText(reason, 'path') });
@@ -158,7 +163,19 @@ async function importWire(page: Page, delivery: ImportDelivery = 'lose-original'
         const payload = base['roleFilteredPayload'] as JsonObject;
         snapshots.set(wireText(base, 'formId'), payload);
         const reason = wireText(assignment, 'reason');
+        if (base['formId'] === 'GM-002' && reason === 'HOST_SYSTEM_EVENT')
+          events.push({ type: 'panel-system-event', id: wireText(assignment, 'correlationId') });
         const committed = payload['committedReceiptOrNull'] as JsonObject | null | undefined;
+        if (base['formId'] === 'CHR-045' && committed && reason === 'HOST_SYSTEM_EVENT') {
+          const correlationId = wireText(assignment, 'correlationId');
+          committedRefresh = {
+            correlationId,
+            role: wireText(frame, 'projectionRole'),
+            revisions: frame['revisions'],
+            payload,
+          };
+          events.push({ type: 'committed-system-event', id: correlationId });
+        }
         if (committed)
           events.push({
             type: 'delivered-' + reason,
@@ -182,7 +199,8 @@ async function importWire(page: Page, delivery: ImportDelivery = 'lose-original'
     withheld: () => withheld,
     refusals: refused,
     refusedIds,
-    diagnostics: { events, transportErrors, resumes, refusedIds },
+    committedRefresh: () => committedRefresh,
+    diagnostics: { events, transportErrors, resumes, refusedIds, commands },
     async finishInterruption() {
       if (!closedAfterLostReplay) throw new Error('No lost replay interrupted this socket');
       await closedAfterLostReplay;
@@ -210,10 +228,10 @@ async function importWire(page: Page, delivery: ImportDelivery = 'lose-original'
   };
 }
 
-async function prepareAliasPage(
+async function preparePreviewPage(
   master: Page,
   baseURL: string,
-  delivery: 'live-alias' | 'lose-alias',
+  delivery: Exclude<ImportDelivery, 'lose-original'>,
   bytes: Buffer,
   current: JsonObject,
   timeout: number,
@@ -237,6 +255,25 @@ async function prepareAliasPage(
   await atlasControl(page, 'CHR-044::CTA::001').click();
   await expect(networkForm(page, 'CHR-045')).toBeVisible({ timeout });
   expect(wire.snapshot('CHR-045')).toEqual(current);
+  return { page, wire };
+}
+
+async function prepareAliasPage(
+  master: Page,
+  baseURL: string,
+  delivery: 'live-alias' | 'lose-alias',
+  bytes: Buffer,
+  current: JsonObject,
+  timeout: number,
+) {
+  const { page, wire } = await preparePreviewPage(
+    master,
+    baseURL,
+    delivery,
+    bytes,
+    current,
+    timeout,
+  );
   wire.holdNextCommit();
   await atlasControl(page, 'CHR-045::CTA::004').click();
   await expect.poll(wire.heldCommit, { timeout }).toBeDefined();
@@ -457,6 +494,11 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
     });
     await expect(atlasControl(masterPage, 'CHR-045::CTA::004')).toBeEnabled();
     const preview = wire.snapshot('CHR-045')!;
+    const signedScope = {
+      contextId: preview['contextId'],
+      campaignId: preview['campaignId'],
+      masterAuthorityRevision: preview['masterAuthorityRevision'],
+    };
     const live = await prepareAliasPage(
       masterPage,
       gm.baseURL,
@@ -477,6 +519,23 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
     observations['lost'] = lost.wire.diagnostics;
     for (const page of [live.page, lost.page])
       page.on('pageerror', (error) => errors.push(error.message));
+    // This tab has validated the same document, but never submits a command.
+    const beforeIdle = gm.inspectGmImport(true);
+    const idle = await preparePreviewPage(
+      masterPage,
+      gm.baseURL,
+      'idle',
+      bytes,
+      preview,
+      gm.operationTimeoutMs,
+    );
+    observations['idle'] = idle.wire.diagnostics;
+    idle.page.on('pageerror', (error) => errors.push(error.message));
+    await expect(atlasControl(idle.page, 'CHR-045::CTA::004')).toBeEnabled();
+    await expect(networkForm(idle.page, 'CHR-045').getByText('external-final.json')).toBeVisible();
+    expect(idle.wire.committedRefresh()).toBeUndefined();
+    const idleResumeCount = idle.wire.resumes.length;
+    expect(gm.inspectGmImport(true)).toEqual(beforeIdle);
     const liveId = wireText(live.request, 'commandId'),
       lostId = wireText(lost.request, 'commandId');
     wire.holdNextCommit();
@@ -521,6 +580,33 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
     ]);
     expect(beforeAliases?.journalSha256).toMatch(/^[a-f0-9]{64}$/u);
     await expect
+      .poll(idle.wire.committedRefresh, { timeout: gm.operationTimeoutMs })
+      .toMatchObject({
+        role: 'gm',
+        correlationId: expect.stringMatching(/^network-gm-view:[0-9a-f]{64}$/u),
+        revisions: receipt['revisions'],
+        payload: {
+          ...signedScope,
+          formId: 'CHR-045',
+          importId: outcome['importId'],
+          reportOrNull: passed,
+          selectedFileOrNull: null,
+          committedReceiptOrNull: outcome,
+        },
+      });
+    await expectCommittedPage(idle.page, receipt, gm.operationTimeoutMs);
+    await expect(networkForm(idle.page, 'CHR-045').getByText('external-final.json')).toHaveCount(0);
+    expect(idle.wire.diagnostics.commands).toEqual([]);
+    expect(idle.wire.diagnostics.events).not.toContainEqual(
+      expect.objectContaining({ type: 'browser-refusal' }),
+    );
+    expect(idle.wire.resumes).toHaveLength(idleResumeCount);
+    expect(idle.wire.destinations.size).toBe(0);
+    expect(idle.wire.replays).toEqual([]);
+    expect(idle.wire.refusals).toEqual([]);
+    await idle.page.close();
+    expect(gm.inspectGmImport(true)).toEqual(beforeAliases);
+    await expect
       .poll(() => live.wire.replays, { timeout: gm.operationTimeoutMs })
       .toEqual([receipt]);
     await expect
@@ -535,19 +621,7 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
     await lost.wire.finishInterruption();
     expect(lost.wire.replays).toEqual([]);
     expect(lost.wire.destinations.has(lostId)).toBe(false);
-    await lost.page
-      .getByRole('button', { name: 'Переподключиться', exact: true })
-      .click({ timeout: gm.operationTimeoutMs });
-    await expectCommittedPage(lost.page, receipt, gm.operationTimeoutMs);
-    const recovery = lost.wire.resumes.filter((r) => r.commands.length > 0);
-    expect(recovery.map((r) => r.commands)).toEqual([[lostId], [originalId]]);
-    expect(lost.wire.refusedIds).toEqual([lostId]);
-    expect(lost.wire.replays).toEqual([receipt]);
-    for (const { id } of recovery)
-      expect(lost.wire.reconnects.get(id)?.['committedReceiptOrNull']).toEqual(outcome);
     expect(gm.inspectGmImport(true)).toEqual(beforeAliases);
-    await live.page.close();
-    await lost.page.close();
     const forbidden = [
       name,
       wireText(file, 'sourceUuid'),
@@ -555,6 +629,11 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
       wireText(file, 'sourceSnapshotId'),
       wireText(outcome, 'candidateId'),
       wireText(outcome, 'importId'),
+      wireText(outcome, 'receiptId'),
+      originalId,
+      liveId,
+      lostId,
+      'pickerProjectionRevision',
       'PENDING_OWNER_LINK',
       'GM_IMPORT_CANDIDATE',
       'pendingCandidates',
@@ -564,6 +643,7 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
     expect(playerFrames.length).toBeGreaterThan(0);
     await assertPlayerPrivacy(playerPage, playerFrames, forbidden);
     const pid = gm.pid;
+    const liveResumeCount = live.wire.resumes.length;
     await gm.restart();
     expect(gm.pid).not.toBe(pid);
     await masterPage
@@ -579,14 +659,64 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
     await expectCommittedPage(masterPage, receipt, gm.operationTimeoutMs);
     await expect.poll(() => wire.snapshot('CHR-045')?.['committedReceiptOrNull']).toEqual(outcome);
     expect(gm.inspectGmImport(true)).toEqual(beforeAliases);
+    await live.page
+      .getByRole('button', { name: 'Переподключиться', exact: true })
+      .click({ timeout: gm.operationTimeoutMs });
+    await expectCommittedPage(live.page, receipt, gm.operationTimeoutMs);
+    const liveRecovery = live.wire.resumes.slice(liveResumeCount);
+    expect(liveRecovery.map((r) => r.commands)).toEqual([[]]);
+    expect(live.wire.reconnects.get(liveRecovery[0]!.id)).toMatchObject({
+      ...signedScope,
+      formId: 'CHR-045',
+      importId: outcome['importId'],
+      committedReceiptOrNull: outcome,
+    });
+    const panelEventCount = () =>
+      live.wire.diagnostics.events.filter((event) => event.type === 'panel-system-event').length;
+    const beforeReturn = panelEventCount();
     await atlasControl(masterPage, 'CHR-045::CTA::003').click();
     await expect(networkForm(masterPage, 'GM-002')).toBeVisible();
-    expect(wire.snapshot('GM-002')).toMatchObject({
+    const afterReturn = gm.inspectGmImport(true);
+    expect(afterReturn.journalSha256).toMatch(/^[a-f0-9]{64}$/u);
+    expect(afterReturn.journalSha256).not.toBe(beforeAliases?.journalSha256);
+    const returnedPanel = {
+      ...signedScope,
+      formId: 'GM-002',
       characterPanelVariant: 'EMPTY_NO_CHARACTER',
       pendingCandidates: [{ ...outcome, name }],
-    });
+    };
+    expect(wire.snapshot('GM-002')).toMatchObject(returnedPanel);
     await expect(networkForm(masterPage, 'GM-002').getByText(name)).toBeVisible();
     expect(gm.inspectGmImport()).toEqual(committed);
+    await expect
+      .poll(panelEventCount, { timeout: gm.operationTimeoutMs })
+      .toBeGreaterThan(beforeReturn);
+    await expect(networkForm(live.page, 'GM-002').getByText(name)).toBeVisible({
+      timeout: gm.operationTimeoutMs,
+    });
+    await expect(atlasControl(live.page, 'GM-002::CTA::006')).toBeEnabled();
+    await expect(networkForm(live.page, 'CHR-045')).toHaveCount(0);
+    expect(live.wire.snapshot('GM-002')).toMatchObject(returnedPanel);
+    expect(live.wire.refusals).toEqual([]);
+    await lost.page
+      .getByRole('button', { name: 'Переподключиться', exact: true })
+      .click({ timeout: gm.operationTimeoutMs });
+    await expect(networkForm(lost.page, 'GM-002').getByText(name)).toBeVisible({
+      timeout: gm.operationTimeoutMs,
+    });
+    await expect(atlasControl(lost.page, 'GM-002::CTA::006')).toBeEnabled();
+    await expect(networkForm(lost.page, 'CHR-045')).toHaveCount(0);
+    const recovery = lost.wire.resumes.filter((r) => r.commands.length > 0);
+    expect(recovery.map((r) => r.commands)).toEqual([[lostId], [originalId]]);
+    expect(lost.wire.refusedIds).toEqual([lostId]);
+    expect(lost.wire.replays).toEqual([receipt]);
+    expect(lost.wire.diagnostics.commands).toEqual([lostId]);
+    expect(live.wire.diagnostics.commands).toEqual([liveId]);
+    for (const { id } of recovery)
+      expect(lost.wire.reconnects.get(id)).toMatchObject(returnedPanel);
+    expect(gm.inspectGmImport(true)).toEqual(afterReturn);
+    await live.page.close();
+    await lost.page.close();
     const frameCount = playerFrames.length;
     await playerPage.reload();
     await expect(networkForm(playerPage, 'NET-005')).toBeVisible({
@@ -607,6 +737,7 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
           receiptId: receipt['receiptId'],
           candidateId: outcome['candidateId'],
           journalSha256: beforeAliases?.journalSha256,
+          returnedJournalSha256: afterReturn.journalSha256,
           observations,
         }),
       ),

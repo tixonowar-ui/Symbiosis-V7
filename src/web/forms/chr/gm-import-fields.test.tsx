@@ -19,6 +19,8 @@ const picker: GmImportFileProjection = {
   ownerContext: 'GM_IMPORT_CANDIDATE',
   originFormId: 'GM-002',
   returnFormId: 'GM-002',
+  selectedCampaignCharacterIdOrNull: null,
+  pickerProjectionRevision: 3,
   selectedFileOrNull: null,
   committedReceiptOrNull: null,
   reportOrNull: null,

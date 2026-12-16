@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createPrivateKey, randomUUID, sign } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,8 @@ import {
   type GmImportAuthority,
   type GmImportCommit,
 } from './gm-character-import.js';
+import { readDeviceInstallationIdentity } from './network-installation-identity.js';
+import { networkApplicationStorage as s } from './network-local-application.js';
 
 let db: Database.Database, directory: string, filename: string;
 let authority: GmImportAuthority;
@@ -24,7 +26,16 @@ const documentChecksum = createHash('sha256').update('verified export body').dig
 const sourceUuid = 'archive-copy';
 const documentText = '\ufeff{ "sourceUuid": "archive-copy", "name": "Архив" }\r\n';
 const verified = () => ({ sourceUuid, documentChecksum });
-const store = () => createGmImportStore(db, () => authority);
+const committedAt = '2026-11-02T01:02:03.456Z';
+const store = (clock: () => string = () => committedAt) =>
+  createGmImportStore(db, () => authority, clock);
+function eventRow(id: string) {
+  return db
+    .prepare<[string], { record_json: string; signature: string }>(
+      'SELECT record_json, signature FROM gm_import_event WHERE request_id=?',
+    )
+    .get(id)!;
+}
 const reopen = () => {
   db.close();
   db = openPersistenceDatabase(filename);
@@ -42,9 +53,8 @@ function domainRows() {
     'gm_request_queue_view',
   ].map((table) => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
 }
-function openImport() {
-  const owner = store(),
-    panel = owner.openPanel(randomUUID())!,
+function openImport(owner = store()) {
+  const panel = owner.openPanel(randomUUID())!,
     picker = owner.beginImport(randomUUID(), panel.revision)!;
   const request: GmImportCommit = {
     origin: picker.origin!,
@@ -222,6 +232,82 @@ it('restores a signed candidate, exact bytes and receipt after cold reopen and r
   expect(db.pragma('foreign_key_check')).toEqual([]);
 });
 
+it('samples host UTC only for a new COMMIT and never exposes or refreshes it on replay', () => {
+  const clock = vi.fn(() => committedAt);
+  const { owner, picker, request } = openImport(store(clock));
+  expect(clock).not.toHaveBeenCalled();
+  const before = db.serialize();
+  for (const invalid of ['invalid', '2026-02-29T00:00:00.000Z', '2026-11-02T01:02:03Z']) {
+    clock.mockReturnValueOnce(invalid);
+    expect(() => owner.commit(request, verified, picker.revision)).toThrow();
+    expect(db.serialize().equals(before)).toBe(true);
+  }
+  clock.mockClear();
+  const receipt = owner.commit(request, verified, picker.revision);
+  expect(clock).toHaveBeenCalledOnce();
+  expect(receipt).not.toHaveProperty('committedAt');
+  const row = eventRow(request.commandId);
+  expect(s.parseCanonicalObject(row.record_json)).toMatchObject({
+    committedAt,
+    operation: { kind: 'COMMIT' },
+  });
+  reopen();
+  const cold = store(() => {
+    throw Error('recovery cannot consult the clock');
+  });
+  const saved = db.serialize();
+  expect(cold.readPanel()?.receipt).toEqual(receipt);
+  expect(cold.committed(request.commandId)?.receipt).toEqual(receipt);
+  for (const commandId of [request.commandId, randomUUID()]) {
+    expect(cold.commit({ ...request, commandId }, verified, picker.revision)).toEqual(receipt);
+  }
+  expect(eventRow(request.commandId)).toEqual(row);
+  expect(db.serialize().equals(saved)).toBe(true);
+});
+
+it('authenticates the time, rejects malformed signed values and replays legacy commits', () => {
+  const { owner, picker, request } = openImport();
+  const receipt = owner.commit(request, verified, picker.revision);
+  const row = eventRow(request.commandId);
+  const { committedAt: _original, ...legacy } = s.parseCanonicalObject(row.record_json);
+  const identity = readDeviceInstallationIdentity(db, authority.ownerDeviceId)!;
+  const key = createPrivateKey({
+    key: Buffer.from(identity.privateKeyPkcs8Base64, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  // Rebuild both hashes so they cannot mask a missing signature or time check.
+  function replaceTail(body: unknown, signature?: string) {
+    const json = s.canonical(body);
+    const digest = s.sha(json);
+    const bytes = Buffer.from(s.canonical({ purpose: 'SYMBIOSIS_GM_IMPORT_EVENT_V1', body }));
+    db.prepare(
+      'UPDATE gm_import_event SET record_json=?,record_sha256=?,signature=? WHERE request_id=?',
+    ).run(json, digest, signature ?? sign(null, bytes, key).toString('base64'), request.commandId);
+    db.prepare('UPDATE gm_import_head SET record_sha256=? WHERE campaign_id=?').run(
+      digest,
+      authority.campaignId,
+    );
+  }
+  replaceTail(legacy, row.signature);
+  expect(() => owner.committed(request.commandId)).toThrow();
+  for (const malformed of [null, '2026-02-29T00:00:00.000Z', '2026-11-02T01:02:03Z']) {
+    replaceTail({ ...legacy, committedAt: malformed });
+    const corrupt = db.serialize();
+    expect(() => owner.readPanel()).toThrow();
+    expect(() => owner.commit(request, verified, picker.revision)).toThrow();
+    expect(db.serialize().equals(corrupt)).toBe(true);
+  }
+  replaceTail(legacy);
+  reopen();
+  const saved = db.serialize();
+  const cold = store();
+  expect(cold.readPanel()?.receipt).toEqual(receipt);
+  expect(cold.commit(request, verified, picker.revision)).toEqual(receipt);
+  expect(eventRow(request.commandId).record_json).toBe(s.canonical(legacy));
+  expect(db.serialize().equals(saved)).toBe(true);
+});
+
 it('preserves the current GM child across a background parent advance, rejects the stale apply and expires a child after navigation to a different visit', () => {
   const { owner, picker, request } = openImport();
   const original = authority;
@@ -302,6 +388,8 @@ it('rolls back event, head, document and receipt on write failures or a mutable 
     sourceUuid,
   );
   expect(owner.commit(request, verified, picker.revision).status).toBe('PENDING_OWNER_LINK');
+  const saved = eventRow(request.commandId);
+  expect(s.parseCanonicalObject(saved.record_json)).toMatchObject({ committedAt });
 });
 
 it('requires the current GM for candidate, source and outcome reads and fails closed on damaged private documents', () => {

@@ -1980,13 +1980,14 @@ describe('NET-027 whole-batch decision from a real immutable FINAL', () => {
         const profile = readLocalGmProfile(f.db, f.scope.ownerDeviceId)!;
         initializeNetworkInstallation(f.db);
         const parentEntryIdOrNull = randomUUID();
-        const owner = createGmImportStore(f.db, () => ({
+        const authority = () => ({
           ...f.scope,
           masterProfileId: profile.masterProfileId,
           masterAuthorityRevision: profile.masterAuthorityRevision,
           revisions: client.expectedRevisions,
           parentEntryIdOrNull,
-        }));
+        });
+        const owner = createGmImportStore(f.db, authority, () => '2026-11-02T00:00:00.000Z');
         const panel = owner.openPanel(randomUUID())!,
           picker = owner.beginImport(randomUUID(), panel.revision)!;
         const document = f.context.sourcesByRequest.get(f.openRequest.payload.requestId)![0]!

@@ -89,7 +89,7 @@ export function createGmImportApplication(d: {
   available: () => boolean;
   panel: (selected: string | null) => JsonObject;
 }) {
-  const store = createGmImportStore(d.db, d.authority);
+  const store = createGmImportStore(d.db, d.authority, () => new Date().toISOString());
   const currentReview = (cursor: GmImportCursor) =>
     cursor.formId === 'CHR-043' &&
     cursor.origin &&
@@ -174,6 +174,9 @@ export function createGmImportApplication(d: {
         ownerContext: origin.ownerContext,
         originFormId: origin.originFormId,
         returnFormId: origin.returnFormId,
+        selectedCampaignCharacterIdOrNull: cursor.selectedCampaignCharacterIdOrNull,
+        pickerProjectionRevision:
+          authority.revisions.projectionRevision + cursor.revision - (committed ? 1 : 0),
         activeLocalOwnerIdOrNull: null,
         selectedFileOrNull: file ? { name: file.name, sizeBytes: file.bytes.length } : null,
         reportOrNull: report,

@@ -282,6 +282,45 @@ describe('refused GM character import', () => {
     ['ALIAS', 'changed document checksum'],
     ['ALIAS', 'destination correlated with the original command'],
     ['ALIAS', 'changed original receipt on lookup'],
+    ['PANEL', 'live return'],
+    ['PANEL', 'reconnected return'],
+    ['PANEL', 'original lost'],
+    ['PANEL', 'alias lost'],
+    ['PANEL', 'alias lost after observation'],
+    ['PANEL', 'panel before live receipt'],
+    ['PANEL', 'idle result'],
+    ['PANEL', 'idle verification'],
+    ['PANEL', 'idle return'],
+    ['PANEL', 'foreign campaign'],
+    ['PANEL', 'foreign context'],
+    ['PANEL', 'foreign authority'],
+    ['PANEL', 'wrong import'],
+    ['PANEL', 'wrong candidate'],
+    ['PANEL', 'wrong receipt'],
+    ['PANEL', 'wrong command'],
+    ['PANEL', 'wrong source'],
+    ['PANEL', 'wrong checksum'],
+    ['PANEL', 'missing candidate'],
+    ['PANEL', 'ambiguous import'],
+    ['PANEL', 'old projection'],
+    ['PANEL', 'old state'],
+    ['PANEL', 'old actor'],
+    ['PANEL', 'wrong poll'],
+    ['PANEL', 'missing lookup reply'],
+    ['PANEL', 'wrong refusal revisions'],
+    ['PANEL', 'missing original replay'],
+    ['PANEL', 'wrong original revisions'],
+    ['PANEL', 'original changed on second lookup'],
+    ['PANEL', 'dropped refusal'],
+    ['PANEL', 'dropped replay'],
+    ['PANEL', 'return interrupted'],
+    ['PANEL', 'return interrupted with substituted row'],
+    ['PANEL', 'old preview after observed commit'],
+    ['PANEL', 'live refusal after observed commit'],
+    ['PANEL', 'obsolete destination after preview refresh'],
+    ['PANEL', 'obsolete poll after preview refresh'],
+    ['PANEL', 'obsolete resume after preview refresh'],
+    ['PANEL', 'omitted replay after previous delivery'],
   ] as const)(
     'resolves %s for %s using the pending browser request and the currently owned signed import view',
     async (operation, scenario) => {
@@ -331,6 +370,7 @@ describe('refused GM character import', () => {
           context = contextId,
           authorityRevision = 1,
           committed: JsonObject | null = null,
+          pickerRevision = formId === 'CHR-043' ? projectionRevision : 8,
         ) => {
           const revisions = {
             stateRevision: committed ? 5 : 4,
@@ -388,6 +428,8 @@ describe('refused GM character import', () => {
                     importId: id,
                     ownerContext: 'GM_IMPORT_CANDIDATE',
                     originFormId: 'GM-002',
+                    selectedCampaignCharacterIdOrNull: null,
+                    pickerProjectionRevision: pickerRevision,
                     returnFormId: 'GM-002',
                     activeLocalOwnerIdOrNull: null,
                     selectedFileOrNull:
@@ -418,14 +460,18 @@ describe('refused GM character import', () => {
           );
         } else {
           show('CHR-044', 9, lastSent()['operationId']!, 'FORM_ACTION');
-          expect(connection.requestFormAction('CHR-044::CTA::001')).toEqual({ ok: true });
-          show('CHR-045', 10, lastSent()['navigationRequestId']!, 'FORM_ACTION');
-          expect(connection.requestFormAction('CHR-045::CTA::004')).toEqual({ ok: true });
+          if (scenario !== 'idle verification') {
+            expect(connection.requestFormAction('CHR-044::CTA::001')).toEqual({ ok: true });
+            show('CHR-045', 10, lastSent()['navigationRequestId']!, 'FORM_ACTION');
+          }
+          const idle = scenario.startsWith('idle ');
+          if (!idle)
+            expect(connection.requestFormAction('CHR-045::CTA::004')).toEqual({ ok: true });
           const terminalId = lastSent()['commandId'];
-          expect(terminalId).toBeTypeOf('string');
-          if (operation === 'ALIAS') {
-            const originalId = uuid(21);
-            expect(terminalId).not.toBe(originalId);
+          if (!idle) expect(terminalId).toBeTypeOf('string');
+          if (operation === 'ALIAS' || operation === 'PANEL') {
+            const originalId = scenario === 'original lost' ? terminalId! : uuid(21);
+            if (scenario !== 'original lost') expect(terminalId).not.toBe(originalId);
             const result = {
               importId,
               candidateId: uuid(22),
@@ -454,6 +500,265 @@ describe('refused GM character import', () => {
                   receipt: value,
                 }),
               );
+            if (operation === 'PANEL') {
+              const poll = 'network-gm-view:' + '3'.repeat(64);
+              const frame = {
+                stateRevision: scenario === 'old state' ? 3 : 4,
+                projectionRevision: scenario === 'old projection' ? 9 : 10,
+                actorVisibilityRevision: scenario === 'old actor' ? 2 : 3,
+              };
+              const panel = (
+                reason: 'HOST_SYSTEM_EVENT' | 'RECONNECT' | 'COMMAND_DESTINATION',
+                correlationId: string,
+                changed = false,
+              ) => {
+                const campaign = scenario === 'foreign campaign' ? uuid(31) : campaignId;
+                const row = {
+                  ...result,
+                  name: 'Preview',
+                  importId: scenario === 'wrong import' ? uuid(33) : importId,
+                  commandId: scenario === 'wrong command' ? uuid(34) : originalId,
+                  candidateId:
+                    scenario === 'wrong candidate' || changed ? uuid(35) : result.candidateId,
+                  receiptId: scenario === 'wrong receipt' ? uuid(36) : result.receiptId,
+                  sourceUuid: scenario === 'wrong source' ? 'other' : report.sourceUuid,
+                  documentChecksum: scenario === 'wrong checksum' ? '2'.repeat(64) : checksum,
+                };
+                const rows = scenario === 'missing candidate' ? [] : [row];
+                if (scenario === 'ambiguous import')
+                  rows.push({
+                    ...row,
+                    candidateId: uuid(37),
+                    receiptId: uuid(38),
+                    commandId: uuid(39),
+                    sourceUuid: 'another',
+                  });
+                if (reason === 'RECONNECT')
+                  currentSocket().message(
+                    checkedHostTextV2({
+                      protocolVersion: 2,
+                      messageType: 'session.reconnect.capabilities',
+                      reconnectRequestId: correlationId,
+                      revisions: frame,
+                      executableWorkflowCommandIds: ['UI-CMD-CHAR-IMPORT-COMMIT'],
+                    }),
+                  );
+                currentSocket().message(
+                  checkedHostTextV2({
+                    protocolVersion: 2,
+                    messageType: 'projection.snapshot',
+                    projectionRole: 'gm',
+                    revisions: frame,
+                    presentation: {
+                      assignment: { reason, correlationId },
+                      layers: [],
+                      base: {
+                        formId: 'GM-002',
+                        formType: 'screen',
+                        routeTemplate: '/master/campaigns/:campaignId/gm-operations/gm-002',
+                        routeBindings: [
+                          { parameterIndex: 0, source: 'inherited', value: campaign },
+                        ],
+                        availableActionKeys: ['GM-002::CTA::005', 'GM-002::CTA::006'],
+                        roleFilteredPayload: {
+                          formId: 'GM-002',
+                          ...frame,
+                          safeBoundary: true,
+                          campaignId: campaign,
+                          contextId: scenario === 'foreign context' ? uuid(32) : contextId,
+                          masterAuthorityRevision: scenario === 'foreign authority' ? 2 : 1,
+                          campaignStatus: 'PAUSED',
+                          characters: [],
+                          characterPanelVariant: 'EMPTY_NO_CHARACTER',
+                          selectedCampaignCharacterIdOrNull: null,
+                          selectedCharacterOrNull: null,
+                          pendingCandidates: rows,
+                        },
+                      },
+                    },
+                  }),
+                );
+              };
+              const committed = (reason: 'HOST_SYSTEM_EVENT' | 'COMMAND_DESTINATION') =>
+                show(
+                  'CHR-045',
+                  11,
+                  reason === 'HOST_SYSTEM_EVENT' ? poll : terminalId!,
+                  reason,
+                  importId,
+                  contextId,
+                  1,
+                  result,
+                );
+              const reject = () =>
+                expect(states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
+              const lookup = (id: string) => {
+                currentSocket().serverClose(1006, 'lost response');
+                expect(connection.reconnect()).toEqual({ ok: true });
+                const resume = open();
+                expect(resume.unacknowledgedCommandIds).toEqual([id]);
+                return resume.reconnectRequestId;
+              };
+              const missing = () =>
+                currentSocket().message(
+                  JSON.stringify({
+                    messageType: 'command.refusal',
+                    protocolVersion: 1,
+                    commandId: terminalId,
+                    revisions: scenario === 'wrong refusal revisions' ? receipt.revisions : frame,
+                    lastLifecycleState: null,
+                    refusal: { code: 'GUARD_REJECTED' },
+                  }),
+                );
+              const sent = () =>
+                DecoderFakeWebSocket.instances
+                  .flatMap((s) => s.sent)
+                  .filter(
+                    (msg) => (JSON.parse(msg) as JsonObject)['messageType'] === 'command.request',
+                  );
+              const before = sent();
+              if (idle) {
+                if (scenario === 'idle return') panel('HOST_SYSTEM_EVENT', poll);
+                else {
+                  committed('HOST_SYSTEM_EVENT');
+                  expect(sent()).toEqual(before);
+                  expect(states.at(-1)).toMatchObject({
+                    kind: 'ready',
+                    snapshot: {
+                      formId: 'CHR-045',
+                      availableActionKeys: ['CHR-045::CTA::003'],
+                      projection: { committedReceiptOrNull: result, selectedFileOrNull: null },
+                    },
+                  });
+                  return;
+                }
+              } else if (scenario === 'live refusal after observed commit') {
+                committed('HOST_SYSTEM_EVENT');
+                expect(states.at(-1)?.kind).toBe('ready');
+                missing();
+                return reject();
+              } else if (scenario.startsWith('obsolete ')) {
+                show('CHR-045', 12, poll, 'HOST_SYSTEM_EVENT', importId, contextId, 1, null, 10);
+                expect(states.at(-1)).toMatchObject({
+                  kind: 'ready',
+                  snapshot: {
+                    formId: 'CHR-045',
+                    availableActionKeys: [],
+                    revisions: { projectionRevision: 12 },
+                  },
+                });
+                if (scenario === 'obsolete poll after preview refresh')
+                  committed('HOST_SYSTEM_EVENT');
+                else if (scenario === 'obsolete resume after preview refresh') {
+                  const resume = lookup(terminalId!);
+                  missing();
+                  panel('RECONNECT', resume);
+                } else {
+                  deliver();
+                  committed('COMMAND_DESTINATION');
+                }
+                return reject();
+              } else if (scenario === 'old preview after observed commit') {
+                committed('HOST_SYSTEM_EVENT');
+                expect(states.at(-1)?.kind).toBe('ready');
+                show('CHR-045', 10, poll, 'HOST_SYSTEM_EVENT');
+                return reject();
+              } else if (scenario === 'omitted replay after previous delivery') {
+                deliver();
+                const resume = lookup(originalId);
+                panel('RECONNECT', resume);
+                expect(sent()).toEqual(before);
+                return reject();
+              } else if (scenario === 'panel before live receipt') {
+                panel('HOST_SYSTEM_EVENT', poll);
+                expect(states.at(-1)).toMatchObject({
+                  kind: 'ready',
+                  snapshot: { formId: 'CHR-045', availableActionKeys: [] },
+                });
+                deliver();
+                panel('COMMAND_DESTINATION', terminalId!);
+              } else if (scenario === 'original lost') {
+                const id = lookup(originalId);
+                deliver();
+                panel('RECONNECT', id);
+              } else if (
+                [
+                  'alias lost',
+                  'alias lost after observation',
+                  'missing lookup reply',
+                  'wrong refusal revisions',
+                  'missing original replay',
+                  'wrong original revisions',
+                  'original changed on second lookup',
+                  'dropped refusal',
+                  'dropped replay',
+                ].includes(scenario)
+              ) {
+                if (scenario === 'alias lost after observation') committed('HOST_SYSTEM_EVENT');
+                let id = lookup(terminalId!);
+                if (scenario !== 'missing lookup reply') missing();
+                if (scenario === 'dropped refusal') {
+                  id = lookup(terminalId!);
+                  missing();
+                }
+                const first = currentSocket();
+                panel('RECONNECT', id);
+                expect(sent()).toEqual(before);
+                if (scenario === 'wrong refusal revisions' || scenario === 'missing lookup reply')
+                  return reject();
+                expect(states.at(-1)?.kind).not.toBe('protocol-error');
+                expect(currentSocket()).not.toBe(first);
+                const original = open();
+                expect(original.unacknowledgedCommandIds).toEqual([originalId]);
+                let requestId = original.reconnectRequestId;
+                if (scenario === 'wrong original revisions') {
+                  deliver('command.replay', { ...receipt, revisions: frame });
+                  return reject();
+                }
+                if (scenario !== 'missing original replay') deliver();
+                if (scenario === 'dropped replay') {
+                  requestId = lookup(originalId);
+                  deliver();
+                }
+                panel('RECONNECT', requestId, scenario === 'original changed on second lookup');
+                if (
+                  scenario === 'missing original replay' ||
+                  scenario === 'original changed on second lookup'
+                )
+                  return reject();
+              } else {
+                deliver();
+                committed('COMMAND_DESTINATION');
+                expect(states.at(-1)?.kind).toBe('ready');
+                if (
+                  scenario === 'reconnected return' ||
+                  scenario.startsWith('return interrupted')
+                ) {
+                  if (scenario !== 'reconnected return')
+                    expect(connection.requestFormAction('CHR-045::CTA::003')).toEqual({ ok: true });
+                  ws.serverClose(1006, 'panel changed while offline');
+                  expect(connection.reconnect()).toEqual({ ok: true });
+                  const resume = open();
+                  expect(resume.unacknowledgedCommandIds).toEqual([]);
+                  const substituted = scenario === 'return interrupted with substituted row';
+                  panel('RECONNECT', resume.reconnectRequestId, substituted);
+                  if (substituted) return reject();
+                } else {
+                  panel('HOST_SYSTEM_EVENT', scenario === 'wrong poll' ? uuid(40) : poll);
+                  if (scenario !== 'live return') return reject();
+                }
+              }
+              expect(sent()).toEqual(before);
+              expect(states.at(-1)).toMatchObject({
+                kind: 'ready',
+                snapshot: {
+                  formId: 'GM-002',
+                  availableActionKeys: ['GM-002::CTA::005', 'GM-002::CTA::006'],
+                  projection: { pendingCandidates: [{ ...result, name: 'Preview' }] },
+                },
+              });
+              return;
+            }
             if (
               scenario === 'ordinary result with a different command' ||
               scenario === 'changed document checksum'
@@ -524,7 +829,10 @@ describe('refused GM character import', () => {
                   messageType: 'command.refusal',
                   protocolVersion: 1,
                   commandId: terminalId,
-                  revisions: receipt.revisions,
+                  revisions:
+                    scenario === 'uncommitted picker after lost delivery'
+                      ? { stateRevision: 4, projectionRevision: 8, actorVisibilityRevision: 3 }
+                      : receipt.revisions,
                   lastLifecycleState: null,
                   refusal: { code: 'GUARD_REJECTED' },
                 }),

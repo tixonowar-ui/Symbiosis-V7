@@ -6,8 +6,10 @@ import type { ConfirmedProjectionSnapshot } from '../../ws-client.js';
 import {
   GM_IMPORT_COMMAND,
   gmImportCommitRequest,
+  gmImportCommitObservation,
   gmImportDestinationMatches,
   gmImportNavigationMatches,
+  gmImportPeerCommit,
   gmImportReadAdvanced,
   gmImportReceiptMatches,
   gmImportRefreshMatches,
@@ -25,6 +27,7 @@ const p = {
   ownerContext: 'GM_IMPORT_CANDIDATE',
   originFormId: 'GM-002',
   returnFormId: 'GM-002',
+  selectedCampaignCharacterIdOrNull: null,
   activeLocalOwnerIdOrNull: null,
   selectedFileOrNull: { name: 'character.json', sizeBytes: 379 },
   committedReceiptOrNull: null,
@@ -72,6 +75,11 @@ function view(
       ...p,
       formId,
       ...vector,
+      pickerProjectionRevision:
+        formId === 'CHR-043'
+          ? vector.projectionRevision
+          : vector.projectionRevision -
+            (formId === 'CHR-044' ? 1 : fields['committedReceiptOrNull'] ? 3 : 2),
       reportOrNull: formId === 'CHR-043' ? null : report,
       selectedFileOrNull: formId === 'CHR-043' ? null : p.selectedFileOrNull,
       ...fields,
@@ -90,6 +98,114 @@ function view(
 }
 
 describe('GM character import browser confirmation', () => {
+  it('accepts a peer replay when the parent advanced by the cost of a reselection', () => {
+    const source = view('CHR-045', revisions, { pickerProjectionRevision: 14 });
+    const request = gmImportCommitRequest(source, uuid(26));
+    const peer = view('CHR-045', receipt.revisions, {
+      pickerProjectionRevision: 16,
+      selectedFileOrNull: null,
+      committedReceiptOrNull: result,
+    });
+    expect(gmImportReceiptMatches(receipt, request, source, 'command.replay')).toBe(true);
+    expect(gmImportCommitObservation(source, request, peer)?.originalCommandId).toBe(
+      result.commandId,
+    );
+    expect(gmImportDestinationMatches(source, peer, receipt, request.commandId)).toBe(true);
+    expect(gmImportDestinationMatches(source, peer, receipt, result.commandId)).toBe(false);
+    const stale = view(
+      'CHR-045',
+      { ...receipt.revisions, projectionRevision: 17 },
+      {
+        pickerProjectionRevision: 14,
+        selectedFileOrNull: null,
+        committedReceiptOrNull: result,
+      },
+    );
+    expect(gmImportCommitObservation(source, request, stale)).toBeNull();
+    expect(gmImportDestinationMatches(source, stale, receipt, request.commandId)).toBe(false);
+  });
+  it.each([
+    [4, 2],
+    [2, 4],
+    [4, 4],
+  ])('normalizes %i local reads and %i peer reads to the same signed picker', (local, peer) => {
+    const pickerProjectionRevision = 14;
+    const preview = view(
+      'CHR-045',
+      { ...revisions, projectionRevision: pickerProjectionRevision + local },
+      { pickerProjectionRevision },
+    );
+    const committed = view(
+      'CHR-045',
+      {
+        ...revisions,
+        stateRevision: 5,
+        projectionRevision: pickerProjectionRevision + peer + 1,
+      },
+      { pickerProjectionRevision, selectedFileOrNull: null, committedReceiptOrNull: result },
+    );
+    const record = { ...receipt, revisions: committed.revisions };
+    expect(gmImportPeerCommit(preview, committed)).toBe(true);
+    expect(gmImportResumeProof(preview, true)(committed)).toBe(true);
+    expect(gmImportResumeProof(preview)(committed)).toBe(false);
+    expect(gmImportDestinationMatches(preview, committed, record)).toBe(local === peer);
+    const returned = (delta: number, hasCandidate = true): ConfirmedProjectionSnapshot => {
+      const current = { ...revisions, projectionRevision: pickerProjectionRevision + 2 + delta };
+      return {
+        ...preview,
+        formId: 'GM-002',
+        availableActionKeys: ['GM-002::CTA::005', 'GM-002::CTA::006'],
+        revisions: current,
+        projection: {
+          formId: 'GM-002',
+          contextId: p.contextId,
+          campaignId: p.campaignId,
+          masterAuthorityRevision: p.masterAuthorityRevision,
+          safeBoundary: true,
+          ...current,
+          pendingCandidates: hasCandidate ? [{ ...result, name: 'Ива' }] : [],
+          characters: [],
+          campaignStatus: 'PAUSED',
+          characterPanelVariant: 'EMPTY_NO_CHARACTER',
+          selectedCampaignCharacterIdOrNull: null,
+          selectedCharacterOrNull: null,
+        },
+      };
+    };
+    const resume = gmImportResumeProof(committed);
+    const picker = view('CHR-043', revisions, { pickerProjectionRevision });
+    const cancel: FormActionIntentV2Message = {
+      messageType: 'navigation.form-action',
+      protocolVersion: 2,
+      navigationRequestId: uuid(20),
+      sourceFormId: 'CHR-043',
+      actionKey: 'CHR-043::CTA::004',
+      expectedProjectionRevision: revisions.projectionRevision,
+    };
+    const cancelled = (delta: number) => returned(delta, false);
+    expect(gmImportNavigationMatches(picker, cancelled(-1), cancel)).toBe(true);
+    expect(gmImportNavigationMatches(picker, cancelled(-2), cancel)).toBe(false);
+    expect(gmImportNavigationMatches(picker, returned(0), cancel)).toBe(false);
+    for (const delta of [-1, 0, 1]) {
+      expect(resume(returned(delta))).toBe(delta >= 0);
+      expect(gmImportPeerCommit(preview, returned(delta))).toBe(delta >= 0);
+      expect(gmImportPeerCommit(committed, returned(delta))).toBe(delta >= 0);
+    }
+    const selected = view('CHR-045', committed.revisions, {
+      pickerProjectionRevision,
+      selectedFileOrNull: null,
+      committedReceiptOrNull: result,
+      selectedCampaignCharacterIdOrNull: uuid(20),
+    });
+    expect(gmImportPeerCommit(selected, returned(0))).toBe(false);
+    expect(gmImportResumeProof(selected)(returned(0))).toBe(false);
+    const other = view('CHR-045', preview.revisions, {
+      pickerProjectionRevision,
+      reportOrNull: { ...report, checksum: 'f'.repeat(64) },
+    });
+    expect(gmImportPeerCommit(other, committed)).toBe(false);
+    expect(gmImportPeerCommit(other, returned(0))).toBe(false);
+  });
   it('binds the commit and destination to one exact receipt, document, authority and revision vector', () => {
     const source = view('CHR-045'),
       request = gmImportCommitRequest(source, result.commandId);
@@ -182,7 +298,9 @@ describe('GM character import browser confirmation', () => {
     ).toBe(false);
   });
   it('recovers the signed durable picker after a refused or absent precommit, and pins an already committed receipt', () => {
-    const before = gmImportResumeProof(view('CHR-045'));
+    const before = gmImportResumeProof(
+      view('CHR-045', revisions, { pickerProjectionRevision: 14 }),
+    );
     const picker = (fields: JsonObject = {}) =>
       view('CHR-043', { ...revisions, projectionRevision: 14 }, fields);
     expect(before(picker())).toBe(true);
