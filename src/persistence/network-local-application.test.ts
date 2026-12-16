@@ -77,6 +77,35 @@ const open = (filename = ':memory:') => {
   dbs.push(db);
   return db;
 };
+it('reuses the complete set of identity queries across successive IDs on the current schema', () => {
+  const db = open();
+  bootstrapDeviceIdentity(db);
+  const prepare = vi.spyOn(db, 'prepare');
+  try {
+    const identityQueries = () =>
+      prepare.mock.calls
+        .map(([sql]) => sql)
+        .filter((sql) => /^SELECT 1 FROM \w+ WHERE \w+=\? LIMIT 1$/u.test(sql));
+    networkApplicationStorage.assertUnusedOutsideNpc(db, randomUUID());
+    const initial = identityQueries();
+    expect(initial).toEqual(
+      expect.arrayContaining([
+        'SELECT 1 FROM gm_import_event WHERE request_id=? LIMIT 1',
+        'SELECT 1 FROM gm_import_event WHERE opened_import_id=? LIMIT 1',
+        'SELECT 1 FROM gm_import_candidate WHERE candidate_id=? LIMIT 1',
+        'SELECT 1 FROM gm_import_candidate WHERE receipt_id=? LIMIT 1',
+      ]),
+    );
+    expect(new Set(initial).size).toBe(initial.length);
+    // Both passes run in the same JavaScript job, before weak references may expire.
+    prepare.mockClear();
+    networkApplicationStorage.assertUnusedOutsideNpc(db, randomUUID());
+    expect(identityQueries()).toHaveLength(0);
+  } finally {
+    prepare.mockRestore();
+  }
+});
+
 function setup(filename = ':memory:') {
   const db = open(filename),
     ownerDeviceId = bootstrapDeviceIdentity(db),
