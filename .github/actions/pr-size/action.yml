@@ -1,11 +1,5 @@
 name: PR size
-
-on:
-  pull_request:
-    branches: [main]
-
-permissions:
-  contents: read
+description: Check the merge parents and enforce the authoring budgets for pull requests
 
 # One task = one minimal diff (AGENTS.md section 6). This guards against a
 # "rebuild the whole app" PR slipping past review by being too large to read.
@@ -155,114 +149,118 @@ permissions:
 # raise code additions. The measured complete #187 D+E candidate adds 16958
 # code lines in 32 files (68 total); 20000 leaves about 18% for review fixes.
 # Every other axis and the explicit ~6000-line review-scope disclosure remain.
-jobs:
-  size:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+runs:
+  using: composite
+  steps:
+    - name: Measure hand-written change
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        MAX_CODE_ADDED: 20000
+        MAX_CODE_DELETED: 1500
+        MAX_CODE_FILES: 42
+        MAX_TEST_DELETED: 400
+        MAX_DOC_LINES: 3000
+        MAX_ARTIFACT_LINES: 2000
+        MAX_TOTAL_FILES: 90
+      run: |
+        if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+          echo "Push to main has no pull request to measure"
+          exit 0
+        fi
+        test "$GITHUB_EVENT_NAME" = pull_request
+        test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $BASE_SHA $HEAD_SHA"
 
-      - name: Measure hand-written change
-        shell: bash
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          MAX_CODE_ADDED: 20000
-          MAX_CODE_DELETED: 1500
-          MAX_CODE_FILES: 42
-          MAX_TEST_DELETED: 400
-          MAX_DOC_LINES: 3000
-          MAX_ARTIFACT_LINES: 2000
-          MAX_TOTAL_FILES: 90
-        run: |
-          # Historical #197 exception; its code limit now equals the global limit.
-          if [ "$PR_NUMBER" = "185" ]; then MAX_CODE_ADDED=20000; fi
-          # Issue #201: the owner authorized the complete #172 runtime only in PR #202.
-          if [ "$PR_NUMBER" = "202" ]; then
-            MAX_CODE_ADDED=20000
-            MAX_CODE_FILES=55
-          fi
+        # Historical #197 exception; its code limit now equals the global limit.
+        if [ "$PR_NUMBER" = "185" ]; then MAX_CODE_ADDED=20000; fi
+        # Issue #201: the owner authorized the complete #172 runtime only in PR #202.
+        if [ "$PR_NUMBER" = "202" ]; then
+          MAX_CODE_ADDED=20000
+          MAX_CODE_FILES=55
+        fi
 
-          base="${{ github.event.pull_request.base.sha }}"
-          head="${{ github.event.pull_request.head.sha }}"
-          git fetch --no-tags origin "$base" "$head"
+        base="$BASE_SHA"
+        head="$HEAD_SHA"
+        git fetch --no-tags origin "$base" "$head"
 
-          # Measure from the merge base, not from the base branch tip. A plain
-          # two-dot diff against a main that moved ahead reports everything the
-          # branch is missing as deletions: this very PR was first failed by its
-          # own gate for "deleting" the 3686 lines #121 had merged meanwhile.
-          # The merge base is the only point against which a branch's own change
-          # is what it is, whether or not the branch is up to date.
-          merge_base=$(git merge-base "$base" "$head") || {
-            echo "::error::cannot determine the merge base of $base and $head"
-            exit 1
-          }
-          echo "measuring $merge_base..$head"
+        # Measure from the merge base, not from the base branch tip. A plain
+        # two-dot diff against a main that moved ahead reports everything the
+        # branch is missing as deletions: this very PR was first failed by its
+        # own gate for "deleting" the 3686 lines #121 had merged meanwhile.
+        # The merge base is the only point against which a branch's own change
+        # is what it is, whether or not the branch is up to date.
+        merge_base=$(git merge-base "$base" "$head") || {
+          echo "::error::cannot determine the merge base of $base and $head"
+          exit 1
+        }
+        echo "measuring $merge_base..$head"
 
-          stat=$(git diff --numstat "$merge_base" "$head" -- . \
-                 ':(exclude)generated/**' ':(exclude)package-lock.json')
+        stat=$(git diff --numstat "$merge_base" "$head" -- . \
+               ':(exclude)generated/**' ':(exclude)package-lock.json')
 
-          if [ -z "$stat" ]; then
-            echo "no hand-written changes"
-            exit 0
-          fi
+        if [ -z "$stat" ]; then
+          echo "no hand-written changes"
+          exit 0
+        fi
 
-          # Classification lives in one awk pass so a path is bucketed exactly
-          # once. Binary files report "-" instead of a count; awk reads that as
-          # zero, which is what we want — a binary blob has no reviewable lines.
-          #
-          # artifacts/ is tested first on purpose: the delivered atlas ships as
-          # both .json and .md, and neither is project documentation. Ordering
-          # this branch after the .md test would file half a delivery under
-          # docs and the other half under code.
-          set -- $(echo "$stat" | awk -F'\t' '
-            {
-              added = $1 + 0
-              deleted = $2 + 0
-              total_files++
-              if ($3 ~ /^artifacts\//) {
-                artifact_lines += added + deleted; next
-              }
-              if ($3 ~ /\.(md|txt)$/) {
-                doc_lines += added + deleted; next
-              }
-              if ($3 ~ /(^|\/)tests\// || $3 ~ /\.(test|spec)\.tsx?$/) {
-                test_added += added; test_deleted += deleted
-                test_files++; next
-              }
-              code_added += added; code_deleted += deleted
-              code_files++
+        # Classification lives in one awk pass so a path is bucketed exactly
+        # once. Binary files report "-" instead of a count; awk reads that as
+        # zero, which is what we want — a binary blob has no reviewable lines.
+        #
+        # artifacts/ is tested first on purpose: the delivered atlas ships as
+        # both .json and .md, and neither is project documentation. Ordering
+        # this branch after the .md test would file half a delivery under
+        # docs and the other half under code.
+        counts=$(echo "$stat" | awk -F'\t' '
+          {
+            added = $1 + 0
+            deleted = $2 + 0
+            total_files++
+            if ($3 ~ /^artifacts\//) {
+              artifact_lines += added + deleted; next
             }
-            END {
-              printf "%d %d %d %d %d %d %d %d %d\n",
-                code_files+0, code_added+0, code_deleted+0,
-                test_files+0, test_added+0, test_deleted+0,
-                doc_lines+0, artifact_lines+0, total_files+0
-            }')
-          code_files=$1; code_added=$2; code_deleted=$3
-          test_files=$4; test_added=$5; test_deleted=$6
-          doc_lines=$7; artifact_lines=$8; total_files=$9
+            if ($3 ~ /\.(md|txt)$/) {
+              doc_lines += added + deleted; next
+            }
+            if ($3 ~ /(^|\/)tests\// || $3 ~ /\.(test|spec)\.tsx?$/) {
+              test_added += added; test_deleted += deleted
+              test_files++; next
+            }
+            code_added += added; code_deleted += deleted
+            code_files++
+          }
+          END {
+            printf "%d %d %d %d %d %d %d %d %d\n",
+              code_files+0, code_added+0, code_deleted+0,
+              test_files+0, test_added+0, test_deleted+0,
+              doc_lines+0, artifact_lines+0, total_files+0
+          }')
+        pattern='^[0-9]+( [0-9]+){8}$'
+        [[ "$counts" =~ $pattern ]]
+        read -r code_files code_added code_deleted test_files test_added test_deleted \
+          doc_lines artifact_lines total_files <<< "$counts"
 
-          echo "code:  $code_files files (limit $MAX_CODE_FILES), +$code_added (limit $MAX_CODE_ADDED), -$code_deleted (limit $MAX_CODE_DELETED)"
-          echo "tests: $test_files files, +$test_added (no limit), -$test_deleted (limit $MAX_TEST_DELETED)"
-          echo "docs:  $doc_lines lines (limit $MAX_DOC_LINES)"
-          echo "artifacts: $artifact_lines lines (limit $MAX_ARTIFACT_LINES)"
-          echo "total: $total_files files (limit $MAX_TOTAL_FILES)"
-          echo
-          echo "$stat" | sort -k3
+        echo "code:  $code_files files (limit $MAX_CODE_FILES), +$code_added (limit $MAX_CODE_ADDED), -$code_deleted (limit $MAX_CODE_DELETED)"
+        echo "tests: $test_files files, +$test_added (no limit), -$test_deleted (limit $MAX_TEST_DELETED)"
+        echo "docs:  $doc_lines lines (limit $MAX_DOC_LINES)"
+        echo "artifacts: $artifact_lines lines (limit $MAX_ARTIFACT_LINES)"
+        echo "total: $total_files files (limit $MAX_TOTAL_FILES)"
+        echo
+        echo "$stat" | sort -k3
 
-          over=""
-          [ "$code_files" -gt "$MAX_CODE_FILES" ] && over="$over code-files"
-          [ "$code_added" -gt "$MAX_CODE_ADDED" ] && over="$over code-added"
-          [ "$code_deleted" -gt "$MAX_CODE_DELETED" ] && over="$over code-deleted"
-          [ "$test_deleted" -gt "$MAX_TEST_DELETED" ] && over="$over test-deleted"
-          [ "$doc_lines" -gt "$MAX_DOC_LINES" ] && over="$over doc-lines"
-          [ "$artifact_lines" -gt "$MAX_ARTIFACT_LINES" ] && over="$over artifact-lines"
-          [ "$total_files" -gt "$MAX_TOTAL_FILES" ] && over="$over total-files"
+        over=""
+        [ "$code_files" -gt "$MAX_CODE_FILES" ] && over="$over code-files"
+        [ "$code_added" -gt "$MAX_CODE_ADDED" ] && over="$over code-added"
+        [ "$code_deleted" -gt "$MAX_CODE_DELETED" ] && over="$over code-deleted"
+        [ "$test_deleted" -gt "$MAX_TEST_DELETED" ] && over="$over test-deleted"
+        [ "$doc_lines" -gt "$MAX_DOC_LINES" ] && over="$over doc-lines"
+        [ "$artifact_lines" -gt "$MAX_ARTIFACT_LINES" ] && over="$over artifact-lines"
+        [ "$total_files" -gt "$MAX_TOTAL_FILES" ] && over="$over total-files"
 
-          if [ -n "$over" ]; then
-            echo "::error::PR exceeds the size limit ($over). Split it, or explain in the PR why it cannot be split and ask the owner to override."
-            exit 1
-          fi
-          echo "within limits"
+        if [ -n "$over" ]; then
+          echo "::error::PR exceeds the size limit ($over). Split it, or explain in the PR why it cannot be split and ask the owner to override."
+          exit 1
+        fi
+        echo "within limits"

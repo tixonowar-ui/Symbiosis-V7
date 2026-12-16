@@ -14,57 +14,21 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    # Windows is the target platform (ADR 0001), so checks run where the code
-    # will actually live. It also catches line-ending regressions that a Linux
-    # runner would silently pass.
+  vitest:
     runs-on: windows-latest
     timeout-minutes: 150
-
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      tree: ${{ steps.source.outputs.tree }}
+      checked: ${{ steps.suite.outcome }}
+      tests: ${{ steps.report.outputs.tests }}
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
         with:
-          node-version-file: .nvmrc
-          cache: npm
-
-      - name: Install
-        run: npm ci
-
-      # Install scripts are decided per package via `allowScripts` in
-      # package.json, not switched off globally. A dependency that nobody ruled
-      # on is only a warning in npm's output, which is easy to miss — so it
-      # fails here instead. See ADR 0002.
-      - name: Every install script is ruled on
-        shell: bash
-        run: |
-          pending=$(npm approve-scripts --allow-scripts-pending --json)
-          count=$(node -e "process.stdout.write(String((JSON.parse(process.argv[1]).allowScripts ?? []).length))" "$pending")
-          if [ "$count" != "0" ]; then
-            echo "::error::$count dependency package(s) have install scripts with no decision in package.json > allowScripts. Decide explicitly: false to deny, true to allow, and say why in the PR."
-            echo "$pending"
-            exit 1
-          fi
-          echo "all install scripts are ruled on"
-
-      # The runner ships Visual Studio Build Tools and Python, so a native
-      # rebuild would succeed here and hide the fact that it fails on a
-      # developer machine. Fail if better-sqlite3 was compiled instead of
-      # using its bundled prebuild — see ADR 0002.
-      - name: No native build happened
-        shell: bash
-        run: |
-          if [ -d node_modules/better-sqlite3/build ]; then
-            echo "::error::better-sqlite3 was compiled from source. The bundled prebuild should have been used; check allowScripts in package.json."
-            exit 1
-          fi
-          node -e "const D=require('better-sqlite3');const db=new D(':memory:');db.exec('create table t(a int)');db.close();console.log('better-sqlite3 loads from prebuild')"
-
-      # Artifacts are read-only sources of truth. If they drifted, nothing
-      # downstream can be trusted, so this runs before anything else.
-      - name: Checksums
-        run: npm run checksums:verify
+          ref: ${{ github.sha }}
+      - id: source
+        uses: ./.github/actions/checked-tree
+      - uses: ./.github/actions/windows-setup
 
       - name: Typecheck
         run: npm run typecheck
@@ -87,7 +51,8 @@ jobs:
       - name: Committed pipeline output is current
         shell: bash
         run: |
-          if [ -n "$(git status --porcelain -- generated/)" ]; then
+          status=$(git status --porcelain -- generated/)
+          if [ -n "$status" ]; then
             echo "::error::generated/ changed after running the import."
             echo "Either commit the rebuilt output, or the pipeline is not deterministic."
             git --no-pager diff --stat -- generated/
@@ -100,16 +65,73 @@ jobs:
         run: npm run traceability:verify
 
       - name: Tests
-        run: npm test
+        id: suite
+        shell: bash
+        run: |
+          test ! -e reports/vitest-ci.json
+          npm test -- --reporter=default --reporter=github-actions --reporter=json --outputFile=reports/vitest-ci.json
+      - name: Check Vitest results
+        id: report
+        run: node tools/ci/verify.ts vitest reports/vitest-ci.json
 
       - name: Cross-registry validation
         run: npm run validate
 
+      - name: Upload Vitest results
+        if: ${{ !cancelled() && (steps.suite.outcome == 'success' || steps.suite.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-results-${{ github.run_attempt }}
+          path: reports/vitest-ci.json
+          if-no-files-found: error
+          retention-days: 14
+
+  e2e:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      tree: ${{ steps.source.outputs.tree }}
+      checked: ${{ steps.e2e.outcome }}
+      tests: ${{ steps.report.outputs.tests }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - id: source
+        uses: ./.github/actions/checked-tree
+      - uses: ./.github/actions/windows-setup
+      - name: Import for Chrome
+        run: npm run import
+
+      # Stable output can still differ from the version committed in the PR.
+      # Keep this independent gate as well as the full byte comparison above.
+      - name: Committed pipeline output is current
+        shell: bash
+        run: |
+          status=$(git status --porcelain -- generated/)
+          if [ -n "$status" ]; then
+            echo "::error::generated/ changed after running the import."
+            echo "Either commit the rebuilt output, or the pipeline is not deterministic."
+            git --no-pager diff --stat -- generated/
+            git status --porcelain -- generated/
+            exit 1
+          fi
+          echo "generated/ matches the committed output"
+
       - name: E2E
         id: e2e
-        # Builds the production client; fixtures start isolated real hosts.
-        # The tests use Chrome supplied by the Windows runner.
-        run: npm run test:e2e
+        # Builds production once, then starts isolated real hosts in system Chrome.
+        shell: bash
+        env:
+          SYMBIOSIS_E2E_REPORT: reports/playwright-ci.json
+        run: |
+          test ! -e "$SYMBIOSIS_E2E_REPORT"
+          npm run test:e2e
+          test -s reports/playwright-report/index.html
+      - name: Check Chrome results
+        id: report
+        run: node tools/ci/verify.ts e2e reports/playwright-ci.json
 
       # A successful retry leaves the step green but must keep the original
       # failure's trace and screenshot available for investigation.
@@ -121,23 +143,76 @@ jobs:
           path: |
             reports/playwright-report/
             reports/e2e-artifacts/
+            reports/playwright-ci.json
+          if-no-files-found: error
           retention-days: 14
 
   markers:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      tree: ${{ steps.source.outputs.tree }}
+      checked: ${{ steps.markers.outcome }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - id: source
+        uses: ./.github/actions/checked-tree
       - name: Unfinished-work markers carry a milestone or a reason
+        id: markers
         shell: bash
         run: |
-          bad=$(grep -rnE '\b(TODO|STUB|BLOCKED|FIXME|XXX|HACK)\b' \
-                  --include='*.ts' --include='*.tsx' --include='*.js' \
-                  src tools tests 2>/dev/null \
-                | grep -vE '\b(TODO|STUB|BLOCKED)\([^)]+\)' || true)
+          matches=$(grep -rnE '\b(TODO|STUB|BLOCKED|FIXME|XXX|HACK)\b' \
+              --include='*.ts' --include='*.tsx' --include='*.js' \
+              src tools tests || test "$?" -eq 1)
+          bad=$(grep -vE '\b(TODO|STUB|BLOCKED)\([^)]+\)' <<< "$matches" || test "$?" -eq 1)
           if [ -n "$bad" ]; then
             echo "::error::Markers must be TODO(<milestone>), STUB(<milestone>) or BLOCKED(<reason>). See AGENTS.md section 9."
             echo "$bad"
             exit 1
           fi
           echo "all markers are qualified"
+
+  size:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      tree: ${{ steps.source.outputs.tree }}
+      checked: ${{ steps.measure.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - id: source
+        uses: ./.github/actions/checked-tree
+      - name: Measure hand-written change
+        id: measure
+        uses: ./.github/actions/pr-size
+
+  verify:
+    needs: [vitest, e2e, markers, size]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() }}
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        if: ${{ !cancelled() }}
+        with:
+          node-version-file: .nvmrc
+      - name: Require every check for this tree
+        id: aggregate
+        if: ${{ !cancelled() }}
+        env:
+          CHECKS: ${{ toJSON(needs) }}
+        run: node tools/ci/verify.ts aggregate
+      - name: Reject cancellation or a missing verdict
+        if: ${{ cancelled() || steps.aggregate.outcome != 'success' }}
+        run: exit 1

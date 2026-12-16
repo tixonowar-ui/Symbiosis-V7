@@ -119,7 +119,7 @@
 | [0085](0085-initial-npc-life-state.md)                               | Исходное тяжёлое ранение и смерть NPC; Atlas 1.18/B13                       | принято владельцем, #237                    |
 | [0086](0086-formal-npc-weaver-states.md)                             | Формальные текущие состояния Ткача у NPC; общая поставка Atlas 1.18/B13     | принято владельцем, #239                    |
 | [0087](0087-initial-taipan-poison-and-coatings.md)                   | Исходный режим Тайпана и приготовленные покрытия NPC; Atlas 1.19/B14        | принято владельцем, #240                    |
-| [0088](0088-verification-throughput-and-integration-budgets.md)      | Один чистый локальный gate, бюджеты сценариев и задержки первого релиза     | принято владельцем                          |
+| [0088](0088-verification-throughput-and-integration-budgets.md)      | Один чистый локальный gate, бюджеты сценариев и задержки первого релиза     | принято владельцем, уточнено ADR 0098       |
 | [0089](0089-system-library-without-placement.md)                     | Read-only SYSTEM_LIBRARY без placement; Atlas 1.20/B15                      | принято владельцем, source #244             |
 | [0090](0090-campaign-enemy-library-cursor-and-pin.md)                | Pin при CREATE и прежний GM cursor библиотеки врагов                        | техническая реализация CORE-191, #255       |
 | [0091](0091-sentient-enemy-v1.md)                                    | Попытка, полный лист и атомарная V1 мыслящего врага                         | техническая реализация #256                 |
@@ -129,6 +129,7 @@
 | [0095](0095-local-owner-binding-for-existing-finals.md)              | Первая привязка сохранённых FINAL к локальному профилю                      | принято владельцем, #249                    |
 | [0096](0096-host-local-admission-and-lobby-handoff.md)               | Передача общего компьютера при допуске и в лобби                            | принято владельцем, #297                    |
 | [0097](0097-existing-owner-library-reentry.md)                       | Новый вход владельца в сохранённую библиотеку и возврат мастеру кампании    | принято владельцем, #300                    |
+| [0098](0098-risk-based-local-verification.md)                        | Выбор локальных проверок по риску и полный CI каждого PR                    | принято владельцем, #305                    |
 
 ## Перенос решений аудита
 

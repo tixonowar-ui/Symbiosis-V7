@@ -1,4 +1,6 @@
-import { defineConfig, devices } from '@playwright/test';
+import { defineConfig, devices, type ReporterDescription } from '@playwright/test';
+
+const jsonReport = process.env['SYMBIOSIS_E2E_REPORT'];
 
 /**
  * End-to-end tests drive the renderer against a real host process.
@@ -14,6 +16,7 @@ export default defineConfig({
   workers: 1,
   reporter: [
     [process.env['CI'] ? 'github' : 'list'],
+    ...(jsonReport ? [['json', { outputFile: jsonReport }] satisfies ReporterDescription] : []),
     ['html', { outputFolder: './reports/playwright-report', open: 'never' }],
   ],
   use: {
