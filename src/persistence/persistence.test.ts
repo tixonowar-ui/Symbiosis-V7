@@ -185,6 +185,9 @@ describe('persistence schema', () => {
       'device_installation_identity',
       'gm_admission_view',
       'gm_admission_view_event',
+      'gm_import_candidate',
+      'gm_import_event',
+      'gm_import_head',
       'gm_request_queue_event',
       'gm_request_queue_view',
       'hosted_device_request',
@@ -1135,6 +1138,9 @@ describe('migration 15 closed compatibility', () => {
         'campaign_enemy_art_upload',
         'local_seat_handoff_event',
         'local_seat_handoff_head',
+        'gm_import_candidate',
+        'gm_import_event',
+        'gm_import_head',
       ].sort(),
     );
     expect(db.pragma('foreign_key_check')).toEqual([]);

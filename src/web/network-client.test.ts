@@ -3039,7 +3039,7 @@ describe('NET-017 actual GM client transport family', () => {
       ),
     ).toThrow();
   });
-  it('resumes the own GM ticket with creation, preliminary review and final admission capabilities, without player fields', async () => {
+  it('resumes the own GM ticket with import, creation, preliminary review and final admission capabilities, without player fields', async () => {
     const f = await gmStart();
     expect(sent(f.socket)).toMatchObject({
       messageType: 'campaign.local-context.resume',
@@ -3047,6 +3047,7 @@ describe('NET-017 actual GM client transport family', () => {
       supportedWorkflowCommandIds: [
         'UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK',
         'UI-CMD-LOCAL-OWNER-BIND-FINALS',
+        'UI-CMD-CHAR-IMPORT-COMMIT',
         'UI-CMD-LOCAL-OWNER-PROFILE-CREATE',
         ...GM_CAPS.slice(0, 1),
         'UI-CMD-ENEMY-DRAFT-PATCH',
@@ -3471,6 +3472,9 @@ describe('NET-017 actual GM client transport family', () => {
     });
     expect(sent(f.socket)['supportedWorkflowCommandIds'] as readonly string[]).not.toContain(
       'UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW',
+    );
+    expect(sent(f.socket)['supportedWorkflowCommandIds'] as readonly string[]).not.toContain(
+      'UI-CMD-CHAR-IMPORT-COMMIT',
     );
     const foreign = snapshot(
       'NET-005',
