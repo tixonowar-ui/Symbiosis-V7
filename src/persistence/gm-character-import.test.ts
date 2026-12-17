@@ -126,11 +126,11 @@ it('binds the private picker before file selection, returns to its confirmed con
     owner.commit(
       request,
       () => {
-        throw new Error('BLOCKED');
+        throw new Error('import verification refused');
       },
       picker.revision,
     ),
-  ).toThrow('BLOCKED');
+  ).toThrow('import verification refused');
   expect(() =>
     owner.commit(request, () => ({ ...verified(), sourceUuid: 'different' }), picker.revision),
   ).toThrow();
