@@ -1,5 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { NETWORK_WORKFLOW_COMMAND_IDS } from '../../shared/device-admission.js';
+import { networkWorkflowPayloadValue } from '../../shared/network-application-codec.js';
+import { projectNetworkApplication } from './net-application.js';
 import {
   assertNetConnectScreenContracts,
   NET_CONNECT_ACTION_CONTRACTS,
@@ -49,6 +52,7 @@ describe('NET connection and CHR-027 literal source contracts', () => {
         { roles: [] },
         { contexts: [] },
         { requiredFields: source.requiredFields.slice(1) },
+        { requiredFields: source.requiredFields.slice(0, -1) },
         { requiredFields: [...source.requiredFields, 'inventedField'] },
         { requiredFields: [...source.requiredFields].reverse() },
       ])
@@ -105,6 +109,69 @@ describe('NET connection and CHR-027 literal source contracts', () => {
       ).toThrow(formId);
     },
   );
+
+  it('omits NET-003 import registration even when the connected player advertises it', () => {
+    const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    const revisions = { stateRevision: 1, projectionRevision: 1, actorVisibilityRevision: 0 };
+    const campaignProof = { campaignId: id(1), checkpointSha256: 'a'.repeat(64), revisions };
+    const baselineVersion = `sha256:${'b'.repeat(64)}`;
+    const view = projectNetworkApplication({
+      state: {
+        ...revisions,
+        schemaVersion: 1,
+        networkScopeId: id(2),
+        ownerDeviceId: id(3),
+        tabId: id(4),
+        formId: 'NET-003',
+        draftRevision: 0,
+        addressOrQrPayload: '127.0.0.1:3000',
+        cancelReason: '',
+        selectedCandidates: [],
+        selectedCampaignIdOrNull: null,
+        requestedControllerSeatOrNull: null,
+        plannedAttemptIdOrNull: 'attempt',
+        lastAttemptIdOrNull: null,
+        preparedBatchOrNull: null,
+        sessionOrNull: {
+          technicalSessionId: id(5),
+          attemptId: 'attempt',
+          campaignProof,
+          connectionRevision: 0,
+          receiptId: 'open-receipt',
+        },
+        requestOrNull: null,
+        pendingCommandIdOrNull: null,
+        diagnosticCodeOrNull: null,
+        shellExitOrNull: null,
+      },
+      contextId: id(6),
+      supported: [...NETWORK_WORKFLOW_COMMAND_IDS, 'UI-CMD-IMPORT-RECIPIENT-REGISTER'],
+      campaign: {
+        ...campaignProof,
+        title: 'Кампания',
+        status: 'PAUSED',
+        activePlayerCapacity: 3,
+        activePcCount: 0,
+        baselineVersion,
+      },
+      occupiedCampaignPlaceCount: 0,
+      alreadyImportedSourceUuids: [],
+      candidates: [],
+      discovery: null,
+      discoveryUnavailable: false,
+      baselineVersion,
+      attemptCount: 1,
+    });
+    expect(view.roleFilteredPayload['connectionState']).toBe('CONNECTED_TECHNICAL');
+    expect(view.availableActionKeys).not.toContain('NET-003::CTA::006');
+    expect(JSON.stringify(view)).not.toContain('UI-CMD-IMPORT-RECIPIENT-REGISTER');
+  });
+
+  it('rejects the source-only registration command before decoding any player payload', () => {
+    const command = 'UI-CMD-IMPORT-RECIPIENT-REGISTER';
+    expect(NETWORK_WORKFLOW_COMMAND_IDS).not.toContain(command);
+    expect(() => networkWorkflowPayloadValue(command, {})).toThrow('UNRECOGNIZED');
+  });
 
   it('keeps technical connection, candidate selection and submission separate', () => {
     const lookup = (key: string) =>

@@ -56,6 +56,7 @@ export const NET_CONNECT_FORM_CONTRACTS = [
       'campaignId',
       'campaignStatus',
       'HOST_LOCAL_HANDOFF after owner CANCEL only: original request, technical session and committed cancellation. Separate pre-SUBMIT path uses the existing return to APP-003.',
+      'REMOTE_PLAYER registration only: own active logical input tab, technical session, device and provisional seat, matching label and registration revision.',
     ],
   },
   {
@@ -337,6 +338,15 @@ export const NET_CONNECT_ACTION_CONTRACTS = [
     'normative',
     'PLAYER, own HOST_LOCAL_CANDIDATE request CANCELLED; original technicalSessionId, requestId, SUBMIT receipt and committed owner CANCEL receipt match; return to initiating GM only, including HOSTING; no selection/admission/seat. Trusted host installation and device for the same campaign, current signed source/return and revisions, safe boundary with no pending command, target, reaction, series or roll. Erase prior private data and revoke source-context subscriptions on every affected connection before the neutral PLY-030 curtain.',
     [],
+  ],
+  [
+    'NET-003',
+    'NET-003::CTA::006',
+    'Предложить место для импорта',
+    'NET-003',
+    'workflow-command',
+    'UI-CMD-IMPORT-RECIPIENT-REGISTER — REMOTE_PLAYER, без отправки обычной заявки. Удалённый игрок, подтверждённая активная вкладка, собственное свободное место ввода и текущая техническая сессия. Выбор FINAL не требуется.',
+    ['UI-CMD-IMPORT-RECIPIENT-REGISTER'],
   ],
   [
     'NET-004',

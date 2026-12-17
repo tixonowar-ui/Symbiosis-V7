@@ -147,6 +147,8 @@ describe('APP host projection', () => {
     ]);
     expect(APP_004_VERTICAL_ACTION_KEYS).toEqual(['APP-004::CTA::001', 'APP-004::CTA::007']);
     expect(catalog.actions.size).toBe(68);
+    // The source declaration alone must not grant an executable proof action.
+    expect(catalog.actions.has('APP-010::CTA::006')).toBe(false);
     expect(catalog.actions.get('CHR-017::CTA::004')).toMatchObject({
       from: 'CHR-017',
       to: 'CHR-021',

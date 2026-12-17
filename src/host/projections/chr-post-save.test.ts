@@ -13,6 +13,20 @@ describe('CHR-026/039/040 and APP-009/010 source contracts', () => {
     expect(() => assertPostSaveScreenContracts(forms, assertScreenContract)).not.toThrow();
   });
 
+  it('rejects a stale APP-010 without the separate source-proof annotation', () => {
+    const form = forms['APP-010'] as { requiredFields: string[] };
+    const requiredFields = form.requiredFields.filter(
+      (field) => !field.startsWith('Source proof only:'),
+    );
+    expect(requiredFields).toHaveLength(form.requiredFields.length - 1);
+    expect(() =>
+      assertPostSaveScreenContracts(
+        { ...forms, 'APP-010': { ...form, requiredFields } },
+        assertScreenContract,
+      ),
+    ).toThrow(/APP-010/u);
+  });
+
   it.each(['CHR-026', 'CHR-039', 'CHR-040', 'APP-009', 'APP-010'])(
     'rejects a changed or missing %s contract',
     (formId) => {
