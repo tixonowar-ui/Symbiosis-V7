@@ -1,3 +1,4 @@
+import { campaignSourcesInUse } from './gm-character-import.js';
 import type { GmRequestReviewViewState } from './campaign-creation.js';
 import { campaignLobbySnapshotRevision } from './campaign-lobby-state.js';
 import type { InitialCampaignTime } from '@shared/campaign-lobby.js';
@@ -1131,7 +1132,8 @@ export function readCampaignAdmissionAvailability(
       version !== 23 &&
       version !== 24 &&
       version !== 25 &&
-      version !== 26
+      version !== 26 &&
+      version !== 27
     )
       return s.fail();
     return readGmRequestReviewSourceWith(db, scope, validate, (source) => {
@@ -1297,15 +1299,14 @@ export function commitAdmissionGmDecision(
         if (preview.proposalChecksum !== request.previewChecksumOrNull)
           return s.fail('STALE_REVISION');
         verifyExistingGroups(preview, history);
-        for (const copy of review.current.copies)
-          if (
-            db
-              .prepare(
-                'SELECT 1 FROM campaign_character_copy WHERE campaign_id=? AND source_uuid=?',
-              )
-              .get(scope.campaignId, copy.sourceUuid) !== undefined
+        if (
+          campaignSourcesInUse(
+            db,
+            scope,
+            review.current.copies.map((copy) => copy.sourceUuid),
           )
-            return s.fail('IDEMPOTENCY_CONFLICT');
+        )
+          return s.fail('IDEMPOTENCY_CONFLICT');
         const allocated: string[] = [],
           copyIds: string[] = [];
         const inventories: { instanceId: string; profileIdOrNull: string | null }[][] = [];

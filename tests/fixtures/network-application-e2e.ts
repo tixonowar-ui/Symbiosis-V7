@@ -27,6 +27,7 @@ import {
   readHostLocalSeatHandoff,
 } from '../../src/persistence/host-local-seat.js';
 import { hostBindingReceiptValue } from '../../src/shared/host-seat.js';
+import { inspectGmImportCandidate } from './gm-import-candidate.js';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 interface Ready {
@@ -165,6 +166,8 @@ export async function createNetworkBrowserProcess(finalCount: number) {
       sourceIds,
       errors,
       operationTimeoutMs: config.transfer.timeoutMs + config.channel.rpcTimeoutMs,
+      inspectGmImport: (includeJournal = false) =>
+        inspectGmImportCandidate(databasePath, includeJournal),
       get baseURL() {
         return ready!.address;
       },

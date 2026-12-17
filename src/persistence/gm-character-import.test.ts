@@ -1,0 +1,425 @@
+import { createHash, createPrivateKey, randomUUID, sign } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type Database from 'better-sqlite3';
+import { initializeNetworkInstallation } from '../host/network-installation.js';
+import { readLocalGmProfile, type GmRequestReviewScope } from './campaign-creation.js';
+import { openPersistenceDatabase } from './database.js';
+import {
+  createGmImportStore,
+  campaignSourcesInUse,
+  GmImportReplayConflict,
+  type GmImportAuthority,
+  type GmImportCommit,
+} from './gm-character-import.js';
+import { readDeviceInstallationIdentity } from './network-installation-identity.js';
+import { networkApplicationStorage as s } from './network-local-application.js';
+
+let db: Database.Database, directory: string, filename: string;
+let authority: GmImportAuthority;
+const revisions = { stateRevision: 0, projectionRevision: 9, actorVisibilityRevision: 3 };
+const documentChecksum = createHash('sha256').update('verified export body').digest('hex');
+// #156 also emits opaque completed-copy identifiers such as "archive-copy".
+const sourceUuid = 'archive-copy';
+const documentText = '\ufeff{ "sourceUuid": "archive-copy", "name": "Архив" }\r\n';
+const verified = () => ({ sourceUuid, documentChecksum });
+const committedAt = '2026-11-02T01:02:03.456Z';
+const store = (clock: () => string = () => committedAt) =>
+  createGmImportStore(db, () => authority, clock);
+function eventRow(id: string) {
+  return db
+    .prepare<[string], { record_json: string; signature: string }>(
+      'SELECT record_json, signature FROM gm_import_event WHERE request_id=?',
+    )
+    .get(id)!;
+}
+const reopen = () => {
+  db.close();
+  db = openPersistenceDatabase(filename);
+};
+function domainRows() {
+  return [
+    'local_character',
+    'local_character_owner',
+    'campaign_character_copy',
+    'campaign',
+    'campaign_checkpoint',
+    'campaign_admission_copy',
+    'campaign_admission_gm_decision',
+    'campaign_admission_player_decision',
+    'gm_request_queue_view',
+  ].map((table) => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+}
+function openImport(owner = store()) {
+  const panel = owner.openPanel(randomUUID())!,
+    picker = owner.beginImport(randomUUID(), panel.revision)!;
+  const request: GmImportCommit = {
+    origin: picker.origin!,
+    commandId: randomUUID(),
+    expectedRevisions: revisions,
+    sourceUuid,
+    documentChecksum,
+    documentText,
+  };
+  return { owner, panel, picker, request };
+}
+beforeEach(() => {
+  directory = mkdtempSync(join(tmpdir(), 'symbiosis-gm-import-'));
+  filename = join(directory, 'campaign.sqlite');
+  writeFileSync(
+    filename,
+    gunzipSync(readFileSync('tests/fixtures/enemy-custom-v1/schema22-custom-v1.sqlite.gz')),
+  );
+  db = openPersistenceDatabase(filename);
+  const scope = db
+    .prepare<[], GmRequestReviewScope>(
+      'SELECT owner_device_id AS ownerDeviceId,context_id AS gmLocalContextId,campaign_id AS campaignId FROM gm_request_queue_view',
+    )
+    .get()!;
+  const profile = readLocalGmProfile(db, scope.ownerDeviceId)!;
+  initializeNetworkInstallation(db);
+  authority = {
+    ...scope,
+    masterProfileId: profile.masterProfileId,
+    masterAuthorityRevision: profile.masterAuthorityRevision,
+    parentEntryIdOrNull: randomUUID(),
+    revisions,
+  };
+});
+afterEach(() => {
+  try {
+    if (db?.open) db.close();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it('binds the private picker before file selection, returns to its confirmed context and reserves no character on refusal or cancellation', () => {
+  const before = domainRows();
+  const { owner, picker, request } = openImport();
+  expect(picker).toMatchObject({
+    formId: 'CHR-043',
+    selectedCampaignCharacterIdOrNull: null,
+    receipt: null,
+    origin: {
+      ...authority,
+      ownerContext: 'GM_IMPORT_CANDIDATE',
+      originFormId: 'GM-002',
+      returnFormId: 'GM-002',
+    },
+  });
+  expect(Buffer.from(request.origin.signature, 'base64')).toHaveLength(64);
+  expect(owner.listCandidates(() => 'unexpected')).toEqual([]);
+  expect(owner.hasSourceCollision(sourceUuid)).toBe(false);
+  const state = db.serialize();
+  for (const forged of [
+    { ...request, origin: { ...request.origin, signature: 'invalid' } },
+    { ...request, origin: { ...request.origin, campaignId: randomUUID() } },
+    { ...request, origin: { ...request.origin, gmLocalContextId: randomUUID() } },
+  ]) {
+    expect(() => owner.commit(forged, verified, picker.revision)).toThrow();
+  }
+  expect(() =>
+    owner.commit(
+      request,
+      () => {
+        throw new Error('import verification refused');
+      },
+      picker.revision,
+    ),
+  ).toThrow('import verification refused');
+  expect(() =>
+    owner.commit(request, () => ({ ...verified(), sourceUuid: 'different' }), picker.revision),
+  ).toThrow();
+  expect(db.serialize().equals(state)).toBe(true);
+  const returned = owner.returnToPanel(randomUUID(), request.origin.importId, picker.revision)!;
+  expect(returned).toMatchObject({
+    formId: 'GM-002',
+    origin: null,
+    receipt: null,
+    selectedCampaignCharacterIdOrNull: null,
+  });
+  expect(() => owner.commit(request, verified, picker.revision)).toThrow();
+  expect(owner.closePanel(randomUUID(), returned.revision)).toBeNull();
+  reopen();
+  expect(store().readPanel()).toBeNull();
+  expect(store().committed(request.commandId)).toBeNull();
+  expect(store().listCandidates(() => 'unexpected')).toEqual([]);
+  expect(store().hasSourceCollision(sourceUuid)).toBe(false);
+  expect(domainRows()).toEqual(before);
+});
+
+it('restores a signed candidate, exact bytes and receipt after cold reopen and replays without reopening the old picker', () => {
+  const before = domainRows();
+  const { owner, picker, request } = openImport();
+  const receipt = owner.commit(request, verified, picker.revision);
+  expect(receipt).toMatchObject({
+    status: 'PENDING_OWNER_LINK',
+    importId: request.origin.importId,
+    sourceUuid,
+    documentChecksum,
+  });
+  expect(
+    new Set([receipt.importId, receipt.candidateId, receipt.receiptId, receipt.commandId]).size,
+  ).toBe(4);
+  reopen();
+  const cold = store();
+  const result = cold.readPanel()!;
+  expect(result).toMatchObject({ formId: 'CHR-045', origin: request.origin, receipt });
+  expect(cold.readCommittedDocument(receipt.importId)).toBe(documentText);
+  expect(cold.committed(request.commandId)).toEqual({
+    receipt,
+    expectedRevisions: revisions,
+    parentRevisions: revisions,
+    origin: request.origin,
+    commitRevision: result.revision,
+  });
+  const name = vi.fn((text: string) => {
+    expect(text).toBe(documentText);
+    return 'Архив';
+  });
+  expect(cold.listCandidates(name)).toEqual([{ ...receipt, name: 'Архив' }]);
+  expect(name).toHaveBeenCalledOnce();
+  expect(cold.hasSourceCollision(sourceUuid)).toBe(true);
+  expect(campaignSourcesInUse(db, authority, [sourceUuid])).toBe(true);
+  expect(campaignSourcesInUse(db, { ...authority, campaignId: randomUUID() }, [sourceUuid])).toBe(
+    false,
+  );
+  const panel = cold.returnToPanel(randomUUID(), receipt.importId, result.revision)!;
+  const newer = cold.beginImport(randomUUID(), panel.revision)!;
+  expect(newer.origin?.importId).not.toBe(receipt.importId);
+  const duplicate = { ...request, origin: newer.origin!, commandId: randomUUID() };
+  expect(() => cold.commit(duplicate, verified, newer.revision)).toThrow();
+  expect(() => cold.readCommittedDocument(receipt.importId)).toThrow();
+  expect(cold.readPanel()).toEqual(newer);
+  authority = {
+    ...authority,
+    revisions: { ...revisions, projectionRevision: revisions.projectionRevision + 1 },
+  };
+  const preReplay = db.serialize();
+  const noValidation = vi.fn(() => {
+    throw Error('replay must use the sealed result');
+  });
+  expect(cold.readPanel()).toEqual(newer);
+  expect(cold.commit(request, noValidation, picker.revision)).toEqual(receipt);
+  const alias = randomUUID();
+  expect(cold.commit({ ...request, commandId: alias }, noValidation, picker.revision)).toEqual(
+    receipt,
+  );
+  expect(cold.committedByImport(receipt.importId, alias)).toEqual(
+    cold.committed(request.commandId),
+  );
+  expect(cold.committed(alias)).toBeNull();
+  expect(() => cold.committedByImport(receipt.importId, newer.origin!.importId)).toThrow(
+    GmImportReplayConflict,
+  );
+  expect(cold.committed(request.commandId)?.receipt).toEqual(receipt);
+  expect(noValidation).not.toHaveBeenCalled();
+  for (const changed of [
+    { ...request, commandId: newer.origin!.importId },
+    { ...request, commandId: alias, documentText: documentText.trim() },
+    { ...request, commandId: alias, documentChecksum: 'a'.repeat(64) },
+    { ...request, expectedRevisions: authority.revisions },
+    { ...request, origin: { ...request.origin, signature: 'wrong' } },
+  ]) {
+    expect(() => cold.commit(changed, verified, picker.revision)).toThrow(GmImportReplayConflict);
+  }
+  expect(db.serialize().equals(preReplay)).toBe(true);
+  expect(domainRows()).toEqual(before);
+  expect(db.pragma('foreign_key_check')).toEqual([]);
+});
+
+it('samples host UTC only for a new COMMIT and never exposes or refreshes it on replay', () => {
+  const clock = vi.fn(() => committedAt);
+  const { owner, picker, request } = openImport(store(clock));
+  expect(clock).not.toHaveBeenCalled();
+  const before = db.serialize();
+  for (const invalid of ['invalid', '2026-02-29T00:00:00.000Z', '2026-11-02T01:02:03Z']) {
+    clock.mockReturnValueOnce(invalid);
+    expect(() => owner.commit(request, verified, picker.revision)).toThrow();
+    expect(db.serialize().equals(before)).toBe(true);
+  }
+  clock.mockClear();
+  const receipt = owner.commit(request, verified, picker.revision);
+  expect(clock).toHaveBeenCalledOnce();
+  expect(receipt).not.toHaveProperty('committedAt');
+  const row = eventRow(request.commandId);
+  expect(s.parseCanonicalObject(row.record_json)).toMatchObject({
+    committedAt,
+    operation: { kind: 'COMMIT' },
+  });
+  reopen();
+  const cold = store(() => {
+    throw Error('recovery cannot consult the clock');
+  });
+  const saved = db.serialize();
+  expect(cold.readPanel()?.receipt).toEqual(receipt);
+  expect(cold.committed(request.commandId)?.receipt).toEqual(receipt);
+  for (const commandId of [request.commandId, randomUUID()]) {
+    expect(cold.commit({ ...request, commandId }, verified, picker.revision)).toEqual(receipt);
+  }
+  expect(eventRow(request.commandId)).toEqual(row);
+  expect(db.serialize().equals(saved)).toBe(true);
+});
+
+it('authenticates the time, rejects malformed signed values and replays legacy commits', () => {
+  const { owner, picker, request } = openImport();
+  const receipt = owner.commit(request, verified, picker.revision);
+  const row = eventRow(request.commandId);
+  const { committedAt: _original, ...legacy } = s.parseCanonicalObject(row.record_json);
+  const identity = readDeviceInstallationIdentity(db, authority.ownerDeviceId)!;
+  const key = createPrivateKey({
+    key: Buffer.from(identity.privateKeyPkcs8Base64, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  // Rebuild both hashes so they cannot mask a missing signature or time check.
+  function replaceTail(body: unknown, signature?: string) {
+    const json = s.canonical(body);
+    const digest = s.sha(json);
+    const bytes = Buffer.from(s.canonical({ purpose: 'SYMBIOSIS_GM_IMPORT_EVENT_V1', body }));
+    db.prepare(
+      'UPDATE gm_import_event SET record_json=?,record_sha256=?,signature=? WHERE request_id=?',
+    ).run(json, digest, signature ?? sign(null, bytes, key).toString('base64'), request.commandId);
+    db.prepare('UPDATE gm_import_head SET record_sha256=? WHERE campaign_id=?').run(
+      digest,
+      authority.campaignId,
+    );
+  }
+  replaceTail(legacy, row.signature);
+  expect(() => owner.committed(request.commandId)).toThrow();
+  for (const malformed of [null, '2026-02-29T00:00:00.000Z', '2026-11-02T01:02:03Z']) {
+    replaceTail({ ...legacy, committedAt: malformed });
+    const corrupt = db.serialize();
+    expect(() => owner.readPanel()).toThrow();
+    expect(() => owner.commit(request, verified, picker.revision)).toThrow();
+    expect(db.serialize().equals(corrupt)).toBe(true);
+  }
+  replaceTail(legacy);
+  reopen();
+  const saved = db.serialize();
+  const cold = store();
+  expect(cold.readPanel()?.receipt).toEqual(receipt);
+  expect(cold.commit(request, verified, picker.revision)).toEqual(receipt);
+  expect(eventRow(request.commandId).record_json).toBe(s.canonical(legacy));
+  expect(db.serialize().equals(saved)).toBe(true);
+});
+
+it('preserves the current GM child across a background parent advance, rejects the stale apply and expires a child after navigation to a different visit', () => {
+  const { owner, picker, request } = openImport();
+  const original = authority;
+  authority = {
+    ...authority,
+    revisions: {
+      ...revisions,
+      stateRevision: revisions.stateRevision + 1,
+      projectionRevision: revisions.projectionRevision + 1,
+    },
+  };
+  expect(owner.readPanel()).toEqual(picker);
+  const noValidation = vi.fn(verified),
+    before = db.serialize();
+  expect(() => owner.commit(request, noValidation, picker.revision, original.revisions)).toThrow();
+  expect(() => owner.commit(request, noValidation, picker.revision, authority.revisions)).toThrow();
+  expect(noValidation).not.toHaveBeenCalled();
+  expect(db.serialize().equals(before)).toBe(true);
+  const live = {
+    ...request,
+    expectedRevisions: {
+      ...authority.revisions,
+      projectionRevision: authority.revisions.projectionRevision + picker.revision + 2,
+    },
+  };
+  const receipt = owner.commit(live, verified, picker.revision, authority.revisions);
+  const atCommit = authority.revisions;
+  expect(atCommit).not.toEqual(request.origin.revisions);
+  expect(atCommit).not.toEqual(live.expectedRevisions);
+  expect(owner.committed(live.commandId)?.parentRevisions).toEqual(atCommit);
+  authority = { ...authority, parentEntryIdOrNull: null };
+  expect(owner.readPanel()).toBeNull();
+  expect(() => owner.openPanel(randomUUID())).toThrow();
+  authority = { ...authority, parentEntryIdOrNull: randomUUID() };
+  expect(owner.readPanel()).toBeNull();
+  expect(owner.committedByImport(receipt.importId, randomUUID())).toMatchObject({
+    receipt,
+    parentRevisions: atCommit,
+    expectedRevisions: live.expectedRevisions,
+  });
+  expect(owner.openPanel(randomUUID())?.formId).toBe('GM-002');
+});
+
+it('rolls back event, head, document and receipt on write failures or a mutable validation callback and permits exact retry', () => {
+  const { owner, picker, request } = openImport();
+  db.exec(
+    "CREATE TRIGGER stop_gm_import BEFORE INSERT ON gm_import_candidate BEGIN SELECT RAISE(ABORT,'FAILED_CANDIDATE'); END",
+  );
+  const initial = db.serialize();
+  expect(() => owner.commit(request, verified, picker.revision)).toThrow('FAILED_CANDIDATE');
+  expect(db.serialize().equals(initial)).toBe(true);
+  expect(owner.readPanel()).toEqual(picker);
+  expect(owner.committed(request.commandId)).toBeNull();
+  db.exec('DROP TRIGGER stop_gm_import');
+  const clean = db.serialize();
+  expect(() =>
+    owner.commit(
+      request,
+      () => {
+        db.prepare(
+          'UPDATE campaign SET projectionRevision=projectionRevision+1 WHERE campaign_id=?',
+        ).run(authority.campaignId);
+        return verified();
+      },
+      picker.revision,
+    ),
+  ).toThrow();
+  expect(db.serialize().equals(clean)).toBe(true);
+  db.prepare("INSERT INTO campaign_character_copy VALUES(?,?,?,'PROPOSED','{}')").run(
+    randomUUID(),
+    authority.campaignId,
+    sourceUuid,
+  );
+  expect(owner.hasSourceCollision(sourceUuid)).toBe(true);
+  expect(() => owner.commit(request, verified, picker.revision)).toThrow();
+  db.prepare('DELETE FROM campaign_character_copy WHERE campaign_id=? AND source_uuid=?').run(
+    authority.campaignId,
+    sourceUuid,
+  );
+  expect(owner.commit(request, verified, picker.revision).status).toBe('PENDING_OWNER_LINK');
+  const saved = eventRow(request.commandId);
+  expect(s.parseCanonicalObject(saved.record_json)).toMatchObject({ committedAt });
+});
+
+it('requires the current GM for candidate, source and outcome reads and fails closed on damaged private documents', () => {
+  const { owner, picker, request } = openImport();
+  const receipt = owner.commit(request, verified, picker.revision);
+  const current = authority;
+  for (const foreign of [
+    { ...current, ownerDeviceId: randomUUID() },
+    { ...current, campaignId: randomUUID() },
+    { ...current, gmLocalContextId: randomUUID() },
+    { ...current, masterProfileId: randomUUID() },
+    { ...current, masterAuthorityRevision: current.masterAuthorityRevision + 1 },
+  ]) {
+    authority = foreign;
+    expect(() => owner.listCandidates(() => 'private')).toThrow();
+    expect(() => owner.committed(receipt.commandId)).toThrow();
+    expect(() => owner.committedByImport(receipt.importId, randomUUID())).toThrow();
+    expect(() => owner.hasSourceCollision(sourceUuid)).toThrow();
+    expect(() => owner.commit(request, verified, picker.revision)).toThrow();
+  }
+  authority = current;
+  db.prepare('UPDATE gm_import_candidate SET document_text=? WHERE import_id=?').run(
+    documentText.trim(),
+    receipt.importId,
+  );
+  reopen();
+  expect(() => store().readPanel()).toThrow();
+  expect(() => store().committed(receipt.commandId)).toThrow();
+  expect(() => store().listCandidates(() => 'private')).toThrow();
+  db.prepare('DELETE FROM gm_import_candidate WHERE import_id=?').run(receipt.importId);
+  expect(() => store().hasSourceCollision(sourceUuid)).toThrow();
+  expect(() => store().readPanel()).toThrow();
+});

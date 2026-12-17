@@ -7,6 +7,7 @@ import { migration0023 } from '../persistence/migrations/0023-enemy-template-ver
 import { migration0024 } from '../persistence/migrations/0024-monster-stat-roll-once.js';
 import { migration0025 } from '../persistence/migrations/0025-enemy-art-upload.js';
 import { migration0026 } from '../persistence/migrations/0026-local-seat-handoff.js';
+import { migration0027 } from '../persistence/migrations/0027-gm-character-import.js';
 import type * as NodeCrypto from 'node:crypto';
 import { createCampaignCreationRuntime } from './campaign-creation.js';
 import { createCampaignBindManager } from './campaign-bind.js';
@@ -1377,6 +1378,9 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
       campaign_enemy_art_upload: [],
       local_seat_handoff_event: [],
       local_seat_handoff_head: [],
+      gm_import_event: [],
+      gm_import_head: [],
+      gm_import_candidate: [],
       schema_migration: [
         ...originalRegistry,
         {
@@ -1403,6 +1407,11 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
           version: migration0026.version,
           name: migration0026.name,
           checksum_sha256: createHash('sha256').update(migration0026.sql).digest('hex'),
+        },
+        {
+          version: migration0027.version,
+          name: migration0027.name,
+          checksum_sha256: createHash('sha256').update(migration0027.sql).digest('hex'),
         },
       ],
     };
@@ -1437,7 +1446,7 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
     expect(compositionStorageRows({ db: database() })).toEqual(migratedRows);
     expect(
       database().prepare('SELECT MAX(version) version,COUNT(*) count FROM schema_migration').get(),
-    ).toEqual({ version: 26, count: 26 });
+    ).toEqual({ version: 27, count: 27 });
     expect(database().pragma('user_version', { simple: true })).toBe(0);
     const current = enemyAuthoringProjectionValue(app().project().base.roleFilteredPayload);
     expect(current.formId).toBe('ENM-009');

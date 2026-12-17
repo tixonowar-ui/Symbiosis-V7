@@ -76,6 +76,10 @@ const PRESENTED_FORM_IDS: ReadonlySet<string> = new Set([
   'CMP-007',
   'NET-016',
   'GM-001',
+  'GM-002',
+  'CHR-043',
+  'CHR-044',
+  'CHR-045',
   'GRP-001',
   'PLY-001',
   'NET-018',
@@ -320,7 +324,11 @@ export async function loadProtocolVocabulary(
       const form = presentedForms.get(formId);
       if (form === undefined || form.type !== formType || form.route !== routeTemplate)
         return false;
+      if (formId === 'CHR-043') return bindings.length === 0;
       if (
+        formId === 'GM-002' ||
+        formId === 'CHR-044' ||
+        formId === 'CHR-045' ||
         isEnemyLibraryForm(formId) ||
         isEnemyAuthoringForm(formId) ||
         isCampaignLifecycleForm(formId) ||

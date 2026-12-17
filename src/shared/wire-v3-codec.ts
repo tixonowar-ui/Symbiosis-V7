@@ -2,6 +2,7 @@ import {
   enemyLibrarySelectionRequestValue,
   enemyLibrarySelectionResponseValue,
 } from './enemy-library.js';
+import { gmImportFileRequestValue, gmImportRefusalValue } from './gm-import.js';
 import { npcTechnicalRequestValue, npcTechnicalResponseValue } from './npc-command.js';
 import { npcArtReadMessageValue, NpcProjectionDecodeError } from './npc-presentation-codec.js';
 import type { NpcArtReadRequest, NpcArtReadResult, NpcArtReadRefusal } from './npc-presentation.js';
@@ -477,6 +478,7 @@ const clientValue = (value: unknown): ClientToHostV3Message => {
   const object = base(value);
   if (object['messageType'] === 'network.enemy-selection.replace')
     return enemyLibrarySelectionRequestValue(value);
+  if (object['messageType'] === 'network.gm-import.file') return gmImportFileRequestValue(value);
   if (object['messageType'] === 'ordinary.seat.control') return ordinarySeatControlValue(value);
   if (object['messageType'] === 'host.seat.control') return hostSeatControlValue(value);
   if (object['messageType'] === 'network.peer-control') return campaignPeerControlValue(value);
@@ -515,6 +517,7 @@ const hostValue = (value: unknown, vocabulary: WireV3Vocabulary): HostToClientV3
   if (isNpcArt(value, true)) return npcArtWireValue(value, true);
   if (isNpcTechnicalResponseInput(value)) return npcTechnicalResponseValue(value);
   const object = base(value);
+  if (object['messageType'] === 'network.gm-import.refusal') return gmImportRefusalValue(value);
   if (
     object['messageType'] === 'network.enemy-selection.result' ||
     object['messageType'] === 'network.enemy-selection.refusal'

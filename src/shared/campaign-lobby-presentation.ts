@@ -60,6 +60,8 @@ export interface CampaignPanelGroup {
 }
 export interface CampaignLobbyGmProjection
   extends RevisionVector, Partial<NpcLobbyProjectionFields> {
+  readonly gmImportAvailable?: true;
+  readonly masterAuthorityRevision?: number;
   readonly enemyLibraryAvailable?: true;
   readonly contextId: string;
   readonly campaignId: string;
@@ -142,11 +144,18 @@ export function campaignLobbyGmProjectionValue(value: unknown): CampaignLobbyGmP
       (typeof data === 'object' && data !== null && Object.hasOwn(data, 'enemyLibraryAvailable')
         ? ' enemyLibraryAvailable'
         : '') +
+      (typeof data === 'object' && data !== null && Object.hasOwn(data, 'gmImportAvailable')
+        ? ' gmImportAvailable masterAuthorityRevision'
+        : '') +
       (hasLock ? ' initialTimeLockOrNull npcInitialTimeReturnContextOrNull' : ''),
     '$.campaignLobby',
   );
   if (Object.hasOwn(row, 'enemyLibraryAvailable'))
     w.literal(row['enemyLibraryAvailable'], true, '$.enemyLibraryAvailable');
+  if (Object.hasOwn(row, 'gmImportAvailable')) {
+    w.literal(row['gmImportAvailable'], true, '$.gmImportAvailable');
+    r.integer(row['masterAuthorityRevision'], '$.masterAuthorityRevision', 0);
+  }
   common(row);
   const variant = r.oneOf(
     row['panelVariant'],
@@ -536,6 +545,7 @@ export function campaignLobbyGmActions(
         ];
   if (form === 'GM-001')
     return [
+      ...(p.gmImportAvailable === true ? ['GM-001::CTA::001' as const] : []),
       ...(supported.includes('UI-CMD-NPC-COMMIT-V1') && supported.includes('UI-CMD-NPC-NEW-VERSION')
         ? ['GM-001::CTA::004' as const]
         : []),

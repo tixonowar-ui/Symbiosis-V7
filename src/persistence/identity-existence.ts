@@ -1,8 +1,9 @@
 import type Database from 'better-sqlite3';
 
-// One measured history scenario prepared 44 network point-query texts 87,648 times.
-// A bounded weak cache reuses SQL compilation without retaining native DB owners or rows.
-const MAX_IDENTITY_QUERIES = 64;
+// Migration 0027 adds four probes to the 62 distinct queries in assertUnusedOutsideNpc.
+// Evicting even the first one before the next ID makes a sequential scan recompile every SQL.
+// The full-schema regression in network-local-application.test.ts guards this bound.
+const MAX_IDENTITY_QUERIES = 66;
 const caches = new WeakMap<
   Database.Database,
   {

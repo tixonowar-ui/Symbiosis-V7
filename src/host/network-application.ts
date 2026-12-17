@@ -23,6 +23,15 @@ import {
   validateEnemyAuthoringSource,
 } from './enemy-authoring-application.js';
 import type { EnemyAuthoringSourceCatalog } from './enemy-authoring-catalog.js';
+import {
+  createGmImportApplication,
+  GM_IMPORT_COMMAND,
+  gmImportParentEntry,
+  type GmImportPreview,
+} from './gm-import-application.js';
+import { GmImportReplayConflict } from '../persistence/gm-character-import.js';
+import { GM_IMPORT_NAV_TARGETS, isGmImportForm } from '../shared/gm-import.js';
+import { readAppliedMigrationVersion } from '../persistence/migrations/index.js';
 import { ENEMY_LIBRARY_NAV_TARGETS, isEnemyLibraryForm } from '../shared/enemy-library.js';
 import {
   createEnemyLibraryApplication,
@@ -4906,6 +4915,7 @@ import type { createCampaignNetworkRuntime } from './campaign-network-runtime.js
 import {
   readCampaignCreationCursor,
   readLocalGmContext,
+  readLocalGmProfile,
   type GmRequestReviewScope,
 } from '../persistence/campaign-creation.js';
 import {
@@ -5000,6 +5010,8 @@ export function createGmNetworkRuntime(d: {
   ): Promise<T> =>
     connection === null ? gmScheduler.poll(run) : gmScheduler.wire(connection, run);
   const validatedCandidates = new Set<string>();
+  const importPreviews = new WeakMap<CampaignConnection, GmImportPreview>();
+  const importStorageAvailable = readAppliedMigrationVersion(db) >= 27;
   const watchers = new Map<
     CampaignConnection,
     { send: (m: LocalNetworkHostMessage) => void; lastHash: string }
@@ -5135,14 +5147,26 @@ export function createGmNetworkRuntime(d: {
     c: CampaignConnection,
     source: GmRequestReviewSource,
     history: ReturnType<typeof admissionDecisionStorage.readHistory>,
-  ): GmPresentation =>
-    isCampaignLifecycleForm(source.viewOrNull?.formId ?? '')
+  ): GmPresentation => {
+    if (source.viewOrNull?.formId === 'GM-001' && hasImportHistory(source.scope)) {
+      const application = gmImportApplication(c, history);
+      if ((c.executableReview ?? []).includes(GM_IMPORT_COMMAND)) {
+        const child = application.project();
+        if (child) return child;
+      } else if (application.open()) {
+        // Earlier clients can read the real parent while the signed child owns its action boundary.
+        return lobbyPresentation(c, source, history, true);
+      }
+    }
+    return isCampaignLifecycleForm(source.viewOrNull?.formId ?? '')
       ? lifecyclePresentation(c, source, history)
       : lobbyPresentation(c, source, history);
+  };
   const lobbyPresentation = (
     c: CampaignConnection,
     source: GmRequestReviewSource,
     history: ReturnType<typeof admissionDecisionStorage.readHistory>,
+    importOwnsBoundary = false,
   ): GmPresentation =>
     db
       .transaction(() => {
@@ -5151,10 +5175,20 @@ export function createGmNetworkRuntime(d: {
         return projectGmCampaignLobby({
           currentCampaign: source.currentCampaign,
           enemyLibraryAvailable: d.enemyCatalog !== undefined,
+          ...(view.formId === 'GM-001' &&
+          importStorageAvailable &&
+          (c.executableReview ?? []).includes(GM_IMPORT_COMMAND)
+            ? {
+                gmImportAuthorityRevision: (
+                  readLocalGmProfile(db, source.scope.ownerDeviceId) ?? unavailable()
+                ).masterAuthorityRevision,
+              }
+            : {}),
           view,
           origin: source.creationOrigin,
           history,
           conflictingOperationPending:
+            importOwnsBoundary ||
             pendingOperations(source.scope.campaignId).pendingOperationCount > 0,
           supported: c.executableReview ?? [],
           ...(d.npc === undefined ? {} : { npcFields: npcApplication(c).lobbyFields() }),
@@ -5257,6 +5291,94 @@ export function createGmNetworkRuntime(d: {
       return state.events;
     });
   const verifiedSource = (c: CampaignConnection): GmRequestReviewSource => verifiedReview(c).source;
+  const gmImportRelevant = (m: LocalNetworkClientMessage) =>
+    m.messageType === 'network.gm-import.file' ||
+    (m.messageType === 'navigation.form-action' &&
+      (Object.hasOwn(GM_IMPORT_NAV_TARGETS, m.actionKey) || isGmImportForm(m.sourceFormId))) ||
+    (m.messageType === 'command.request' &&
+      m.commandKind === 'workflow-command' &&
+      m.workflowCommandId === GM_IMPORT_COMMAND);
+  function hasImportHistory(own: GmRequestReviewScope) {
+    return (
+      importStorageAvailable &&
+      db
+        .prepare(
+          `SELECT 1 FROM gm_import_head WHERE campaign_id=? AND gm_context_id=?
+      UNION ALL SELECT 1 FROM gm_import_event WHERE campaign_id=? AND gm_context_id=? LIMIT 1`,
+        )
+        .get(own.campaignId, own.gmLocalContextId, own.campaignId, own.gmLocalContextId) !==
+        undefined
+    );
+  }
+  function ownsImport(c: CampaignConnection) {
+    if (!importStorageAvailable || closed || !c.trusted() || !c.gmLocalContextId) return false;
+    if (
+      !db
+        .prepare(
+          `SELECT 1 FROM gm_import_head WHERE gm_context_id = ?
+        UNION ALL SELECT 1 FROM gm_import_event WHERE gm_context_id = ? LIMIT 1`,
+        )
+        .get(c.gmLocalContextId, c.gmLocalContextId)
+    )
+      return false;
+    const cursor = readCampaignCreationCursor(db, c.gmLocalContextId);
+    if (cursor.kind !== 'QUEUE' || cursor.formId !== 'GM-001') return false;
+    const own = authorityScope(c);
+    return hasImportHistory(own) && gmImportApplication(c).open();
+  }
+  function gmImportApplication(
+    c: CampaignConnection,
+    history?: ReturnType<typeof admissionDecisionStorage.readHistory>,
+  ) {
+    const own = authorityScope(c);
+    let cached = importPreviews.get(c);
+    if (!cached) {
+      cached = {};
+      importPreviews.set(c, cached);
+    }
+    return createGmImportApplication({
+      db,
+      baseline: d.baseline,
+      preview: cached,
+      authority() {
+        exact(authorityScope(c), own);
+        const { source, observed } = verifiedReview(c);
+        if (source.context.masterProfileId !== source.privateOwner.masterProfileId) unavailable();
+        const profile = readLocalGmProfile(db, own.ownerDeviceId) ?? unavailable();
+        exact(profile.masterProfileId, source.context.masterProfileId);
+        return {
+          ...own,
+          masterProfileId: profile.masterProfileId,
+          masterAuthorityRevision: profile.masterAuthorityRevision,
+          parentEntryIdOrNull: gmImportParentEntry(source, observed),
+          revisions: vector(source.cursor.revisions),
+        };
+      },
+      available: () =>
+        (c.executableReview ?? []).includes(GM_IMPORT_COMMAND) &&
+        readCampaignCreationCursor(db, own.gmLocalContextId).formId === 'GM-001' &&
+        pendingOperations(own.campaignId).pendingOperationCount === 0,
+      panel(selected) {
+        const state =
+          (
+            history ??
+            admissionDecisionStorage.readHistory(db, own, validateOwner, admissionService().rules)
+          ).lobbyOrNull ?? unavailable();
+        // This delivered parent carries no GM-selected PC. A controller of an admitted copy is not such a selection.
+        if (selected !== null) unavailable();
+        return {
+          campaignStatus: readHostedCurrentPausedCampaign(db, own.campaignId, validateOwner).status,
+          characterPanelVariant: 'EMPTY_NO_CHARACTER',
+          selectedCampaignCharacterIdOrNull: null,
+          selectedCharacterOrNull: null,
+          characters: state.copies.map((copy) => ({
+            campaignCharacterId: copy.campaignCharacterId,
+            name: copy.name,
+          })),
+        };
+      },
+    });
+  }
   const enemyRelevant = (m: LocalNetworkClientMessage) =>
     m.messageType === 'network.enemy-selection.replace' ||
     (m.messageType === 'command.request' &&
@@ -5429,6 +5551,10 @@ export function createGmNetworkRuntime(d: {
     return db
       .transaction(() => {
         const own = scope(c);
+        if (c.executableReview?.includes(GM_IMPORT_COMMAND) && hasImportHistory(own)) {
+          const imported = gmImportApplication(c).receipt(id);
+          if (imported) return imported;
+        }
         const reviewEvents = verifiedReview(c).observed;
         const enemyEvent = reviewEvents.find(
           (event) => event.eventId === id && event.mutation.kind === 'ENEMY_AUTHORING',
@@ -5635,7 +5761,10 @@ export function createGmNetworkRuntime(d: {
       .transaction(() => {
         const own = scope(c),
           cursor = readCampaignCreationCursor(db, own.gmLocalContextId);
-        exact(cursor.revisions, value.revisions);
+        if (isGmImportForm(value.base.formId)) {
+          if (cursor.formId !== 'GM-001') unavailable();
+          gmImportApplication(c).confirm(value.base.formId, value.revisions);
+        } else exact(cursor.revisions, value.revisions);
         if (verifiedRead !== undefined) exact(verifiedRead.source.scope, own);
         // A panel builder can reuse its complete paired replay only before any await/write.
         const history =
@@ -6317,6 +6446,131 @@ export function createGmNetworkRuntime(d: {
     }
     return true;
   }
+  function sendImportRefusal(
+    m: LocalNetworkClientMessage,
+    c: CampaignConnection,
+    send: (m: LocalNetworkHostMessage) => void,
+    error?: unknown,
+  ) {
+    if (m.messageType === 'network.gm-import.file') {
+      send({
+        messageType: 'network.gm-import.refusal',
+        protocolVersion: 3,
+        operationId: m.operationId,
+      });
+      return;
+    }
+    let revisions: RevisionVector | null = null;
+    if (m.messageType === 'command.request' || m.messageType === 'navigation.form-action') {
+      try {
+        const source = verifiedSource(c);
+        if (importStorageAvailable) {
+          revisions = gmImportApplication(c).currentRevisions(
+            source.viewOrNull?.formId === 'GM-001' &&
+              (c.executableReview ?? []).includes(GM_IMPORT_COMMAND),
+          );
+        }
+      } catch {
+        // A caller without a verified GM view receives no other subject's revisions.
+      }
+    }
+    if (revisions && m.messageType === 'navigation.form-action') {
+      send({
+        messageType: 'navigation.form-action.refusal',
+        protocolVersion: 2,
+        navigationRequestId: m.navigationRequestId,
+        presentationUnchanged: true,
+        revisions,
+        refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+      });
+    } else if (revisions && m.messageType === 'command.request') {
+      send({
+        messageType: 'command.refusal',
+        protocolVersion: 1,
+        commandId: m.commandId,
+        lastLifecycleState: null,
+        revisions,
+        refusal:
+          error instanceof GmImportReplayConflict
+            ? { code: 'IDEMPOTENCY_CONFLICT', commandId: m.commandId, detail: 'PAYLOAD_MISMATCH' }
+            : { code: 'GUARD_REJECTED' },
+      });
+    } else {
+      send({
+        messageType: 'protocol.refusal',
+        protocolVersion: 1,
+        relatedCommandId: m.messageType === 'command.request' ? m.commandId : null,
+        refusal: { code: 'UNRECOGNIZED', path: '$.gmImportSource', value: null },
+      });
+    }
+  }
+  async function handleImport(
+    m: LocalNetworkClientMessage,
+    c: CampaignConnection,
+    send: (m: LocalNetworkHostMessage) => void,
+  ): Promise<boolean> {
+    if (!gmImportRelevant(m)) return false;
+    let applied = false;
+    let publish: GmRequestReviewScope | null = null;
+    try {
+      if (!importStorageAvailable || !c.executableReview?.includes(GM_IMPORT_COMMAND))
+        unavailable();
+      const own = scope(c),
+        app = gmImportApplication(c);
+      watchers.set(c, { send, lastHash: watchers.get(c)?.lastHash ?? '' });
+      if (
+        m.messageType === 'navigation.form-action' ||
+        m.messageType === 'network.gm-import.file'
+      ) {
+        if (m.messageType === 'navigation.form-action') app.navigation(m);
+        else app.technical(m);
+        applied = true;
+        if (m.messageType === 'navigation.form-action' && m.sourceFormId !== 'CHR-044')
+          publish = own;
+        await sendNavigationSnapshot(
+          c,
+          own,
+          send,
+          m.messageType === 'navigation.form-action' ? m.navigationRequestId : m.operationId,
+        );
+      } else if (
+        m.messageType === 'command.request' &&
+        m.commandKind === 'workflow-command' &&
+        m.workflowCommandId === GM_IMPORT_COMMAND
+      ) {
+        const result = app.command(m);
+        applied = true;
+        if (!result.replayed) publish = own;
+        const latest = await snapshot(c, m.commandId, 'COMMAND_DESTINATION');
+        exact(scope(c), own);
+        send(
+          result.replayed
+            ? {
+                messageType: 'command.replay',
+                protocolVersion: 1,
+                lifecycleState: 'IDEMPOTENT_REPLAY',
+                receipt: result.receipt,
+              }
+            : {
+                messageType: 'command.result',
+                protocolVersion: 1,
+                lifecycleState: 'COMMITTED',
+                receipt: result.receipt,
+              },
+        );
+        sendSnapshot(c, send, latest);
+      } else unavailable();
+    } catch (error) {
+      // A transport/publication failure after a commit cannot be reported as a rejected command.
+      if (applied) throw error;
+      sendImportRefusal(m, c, send, error);
+    } finally {
+      // The next queued BEGIN may overtake a periodic poll. Publish each durable move
+      // inside this serialized turn, even when the originating socket lost its reply.
+      if (publish) await refreshGmWatchers({ actor: c, scope: publish });
+    }
+    return true;
+  }
   async function handleNpc(
     m: LocalNetworkClientMessage,
     c: CampaignConnection,
@@ -6476,6 +6730,11 @@ export function createGmNetworkRuntime(d: {
     c: CampaignConnection,
     send: (m: LocalNetworkHostMessage) => void,
   ): Promise<boolean> {
+    if (await handleImport(m, c, send)) return true;
+    if (ownsImport(c)) {
+      sendImportRefusal(m, c, send);
+      return true;
+    }
     if (await handleEnemy(m, c, send)) return true;
     if (await handleNpc(m, c, send)) return true;
     if (await handleAdmission(m, c, send)) return true;
@@ -6938,25 +7197,38 @@ export function createGmNetworkRuntime(d: {
     gmTimer = setTimeout(pollGm, 1000);
     gmTimer.unref();
   }
+  async function refreshGmWatchers(change?: {
+    actor: CampaignConnection;
+    scope: GmRequestReviewScope;
+  }) {
+    for (const [c, w] of watchers) {
+      if (
+        change &&
+        (c === change.actor ||
+          c.gmLocalContextId !== change.scope.gmLocalContextId ||
+          !c.executableReview?.includes(GM_IMPORT_COMMAND))
+      )
+        continue;
+      try {
+        if (!c.trusted() || c.gmLocalContextId === null) {
+          watchers.delete(c);
+          continue;
+        }
+        if (change) exact(authorityScope(c), change.scope);
+        // Rebuild each watcher's own projection. Never forward another socket's FILE.
+        await refresh(c, w.send);
+      } catch {
+        /* A refused source never emits a partial or foreign queue. */
+      }
+    }
+  }
   function pollGm(): void {
     if (closed) return;
     if (watchers.size === 0) {
       scheduleGmPoll();
       return;
     }
-    const next = schedule(async () => {
-      for (const [c, w] of watchers) {
-        if (!c.trusted() || c.gmLocalContextId === null) {
-          watchers.delete(c);
-          continue;
-        }
-        try {
-          await refresh(c, w.send);
-        } catch {
-          /* A refused source never emits a partial or foreign queue. */
-        }
-      }
-    });
+    const next = schedule(() => refreshGmWatchers());
     void next.then(scheduleGmPoll, scheduleGmPoll);
   }
   scheduleGmPoll();
@@ -6964,6 +7236,7 @@ export function createGmNetworkRuntime(d: {
     project,
     unwatch: (c: CampaignConnection) => {
       watchers.delete(c);
+      importPreviews.delete(c);
     },
     hostSeatScene: (origin: HostSeatOrigin) => {
       const own = {
@@ -7032,6 +7305,11 @@ export function createGmNetworkRuntime(d: {
       send: (m: LocalNetworkHostMessage) => void,
     ) {
       const relevant =
+        gmImportRelevant(m) ||
+        ((m.messageType === 'navigation.form-action' ||
+          m.messageType === 'command.request' ||
+          m.messageType === 'navigation.addressable-route') &&
+          ownsImport(c)) ||
         enemyRelevant(m) ||
         npcRelevant(m) ||
         (m.messageType === 'command.request' &&

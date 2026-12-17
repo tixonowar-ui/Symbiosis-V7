@@ -4,6 +4,7 @@ import type {
   EnemyLibrarySelectionRequest,
   EnemyLibrarySelectionResponse,
 } from './enemy-library.js';
+import type { GmImportFileRequest, GmImportRefusal } from './gm-import.js';
 import type { NpcTechnicalRequest, NpcTechnicalResponse } from './npc-command.js';
 import type { NpcArtReadRequest, NpcArtReadResult, NpcArtReadRefusal } from './npc-presentation.js';
 import type {
@@ -148,6 +149,7 @@ export interface IdentityDraftRefusalV3Message extends WireV3Envelope<'character
 }
 
 export type ClientToHostV3Message =
+  | GmImportFileRequest
   | OrdinarySeatControlV3Message
   | HostSeatControlV3Message
   | EnemyLibrarySelectionRequest
@@ -161,6 +163,7 @@ export type ClientToHostV3Message =
   | CampaignDraftReplaceV3Message
   | CampaignLocalContextResumeV3Message;
 export type HostToClientV3Message =
+  | GmImportRefusal
   | EnemyLibrarySelectionResponse
   | NpcArtReadResult
   | NpcArtReadRefusal

@@ -279,7 +279,8 @@ function reviewSchema(db: Database.Database): void {
     r['version'] !== 23 &&
     r['version'] !== 24 &&
     r['version'] !== 25 &&
-    r['version'] !== 26
+    r['version'] !== 26 &&
+    r['version'] !== 27
   )
     return s.fail();
 }
@@ -1657,7 +1658,8 @@ export function commitHostedNetworkCommand(
                 schemaVersion === 23 ||
                 schemaVersion === 24 ||
                 schemaVersion === 25 ||
-                schemaVersion === 26) &&
+                schemaVersion === 26 ||
+                schemaVersion === 27) &&
               i.batch.schemaVersion !== 2
             )
               return s.fail('INVALID_INPUT');
@@ -1688,7 +1690,8 @@ export function commitHostedNetworkCommand(
               schemaVersion === 23 ||
               schemaVersion === 24 ||
               schemaVersion === 25 ||
-              schemaVersion === 26
+              schemaVersion === 26 ||
+              schemaVersion === 27
             ) {
               if (admissionRules === undefined) assertNoCampaignAdmissionEvidence(db);
               else {
@@ -1748,7 +1751,8 @@ export function commitHostedNetworkCommand(
                 schemaVersion === 23 ||
                 schemaVersion === 24 ||
                 schemaVersion === 25 ||
-                schemaVersion === 26
+                schemaVersion === 26 ||
+                schemaVersion === 27
                   ? !released.has(r.requestId) &&
                     ['PENDING', 'IN_REVIEW'].includes(
                       readCurrentRequest(db, p, r.requestId).requestStatus,

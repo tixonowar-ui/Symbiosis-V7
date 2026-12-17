@@ -1,4 +1,5 @@
 import { NPC_TABLES } from './migrations/0015-persistent-npc.js';
+import { GM_IMPORT_IDENTITIES } from './migrations/0027-gm-character-import.js';
 import { LOCAL_SEAT_HANDOFF_IDENTITIES } from './migrations/0026-local-seat-handoff.js';
 import { npcIdentityInUse, campaignEnemyIdentityInUse } from './npc-identities.js';
 import {
@@ -348,7 +349,8 @@ function requireSchema(db: Database.Database): void {
     row?.version !== 23 &&
     row?.version !== 24 &&
     row?.version !== 25 &&
-    row?.version !== 26
+    row?.version !== 26 &&
+    row?.version !== 27
   )
     return fail();
   for (const table of LOCAL_NETWORK_TAB_TABLES) db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -369,7 +371,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 23 ||
     row.version === 24 ||
     row.version === 25 ||
-    row.version === 26
+    row.version === 26 ||
+    row.version === 27
   )
     for (const table of NETWORK_APPLICATION_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -389,7 +392,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 23 ||
     row.version === 24 ||
     row.version === 25 ||
-    row.version === 26
+    row.version === 26 ||
+    row.version === 27
   )
     for (const table of DEVICE_REQUEST_REVIEW_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -408,7 +412,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 23 ||
     row.version === 24 ||
     row.version === 25 ||
-    row.version === 26
+    row.version === 26 ||
+    row.version === 27
   )
     for (const table of CAMPAIGN_ADMISSION_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -426,7 +431,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 23 ||
     row.version === 24 ||
     row.version === 25 ||
-    row.version === 26
+    row.version === 26 ||
+    row.version === 27
   )
     for (const table of CAMPAIGN_LOBBY_TABLES) db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
   if (db.prepare('SELECT 1 FROM schema_migration WHERE version=14').get() !== undefined)
@@ -444,7 +450,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 23 ||
     row.version === 24 ||
     row.version === 25 ||
-    row.version === 26
+    row.version === 26 ||
+    row.version === 27
   )
     for (const table of NPC_TABLES) db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
 }
@@ -490,7 +497,9 @@ function journal(
   const request = input(JSON.parse(requestJson) as unknown, 'CORRUPT_STORAGE');
   if (
     request.admissionEntry !== undefined &&
-    !([12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26] as readonly unknown[]).includes(
+    !(
+      [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27] as readonly unknown[]
+    ).includes(
       (db.prepare('SELECT MAX(version) AS version FROM schema_migration').get() as Row)['version'],
     )
   )
@@ -498,7 +507,7 @@ function journal(
   if (
     request.applicationEntry !== undefined &&
     !(
-      [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26] as readonly unknown[]
+      [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27] as readonly unknown[]
     ).includes(
       (db.prepare('SELECT MAX(version) AS version FROM schema_migration').get() as Row)['version'],
     )
@@ -679,7 +688,7 @@ function closeJournal(
   if (
     request.applicationExit !== undefined &&
     !(
-      [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26] as readonly unknown[]
+      [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27] as readonly unknown[]
     ).includes(
       (db.prepare('SELECT MAX(version) AS version FROM schema_migration').get() as Row)['version'],
     )
@@ -742,7 +751,8 @@ function tabState(
         version === 23 ||
         version === 24 ||
         version === 25 ||
-        version === 26) &&
+        version === 26 ||
+        version === 27) &&
       validateApplication
     )
       validateNetworkTabApplicationState(db, record.tab);
@@ -761,7 +771,8 @@ function tabState(
         version === 23 ||
         version === 24 ||
         version === 25 ||
-        version === 26) &&
+        version === 26 ||
+        version === 27) &&
       validateApplication
     ) {
       const saved = journal(db, device, record.tab.entryCommandId) ?? fail();
@@ -984,7 +995,8 @@ function assertUnused(db: Database.Database, id: string): void {
     version === 23 ||
     version === 24 ||
     version === 25 ||
-    version === 26
+    version === 26 ||
+    version === 27
   )
     for (const [table, columns] of [
       ['local_network_application_event', ['event_id', 'receipt_id']],
@@ -1009,7 +1021,8 @@ function assertUnused(db: Database.Database, id: string): void {
     version === 23 ||
     version === 24 ||
     version === 25 ||
-    version === 26
+    version === 26 ||
+    version === 27
   )
     for (const [table, columns] of [
       ['gm_request_queue_event', ['event_id']],
@@ -1034,7 +1047,8 @@ function assertUnused(db: Database.Database, id: string): void {
     version === 23 ||
     version === 24 ||
     version === 25 ||
-    version === 26
+    version === 26 ||
+    version === 27
   )
     for (const [table, columns] of [
       ...CAMPAIGN_LOBBY_IDENTITIES,
@@ -1060,11 +1074,13 @@ function assertUnused(db: Database.Database, id: string): void {
     version === 23 ||
     version === 24 ||
     version === 25 ||
-    version === 26
+    version === 26 ||
+    version === 27
   )
     for (const [table, columns] of [
       ...CAMPAIGN_ADMISSION_IDENTITIES,
-      ...(version === 26 ? LOCAL_SEAT_HANDOFF_IDENTITIES : []),
+      ...(version === 26 || version === 27 ? LOCAL_SEAT_HANDOFF_IDENTITIES : []),
+      ...(version === 27 ? GM_IMPORT_IDENTITIES : []),
     ])
       for (const column of columns)
         if (db.prepare(`SELECT 1 FROM ${table} WHERE ${column}=?`).get(id) !== undefined)
@@ -1116,7 +1132,7 @@ function writeApplicationState(
     const input = object(proof['input']),
       mutation = object(input['mutation']);
     if (
-      ![12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26].some(
+      ![12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27].some(
         (version) =>
           (db.prepare('SELECT MAX(version) AS version FROM schema_migration').get() as Row)[
             'version'
@@ -1220,7 +1236,7 @@ function writeTabEntry(
           request.applicationEntry !== undefined &&
           !(
             [
-              10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+              10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
             ] as readonly unknown[]
           ).includes(
             (db.prepare('SELECT MAX(version) AS version FROM schema_migration').get() as Row)[
@@ -1356,7 +1372,8 @@ function writeTabClose(
           schemaVersion !== 23 &&
           schemaVersion !== 24 &&
           schemaVersion !== 25 &&
-          schemaVersion !== 26
+          schemaVersion !== 26 &&
+          schemaVersion !== 27
         )
           return fail('INVALID_INPUT');
         if (
@@ -1376,7 +1393,8 @@ function writeTabClose(
           schemaVersion === 23 ||
           schemaVersion === 24 ||
           schemaVersion === 25 ||
-          schemaVersion === 26
+          schemaVersion === 26 ||
+          schemaVersion === 27
         ) {
           try {
             assertNetworkTabApplicationCanClose(db, current);
@@ -1583,7 +1601,7 @@ export const localAdmissionTabStorage = {
     if (request.admissionEntry === undefined) return fail('INVALID_INPUT');
     requireSchema(db);
     if (
-      ![12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26].some(
+      ![12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27].some(
         (version) =>
           (db.prepare('SELECT MAX(version) AS version FROM schema_migration').get() as Row)[
             'version'

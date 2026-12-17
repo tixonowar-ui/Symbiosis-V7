@@ -12,6 +12,8 @@ import { commitGmRequestReviewNavigation } from '../persistence/network-device-r
 import { mkdtempSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { initializeNetworkInstallation } from './network-installation.js';
+import { createGmImportStore } from '../persistence/gm-character-import.js';
+import { validateGmImportDocument } from './gm-import-document.js';
 import { createHost } from './server.js';
 import { openLocalHostWebSocket } from '../../tests/fixtures/local-host-websocket.js';
 import { ORDINARY_SEAT_ACK } from '../shared/ordinary-seat.js';
@@ -141,6 +143,7 @@ import {
 } from '../persistence/network-device-request.js';
 import {
   readCampaignCreationCursor,
+  readLocalGmProfile,
   readGmRequestReviewViewStateInTransaction,
   readGmAdmissionViewStateInTransaction,
   appendGmAdmissionViewEventInTransaction,
@@ -1972,6 +1975,70 @@ describe('NET-027 whole-batch decision from a real immutable FINAL', () => {
           expect(f.db.serialize().equals(before)).toBe(true);
         },
       );
+      it('refuses ordinary ACCEPT before allocation when a GM import reserved the same campaign source', () => {
+        const { input, client } = bound('ACCEPT');
+        const profile = readLocalGmProfile(f.db, f.scope.ownerDeviceId)!;
+        initializeNetworkInstallation(f.db);
+        const parentEntryIdOrNull = randomUUID();
+        const authority = () => ({
+          ...f.scope,
+          masterProfileId: profile.masterProfileId,
+          masterAuthorityRevision: profile.masterAuthorityRevision,
+          revisions: client.expectedRevisions,
+          parentEntryIdOrNull,
+        });
+        const owner = createGmImportStore(f.db, authority, () => '2026-11-02T00:00:00.000Z');
+        const panel = owner.openPanel(randomUUID())!,
+          picker = owner.beginImport(randomUUID(), panel.revision)!;
+        const document = f.context.sourcesByRequest.get(f.openRequest.payload.requestId)![0]!
+          .candidate.exportDocument;
+        const validate = (text: string) => {
+          const result = validateGmImportDocument(text, baseline, owner.hasSourceCollision);
+          if (result.validationStatus !== 'COMPATIBLE')
+            throw new Error('Expected the verified FINAL export');
+          return { sourceUuid: result.sourceUuid, documentChecksum: result.checksum };
+        };
+        const text = canonicalPostSaveJson(document);
+        const receipt = owner.commit(
+          {
+            commandId: randomUUID(),
+            origin: picker.origin!,
+            expectedRevisions: client.expectedRevisions,
+            documentText: text,
+            ...validate(text),
+          },
+          validate,
+          picker.revision,
+        );
+        expect(receipt.sourceUuid).toBe(f.review.current.copies[0]!.sourceUuid);
+        const before = f.db.serialize(),
+          allocate = vi.fn(randomUUID);
+        expect(() =>
+          commitAdmissionGmDecision(f.db, f.scope, input, f.allow, f.rules, allocate, f.allow),
+        ).toThrow('IDEMPOTENCY_CONFLICT');
+        expect(allocate).not.toHaveBeenCalled();
+        expect(f.db.serialize().equals(before)).toBe(true);
+        expect(owner.committed(receipt.commandId)?.receipt).toEqual(receipt);
+        for (const tamper of [
+          'UPDATE gm_import_candidate SET source_uuid=? WHERE import_id=?',
+          'DELETE FROM gm_import_candidate WHERE source_uuid=? AND import_id=?',
+        ]) {
+          expect(f.db.prepare(tamper).run('substituted-source', receipt.importId).changes).toBe(1);
+          const damaged = f.db.serialize();
+          expect(() =>
+            commitAdmissionGmDecision(f.db, f.scope, input, f.allow, f.rules, allocate, f.allow),
+          ).toThrow('CORRUPT_STORAGE');
+          expect(allocate).not.toHaveBeenCalled();
+          expect(f.db.serialize().equals(damaged)).toBe(true);
+        }
+        expect(f.db.prepare('DELETE FROM schema_migration WHERE version=27').run().changes).toBe(1);
+        const missingRegistry = f.db.serialize();
+        expect(() =>
+          commitAdmissionGmDecision(f.db, f.scope, input, f.allow, f.rules, allocate, f.allow),
+        ).toThrow();
+        expect(allocate).not.toHaveBeenCalled();
+        expect(f.db.serialize().equals(missingRegistry)).toBe(true);
+      });
       it('rejects stale outer publication revisions before allocating copies', () => {
         const { input, client } = bound('ACCEPT');
         client.expectedRevisions.projectionRevision++;
