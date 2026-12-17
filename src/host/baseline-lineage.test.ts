@@ -250,6 +250,27 @@ describe('verified baseline lineage', () => {
       ['B17', 'B20'],
       ['B18', 'B20'],
       ['B19', 'B20'],
+      ['B0', 'B21'],
+      ['B1', 'B21'],
+      ['B2', 'B21'],
+      ['B3', 'B21'],
+      ['B4', 'B21'],
+      ['B5', 'B21'],
+      ['B6', 'B21'],
+      ['B7', 'B21'],
+      ['B8', 'B21'],
+      ['B9', 'B21'],
+      ['B10', 'B21'],
+      ['B11', 'B21'],
+      ['B12', 'B21'],
+      ['B13', 'B21'],
+      ['B14', 'B21'],
+      ['B15', 'B21'],
+      ['B16', 'B21'],
+      ['B17', 'B21'],
+      ['B18', 'B21'],
+      ['B19', 'B21'],
+      ['B20', 'B21'],
     ] as const) {
       expect(isApprovedBaselineLineagePair(ids[from], ids[to])).toBe(true);
       expect(() =>
@@ -274,22 +295,26 @@ describe('verified baseline lineage', () => {
     expect(isApprovedBaselineLineagePair('sha256:unknown', ids.B2)).toBe(false);
   });
 
-  it('preserves each original release under the B20 owner library reentry Atlas and changes only its two mirrors', async () => {
-    const historicalManifest = new URL('./baselines/atlas-v1.24.checksums.sha256', import.meta.url);
+  it('preserves each original release under the B21 import owner claim Atlas and changes only its two mirrors', async () => {
+    const historicalManifest = new URL('./baselines/atlas-v1.25.checksums.sha256', import.meta.url);
     const original = readFileSync(historicalManifest);
-    expect(original.equals(baselineFixtureManifest('B19'))).toBe(true);
+    expect(original.equals(baselineFixtureManifest('B20'))).toBe(true);
     const root = fileURLToPath(new URL('../../', import.meta.url));
     const delivered = readFileSync(join(root, 'artifacts/CHECKSUMS.sha256'));
-    expect(delivered.equals(baselineFixtureManifest('B20'))).toBe(true);
+    expect(delivered.equals(baselineFixtureManifest('B21'))).toBe(true);
     const lines = (bytes: Buffer) => bytes.toString('utf8').trimEnd().split('\n');
     const previous = lines(original);
     const next = lines(delivered);
     expect(next.map((line) => line.slice(66))).toEqual(previous.map((line) => line.slice(66)));
     expect(
       next.filter((line, index) => line !== previous[index]).map((line) => line.slice(66)),
-    ).toEqual(Object.keys(seals.ownerLibraryReentryAtlas));
+    ).toEqual(Object.keys(seals.importOwnerClaimAtlas));
     const baseline = await loadLocalCharacterExportBaseline(root);
-    expect(baseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B20);
+    expect(baseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B21);
+    expect(isApprovedBaselineLineagePair(BASELINE_FIXTURE_IDS.B21, baseline.baselineVersion)).toBe(
+      true,
+    );
+    expect(isApprovedBaselineLineagePair('sha256:unknown', baseline.baselineVersion)).toBe(false);
     for (const id of Object.values(BASELINE_FIXTURE_IDS)) {
       const stored = resolveStoredLocalCharacterExportBaseline(baseline, id);
       expect(stored.baselineVersion).toBe(id);

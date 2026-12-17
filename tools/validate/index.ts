@@ -31,6 +31,11 @@ import { validateQuestionRefs } from './question-refs.js';
 import { validateNpcInitialStateContracts } from './npc-initial-contract.js';
 import { generatedAtlasContractSnapshot } from './atlas-contract-snapshot.js';
 import {
+  assertAdr0099ImportOwner,
+  assertAdr0099ImportOwnerMarkdown,
+  assertImportOwnerRenderer,
+} from '../import/import-owner-atlas-contract.js';
+import {
   assertAdr0097ExistingOwnerLibrary,
   assertAdr0097ExistingOwnerLibraryMarkdown,
   assertExistingOwnerLibraryRenderer,
@@ -441,6 +446,29 @@ try {
   report(
     'atlas existing owner library',
     'ADR 0097',
+    cause instanceof Error ? cause.message : 'invalid source or generated output',
+  );
+}
+try {
+  if (suppliedAtlas === undefined) throw new Error('Atlas source could not be loaded');
+  const emitted = generatedAtlasContractSnapshot(suppliedAtlas, generatedAtlas);
+  assertAdr0099ImportOwner(suppliedAtlas);
+  assertAdr0099ImportOwner(emitted);
+  assertAdr0099ImportOwnerMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'));
+  const primary = object('atlas/renderer/primary-actions-by-form-id.json');
+  const routes = object('atlas/renderer/transitions-by-form-and-trigger.json');
+  if (rendererFormsById === null || primary === null || routes === null)
+    throw new Error('Missing imported-owner renderer catalogue, primary actions or indexed routes');
+  assertImportOwnerRenderer(
+    emitted,
+    rendererFormsById as ImportJsonObject,
+    primary as ImportJsonObject,
+    routes as ImportJsonObject,
+  );
+} catch (cause) {
+  report(
+    'atlas imported owner claim',
+    'ADR 0099',
     cause instanceof Error ? cause.message : 'invalid source or generated output',
   );
 }

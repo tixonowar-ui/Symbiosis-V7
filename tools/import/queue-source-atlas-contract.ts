@@ -36,7 +36,7 @@ const OBJECT_SEALS = [
     target: 'forms',
     key: 'id',
     id: 'PLY-030',
-    sha256: '72ff40fd26fae74f1c9ff7110e7ece5cea42109657a45ee7437b1413e97b8fb8',
+    sha256: '7222a987b72d24408d4b1a26c61757c650d00aebcefd5b047546e24f86ed2da4',
   },
   {
     target: 'forms',
@@ -60,7 +60,7 @@ const OBJECT_SEALS = [
     target: 'forms',
     key: 'id',
     id: 'GM-002',
-    sha256: 'a17861cd5d9c39810135cec1e7213aec88799d8e65e40e2189dd72cf31c2d312',
+    sha256: 'b1a5d06c8f34643c80a805338ec3bb2c7d93a56f9a0e739b0dfc22c3c92eb0a3',
   },
   {
     target: 'forms',
@@ -78,7 +78,7 @@ const OBJECT_SEALS = [
     target: 'journeys',
     key: 'id',
     id: 'J-GM-IMPORT-ADMISSION',
-    sha256: '4f59fb96f9abd5eb72517d4e2fc3896972cd82f927557d4aeab571cb2d476770',
+    sha256: '2f502e05a36cd07efd6f2ed61e646450ca317c7b952a230e4d5c31801447ae4b',
   },
   {
     target: 'journeys',
@@ -108,7 +108,7 @@ const OBJECT_SEALS = [
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-006',
-    sha256: 'bd33eac4d0763b23a9a15f32c93a275e633b47d9760e06db9cc1bca51e5c148e',
+    sha256: '292b3a0d9a2b08b52a66305fecc9438fd306447add23a91289fc22e85beae4d2',
   },
   {
     target: 'coverageRequirements',
@@ -162,7 +162,7 @@ const OBJECT_SEALS = [
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-FORM-PLY-030',
-    sha256: '5c569036430f93fd2706b69731b47de03a239da47d7da15089ec7f4f55337594',
+    sha256: '34d8ff5436a11e6265b90da9dabc07fd9dc58f7abfcd2946b567f40579f96195',
   },
   {
     target: 'qaScenarios',
@@ -204,7 +204,7 @@ const OBJECT_SEALS = [
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-FORM-GM-002',
-    sha256: 'd0a043c9c90ff546258d637b99784b9fb8e075a11b81ec1a181066078ef33788',
+    sha256: '89e6d99838619435122de4dfd618cc1e95da7c0d8c225546c18b7b1e48492c7d',
   },
   {
     target: 'qaScenarios',
@@ -234,7 +234,7 @@ const OBJECT_SEALS = [
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-REQ-006',
-    sha256: '5325030e32c78bd69143f2625437cae32103fca07fb01ec58b709fcc43ef5104',
+    sha256: 'dbbcc76cecdc8788f156aff1f5e8d49004a0f1f3e3510ede44618f5474ad3bba',
   },
   {
     target: 'qaScenarios',
@@ -282,7 +282,7 @@ const OBJECT_SEALS = [
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-WORKFLOW-UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK',
-    sha256: 'ba782379715cfa6a7859e9c9182b013810245736f7ad116cafc914b38de66645',
+    sha256: 'da833b0cc78fa08dcf272cb5982f07c96b57e905f38d9aa72dfbdb5f78bb07da',
   },
   {
     target: 'qaScenarios',
@@ -312,7 +312,7 @@ const OBJECT_SEALS = [
     target: 'workflowCommands',
     key: 'commandId',
     id: 'UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK',
-    sha256: '7ae6a5c721df736ade1f317723f83669d5fffb96c7ed4959f6e1ca43dd476015',
+    sha256: '822beaeeeb238639357111cb24b20e3ece3f36b41228059ba4d3ca7ab68baf99',
   },
   {
     target: 'workflowCommands',
@@ -324,17 +324,17 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'counts',
-    sha256: 'bf748a085136c77d7af91433c6bea36f4b2484fbc1df41b06fa2f9c83e062819',
+    sha256: '40e67039ce85632b7afe3d5394d423d8b68431912e46c1d8b9de299557ddfd2d',
   },
   {
     key: 'transitions',
-    sha256: '21de208d98d9b353f1e7bf3a4cf62afa4222e503768adf4e9082c7b3c2d41563',
+    sha256: 'c5f7af811648103abafdf2e6d7b0421376185d36d01a56a06eb7bc4cb129e404',
   },
   {
     // ADR 0092 / #284 changes only the intersecting SENTIENT PATCH witness.
     // ADR0094 / #288 changes only intersecting ENM017 PATCH/NEW-VERSION witnesses.
     key: 'registryCoverage',
-    sha256: '2e2415528c3b661ea6a83fb3275d375b41d42f95a43230c7152e3b7e556ed534',
+    sha256: 'ccc8f5051ef4f312f080c119c21ad309c87a4a48935393d3f0bec8ebf81f25df',
   },
 ] as const;
 const MARKDOWN_SECTIONS = [
@@ -352,7 +352,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### PLY-030 —',
-    sha256: 'a8e39750f947dda636d11149d4c5c4010ba3f563bc97ebc24f6640096326a9f9',
+    sha256: 'd84a1d2bc1ec6fd9b734b6d0f08202d3300d6dd986977755d16dee51d886ddb5',
   },
   {
     prefix: '### NPC-003 —',
@@ -368,7 +368,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### GM-002 —',
-    sha256: '724f00ccbc97f9b5d62b2241ad74495d3db1d3117c31e45fcf5f74fdab80bbbb',
+    sha256: 'f29ba89c8dfdf4d879b2f07d76f844bd4c0a59291a233cbd072f1db54aa8a125',
   },
   {
     prefix: '### NPC-016 —',
@@ -380,7 +380,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### J-GM-IMPORT-ADMISSION —',
-    sha256: '110e478c237f041eae70832afa5b588e3c81b554c00ac9ebc10fbd4264635ce7',
+    sha256: '5dc57940256df7c71b561453b7f8158afb47c2514dc75ab8d4ce201c949da600',
   },
   {
     prefix: '### J-CAMPAIGN-CREATE —',
@@ -402,7 +402,7 @@ const MARKDOWN_SECTIONS = [
 const MARKDOWN_LINES = [
   {
     prefix: '| REQ-006 |',
-    sha256: '303e3e60e1b7f583472943eb9e7ab88fd32a5ed7a82df423f26ba0d19a924acc',
+    sha256: '1e0b4d483c663acd6e6472e5a06e6a5714379a90f9760d4922ea2277d5d6256d',
   },
   {
     prefix: '| REQ-009 |',
@@ -438,7 +438,7 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| QA-FORM-PLY-030 |',
-    sha256: '9c6084dcad2fa4c7df14129ba1eb69f38ce1a0174206c628bf0d9c056ddfbfc4',
+    sha256: '2b9806e8a4905dcf6ce9b8881ef34f420f66d0e54122c516560449a5bc146e01',
   },
   {
     prefix: '| QA-CHANGE-PLY-030 |',
@@ -466,7 +466,7 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| QA-FORM-GM-002 |',
-    sha256: '2ab9e5393e28f401c239c562f5319b5414020258a412e871de27a575b2ea62d8',
+    sha256: 'c013f947116da259e7fd5dadb0659654da9e11246de0a88c876074d71bb5ab98',
   },
   {
     prefix: '| QA-FORM-NPC-016 |',
@@ -486,7 +486,7 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| QA-REQ-006 |',
-    sha256: 'e4c2b7b72f63e58c3989c83d753cc26ebfe4daa3724c9abcd8721df3020e5aaa',
+    sha256: 'd1433641e3e13a54fcc6e19a883a0f5192787031e37f45334ab8ebc919260f97',
   },
   {
     prefix: '| QA-REQ-009 |',
@@ -518,7 +518,7 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| QA-WORKFLOW-UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK |',
-    sha256: '05f1c5553ce127a4e19d884d80011eadcb6b69d89d3473ed77e3a04d7aff21c3',
+    sha256: '29ba2ff9fe212305ca3726a28849f0cfb1347ce658c38d70fbaa7b33e4385045',
   },
   {
     prefix: '| QA-WORKFLOW-UI-CMD-CAMPAIGN-INITIAL-TIME-SET |',
@@ -539,7 +539,7 @@ const MARKDOWN_LINES = [
   {
     prefix:
       '| UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK | Подтвердить локальную privacy-передачу активного контекста |',
-    sha256: 'daf7fb3cc01dfcd946b63667acdcfcf4f283421938c9b01a25185d6834bb1d5f',
+    sha256: 'f844efe80e1a5a7209d98a9648200824361d961647ea330faacff0a399a3eb0c',
   },
   {
     prefix: '| UI-CMD-CAMPAIGN-INITIAL-TIME-SET | Сохранить начальное виртуальное время кампании |',

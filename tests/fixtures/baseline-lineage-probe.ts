@@ -17,6 +17,7 @@ import {
 } from './creation-finalization-stage.js';
 import { commitCreationFinalization } from '../../src/host/creation-finalization.js';
 import { loadCreationWizardCheckpoint } from '../../src/host/creation-set-decide.js';
+import { validateGmImportBytes } from '../../src/host/gm-import-document.js';
 import {
   loadLocalCharacterExportBaseline,
   canonicalPostSaveJson,
@@ -266,6 +267,16 @@ function verifyNew(directory: string, baseline: LocalCharacterExportBaseline): v
       const replay = commitLocalPostSave(d, saved.exportRequest, 'unused-receipt', noAllocate);
       assert.equal(replay.replayed, true);
       assert.deepEqual(replay.command, saved.exportCommand);
+      if (sourceRelease === 'B20' && targetRelease === 'B21') {
+        const result = replay.command.receipt['result'] as JsonObject;
+        const oldDownload = result['downloadOrNull'] as JsonObject;
+        const oldText = oldDownload['contentText'] as string;
+        const imported = validateGmImportBytes(Buffer.from(oldText, 'utf8'), baseline, () => false);
+        assert(imported.validationStatus === 'COMPATIBLE');
+        assert.equal(imported.fileText, oldText);
+        assert.equal(imported.sourceUuid, candidate.descriptor.sourceUuid);
+        assert.equal(imported.baselineVersion, sourceBaselineId);
+      }
       assert.throws(() => receive(undefined, 'foreign-owner'));
       assert.throws(() =>
         receive(undefined, saved.owner, {
@@ -359,7 +370,8 @@ assert.ok(
     sourceRelease === 'B16' ||
     sourceRelease === 'B17' ||
     sourceRelease === 'B18' ||
-    sourceRelease === 'B19',
+    sourceRelease === 'B19' ||
+    sourceRelease === 'B20',
 );
 assert.ok(
   targetRelease === 'B1' ||
@@ -381,7 +393,8 @@ assert.ok(
     targetRelease === 'B17' ||
     targetRelease === 'B18' ||
     targetRelease === 'B19' ||
-    targetRelease === 'B20',
+    targetRelease === 'B20' ||
+    targetRelease === 'B21',
 );
 const sourceBaselineId = BASELINE_FIXTURE_IDS[sourceRelease];
 const targetBaselineId = BASELINE_FIXTURE_IDS[targetRelease];

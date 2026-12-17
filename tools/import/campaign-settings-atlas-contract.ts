@@ -132,11 +132,11 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'counts',
-    sha256: 'bf748a085136c77d7af91433c6bea36f4b2484fbc1df41b06fa2f9c83e062819',
+    sha256: '40e67039ce85632b7afe3d5394d423d8b68431912e46c1d8b9de299557ddfd2d',
   },
   {
     key: 'transitions',
-    sha256: '21de208d98d9b353f1e7bf3a4cf62afa4222e503768adf4e9082c7b3c2d41563',
+    sha256: 'c5f7af811648103abafdf2e6d7b0421376185d36d01a56a06eb7bc4cb129e404',
   },
 ] as const;
 const MARKDOWN_SECTIONS = [

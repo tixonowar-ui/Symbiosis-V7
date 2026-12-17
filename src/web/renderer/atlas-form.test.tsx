@@ -457,9 +457,23 @@ describe('atlas implemented-form renderer', () => {
     const actions = models.flatMap((model) => model.actions.items);
 
     // Atlas primary actions from requirements.json join transitions on (from, trigger).
-    expect(actions).toHaveLength(53);
-    expect(actions.filter((action) => action.transition !== null)).toHaveLength(43);
+    expect(actions).toHaveLength(54);
+    expect(actions.filter((action) => action.transition !== null)).toHaveLength(44);
     expect(actions.filter((action) => action.transition === null)).toHaveLength(10);
+    const proof = getAtlasFormModel('APP-010').actions.items.filter(
+      (action) => action.label === 'Подтвердить историю экспорта',
+    );
+    expect(proof).toHaveLength(1);
+    expect(proof[0]?.transition).toMatchObject({
+      from: 'APP-010',
+      to: 'APP-010',
+      kind: 'workflow-command',
+    });
+    expect(
+      renderAtlas('APP-010', []).container.querySelector(
+        '[data-atlas-action-key="APP-010::CTA::006"]',
+      ),
+    ).toBeNull();
     const reentry = getAtlasFormModel('APP-003').actions.items.filter(
       (action) => action.label === 'Передать устройство владельцу сохранённой библиотеки',
     );

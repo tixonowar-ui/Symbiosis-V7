@@ -39,7 +39,7 @@ describe('ADR 0095 installation-local owner binding source', () => {
         row['qaId'] === canonical ? { ...row, qaId: truncated } : row,
       );
       expect(() =>
-        extractWorkflowCommands({ ...registry, workflowCommands }, malformedQa, 117),
+        extractWorkflowCommands({ ...registry, workflowCommands }, malformedQa, 123),
       ).toThrow('qa must be ' + JSON.stringify(canonical));
     },
   );
@@ -148,7 +148,7 @@ describe('ADR 0095 installation-local owner binding source', () => {
         ? { ...row, expected: weakened.atomicity + ' ' + reconnect }
         : row,
     );
-    expect(() => extractWorkflowCommands(updatedRegistry, qa, 117)).not.toThrow();
+    expect(() => extractWorkflowCommands(updatedRegistry, qa, 123)).not.toThrow();
     expect(() =>
       assertAdr0095LocalOwnerBinding({
         ...source,

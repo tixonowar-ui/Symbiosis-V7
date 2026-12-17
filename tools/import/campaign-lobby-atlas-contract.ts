@@ -78,7 +78,7 @@ const OBJECT_SEALS = [
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-004',
-    sha256: '10a3d4f050a5067a7d53c87af314a35c9ab9b41fae70ff8c037feaaa37f13b59',
+    sha256: '5d122d3ef6da66c0e910b14268d085a8e7d99f788db52916e02c6d7ee9e5c5e2',
   },
   {
     target: 'coverageRequirements',
@@ -186,11 +186,11 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'counts',
-    sha256: 'bf748a085136c77d7af91433c6bea36f4b2484fbc1df41b06fa2f9c83e062819',
+    sha256: '40e67039ce85632b7afe3d5394d423d8b68431912e46c1d8b9de299557ddfd2d',
   },
   {
     key: 'transitions',
-    sha256: '21de208d98d9b353f1e7bf3a4cf62afa4222e503768adf4e9082c7b3c2d41563',
+    sha256: 'c5f7af811648103abafdf2e6d7b0421376185d36d01a56a06eb7bc4cb129e404',
   },
 ] as const;
 const MARKDOWN_SECTIONS = [
@@ -238,7 +238,7 @@ const MARKDOWN_SECTIONS = [
 const MARKDOWN_LINES = [
   {
     prefix: '| REQ-004 | Подключение игрока к кампании |',
-    sha256: '55784b7f04eb16295cb4ae1c09384da8faf7696c78eb5de12578f71c994a486c',
+    sha256: '96b67c1bdc692484c75deb46450b428048ed7c0c7dd85de7c93f27f38117a809',
   },
   {
     prefix: '| REQ-007 | Создание/host/preflight/start кампании без выбора правил |',
