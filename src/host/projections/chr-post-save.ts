@@ -78,6 +78,7 @@ export const APP_010_REQUIRED_FIELDS = [
   'provenance',
   'stateRevision',
   'projectionRevision',
+  'Source proof only: exact export receipt, requesting host fingerprint, source fingerprint, signed challenge and explicit confirmation for this version.',
 ] as const;
 
 /** Literal field annotations are source contracts, not shorthand DTO property names. */

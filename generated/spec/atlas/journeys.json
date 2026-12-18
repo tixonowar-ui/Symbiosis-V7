@@ -365,12 +365,17 @@
   {
     "alternatives": [
       "Без owner link кандидат не получает Ready, authority, scene, reserve или initiative.",
-      "GM-002 имеет закрытые characterPanelVariant=EMPTY_NO_CHARACTER|SELECTED_CHARACTER. EMPTY_NO_CHARACTER допустим при отсутствии выбранного campaignCharacterId, включая кампанию с нулём PC; selectedCampaignCharacterIdOrNull и selectedCharacterOrNull равны null, character-bound HP/OE/group/location/marker/device/seat/connection поля ABSENT, без нулевых/фиктивных значений. SELECTED_CHARACTER сохраняет прежние поля/проверки настоящего выбранного персонажа. Пустой variant показывает существующие импорт и безопасный возврат; он не открывает инспектор, source sheet или admission editor без их собственного действительного request/copy context."
+      "GM-002 имеет закрытые characterPanelVariant=EMPTY_NO_CHARACTER|SELECTED_CHARACTER. EMPTY_NO_CHARACTER допустим при отсутствии выбранного campaignCharacterId, включая кампанию с нулём PC; selectedCampaignCharacterIdOrNull и selectedCharacterOrNull равны null, character-bound HP/OE/group/location/marker/device/seat/connection поля ABSENT, без нулевых/фиктивных значений. SELECTED_CHARACTER сохраняет прежние поля/проверки настоящего выбранного персонажа. Пустой variant показывает существующие импорт и безопасный возврат; он не открывает инспектор, source sheet или admission editor без их собственного действительного request/copy context.",
+      "IMPORTED_REVIEW содержит настоящие candidateId, ownerClaimReceiptId, admissionBatchId, campaignCharacterId и ревизию предложения. requestIdOrNull, reviewCopyIdOrNull и reviewRevisionOrNull равны null. Для NET-017::CTA::001 переход в NET-018 открывает только подтверждённую PROPOSED по ownerClaimReceiptId и текущей ревизии без повторного создания. DEVICE_REQUEST сохраняет прежнюю закрытую схему. Для импорта нет SUBMIT, предварительного рассмотрения заявки или создания второй копии.",
+      "Только REMOTE_PLAYER. После DECLINE на NET-028 открыть APP-002. После CLAIM оставить игроку квитанцию OWNER_CLAIMED на NET-028 без действий по PENDING_OWNER_LINK до NET-027 либо NET-007 с причиной отказа мастера. Для отказа от опубликованного пакета действует NET-007. Подписанный возврат MASTER_IMPORT не подменять повтором заявки NET-003.",
+      "Только LOCAL_HANDOFF. IMPORTED_OWNER_CLAIM. Удалить прежнюю проекцию и подписки, затем показать нейтральную PLY-030. После явного ACTIVATE_TARGET проверить текущее основание и через PLY-029 выдать только назначенный экран. Закрытие вкладки NET-028 до ответа стирает данные и возвращает нейтральную шторку. Сначала сверить неопределённую команду. До нового ACK можно отменить передачу без решения и через RETURN_INITIATOR вернуться мастеру для отзыва. После CLAIM и DECLINE очистить данные игрока и через PLY-030 и RETURN_INITIATOR вернуть именно инициировавшего мастера. Для NET-027 или NET-007 мастер инициирует новую передачу по квитанции CLAIM с новыми handoffId и deliveryId. Режим и исходную квитанцию сохранить. При отказе от предложения перейти в NET-007 и вернуть устройство мастеру через шторку. После допуска перейти в NET-006 и применять передачу места в лобби.",
+      "Для отказа мастера от пакета действует NET-022 с UI-CMD-ADMISSION-GM-REJECT и непустой причиной. Команды DEVICE_REQUEST на общей форме NET-017 к MASTER_IMPORT не применяются."
     ],
     "coverageStatus": "COVERED",
     "errorOfflineReconnect": [
-      "Повтор claim/import идемпотентен по candidateId/source UUID/checksum; disconnect ничего не подтверждает.",
-      "Первый GM import доступен из единой GM-001 через GM-002 без selected character. Только прежний signed GM_IMPORT_CANDIDATE origin/return GM-002 и sole current master authority; player local library не открывается. Cancel/error/reconnect/receipt return восстанавливают текущий вариант GM-002 без фиктивного PC/HP/group/marker/seat. Импорт/owner claim не заменяют финальный admission и не выдают преждевременные Ready/authority/reserve."
+      "Импорт и CLAIM идемпотентны только при точном повторе своей команды с тем же payload. У CLAIM обязательны исходные offerId и offerRevision. Разрыв связи не подтверждает решение.",
+      "Первый GM import доступен из единой GM-001 через GM-002 без selected character. Только прежний signed GM_IMPORT_CANDIDATE origin/return GM-002 и sole current master authority; player local library не открывается. Cancel/error/reconnect/receipt return восстанавливают текущий вариант GM-002 без фиктивного PC/HP/group/marker/seat. Импорт/owner claim не заменяют финальный admission и не выдают преждевременные Ready/authority/reserve.",
+      "До каждой записи проверить владельца, контекст, неизменность смысла команды и текущие ревизии. Решение, связанные изменения, аудит и квитанция атомарны. Ошибка записи откатывает всё. Потеря ответа оставляет команду за владельцем до сверки с хостом. Точный повтор возвращает исходную квитанцию отдельно от актуальной проекции без новых прав. Изменённый payload, чужой контекст или новая команда к завершённому решению отклоняются без записи. После перезапуска восстановить текущий этап, до ACK только нейтральную шторку."
     ],
     "formIds": [
       "GM-001",
@@ -384,7 +389,14 @@
       "NET-019",
       "NET-020",
       "NET-021",
-      "NET-027"
+      "NET-027",
+      "APP-010",
+      "NET-003",
+      "PLY-030",
+      "PLY-029",
+      "NET-022",
+      "NET-007",
+      "NET-006"
     ],
     "id": "J-GM-IMPORT-ADMISSION",
     "operationIds": [
@@ -452,6 +464,36 @@
       },
       {
         "formIds": [
+          "CHR-045",
+          "APP-010"
+        ],
+        "guards": "Исходный экспорт #156 сохраняет точные байты. До предложения мастер и владелец сверяют идентичности и отпечатки ключей обеих установок. Исходная установка может отличаться от получателя. Владелец разрешает только эту версию и этого хоста. По конфиденциальному аутентифицированному каналу узлов передаётся подписанное доказательство с привязкой к challenge, campaignId, candidateId, sourceUuid, контрольной сумме и версии снимка, хосту и ключам сторон. Оба узла независимо воспроизводят создание FINAL и сверяют результат с документом. Имя, UUID, подключение, подпись получателя или одна контрольная сумма не заменяют историю.",
+        "result": "Для COMPLETED_CAMPAIGN_COPY доверенный хранитель дополнительно подтверждает действительный checkpoint завершённой кампании, квитанцию выгрузки и историю до экспортированной версии, включая отсутствие изменений. Проверять настоящий архив после #271. До подтверждения истории любого вида показывать мастеру причину ожидания. Исключить выдачу предложения, полномочий, фиктивный FINAL и подмену документа.",
+        "state": "SOURCE_CONFIRMATION"
+      },
+      {
+        "formIds": [
+          "NET-003",
+          "GM-002",
+          "CHR-045"
+        ],
+        "guards": "Удалённый игрок явно предлагает свободное место ввода в своей вкладке NET-003. Узел подтверждает хосту владельца вкладки и техническую сессию. Обе стороны сверяют одну метку. Мастер выбирает точные playerId, deviceId и место ввода по подтверждённой регистрации. Для общего компьютера мастер выбирает подтверждённый локальный профиль и место на своей установке. Слот PC, контроль и доступ к библиотеке этим не выдаются.",
+        "result": "Выбран адресат без занятия слота.",
+        "state": "RECIPIENT"
+      },
+      {
+        "formIds": [
+          "CHR-045",
+          "PLY-030",
+          "PLY-029",
+          "NET-028"
+        ],
+        "guards": "Только после проверки доказательства и адресата хост связывает действующие authorityRevision, candidateId, offerId, offerRevision, игрока, устройство, место и подписанный режим возврата. Одно текущее предложение до решения или отзыва. При смене полномочий или утрате привязки запретить старую доставку и перепроверить основание. Отзыв и решение конкурируют транзакционно. Действует только первая допустимая операция. Повторное предложение получает новый ID даже при том же адресате.",
+        "result": "Предложение доставлено только адресату, локально после ACK.",
+        "state": "OWNER_OFFER"
+      },
+      {
+        "formIds": [
           "NET-028"
         ],
         "guards": "Committed candidate is published only to its addressed claiming player/device; same-host claimant first completes IMPORTED_OWNER_CLAIM privacy handoff; no GM projection accompanies player payload.",
@@ -475,7 +517,7 @@
           "NET-027"
         ],
         "guards": "Игрок принимает либо отклоняет весь batch; capacity/controller recheck при финализации.",
-        "result": "ACTIVE_PENDING_BLOCKERS либо DECLINED.",
+        "result": "Отказ ведёт на NET-007 без места. После принятия переход в NET-006 с занятым местом. Без blockers статус ACTIVE, с blockers — PROPOSED в лобби.",
         "state": "PLAYER_DIFF"
       }
     ],
@@ -486,7 +528,15 @@
       "UI-CMD-CHAR-IMPORT-COMMIT",
       "UI-CMD-IMPORTED-OWNER-CLAIM",
       "UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW",
-      "UI-CMD-DEVICE-REQUEST-REJECT"
+      "UI-CMD-DEVICE-REQUEST-REJECT",
+      "UI-CMD-IMPORT-SOURCE-REQUEST",
+      "UI-CMD-IMPORT-SOURCE-PROVE",
+      "UI-CMD-IMPORT-RECIPIENT-REGISTER",
+      "UI-CMD-IMPORT-OWNER-OFFER",
+      "UI-CMD-IMPORT-OWNER-REVOKE",
+      "UI-CMD-IMPORT-CLOSE-WAITING",
+      "UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK",
+      "UI-CMD-ADMISSION-GM-REJECT"
     ]
   },
   {

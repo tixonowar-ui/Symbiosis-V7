@@ -180,6 +180,15 @@ export const BASELINE_LINEAGE_SEALS = {
     'atlas/Symbiosis_V7_Web_UI_Screen_Atlas_v1.2.md':
       '387da4d27c0776f3135fed2f1b0d971feca1646b49db5bfaa801ca49fbad4565',
   },
+  // ADR 0099 / #309: addressed import offers, source verification and owner decisions.
+  importOwnerClaimBaselineVersion:
+    'sha256:45a667124ec23c30fcafc770d76398fe4064b37f5cc03abda4407f83af4d8521',
+  importOwnerClaimAtlas: {
+    'atlas/Symbiosis_V7_Web_UI_Screen_Atlas_v1.2.json':
+      '789ebbe244a9fd55a72d609e7bdfc011530f74faf703f1692966c44d8d2f4605',
+    'atlas/Symbiosis_V7_Web_UI_Screen_Atlas_v1.2.md':
+      '99febc08a30f9ff55c3c9cfffa9937a51a640b554edebfa59fadb84e4372d44b',
+  },
   gmSourceAddedArtifacts: {
     'gm-entity-portraits/manifest.json':
       '30b4df3f3bc7ffeff017fc28538dcf09f98c1e032ff94cd1e9cfc141c4714554',

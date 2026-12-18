@@ -1307,6 +1307,10 @@
         {
           "actionKey": "APP-010::CTA::005",
           "label": "Экспортировать версионированный файл"
+        },
+        {
+          "actionKey": "APP-010::CTA::006",
+          "label": "Подтвердить историю экспорта"
         }
       ]
     },
@@ -1325,7 +1329,10 @@
     "id": "APP-010",
     "qaScenarioIds": [
       "QA-FORM-APP-010",
-      "QA-CHANGE-APP-010"
+      "QA-CHANGE-APP-010",
+      "QA-WORKFLOW-UI-CMD-IMPORT-SOURCE-PROVE",
+      "QA-IMPORT-PROOF",
+      "QA-IMPORT-ARCHIVE"
     ],
     "requiredFields": [
       "sourceSnapshotId",
@@ -1341,7 +1348,8 @@
       "checksum",
       "provenance",
       "stateRevision",
-      "projectionRevision"
+      "projectionRevision",
+      "Source proof only: exact export receipt, requesting host fingerprint, source fingerprint, signed challenge and explicit confirmation for this version."
     ],
     "roles": [
       "player",
@@ -4410,6 +4418,22 @@
         {
           "actionKey": "CHR-045::CTA::004",
           "label": "Подтвердить независимый импорт"
+        },
+        {
+          "actionKey": "CHR-045::CTA::005",
+          "label": "Предложить персонажа игроку"
+        },
+        {
+          "actionKey": "CHR-045::CTA::006",
+          "label": "Отозвать предложение"
+        },
+        {
+          "actionKey": "CHR-045::CTA::007",
+          "label": "Завершить ожидание"
+        },
+        {
+          "actionKey": "CHR-045::CTA::008",
+          "label": "Запросить подтверждение источника"
         }
       ]
     },
@@ -4428,7 +4452,15 @@
     "id": "CHR-045",
     "qaScenarioIds": [
       "QA-FORM-CHR-045",
-      "QA-CHANGE-CHR-045"
+      "QA-CHANGE-CHR-045",
+      "QA-WORKFLOW-UI-CMD-IMPORT-SOURCE-REQUEST",
+      "QA-WORKFLOW-UI-CMD-IMPORT-OWNER-OFFER",
+      "QA-WORKFLOW-UI-CMD-IMPORT-OWNER-REVOKE",
+      "QA-WORKFLOW-UI-CMD-IMPORT-CLOSE-WAITING",
+      "QA-IMPORT-ADDRESS",
+      "QA-IMPORT-PROOF",
+      "QA-IMPORT-REPLAY",
+      "QA-IMPORT-ARCHIVE"
     ],
     "requiredFields": [
       "importId",
@@ -4444,7 +4476,8 @@
       "commitStatus",
       "commandId",
       "stateRevision",
-      "projectionRevision"
+      "projectionRevision",
+      "GM_IMPORT_CANDIDATE after commit only: candidateId, original receipt, reservation, host identity and key fingerprint, selected source installation, identity and fingerprint (null until selected), signed challenge (null until issued), proof status, verified recipient choices (empty until registered), current offerIdOrNull, offerRevision, masterAuthorityRevision."
     ],
     "roles": [
       "player",
@@ -12517,6 +12550,10 @@
         {
           "actionKey": "GM-002::CTA::006",
           "label": "Импортировать кандидата из файла"
+        },
+        {
+          "actionKey": "GM-002::CTA::007",
+          "label": "Выбрать получателя"
         }
       ]
     },
@@ -12534,7 +12571,8 @@
     "domain": "Мастерские операции",
     "id": "GM-002",
     "qaScenarioIds": [
-      "QA-FORM-GM-002"
+      "QA-FORM-GM-002",
+      "QA-IMPORT-ADDRESS"
     ],
     "requiredFields": [
       "contextId",
@@ -12544,7 +12582,8 @@
       "projectionRevision",
       "characterPanelVariant=EMPTY_NO_CHARACTER|SELECTED_CHARACTER",
       "selectedCampaignCharacterIdOrNull",
-      "selectedCharacterOrNull=null|{currentHP,maxHP(read-only),derivedCondition,symbiontInstanceId,currentOE,maxOE(read-only),groupId,location/subLocation,markerRevision,deviceId,controllerSeat,connectionState}"
+      "selectedCharacterOrNull=null|{currentHP,maxHP(read-only),derivedCondition,symbiontInstanceId,currentOE,maxOE(read-only),groupId,location/subLocation,markerRevision,deviceId,controllerSeat,connectionState}",
+      "GM only: pending candidate summaries with candidateId, receiptId and verified status. No local library or private history."
     ],
     "roles": [
       "gm"
@@ -16532,6 +16571,10 @@
         {
           "actionKey": "NET-003::CTA::005",
           "label": "Вернуть устройство мастеру"
+        },
+        {
+          "actionKey": "NET-003::CTA::006",
+          "label": "Предложить место для импорта"
         }
       ]
     },
@@ -16552,7 +16595,9 @@
       "QA-CHANGE-NET-003",
       "QA-NET-005-REJECTED-RETURN",
       "QA-HOST-LOCAL-HANDOFF-PENDING-CANCEL",
-      "QA-HOST-LOCAL-HANDOFF-PRE-SUBMIT"
+      "QA-HOST-LOCAL-HANDOFF-PRE-SUBMIT",
+      "QA-WORKFLOW-UI-CMD-IMPORT-RECIPIENT-REGISTER",
+      "QA-IMPORT-ADDRESS"
     ],
     "requiredFields": [
       "contextId",
@@ -16563,7 +16608,8 @@
       "connectionState",
       "campaignId",
       "campaignStatus",
-      "HOST_LOCAL_HANDOFF after owner CANCEL only: original request, technical session and committed cancellation. Separate pre-SUBMIT path uses the existing return to APP-003."
+      "HOST_LOCAL_HANDOFF after owner CANCEL only: original request, technical session and committed cancellation. Separate pre-SUBMIT path uses the existing return to APP-003.",
+      "REMOTE_PLAYER registration only: own active logical input tab, technical session, device and provisional seat, matching label and registration revision."
     ],
     "roles": [
       "player"
@@ -16844,7 +16890,8 @@
     "id": "NET-007",
     "qaScenarioIds": [
       "QA-FORM-NET-007",
-      "QA-HOST-LOCAL-HANDOFF-TERMINAL"
+      "QA-HOST-LOCAL-HANDOFF-TERMINAL",
+      "QA-IMPORT-ADMISSION"
     ],
     "requiredFields": [
       "contextId",
@@ -17608,6 +17655,10 @@
         {
           "actionKey": "NET-017::CTA::011",
           "label": "Передать устройство владельцу заявки"
+        },
+        {
+          "actionKey": "NET-017::CTA::012",
+          "label": "Передать устройство получателю импорта"
         }
       ]
     },
@@ -17637,7 +17688,9 @@
       "QA-WORKFLOW-UI-CMD-ADMISSION-REVIEW-OPEN",
       "QA-HOST-LOCAL-HANDOFF-REQUEST",
       "QA-HOST-LOCAL-HANDOFF-PENDING-CANCEL",
-      "QA-HOST-LOCAL-HANDOFF-TERMINAL"
+      "QA-HOST-LOCAL-HANDOFF-TERMINAL",
+      "QA-IMPORT-ADMISSION",
+      "QA-IMPORT-HANDOFF"
     ],
     "requiredFields": [
       "contextId",
@@ -17652,13 +17705,15 @@
       "decisionReason(required-for-reject)",
       "commandId",
       "returnContext",
-      "HOST_LOCAL_HANDOFF request delivery only: selected host-local profile, original tab/session/request/SUBMIT; require current proposal evidence only for a published proposal; terminal outcome requires its verified receipt/status."
+      "HOST_LOCAL_HANDOFF request delivery only: selected host-local profile, original tab/session/request/SUBMIT; require current proposal evidence only for a published proposal; terminal outcome requires its verified receipt/status.",
+      "IMPORTED_REVIEW only: candidateId, ownerClaimReceiptId, admissionBatchId, campaignCharacterId, proposal revision and return mode. requestIdOrNull, reviewCopyIdOrNull and reviewRevisionOrNull are null."
     ],
     "roles": [
       "gm"
     ],
     "route": "/master/campaigns/:campaignId/network/net-017",
     "states": {
+      "IMPORTED_REVIEW": "IMPORTED_REVIEW содержит настоящие candidateId, ownerClaimReceiptId, admissionBatchId, campaignCharacterId и ревизию предложения. requestIdOrNull, reviewCopyIdOrNull и reviewRevisionOrNull равны null. Для NET-017::CTA::001 переход в NET-018 открывает только подтверждённую PROPOSED по ownerClaimReceiptId и текущей ревизии без повторного создания. DEVICE_REQUEST сохраняет прежнюю закрытую схему. Для импорта нет SUBMIT, предварительного рассмотрения заявки или создания второй копии.",
       "IN_REVIEW": "Accepted for preliminary review; no copy, admission, active seat or capacity reservation exists from this decision.",
       "QUEUE_EMPTY": "No eligible requests; no decision CTA; owner-safe return remains available.",
       "REQUEST_PENDING": "PENDING request selected; accept-to-review and reasoned reject are available only while their guards hold.",
@@ -18402,7 +18457,8 @@
       "QA-CHANGE-NET-027",
       "QA-HOST-LOCAL-HANDOFF-PRE-START",
       "QA-HOST-LOCAL-HANDOFF-REQUEST",
-      "QA-HOST-LOCAL-HANDOFF-TERMINAL"
+      "QA-HOST-LOCAL-HANDOFF-TERMINAL",
+      "QA-IMPORT-ADMISSION"
     ],
     "requiredFields": [
       "contextId",
@@ -18473,10 +18529,14 @@
     "id": "NET-028",
     "qaScenarioIds": [
       "QA-FORM-NET-028",
-      "QA-CHANGE-NET-028"
+      "QA-CHANGE-NET-028",
+      "QA-IMPORT-ADDRESS",
+      "QA-IMPORT-REPLAY",
+      "QA-IMPORT-ADMISSION",
+      "QA-IMPORT-HANDOFF"
     ],
     "requiredFields": [
-      "candidateId(PENDING_OWNER_LINK)",
+      "candidateId(PENDING_OWNER_LINK before decision, own decision receipt afterwards)",
       "sourceUuid/checksum",
       "claimingPlayerId",
       "controllingDeviceId",
@@ -18489,7 +18549,8 @@
       "decisionReceiptIdOrNull",
       "stateRevision",
       "projectionRevision",
-      "commandId"
+      "commandId",
+      "offerId, offerRevision, signed target and own summary only. The original signed offer is required before decision."
     ],
     "roles": [
       "player",
@@ -18498,8 +18559,8 @@
     "route": "/campaigns/:campaignId/imported-candidate/:candidateId/owner-link",
     "states": {
       "ADMISSION_REQUIRED": "Привязка не равна допуску и не обходит NET-017..NET-027.",
-      "CLAIM_ACCEPTED": "Владение/device/seat связаны; далее обязателен обычный GM review и player diff.",
-      "CLAIM_DECLINED": "Candidate остаётся без владельца либо удаляется безопасной отдельной командой.",
+      "CLAIM_ACCEPTED": "Только точный адресат действует на NET-028. Проверить подписанный offer, сессию, активную вкладку, ревизии, источник и фактическую принадлежность места до записи. Решение и receipt сохранить до навигации. DECLINE без копии. CLAIM атомарно создаёт одну неактивную копию PROPOSED для MASTER_IMPORT и отдельную строку IMPORTED_REVIEW на NET-017. Отсутствуют обычная заявка, занятое место, игровой контроллер и права Ready/Start.",
+      "CLAIM_DECLINED": "Кандидат завершён с квитанцией, освобождён только его резерв sourceUuid. Копии, места и права не создаются.",
       "PENDING_OWNER_LINK": "Candidate не занимает active slot и не получает player authority.",
       "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
       "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
@@ -21734,7 +21795,8 @@
       "QA-HOST-LOCAL-HANDOFF-TERMINAL",
       "QA-HOST-LOCAL-HANDOFF-PRE-SUBMIT",
       "QA-HOST-LOCAL-HANDOFF-POST-START-BLOCKED",
-      "QA-HOST-LOCAL-HANDOFF-REPLAY-PRIVACY"
+      "QA-HOST-LOCAL-HANDOFF-REPLAY-PRIVACY",
+      "QA-IMPORT-HANDOFF"
     ],
     "requiredFields": [
       "deviceId",
@@ -21860,7 +21922,8 @@
       "QA-HOST-LOCAL-HANDOFF-REPLAY-PRIVACY",
       "QA-LOCAL-OWNER-REENTRY-LIFETIME",
       "QA-LOCAL-OWNER-REENTRY-CONFLICT",
-      "QA-LOCAL-OWNER-REENTRY-PRIVACY"
+      "QA-LOCAL-OWNER-REENTRY-PRIVACY",
+      "QA-IMPORT-HANDOFF"
     ],
     "requiredFields": [
       "handoffId",

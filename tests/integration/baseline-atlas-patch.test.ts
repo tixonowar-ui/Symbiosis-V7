@@ -54,6 +54,7 @@ const patchNames = [
   '249',
   '297',
   '300',
+  '309',
 ] as const;
 // The B0 seal is recorded in the frozen atlas-v1.5.checksums.sha256 manifest.
 const releaseSeals = [
@@ -81,6 +82,7 @@ const releaseSeals = [
   BASELINE_LINEAGE_SEALS.localOwnerBindingAtlas,
   BASELINE_LINEAGE_SEALS.hostLocalLobbyAtlas,
   BASELINE_LINEAGE_SEALS.ownerLibraryReentryAtlas,
+  BASELINE_LINEAGE_SEALS.importOwnerClaimAtlas,
 ] as const;
 const digest = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 const digests = (bytes: FixtureAtlasBytes): Record<string, string> =>

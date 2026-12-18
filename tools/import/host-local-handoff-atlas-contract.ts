@@ -49,9 +49,9 @@ const SECTION_SHA256 = {
 
 export function assertHostLocalHandoffDeclaration(
   value: JsonValue | undefined,
-  version: JsonValue | undefined = '1.25',
+  version: JsonValue | undefined = '1.26',
 ): JsonObject {
-  if (version !== '1.24' && version !== '1.25')
+  if (version !== '1.24' && version !== '1.25' && version !== '1.26')
     fail(WHERE, 'host-local handoff is absent from this release');
   const declaration = asObject(value, WHERE, GLOBAL);
   if (!isDeepStrictEqual(Object.keys(declaration).sort(), Object.keys(SECTION_SHA256).sort()))
@@ -210,7 +210,10 @@ export function assertAdr0096HostLocalMarkdown(markdown: string, root: JsonObjec
   // the admission, lobby and local-owner guards. These two are introduced here by B19.
   const formSeals = {
     'PLY-028': '2fc79200230e7aacece7e78ef51287c177b5d56728f70ca6d36dd3088e3ffffa',
-    'PLY-029': 'e50265545f52b0dba4a90d5b2a8df15ab13c667de80bc17635a51e2054bd22b0',
+    'PLY-029': {
+      b19: 'e50265545f52b0dba4a90d5b2a8df15ab13c667de80bc17635a51e2054bd22b0',
+      b21: 'e6179d88fb0f42aa3b2d0ba6e5551e50cd4040318c0edcbc0cf0db0494820c13',
+    },
   };
   const sections = new Map<string, string[]>();
   let section: string[] | undefined;
@@ -233,7 +236,7 @@ export function assertAdr0096HostLocalMarkdown(markdown: string, root: JsonObjec
   }
   for (const [id, expected] of Object.entries(formSeals)) {
     const form = sections.get(id);
-    if (form === undefined || jsonSha256(form) !== expected)
+    if (form === undefined || jsonSha256(form) !== ownerAtlasSeal(root['atlasVersion'], expected))
       fail(WHERE, id + ' Markdown form section differs from the approved handoff');
   }
   const heading = '### hostLocalHandoff';
@@ -303,6 +306,7 @@ export function assertAdr0096HostLocalMarkdown(markdown: string, root: JsonObjec
       ownerAtlasSeal(root['atlasVersion'], {
         b19: 'bd80a1bec032f22471716ee9ec60b7d22efefb1d43b374358e6f95731d412d1d',
         b20: 'fcd9a708cf9dc47007682e0c01699e8f223e993b35db9ea0c63409844a09eacb',
+        b21: 'ba051c0e319df39d629bc9acb3fca49f80fed270bffddc9e371a46deb5216790',
       })
   )
     fail(

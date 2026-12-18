@@ -148,6 +148,7 @@ export function resolveStoredLocalCharacterExportBaseline(
     BASELINE_LINEAGE_SEALS.enemyVersionConfigurationBaselineVersion,
     BASELINE_LINEAGE_SEALS.localOwnerBindingBaselineVersion,
     BASELINE_LINEAGE_SEALS.hostLocalLobbyBaselineVersion,
+    BASELINE_LINEAGE_SEALS.ownerLibraryReentryBaselineVersion,
   ];
   if (!knownStored.includes(storedBaselineVersion)) return fail('unknown stored baseline');
   verifyHistoricalBaselineLineage(

@@ -920,10 +920,18 @@
           "Подтвердить независимый импорт",
           "Закрыть результат и вернуться в меню игрока",
           "Закрыть результат и вернуться в библиотеку персонажей",
-          "Закрыть результат и вернуться к персонажам кампании"
+          "Закрыть результат и вернуться к персонажам кампании",
+          "Предложить персонажа игроку",
+          "Отозвать предложение",
+          "Завершить ожидание",
+          "Запросить подтверждение источника"
         ],
         "workflowCommandIds": [
-          "UI-CMD-CHAR-IMPORT-COMMIT"
+          "UI-CMD-CHAR-IMPORT-COMMIT",
+          "UI-CMD-IMPORT-SOURCE-REQUEST",
+          "UI-CMD-IMPORT-OWNER-OFFER",
+          "UI-CMD-IMPORT-OWNER-REVOKE",
+          "UI-CMD-IMPORT-CLOSE-WAITING"
         ]
       },
       {
@@ -949,11 +957,13 @@
           "Экспортировать версионированный файл",
           "Вернуться в библиотеку персонажей",
           "Вернуться к локальному листу",
-          "Вернуться к архиву кампаний"
+          "Вернуться к архиву кампаний",
+          "Подтвердить историю экспорта"
         ],
         "workflowCommandIds": [
           "UI-CMD-CHAR-EXPORT",
-          "UI-CMD-CHAR-VARIANT-CREATE"
+          "UI-CMD-CHAR-VARIANT-CREATE",
+          "UI-CMD-IMPORT-SOURCE-PROVE"
         ]
       },
       {
@@ -1044,7 +1054,12 @@
       "UI-CMD-CHAR-EXPORT",
       "UI-CMD-CHAR-IMPORT-COMMIT",
       "UI-CMD-CHAR-LOCAL-METADATA-PATCH",
-      "UI-CMD-CHAR-VARIANT-CREATE"
+      "UI-CMD-CHAR-VARIANT-CREATE",
+      "UI-CMD-IMPORT-SOURCE-REQUEST",
+      "UI-CMD-IMPORT-OWNER-OFFER",
+      "UI-CMD-IMPORT-OWNER-REVOKE",
+      "UI-CMD-IMPORT-CLOSE-WAITING",
+      "UI-CMD-IMPORT-SOURCE-PROVE"
     ]
   },
   {
@@ -1079,9 +1094,12 @@
           "Открыть «Отправка сохранённого персонажа»",
           "Открыть «Ожидание решения мастера»",
           "Вернуться к «Выбор локального профиля и места»",
-          "Вернуть устройство мастеру"
+          "Вернуть устройство мастеру",
+          "Предложить место для импорта"
         ],
-        "workflowCommandIds": []
+        "workflowCommandIds": [
+          "UI-CMD-IMPORT-RECIPIENT-REGISTER"
+        ]
       },
       {
         "executableOperationIds": [],
@@ -1195,7 +1213,8 @@
       "UI-CMD-CONNECTION-OPEN",
       "UI-CMD-DEVICE-REQUEST-CANCEL",
       "UI-CMD-DEVICE-REQUEST-SUBMIT",
-      "UI-CMD-CAMPAIGN-READY-SET"
+      "UI-CMD-CAMPAIGN-READY-SET",
+      "UI-CMD-IMPORT-RECIPIENT-REGISTER"
     ]
   },
   {
@@ -1214,7 +1233,8 @@
           "Отклонить заявку с причиной",
           "Вернуться к созданной кампании",
           "Начать рассмотрение кампанийных копий",
-          "Передать устройство владельцу заявки"
+          "Передать устройство владельцу заявки",
+          "Передать устройство получателю импорта"
         ],
         "workflowCommandIds": [
           "UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW",
@@ -1426,10 +1446,18 @@
           "Подтвердить независимый импорт",
           "Закрыть результат и вернуться в меню игрока",
           "Закрыть результат и вернуться в библиотеку персонажей",
-          "Закрыть результат и вернуться к персонажам кампании"
+          "Закрыть результат и вернуться к персонажам кампании",
+          "Предложить персонажа игроку",
+          "Отозвать предложение",
+          "Завершить ожидание",
+          "Запросить подтверждение источника"
         ],
         "workflowCommandIds": [
-          "UI-CMD-CHAR-IMPORT-COMMIT"
+          "UI-CMD-CHAR-IMPORT-COMMIT",
+          "UI-CMD-IMPORT-SOURCE-REQUEST",
+          "UI-CMD-IMPORT-OWNER-OFFER",
+          "UI-CMD-IMPORT-OWNER-REVOKE",
+          "UI-CMD-IMPORT-CLOSE-WAITING"
         ]
       },
       {
@@ -1457,7 +1485,8 @@
           "Отклонить заявку с причиной",
           "Вернуться к созданной кампании",
           "Начать рассмотрение кампанийных копий",
-          "Передать устройство владельцу заявки"
+          "Передать устройство владельцу заявки",
+          "Передать устройство получателю импорта"
         ],
         "workflowCommandIds": [
           "UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW",
@@ -1495,7 +1524,8 @@
           "Открыть «Финализация кампанийной копии»",
           "Открыть «Завершить кампанию»",
           "Вернуться к «Главная панель мастера»",
-          "Импортировать кандидата из файла"
+          "Импортировать кандидата из файла",
+          "Выбрать получателя"
         ],
         "workflowCommandIds": []
       },
@@ -1515,10 +1545,42 @@
         "workflowCommandIds": [
           "UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK"
         ]
+      },
+      {
+        "executableOperationIds": [],
+        "formId": "APP-010",
+        "primaryActions": [
+          "Создать вариант с новым UUID",
+          "Экспортировать версионированный файл",
+          "Вернуться в библиотеку персонажей",
+          "Вернуться к локальному листу",
+          "Вернуться к архиву кампаний",
+          "Подтвердить историю экспорта"
+        ],
+        "workflowCommandIds": [
+          "UI-CMD-CHAR-EXPORT",
+          "UI-CMD-CHAR-VARIANT-CREATE",
+          "UI-CMD-IMPORT-SOURCE-PROVE"
+        ]
+      },
+      {
+        "executableOperationIds": [],
+        "formId": "NET-003",
+        "primaryActions": [
+          "Открыть «Отправка запроса устройства»",
+          "Открыть «Отправка сохранённого персонажа»",
+          "Открыть «Ожидание решения мастера»",
+          "Вернуться к «Выбор локального профиля и места»",
+          "Вернуть устройство мастеру",
+          "Предложить место для импорта"
+        ],
+        "workflowCommandIds": [
+          "UI-CMD-IMPORT-RECIPIENT-REGISTER"
+        ]
       }
     ],
     "coverageStatus": "COVERED",
-    "errorOfflinePath": "Для CHR-043, CHR-045, NET-028, NET-017, NET-027 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. Same handoffId/commandId returns the same receipt; only the currently authorized active context may be restored; reconnect restores the curtain or committed target/initiator projection without exposing the prior owner, admitting a provisional candidate or repeating a nested response. The same signed imported candidate/provisional-owner binding is restored; a remote claim is not a local privacy handoff.",
+    "errorOfflinePath": "Для CHR-043, CHR-045, NET-028, NET-017, NET-027 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. Same handoffId/commandId returns the same receipt; only the currently authorized active context may be restored; reconnect restores the curtain or committed target/initiator projection without exposing the prior owner, admitting a provisional candidate or repeating a nested response. The same signed imported candidate/provisional-owner binding is restored; a remote claim is not a local privacy handoff. Проверить ожидание при отсутствии истории, отзыв, DECLINE, потерю ответа, смену полномочий, чужую вкладку и восстановление после перезапуска.",
     "expectedStateDeltas": {
       "audit": "Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision.",
       "mutationBoundary": "Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.",
@@ -1543,7 +1605,8 @@
           "REQUEST_PENDING",
           "IN_REVIEW",
           "REQUEST_REJECTED",
-          "STALE_REQUEST"
+          "STALE_REQUEST",
+          "IMPORTED_REVIEW"
         ],
         "NET-027": [
           "DIFF_LOADING",
@@ -1567,9 +1630,11 @@
       "NET-027",
       "GM-001",
       "GM-002",
-      "PLY-030"
+      "PLY-030",
+      "APP-010",
+      "NET-003"
     ],
-    "happyPath": "Выполнить J-GM-IMPORT-ADMISSION через формы CHR-043, CHR-045, NET-028, NET-017, NET-027; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-ADMISSION-PLAYER-DECIDE, UI-CMD-CHAR-IMPORT-COMMIT, UI-CMD-IMPORTED-OWNER-CLAIM, UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW, UI-CMD-DEVICE-REQUEST-REJECT; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Первый GM import доступен из единой GM-001 через GM-002 без selected character. Только прежний signed GM_IMPORT_CANDIDATE origin/return GM-002 и sole current master authority; player local library не открывается. Cancel/error/reconnect/receipt return восстанавливают текущий вариант GM-002 без фиктивного PC/HP/group/marker/seat. Импорт/owner claim не заменяют финальный admission и не выдают преждевременные Ready/authority/reserve.",
+    "happyPath": "Пройти J-GM-IMPORT-ADMISSION по командам соответствующей ветви. Для MASTER_IMPORT использовать адресное предложение, решение владельца и допуск. Команды DEVICE_REQUEST общей формы NET-017 здесь недоступны. Проверить состояния и одну квитанцию на каждую запись. Первый GM import доступен из единой GM-001 через GM-002 без selected character. Только прежний signed GM_IMPORT_CANDIDATE origin/return GM-002 и sole current master authority; player local library не открывается. Cancel/error/reconnect/receipt return восстанавливают текущий вариант GM-002 без фиктивного PC/HP/group/marker/seat. Импорт/owner claim не заменяют финальный admission и не выдают преждевременные Ready/authority/reserve. Проверить адресное предложение по importedOwnerClaim, отдельную IMPORTED_REVIEW и обычный допуск через полный diff. Для одной установки проверять очистку контекста и каждую передачу через шторку.",
     "journeyIds": [
       "J-GM-IMPORT-ADMISSION"
     ],
@@ -1579,7 +1644,7 @@
       "Fresh server projection recomputes allowed CTA/targets and omits stale or forbidden actions from payload/DOM/a11y/hotkeys/cache.",
       "Preliminary accept/reject and owner cancel serialize by requestRevision; exact replay keeps the original receipt while the current view may be newer; no duplicate request, campaign copy, seat or capacity reservation.",
       "CANCELLED requests and their immutable receipts remain in durable history but are excluded from the current requests[] queue. If a selected request becomes CANCELLED, the next authoritative queue snapshot clears selectedRequestIdOrNull to null; replay/reconnect does not restore the removed selection. REJECTED rows remain displayable under the closed row enum. This projection update does not delete or reset any request.",
-      "For ACTIVATE_TARGET or RETURN_INITIATOR, persist exactly one active local context and publish only its projection while keeping pending-command ownership unchanged; HOST_LOCAL_CANDIDATE opens only the local candidate/library bootstrap projection and grants no campaign authority; no action, OE, item, dose, roll or unrelated authority mutates. IMPORTED_OWNER_CLAIM opens only the addressed NET-028 claim context; ACK itself never claims/admit the candidate, allocates a seat/reserve or grants campaign authority. No prior GM payload is published."
+      "For ACTIVATE_TARGET or RETURN_INITIATOR, persist exactly one active local context and publish only its projection while keeping pending-command ownership unchanged; HOST_LOCAL_CANDIDATE opens only the local candidate/library bootstrap projection and grants no campaign authority; no action, OE, item, dose, roll or unrelated authority mutates. IMPORTED_OWNER_CLAIM opens only the signed destination after PLY-029 dispatch: ACTIVATE_TARGET opens NET-028 before the answer or, on a fresh delivery bound to the CLAIM receipt, NET-027 for the published proposal or NET-007 for the recorded rejection. RETURN_INITIATOR restores the initiating GM only, at GM-002 after owner DECLINE or a verified cancellation of delivery before decision or NET-017 after CLAIM or an unsuccessful admission; ACK itself never claims/admit the candidate, allocates a seat/reserve or grants campaign authority. No prior GM payload is published."
     ],
     "preconditions": [
       "Роль и authority соответствуют player/gm.",
@@ -1614,7 +1679,13 @@
       "UI-CMD-IMPORTED-OWNER-CLAIM",
       "UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW",
       "UI-CMD-DEVICE-REQUEST-REJECT",
-      "UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK"
+      "UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK",
+      "UI-CMD-IMPORT-SOURCE-REQUEST",
+      "UI-CMD-IMPORT-SOURCE-PROVE",
+      "UI-CMD-IMPORT-RECIPIENT-REGISTER",
+      "UI-CMD-IMPORT-OWNER-OFFER",
+      "UI-CMD-IMPORT-OWNER-REVOKE",
+      "UI-CMD-IMPORT-CLOSE-WAITING"
     ]
   },
   {
@@ -2228,9 +2299,12 @@
           "Открыть «Отправка сохранённого персонажа»",
           "Открыть «Ожидание решения мастера»",
           "Вернуться к «Выбор локального профиля и места»",
-          "Вернуть устройство мастеру"
+          "Вернуть устройство мастеру",
+          "Предложить место для импорта"
         ],
-        "workflowCommandIds": []
+        "workflowCommandIds": [
+          "UI-CMD-IMPORT-RECIPIENT-REGISTER"
+        ]
       },
       {
         "executableOperationIds": [],
@@ -2257,7 +2331,8 @@
           "Отклонить заявку с причиной",
           "Вернуться к созданной кампании",
           "Начать рассмотрение кампанийных копий",
-          "Передать устройство владельцу заявки"
+          "Передать устройство владельцу заявки",
+          "Передать устройство получателю импорта"
         ],
         "workflowCommandIds": [
           "UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW",
@@ -2468,7 +2543,8 @@
       "UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW",
       "UI-CMD-DEVICE-REQUEST-REJECT",
       "UI-CMD-LOCAL-OWNER-PROFILE-CREATE",
-      "UI-CMD-LOCAL-OWNER-BIND-FINALS"
+      "UI-CMD-LOCAL-OWNER-BIND-FINALS",
+      "UI-CMD-IMPORT-RECIPIENT-REGISTER"
     ]
   },
   {
@@ -9453,11 +9529,13 @@
           "Экспортировать версионированный файл",
           "Вернуться в библиотеку персонажей",
           "Вернуться к локальному листу",
-          "Вернуться к архиву кампаний"
+          "Вернуться к архиву кампаний",
+          "Подтвердить историю экспорта"
         ],
         "workflowCommandIds": [
           "UI-CMD-CHAR-EXPORT",
-          "UI-CMD-CHAR-VARIANT-CREATE"
+          "UI-CMD-CHAR-VARIANT-CREATE",
+          "UI-CMD-IMPORT-SOURCE-PROVE"
         ]
       },
       {
@@ -9487,10 +9565,18 @@
           "Подтвердить независимый импорт",
           "Закрыть результат и вернуться в меню игрока",
           "Закрыть результат и вернуться в библиотеку персонажей",
-          "Закрыть результат и вернуться к персонажам кампании"
+          "Закрыть результат и вернуться к персонажам кампании",
+          "Предложить персонажа игроку",
+          "Отозвать предложение",
+          "Завершить ожидание",
+          "Запросить подтверждение источника"
         ],
         "workflowCommandIds": [
-          "UI-CMD-CHAR-IMPORT-COMMIT"
+          "UI-CMD-CHAR-IMPORT-COMMIT",
+          "UI-CMD-IMPORT-SOURCE-REQUEST",
+          "UI-CMD-IMPORT-OWNER-OFFER",
+          "UI-CMD-IMPORT-OWNER-REVOKE",
+          "UI-CMD-IMPORT-CLOSE-WAITING"
         ]
       },
       {
@@ -9593,7 +9679,12 @@
       "UI-CMD-CHAR-EXPORT",
       "UI-CMD-CHAR-IMPORT-COMMIT",
       "UI-CMD-CHAR-LOCAL-METADATA-PATCH",
-      "UI-CMD-CHAR-VARIANT-CREATE"
+      "UI-CMD-CHAR-VARIANT-CREATE",
+      "UI-CMD-IMPORT-SOURCE-PROVE",
+      "UI-CMD-IMPORT-SOURCE-REQUEST",
+      "UI-CMD-IMPORT-OWNER-OFFER",
+      "UI-CMD-IMPORT-OWNER-REVOKE",
+      "UI-CMD-IMPORT-CLOSE-WAITING"
     ]
   },
   {

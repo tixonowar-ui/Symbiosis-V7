@@ -1,8 +1,8 @@
 /**
  * Web UI Screen Atlas v1.2 → generated/spec/atlas + generated/types/atlas.ts.
  *
- * The atlas is the UI contract (ADR 0003): 376 forms across 16 domains, 1754
- * transitions, 66 journeys, 91 requirements, 2470 QA scenarios. Nothing is
+ * The atlas is the UI contract (ADR 0003): 376 forms across 16 domains, 1770
+ * transitions, 66 journeys, 91 requirements, 2482 QA scenarios. Nothing is
  * inferred here — the importer reads what the artifact declares and refuses to
  * continue when the artifact disagrees with itself.
  */
@@ -11,6 +11,11 @@ import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { banner, tsUnion, writeJson, writeText } from './lib/emit.js';
 import { expectCount, fail } from './lib/fail.js';
+import {
+  assertAdr0099ImportOwner,
+  assertAdr0099ImportOwnerMarkdown,
+  assertImportOwnerDeclaration,
+} from './import-owner-atlas-contract.js';
 import {
   assertAdr0097ExistingOwnerLibrary,
   assertAdr0097ExistingOwnerLibraryMarkdown,
@@ -100,11 +105,11 @@ import {
 const WHERE = 'atlas';
 const SCHEMA_URI = 'urn:symbiosis:v7:web-ui-screen-atlas:1.2';
 const SCHEMA_VERSION = '1.2.0';
-const ATLAS_VERSION = '1.25';
+const ATLAS_VERSION = '1.26';
 /** `counts.byOrigin` preserves the release that introduced each form. */
 const CURRENT_ATLAS_FORM_ORIGIN = 'v1.2-web';
-/** Atlas v1.25 has 1,308 `forms[*].actions.ctaAvailabilityByAction` rows and keys. */
-const EXPECTED_ACTION_KEY_COUNT = 1_308;
+/** Atlas v1.26 has 1,316 `forms[*].actions.ctaAvailabilityByAction` rows and keys. */
+const EXPECTED_ACTION_KEY_COUNT = 1_316;
 
 type SectionVerdict = { readonly output: string } | { readonly reason: string };
 
@@ -167,6 +172,7 @@ const GLOBAL_CONTRACT_VERDICTS = {
   localOwnerBinding: output('generated/spec/atlas/global-contracts.json'),
   hostLocalHandoff: output('generated/spec/atlas/global-contracts.json'),
   existingOwnerLibraryReentry: output('generated/spec/atlas/global-contracts.json'),
+  importedOwnerClaim: output('generated/spec/atlas/global-contracts.json'),
 } as const satisfies Readonly<Record<string, SectionVerdict>>;
 
 /**
@@ -626,9 +632,15 @@ export function extractGlobalContracts(globalContracts: JsonObject): JsonObject[
     },
   );
   // The selector's cooperative ACK deliberately carries no personal owner identity.
-  const { localOwnerBinding, hostLocalHandoff, existingOwnerLibraryReentry, ...otherContracts } =
-    globalContracts;
+  const {
+    localOwnerBinding,
+    hostLocalHandoff,
+    existingOwnerLibraryReentry,
+    importedOwnerClaim,
+    ...otherContracts
+  } = globalContracts;
   assertExistingOwnerLibraryDeclaration(existingOwnerLibraryReentry);
+  assertImportOwnerDeclaration(importedOwnerClaim);
   assertHostLocalHandoffDeclaration(hostLocalHandoff);
   assertLocalOwnerBindingDeclaration(localOwnerBinding);
   assertContractValue(otherContracts, 'globalContracts');
@@ -1691,18 +1703,18 @@ function adr0049CheckQnaChannels(
 
 /** ADR 0049 pins every new channel and every independent JSON mirror. */
 export function assertAdr0049MissingChannels(root: JsonObject): void {
-  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-11-26');
+  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-17');
   const forms = adr0049Rows(root['forms'], 'forms');
   const transitions = adr0049Rows(root['transitions'], 'transitions');
   const requirements = adr0049Rows(root['coverageRequirements'], 'coverageRequirements');
   const qaScenarios = adr0049Rows(root['qaScenarios'], 'qaScenarios');
   const counts = asObject(root['counts'], WHERE, 'counts');
-  expectCount(WHERE, 'ADR 0049 transitions', transitions.length, 1_754);
+  expectCount(WHERE, 'ADR 0049 transitions', transitions.length, 1_770);
   expectCount(
     WHERE,
     'ADR 0049 declared transitions',
     asNumber(counts['transitions'], WHERE, 'counts.transitions'),
-    1_754,
+    1_770,
   );
 
   for (const expected of ADR0049_ROUTES) {
@@ -1904,19 +1916,19 @@ export function assertAdr0049MissingChannels(root: JsonObject): void {
 
 /** ADR 0052 adds the separate future-minimum B-roll and every independent mirror. */
 export function assertAdr0052AdvisorIntelligenceFloor(root: JsonObject): void {
-  expectString(root['atlasVersion'], WHERE, 'atlasVersion', '1.25');
-  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-11-26');
+  expectString(root['atlasVersion'], WHERE, 'atlasVersion', '1.26');
+  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-17');
   const forms = adr0049Rows(root['forms'], 'forms');
   const transitions = adr0049Rows(root['transitions'], 'transitions');
   const requirements = adr0049Rows(root['coverageRequirements'], 'coverageRequirements');
   const qaScenarios = adr0049Rows(root['qaScenarios'], 'qaScenarios');
   const counts = asObject(root['counts'], WHERE, 'counts');
-  expectCount(WHERE, 'ADR 0052 transitions', transitions.length, 1_754);
+  expectCount(WHERE, 'ADR 0052 transitions', transitions.length, 1_770);
   expectCount(
     WHERE,
     'ADR 0052 declared transitions',
     asNumber(counts['transitions'], WHERE, 'counts.transitions'),
-    1_754,
+    1_770,
   );
 
   const advisor = adr0049Form(forms, 'CHR-041');
@@ -1990,6 +2002,7 @@ const ADR0069_CONTRACTS = [
       'campaignId',
       'campaignStatus',
       'HOST_LOCAL_HANDOFF after owner CANCEL only: original request, technical session and committed cancellation. Separate pre-SUBMIT path uses the existing return to APP-003.',
+      'REMOTE_PLAYER registration only: own active logical input tab, technical session, device and provisional seat, matching label and registration revision.',
     ],
   },
   {
@@ -2002,6 +2015,8 @@ const ADR0069_CONTRACTS = [
       'QA-NET-005-REJECTED-RETURN',
       'QA-HOST-LOCAL-HANDOFF-PENDING-CANCEL',
       'QA-HOST-LOCAL-HANDOFF-PRE-SUBMIT',
+      'QA-WORKFLOW-UI-CMD-IMPORT-RECIPIENT-REGISTER',
+      'QA-IMPORT-ADDRESS',
     ],
   },
   {
@@ -2135,6 +2150,7 @@ const ADR0069_CONTRACTS = [
       'commandId',
       'returnContext',
       'HOST_LOCAL_HANDOFF request delivery only: selected host-local profile, original tab/session/request/SUBMIT; require current proposal evidence only for a published proposal; terminal outcome requires its verified receipt/status.',
+      'IMPORTED_REVIEW only: candidateId, ownerClaimReceiptId, admissionBatchId, campaignCharacterId, proposal revision and return mode. requestIdOrNull, reviewCopyIdOrNull and reviewRevisionOrNull are null.',
     ],
   },
   {
@@ -2142,7 +2158,7 @@ const ADR0069_CONTRACTS = [
     id: 'NET-017',
     path: ['purpose'],
     value:
-      'Очередь заявок устройств: подтверждённые immutable кандидаты, DeviceId и прогноз вместимости; принять заявку к рассмотрению либо отклонить с причиной без допуска, campaign copy или резерва места. Полный review и финальный AdmissionBatch остаются отдельной последующей стадией.',
+      'Очередь заявок устройств: подтверждённые immutable кандидаты, DeviceId и прогноз вместимости; принять заявку к рассмотрению либо отклонить с причиной без допуска, campaign copy или резерва места. Полный review и финальный AdmissionBatch остаются отдельной последующей стадией. Для MASTER_IMPORT отдельный список IMPORTED_REVIEW по квитанции CLAIM без заявки устройства.',
   },
   {
     target: 'forms',
@@ -2194,6 +2210,8 @@ const ADR0069_CONTRACTS = [
         'The preliminary rejection reason and decision receipt are confirmed; no new decision CTA for this terminal request.',
       STALE_REQUEST:
         'Another request decision or owner cancel won by requestRevision; no write, show the current authoritative request view. CANCELLED requests and their immutable receipts remain in durable history but are excluded from the current requests[] queue. If a selected request becomes CANCELLED, the next authoritative queue snapshot clears selectedRequestIdOrNull to null; replay/reconnect does not restore the removed selection. REJECTED rows remain displayable under the closed row enum. This projection update does not delete or reset any request.',
+      IMPORTED_REVIEW:
+        'IMPORTED_REVIEW содержит настоящие candidateId, ownerClaimReceiptId, admissionBatchId, campaignCharacterId и ревизию предложения. requestIdOrNull, reviewCopyIdOrNull и reviewRevisionOrNull равны null. Для NET-017::CTA::001 переход в NET-018 открывает только подтверждённую PROPOSED по ownerClaimReceiptId и текущей ревизии без повторного создания. DEVICE_REQUEST сохраняет прежнюю закрытую схему. Для импорта нет SUBMIT, предварительного рассмотрения заявки или создания второй копии.',
     },
   },
   {
@@ -2205,7 +2223,7 @@ const ADR0069_CONTRACTS = [
       'Loading/empty/error/conflict/connection-lost/reconnect не приводят к частичному commit.',
       'Player projection не содержит скрытых GM-данных или недопустимых executable-команд.',
       'Идемпотентный повтор не создаёт второго результата, броска, XP или расхода.',
-      'Назначение реализовано буквально: Очередь заявок устройств: подтверждённые immutable кандидаты, DeviceId и прогноз вместимости; принять заявку к рассмотрению либо отклонить с причиной без допуска, campaign copy или резерва места. Полный review и финальный AdmissionBatch остаются отдельной последующей стадией.',
+      'Назначение реализовано буквально: Очередь заявок устройств: подтверждённые immutable кандидаты, DeviceId и прогноз вместимости; принять заявку к рассмотрению либо отклонить с причиной без допуска, campaign copy или резерва места. Полный review и финальный AdmissionBatch остаются отдельной последующей стадией. Для MASTER_IMPORT отдельный список IMPORTED_REVIEW по квитанции CLAIM без заявки устройства.',
       'Все перечисленные requiredFields валидируются до первой записи; неперечисленный OperationID недоступен.',
       'No effect entity, EffectTypeID or duration/stackPolicy is required or fabricated for the request queue.',
       'The two request-level commands are distinct from final NET-021/NET-022 AdmissionBatch commands.',
@@ -2222,6 +2240,7 @@ const ADR0069_CONTRACTS = [
       'The new ordinary IN_REVIEW review-open capability is distinct from the unchanged PROPOSED import guards. It creates only a durable review workspace and receipt; preliminary decisions and their immutable receipts remain unchanged.',
       'occupiedActivePcCount remains the actual active PC count, not a renamed slot count. With final admission implemented, capacity forecasts also consult occupied campaign places including admitted lobby-only copies under owner decision #199 B. Preliminary review still reserves nothing; the complete slot-based capacity proof is exposed only at the final admission decision.',
       'Closed UI-CMD-ADMISSION-REVIEW-OPEN payload: campaignId, requestId, requestRevision. Existing commandId, expected revision vector and verified sole GM authority are required. No reviewRevision is supplied before opening. Closed original receipt: receiptId, commandId, workflowCommandId, campaignId, requestId, requestOwnerDeviceId, admissionBatchId, reviewCopies, reviewRevision, authoritativeGmActorId, timestamp. Each reviewCopies row has exactly reviewCopyId, sourceUuid, sourceSnapshotId, snapshotChecksum; original submitted order and cardinality are preserved. Current review/proposal state is delivered separately from the original immutable receipt.',
+      'NET-018–022 используют MASTER_IMPORT и подтверждённое решение владельца. В MASTER_IMPORT переходы NET-018 и NET-021 сохраняют campaignCharacterId из CLAIM, повторно его не создают. Подписавшая доказательство установка не становится игроком. На NET-027 обязательны обе полные версии, diff и blockers. Повторно проверить весь пакет, ревизии, источник, capacity и controller bindings. При collision допустим лишь собственный резерв подтверждённой связи candidate → claim → copy. При ACCEPT выдать фактический контроллер и NET-006. Принятая копия занимает место. Без препятствий статус ACTIVE, с препятствиями PROPOSED в лобби. Готовность и Start проверяются отдельно.',
     ],
   },
   {
@@ -2239,6 +2258,8 @@ const ADR0069_CONTRACTS = [
       'QA-HOST-LOCAL-HANDOFF-REQUEST',
       'QA-HOST-LOCAL-HANDOFF-PENDING-CANCEL',
       'QA-HOST-LOCAL-HANDOFF-TERMINAL',
+      'QA-IMPORT-ADMISSION',
+      'QA-IMPORT-HANDOFF',
     ],
   },
   {
@@ -2257,6 +2278,7 @@ const ADR0069_CONTRACTS = [
       'Вернуться к созданной кампании',
       'Начать рассмотрение кампанийных копий',
       'Передать устройство владельцу заявки',
+      'Передать устройство получателю импорта',
     ],
   },
   {
@@ -2268,7 +2290,7 @@ const ADR0069_CONTRACTS = [
       'Идемпотентный повтор того же commandId с тем же payload возвращает прежний результат.',
       'Разрешённые atlas workflow commands этой формы: UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW, UI-CMD-DEVICE-REQUEST-REJECT, UI-CMD-ADMISSION-REVIEW-OPEN.',
       'Исполняемых профильных OperationID нет; предварительные решения меняют только адресованную заявку и её журнал.',
-      'Разрешённые видимые действия/CTA именно этой формы: Открыть «Исходный локальный лист»; Открыть «Финализация кампанийной копии»; Открыть «Итог персонажа: группа и локация»; Открыть «Принять запрос устройства»; Вернуться к «Список персонажей кампании»; Вернуться к «Клиенты и локальные места»; Принять заявку к рассмотрению; Отклонить заявку с причиной; Вернуться к созданной кампании; Начать рассмотрение кампанийных копий; Передать устройство владельцу заявки.',
+      'Разрешённые видимые действия/CTA именно этой формы: Открыть «Исходный локальный лист»; Открыть «Финализация кампанийной копии»; Открыть «Итог персонажа: группа и локация»; Открыть «Принять запрос устройства»; Вернуться к «Список персонажей кампании»; Вернуться к «Клиенты и локальные места»; Принять заявку к рассмотрению; Отклонить заявку с причиной; Вернуться к созданной кампании; Начать рассмотрение кампанийных копий; Передать устройство владельцу заявки; Передать устройство получателю импорта.',
     ],
   },
   {
@@ -2537,9 +2559,10 @@ const ADR0069_CONTRACTS = [
           'Открыть «Ожидание решения мастера»',
           'Вернуться к «Выбор локального профиля и места»',
           'Вернуть устройство мастеру',
+          'Предложить место для импорта',
         ],
         executableOperationIds: [],
-        workflowCommandIds: [],
+        workflowCommandIds: ['UI-CMD-IMPORT-RECIPIENT-REGISTER'],
       },
       {
         formId: 'NET-004',
@@ -2655,6 +2678,7 @@ const ADR0069_CONTRACTS = [
           'Вернуться к созданной кампании',
           'Начать рассмотрение кампанийных копий',
           'Передать устройство владельцу заявки',
+          'Передать устройство получателю импорта',
         ],
         executableOperationIds: [],
         workflowCommandIds: [
@@ -2771,7 +2795,7 @@ const ADR0069_CONTRACTS = [
     id: 'REQ-006',
     path: ['happyPath'],
     value:
-      'Выполнить J-GM-IMPORT-ADMISSION через формы CHR-043, CHR-045, NET-028, NET-017, NET-027; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-ADMISSION-PLAYER-DECIDE, UI-CMD-CHAR-IMPORT-COMMIT, UI-CMD-IMPORTED-OWNER-CLAIM, UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW, UI-CMD-DEVICE-REQUEST-REJECT; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Первый GM import доступен из единой GM-001 через GM-002 без selected character. Только прежний signed GM_IMPORT_CANDIDATE origin/return GM-002 и sole current master authority; player local library не открывается. Cancel/error/reconnect/receipt return восстанавливают текущий вариант GM-002 без фиктивного PC/HP/group/marker/seat. Импорт/owner claim не заменяют финальный admission и не выдают преждевременные Ready/authority/reserve.',
+      'Пройти J-GM-IMPORT-ADMISSION по командам соответствующей ветви. Для MASTER_IMPORT использовать адресное предложение, решение владельца и допуск. Команды DEVICE_REQUEST общей формы NET-017 здесь недоступны. Проверить состояния и одну квитанцию на каждую запись. Первый GM import доступен из единой GM-001 через GM-002 без selected character. Только прежний signed GM_IMPORT_CANDIDATE origin/return GM-002 и sole current master authority; player local library не открывается. Cancel/error/reconnect/receipt return восстанавливают текущий вариант GM-002 без фиктивного PC/HP/group/marker/seat. Импорт/owner claim не заменяют финальный admission и не выдают преждевременные Ready/authority/reserve. Проверить адресное предложение по importedOwnerClaim, отдельную IMPORTED_REVIEW и обычный допуск через полный diff. Для одной установки проверять очистку контекста и каждую передачу через шторку.',
   },
   {
     target: 'coverageRequirements',
@@ -2784,6 +2808,12 @@ const ADR0069_CONTRACTS = [
       'UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW',
       'UI-CMD-DEVICE-REQUEST-REJECT',
       'UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK',
+      'UI-CMD-IMPORT-SOURCE-REQUEST',
+      'UI-CMD-IMPORT-SOURCE-PROVE',
+      'UI-CMD-IMPORT-RECIPIENT-REGISTER',
+      'UI-CMD-IMPORT-OWNER-OFFER',
+      'UI-CMD-IMPORT-OWNER-REVOKE',
+      'UI-CMD-IMPORT-CLOSE-WAITING',
     ],
   },
   {
@@ -2809,9 +2839,19 @@ const ADR0069_CONTRACTS = [
           'Закрыть результат и вернуться в меню игрока',
           'Закрыть результат и вернуться в библиотеку персонажей',
           'Закрыть результат и вернуться к персонажам кампании',
+          'Предложить персонажа игроку',
+          'Отозвать предложение',
+          'Завершить ожидание',
+          'Запросить подтверждение источника',
         ],
         executableOperationIds: [],
-        workflowCommandIds: ['UI-CMD-CHAR-IMPORT-COMMIT'],
+        workflowCommandIds: [
+          'UI-CMD-CHAR-IMPORT-COMMIT',
+          'UI-CMD-IMPORT-SOURCE-REQUEST',
+          'UI-CMD-IMPORT-OWNER-OFFER',
+          'UI-CMD-IMPORT-OWNER-REVOKE',
+          'UI-CMD-IMPORT-CLOSE-WAITING',
+        ],
       },
       {
         formId: 'NET-028',
@@ -2833,6 +2873,7 @@ const ADR0069_CONTRACTS = [
           'Вернуться к созданной кампании',
           'Начать рассмотрение кампанийных копий',
           'Передать устройство владельцу заявки',
+          'Передать устройство получателю импорта',
         ],
         executableOperationIds: [],
         workflowCommandIds: [
@@ -2866,6 +2907,7 @@ const ADR0069_CONTRACTS = [
           'Открыть «Завершить кампанию»',
           'Вернуться к «Главная панель мастера»',
           'Импортировать кандидата из файла',
+          'Выбрать получателя',
         ],
         executableOperationIds: [],
         workflowCommandIds: [],
@@ -2884,6 +2926,36 @@ const ADR0069_CONTRACTS = [
         ],
         executableOperationIds: [],
         workflowCommandIds: ['UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK'],
+      },
+      {
+        formId: 'APP-010',
+        primaryActions: [
+          'Создать вариант с новым UUID',
+          'Экспортировать версионированный файл',
+          'Вернуться в библиотеку персонажей',
+          'Вернуться к локальному листу',
+          'Вернуться к архиву кампаний',
+          'Подтвердить историю экспорта',
+        ],
+        executableOperationIds: [],
+        workflowCommandIds: [
+          'UI-CMD-CHAR-EXPORT',
+          'UI-CMD-CHAR-VARIANT-CREATE',
+          'UI-CMD-IMPORT-SOURCE-PROVE',
+        ],
+      },
+      {
+        formId: 'NET-003',
+        primaryActions: [
+          'Открыть «Отправка запроса устройства»',
+          'Открыть «Отправка сохранённого персонажа»',
+          'Открыть «Ожидание решения мастера»',
+          'Вернуться к «Выбор локального профиля и места»',
+          'Вернуть устройство мастеру',
+          'Предложить место для импорта',
+        ],
+        executableOperationIds: [],
+        workflowCommandIds: ['UI-CMD-IMPORT-RECIPIENT-REGISTER'],
       },
     ],
   },
@@ -2908,6 +2980,7 @@ const ADR0069_CONTRACTS = [
           'IN_REVIEW',
           'REQUEST_REJECTED',
           'STALE_REQUEST',
+          'IMPORTED_REVIEW',
         ],
         'GM-002': ['EMPTY_NO_CHARACTER', 'SELECTED_CHARACTER'],
       },
@@ -2927,7 +3000,7 @@ const ADR0069_CONTRACTS = [
       'Fresh server projection recomputes allowed CTA/targets and omits stale or forbidden actions from payload/DOM/a11y/hotkeys/cache.',
       'Preliminary accept/reject and owner cancel serialize by requestRevision; exact replay keeps the original receipt while the current view may be newer; no duplicate request, campaign copy, seat or capacity reservation.',
       'CANCELLED requests and their immutable receipts remain in durable history but are excluded from the current requests[] queue. If a selected request becomes CANCELLED, the next authoritative queue snapshot clears selectedRequestIdOrNull to null; replay/reconnect does not restore the removed selection. REJECTED rows remain displayable under the closed row enum. This projection update does not delete or reset any request.',
-      'For ACTIVATE_TARGET or RETURN_INITIATOR, persist exactly one active local context and publish only its projection while keeping pending-command ownership unchanged; HOST_LOCAL_CANDIDATE opens only the local candidate/library bootstrap projection and grants no campaign authority; no action, OE, item, dose, roll or unrelated authority mutates. IMPORTED_OWNER_CLAIM opens only the addressed NET-028 claim context; ACK itself never claims/admit the candidate, allocates a seat/reserve or grants campaign authority. No prior GM payload is published.',
+      'For ACTIVATE_TARGET or RETURN_INITIATOR, persist exactly one active local context and publish only its projection while keeping pending-command ownership unchanged; HOST_LOCAL_CANDIDATE opens only the local candidate/library bootstrap projection and grants no campaign authority; no action, OE, item, dose, roll or unrelated authority mutates. IMPORTED_OWNER_CLAIM opens only the signed destination after PLY-029 dispatch: ACTIVATE_TARGET opens NET-028 before the answer or, on a fresh delivery bound to the CLAIM receipt, NET-027 for the published proposal or NET-007 for the recorded rejection. RETURN_INITIATOR restores the initiating GM only, at GM-002 after owner DECLINE or a verified cancellation of delivery before decision or NET-017 after CLAIM or an unsuccessful admission; ACK itself never claims/admit the candidate, allocates a seat/reserve or grants campaign authority. No prior GM payload is published.',
     ],
   },
   {
@@ -3041,6 +3114,7 @@ const ADR0069_CONTRACTS = [
       'UI-CMD-DEVICE-REQUEST-REJECT',
       'UI-CMD-LOCAL-OWNER-PROFILE-CREATE',
       'UI-CMD-LOCAL-OWNER-BIND-FINALS',
+      'UI-CMD-IMPORT-RECIPIENT-REGISTER',
     ],
   },
   {
@@ -3099,9 +3173,10 @@ const ADR0069_CONTRACTS = [
           'Открыть «Ожидание решения мастера»',
           'Вернуться к «Выбор локального профиля и места»',
           'Вернуть устройство мастеру',
+          'Предложить место для импорта',
         ],
         executableOperationIds: [],
-        workflowCommandIds: [],
+        workflowCommandIds: ['UI-CMD-IMPORT-RECIPIENT-REGISTER'],
       },
       {
         formId: 'NET-004',
@@ -3123,6 +3198,7 @@ const ADR0069_CONTRACTS = [
           'Вернуться к созданной кампании',
           'Начать рассмотрение кампанийных копий',
           'Передать устройство владельцу заявки',
+          'Передать устройство получателю импорта',
         ],
         executableOperationIds: [],
         workflowCommandIds: [
@@ -3381,6 +3457,14 @@ const ADR0069_CONTRACTS = [
       'UI-CMD-IMPORTED-OWNER-CLAIM',
       'UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW',
       'UI-CMD-DEVICE-REQUEST-REJECT',
+      'UI-CMD-IMPORT-SOURCE-REQUEST',
+      'UI-CMD-IMPORT-SOURCE-PROVE',
+      'UI-CMD-IMPORT-RECIPIENT-REGISTER',
+      'UI-CMD-IMPORT-OWNER-OFFER',
+      'UI-CMD-IMPORT-OWNER-REVOKE',
+      'UI-CMD-IMPORT-CLOSE-WAITING',
+      'UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK',
+      'UI-CMD-ADMISSION-GM-REJECT',
     ],
   },
   {
@@ -3532,7 +3616,7 @@ const ADR0069_CONTRACTS = [
       qaId: 'QA-FORM-NET-017',
       scope: 'NET-017',
       scenario:
-        'Проверить буквальное назначение NET-017: Очередь заявок устройств: подтверждённые immutable кандидаты, DeviceId и прогноз вместимости; принять заявку к рассмотрению либо отклонить с причиной без допуска, campaign copy или резерва места. Полный review и финальный AdmissionBatch остаются отдельной последующей стадией. Поля: contextId, campaignId, stateRevision, projectionRevision, requestQueueRevision, requests[], selectedRequestIdOrNull, activePlayerCapacity, occupiedActivePcCount, decisionReason(required-for-reject), commandId, returnContext, HOST_LOCAL_HANDOFF request delivery only: selected host-local profile, original tab/session/request/SUBMIT; require current proposal evidence only for a published proposal; terminal outcome requires its verified receipt/status.. CTA: Открыть «Исходный локальный лист», Открыть «Финализация кампанийной копии», Открыть «Итог персонажа: группа и локация», Открыть «Принять запрос устройства», Вернуться к «Список персонажей кампании», Вернуться к «Клиенты и локальные места», Принять заявку к рассмотрению, Отклонить заявку с причиной, Вернуться к созданной кампании, Начать рассмотрение кампанийных копий, Передать устройство владельцу заявки.',
+        'Проверить буквальное назначение NET-017: Очередь заявок устройств: подтверждённые immutable кандидаты, DeviceId и прогноз вместимости; принять заявку к рассмотрению либо отклонить с причиной без допуска, campaign copy или резерва места. Полный review и финальный AdmissionBatch остаются отдельной последующей стадией. Для MASTER_IMPORT отдельный список IMPORTED_REVIEW по квитанции CLAIM без заявки устройства. Поля: contextId, campaignId, stateRevision, projectionRevision, requestQueueRevision, requests[], selectedRequestIdOrNull, activePlayerCapacity, occupiedActivePcCount, decisionReason(required-for-reject), commandId, returnContext, HOST_LOCAL_HANDOFF request delivery only: selected host-local profile, original tab/session/request/SUBMIT; require current proposal evidence only for a published proposal; terminal outcome requires its verified receipt/status., IMPORTED_REVIEW only: candidateId, ownerClaimReceiptId, admissionBatchId, campaignCharacterId, proposal revision and return mode. requestIdOrNull, reviewCopyIdOrNull and reviewRevisionOrNull are null.. CTA: Открыть «Исходный локальный лист», Открыть «Финализация кампанийной копии», Открыть «Итог персонажа: группа и локация», Открыть «Принять запрос устройства», Вернуться к «Список персонажей кампании», Вернуться к «Клиенты и локальные места», Принять заявку к рассмотрению, Отклонить заявку с причиной, Вернуться к созданной кампании, Начать рассмотрение кампанийных копий, Передать устройство владельцу заявки, Передать устройство получателю импорта.',
       expected:
         'Все form-specific поля/CTA/guards и loading/empty/validation/stale/connection/reconnect состояния совпадают с записью; mutation атомарна и идемпотентна.',
     },
@@ -3584,9 +3668,9 @@ const ADR0069_CONTRACTS = [
       qaId: 'QA-REQ-006',
       scope: 'REQ-006',
       scenario:
-        'Требование «Master-import требует owner/device/seat link». Preconditions: Роль и authority соответствуют player/gm.; Загружены current server/local stateRevision, projectionRevision и все guards перечисленных форм.; Player/effective-controller projection содержит только CTA, для которых per-action guard=true.; GM-002 имеет закрытые characterPanelVariant=EMPTY_NO_CHARACTER|SELECTED_CHARACTER. EMPTY_NO_CHARACTER допустим при отсутствии выбранного campaignCharacterId, включая кампанию с нулём PC; selectedCampaignCharacterIdOrNull и selectedCharacterOrNull равны null, character-bound HP/OE/group/location/marker/device/seat/connection поля ABSENT, без нулевых/фиктивных значений. SELECTED_CHARACTER сохраняет прежние поля/проверки настоящего выбранного персонажа. Пустой variant показывает существующие импорт и безопасный возврат; он не открывает инспектор, source sheet или admission editor без их собственного действительного request/copy context. Happy: Выполнить J-GM-IMPORT-ADMISSION через формы CHR-043, CHR-045, NET-028, NET-017, NET-027; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-ADMISSION-PLAYER-DECIDE, UI-CMD-CHAR-IMPORT-COMMIT, UI-CMD-IMPORTED-OWNER-CLAIM, UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW, UI-CMD-DEVICE-REQUEST-REJECT; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Первый GM import доступен из единой GM-001 через GM-002 без selected character. Только прежний signed GM_IMPORT_CANDIDATE origin/return GM-002 и sole current master authority; player local library не открывается. Cancel/error/reconnect/receipt return восстанавливают текущий вариант GM-002 без фиктивного PC/HP/group/marker/seat. Импорт/owner claim не заменяют финальный admission и не выдают преждевременные Ready/authority/reserve. Error/offline: Для CHR-043, CHR-045, NET-028, NET-017, NET-027 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. Same handoffId/commandId returns the same receipt; only the currently authorized active context may be restored; reconnect restores the curtain or committed target/initiator projection without exposing the prior owner, admitting a provisional candidate or repeating a nested response. The same signed imported candidate/provisional-owner binding is restored; a remote claim is not a local privacy handoff.',
+        'Требование «Master-import требует owner/device/seat link». Preconditions: Роль и authority соответствуют player/gm.; Загружены current server/local stateRevision, projectionRevision и все guards перечисленных форм.; Player/effective-controller projection содержит только CTA, для которых per-action guard=true.; GM-002 имеет закрытые characterPanelVariant=EMPTY_NO_CHARACTER|SELECTED_CHARACTER. EMPTY_NO_CHARACTER допустим при отсутствии выбранного campaignCharacterId, включая кампанию с нулём PC; selectedCampaignCharacterIdOrNull и selectedCharacterOrNull равны null, character-bound HP/OE/group/location/marker/device/seat/connection поля ABSENT, без нулевых/фиктивных значений. SELECTED_CHARACTER сохраняет прежние поля/проверки настоящего выбранного персонажа. Пустой variant показывает существующие импорт и безопасный возврат; он не открывает инспектор, source sheet или admission editor без их собственного действительного request/copy context. Happy: Пройти J-GM-IMPORT-ADMISSION по командам соответствующей ветви. Для MASTER_IMPORT использовать адресное предложение, решение владельца и допуск. Команды DEVICE_REQUEST общей формы NET-017 здесь недоступны. Проверить состояния и одну квитанцию на каждую запись. Первый GM import доступен из единой GM-001 через GM-002 без selected character. Только прежний signed GM_IMPORT_CANDIDATE origin/return GM-002 и sole current master authority; player local library не открывается. Cancel/error/reconnect/receipt return восстанавливают текущий вариант GM-002 без фиктивного PC/HP/group/marker/seat. Импорт/owner claim не заменяют финальный admission и не выдают преждевременные Ready/authority/reserve. Проверить адресное предложение по importedOwnerClaim, отдельную IMPORTED_REVIEW и обычный допуск через полный diff. Для одной установки проверять очистку контекста и каждую передачу через шторку. Error/offline: Для CHR-043, CHR-045, NET-028, NET-017, NET-027 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. Same handoffId/commandId returns the same receipt; only the currently authorized active context may be restored; reconnect restores the curtain or committed target/initiator projection without exposing the prior owner, admitting a provisional candidate or repeating a nested response. The same signed imported candidate/provisional-owner binding is restored; a remote claim is not a local privacy handoff. Проверить ожидание при отсутствии истории, отзыв, DECLINE, потерю ответа, смену полномочий, чужую вкладку и восстановление после перезапуска.',
       expected:
-        'Terminal states/deltas: {"terminalStatesByForm":{"CHR-043":["NO_FILE","FILE_SELECTED","PICKER_CANCELLED"],"CHR-045":["IMPORTED_LOCAL_COPY","PENDING_OWNER_LINK","INCOMPATIBLE_REPORT","NO_PARTIAL_COMMIT"],"NET-028":["PENDING_OWNER_LINK","CLAIM_ACCEPTED","CLAIM_DECLINED","ADMISSION_REQUIRED"],"NET-027":["DIFF_LOADING","READY_FOR_WHOLE_BATCH_DECISION","ACCEPTED","DECLINED"],"NET-017":["QUEUE_EMPTY","REQUEST_PENDING","IN_REVIEW","REQUEST_REJECTED","STALE_REQUEST"],"GM-002":["EMPTY_NO_CHARACTER","SELECTED_CHARACTER"]},"mutationBoundary":"Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.","audit":"Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision."} Reconnect assertions: Uncommitted local input may restore as draft but never as confirmed state.; Committed command restores by commandId with the same receipt/random result and no duplicate side effect.; Fresh server projection recomputes allowed CTA/targets and omits stale or forbidden actions from payload/DOM/a11y/hotkeys/cache.; Preliminary accept/reject and owner cancel serialize by requestRevision; exact replay keeps the original receipt while the current view may be newer; no duplicate request, campaign copy, seat or capacity reservation.; CANCELLED requests and their immutable receipts remain in durable history but are excluded from the current requests[] queue. If a selected request becomes CANCELLED, the next authoritative queue snapshot clears selectedRequestIdOrNull to null; replay/reconnect does not restore the removed selection. REJECTED rows remain displayable under the closed row enum. This projection update does not delete or reset any request.; For ACTIVATE_TARGET or RETURN_INITIATOR, persist exactly one active local context and publish only its projection while keeping pending-command ownership unchanged; HOST_LOCAL_CANDIDATE opens only the local candidate/library bootstrap projection and grants no campaign authority; no action, OE, item, dose, roll or unrelated authority mutates. IMPORTED_OWNER_CLAIM opens only the addressed NET-028 claim context; ACK itself never claims/admit the candidate, allocates a seat/reserve or grants campaign authority. No prior GM payload is published.',
+        'Terminal states/deltas: {"terminalStatesByForm":{"CHR-043":["NO_FILE","FILE_SELECTED","PICKER_CANCELLED"],"CHR-045":["IMPORTED_LOCAL_COPY","PENDING_OWNER_LINK","INCOMPATIBLE_REPORT","NO_PARTIAL_COMMIT"],"NET-028":["PENDING_OWNER_LINK","CLAIM_ACCEPTED","CLAIM_DECLINED","ADMISSION_REQUIRED"],"NET-027":["DIFF_LOADING","READY_FOR_WHOLE_BATCH_DECISION","ACCEPTED","DECLINED"],"NET-017":["QUEUE_EMPTY","REQUEST_PENDING","IN_REVIEW","REQUEST_REJECTED","STALE_REQUEST","IMPORTED_REVIEW"],"GM-002":["EMPTY_NO_CHARACTER","SELECTED_CHARACTER"]},"mutationBoundary":"Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.","audit":"Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision."} Reconnect assertions: Uncommitted local input may restore as draft but never as confirmed state.; Committed command restores by commandId with the same receipt/random result and no duplicate side effect.; Fresh server projection recomputes allowed CTA/targets and omits stale or forbidden actions from payload/DOM/a11y/hotkeys/cache.; Preliminary accept/reject and owner cancel serialize by requestRevision; exact replay keeps the original receipt while the current view may be newer; no duplicate request, campaign copy, seat or capacity reservation.; CANCELLED requests and their immutable receipts remain in durable history but are excluded from the current requests[] queue. If a selected request becomes CANCELLED, the next authoritative queue snapshot clears selectedRequestIdOrNull to null; replay/reconnect does not restore the removed selection. REJECTED rows remain displayable under the closed row enum. This projection update does not delete or reset any request.; For ACTIVATE_TARGET or RETURN_INITIATOR, persist exactly one active local context and publish only its projection while keeping pending-command ownership unchanged; HOST_LOCAL_CANDIDATE opens only the local candidate/library bootstrap projection and grants no campaign authority; no action, OE, item, dose, roll or unrelated authority mutates. IMPORTED_OWNER_CLAIM opens only the signed destination after PLY-029 dispatch: ACTIVATE_TARGET opens NET-028 before the answer or, on a fresh delivery bound to the CLAIM receipt, NET-027 for the published proposal or NET-007 for the recorded rejection. RETURN_INITIATOR restores the initiating GM only, at GM-002 after owner DECLINE or a verified cancellation of delivery before decision or NET-017 after CLAIM or an unsuccessful admission; ACK itself never claims/admit the candidate, allocates a seat/reserve or grants campaign authority. No prior GM payload is published.',
     },
   },
   {
@@ -4072,7 +4156,7 @@ const ADR0069_PROTECTED = [
   {
     target: 'forms',
     id: 'NET-027',
-    sha256: 'fbc687ac3f1f124450582d817d2a22c552db6af7194818810f1aa102a52e206e',
+    sha256: '15507a623671ecb1046f8945e53167478820724a7aba9629a054d97a6498343b',
   },
   {
     target: 'workflowCommands',
@@ -4370,8 +4454,8 @@ function adr0069Row(root: JsonObject, target: string, id: string): JsonObject {
   );
 }
 export function assertAdr0069RequestReview(root: JsonObject): void {
-  expectString(root['atlasVersion'], WHERE, 'atlasVersion', '1.25');
-  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-11-26');
+  expectString(root['atlasVersion'], WHERE, 'atlasVersion', '1.26');
+  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-17');
   for (const expected of ADR0069_AUTHORITY_CONTRACTS) {
     const form = adr0069Row(root, 'forms', expected.id);
     for (const [key, value] of Object.entries(expected.fields))
@@ -4385,9 +4469,9 @@ export function assertAdr0069RequestReview(root: JsonObject): void {
   const counts = asObject(root['counts'], WHERE, 'counts');
   for (const [key, count] of Object.entries({
     forms: 376,
-    transitions: 1754,
-    workflowCommands: 117,
-    qaScenarios: 2470,
+    transitions: 1770,
+    workflowCommands: 123,
+    qaScenarios: 2482,
   })) {
     adr0069Expect(counts[key], count, 'counts.' + key);
   }
@@ -4525,6 +4609,8 @@ export async function importAtlas(): Promise<AtlasImport> {
     asNumber(counts['workflowCommands'], WHERE, 'counts.workflowCommands'),
   );
   assertAdr0096HostLocalHandoff(root);
+  assertAdr0099ImportOwner(root);
+  assertAdr0099ImportOwnerMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'));
   assertAdr0097ExistingOwnerLibrary(root);
   assertAdr0097ExistingOwnerLibraryMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'), root);
   assertAdr0096HostLocalMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'), root);

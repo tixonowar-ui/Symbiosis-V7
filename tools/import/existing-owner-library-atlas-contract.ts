@@ -58,7 +58,9 @@ export function assertExistingOwnerLibraryDeclaration(value: JsonValue | undefin
 }
 
 export function assertAdr0097ExistingOwnerLibrary(root: JsonObject): void {
-  equal(root['atlasVersion'], '1.25', 'atlasVersion');
+  const version = root['atlasVersion'];
+  if (version !== '1.25' && version !== '1.26')
+    fail(WHERE, 'unexpected atlasVersion for existing owner library');
   const declaration = assertExistingOwnerLibraryDeclaration(
     asObject(root['globalContracts'], WHERE, 'globalContracts')[GLOBAL],
   );
@@ -121,7 +123,9 @@ export function assertAdr0097ExistingOwnerLibrary(root: JsonObject): void {
   }
   equal(
     jsonSha256(controls),
-    'fb32853b3abe8898944edcca58fb57d634ada474cff923b6da90a0ca40c06bd6',
+    version === '1.26'
+      ? 'e3489fabe263191d1bd7d7158b6cc1d0c1a9a951686458c7584a6e859d280b4b'
+      : 'fb32853b3abe8898944edcca58fb57d634ada474cff923b6da90a0ca40c06bd6',
     'executable action guards and authority',
   );
   const curtain = single(forms, 'id', 'PLY-030');
@@ -152,7 +156,9 @@ export function assertAdr0097ExistingOwnerLibrary(root: JsonObject): void {
       acceptance: curtain['acceptanceCriteria'],
       workflow,
     }),
-    '97e000ba28deaad8fc4430d4645e29d87832a2bb728ca0c598b61e7b0fc2a3e1',
+    version === '1.26'
+      ? 'b517eaf400e83480a3363427332e921ec790fcad29e084677a7773a9bb14aaff'
+      : '97e000ba28deaad8fc4430d4645e29d87832a2bb728ca0c598b61e7b0fc2a3e1',
     'PLY-030 signed target bases',
   );
   const scenarios = rows(root['qaScenarios'], 'qaScenarios').filter((row) =>

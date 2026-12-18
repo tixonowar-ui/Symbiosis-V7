@@ -249,10 +249,11 @@ describe('ADR 0097 re-entry through a newly signed device handoff', () => {
     expect(() => assertAdr0097ExistingOwnerLibraryMarkdown(changed, source)).toThrow('Markdown');
   });
 
-  it('validates the two exact predecessor releases with their original binding and available handoff contracts', () => {
+  it('validates exact B18–B20 predecessors and rejects a substituted release version', () => {
     const [jsonPath, markdownPath] = FIXTURE_ATLAS_PATHS;
     let bytes = readFixtureAtlas(REPO_ROOT);
     for (const [patch, version] of [
+      ['309', '1.25'],
       ['300', '1.24'],
       ['297', '1.23'],
     ] as const) {
@@ -266,6 +267,22 @@ describe('ADR 0097 re-entry through a newly signed device handoff', () => {
       expect(historical['atlasVersion']).toBe(version);
       assertAdr0095LocalOwnerBinding(historical);
       assertAdr0095LocalOwnerMarkdown(companion);
+      if (version === '1.25') {
+        assertAdr0096HostLocalHandoff(historical);
+        assertAdr0096HostLocalMarkdown(companion, historical);
+        assertAdr0097ExistingOwnerLibrary(historical);
+        assertAdr0097ExistingOwnerLibraryMarkdown(companion, historical);
+        const relabelled = { ...historical, atlasVersion: '1.26' };
+        expect(() => assertAdr0095LocalOwnerBinding(relabelled)).toThrow('PLY-030');
+        expect(() =>
+          assertAdr0095LocalOwnerMarkdown(companion.replace('Atlas v1.25', 'Atlas v1.26')),
+        ).toThrow('### PLY-030 —');
+        expect(() => assertAdr0096HostLocalMarkdown(companion, relabelled)).toThrow('PLY-029');
+        expect(() => assertAdr0097ExistingOwnerLibrary(relabelled)).toThrow(
+          'executable action guards and authority',
+        );
+        continue;
+      }
       if (version === '1.24') {
         assertAdr0096HostLocalHandoff(historical);
         assertAdr0096HostLocalMarkdown(companion, historical);

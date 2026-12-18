@@ -42,7 +42,8 @@ export type BaselineFixtureRelease =
   | 'B17'
   | 'B18'
   | 'B19'
-  | 'B20';
+  | 'B20'
+  | 'B21';
 const sourceRoot = fileURLToPath(new URL('../../', import.meta.url));
 const patchPath = fileURLToPath(new URL('./atlas-177-lineage.patch', import.meta.url));
 const admissionPatchPath = fileURLToPath(new URL('./atlas-199-lineage.patch', import.meta.url));
@@ -77,6 +78,9 @@ const hostLocalLobbyPatchPath = fileURLToPath(
 );
 const ownerLibraryReentryPatchPath = fileURLToPath(
   new URL('./atlas-300-lineage.patch', import.meta.url),
+);
+const importOwnerClaimPatchPath = fileURLToPath(
+  new URL('./atlas-309-lineage.patch', import.meta.url),
 );
 const historicalManifest = readFileSync(
   new URL('../../src/host/baselines/atlas-v1.5.checksums.sha256', import.meta.url),
@@ -124,6 +128,7 @@ export const BASELINE_FIXTURE_IDS = {
   B18: BASELINE_LINEAGE_SEALS.localOwnerBindingBaselineVersion,
   B19: BASELINE_LINEAGE_SEALS.hostLocalLobbyBaselineVersion,
   B20: BASELINE_LINEAGE_SEALS.ownerLibraryReentryBaselineVersion,
+  B21: BASELINE_LINEAGE_SEALS.importOwnerClaimBaselineVersion,
 } as const;
 const releaseAtlas = {
   B0: historicalAtlas,
@@ -147,6 +152,7 @@ const releaseAtlas = {
   B18: BASELINE_LINEAGE_SEALS.localOwnerBindingAtlas,
   B19: BASELINE_LINEAGE_SEALS.hostLocalLobbyAtlas,
   B20: BASELINE_LINEAGE_SEALS.ownerLibraryReentryAtlas,
+  B21: BASELINE_LINEAGE_SEALS.importOwnerClaimAtlas,
 } as const;
 
 export function baselineFixtureManifest(release: BaselineFixtureRelease): Buffer {
@@ -173,7 +179,8 @@ export function baselineFixtureManifest(release: BaselineFixtureRelease): Buffer
     release === 'B17' ||
     release === 'B18' ||
     release === 'B19' ||
-    release === 'B20'
+    release === 'B20' ||
+    release === 'B21'
   ) {
     const entries = text.trimEnd().split('\n');
     entries.push(
@@ -219,6 +226,7 @@ export function applyBaselineFixtureRelease(
     'B18',
     'B19',
     'B20',
+    'B21',
   ] as const;
   // These private bytes cannot change during the synchronous release lookup.
   // Hash each once instead of rehashing the same JSON for every older release.
@@ -251,6 +259,7 @@ export function applyBaselineFixtureRelease(
         readFileSync(localOwnerBindingPatchPath),
         readFileSync(hostLocalLobbyPatchPath),
         readFileSync(ownerLibraryReentryPatchPath),
+        readFileSync(importOwnerClaimPatchPath),
       ]),
     );
   const patchSha256 = patchSeal();
@@ -330,7 +339,9 @@ export function applyBaselineFixtureRelease(
                                                 ? localOwnerBindingPatchPath
                                                 : edge === 18
                                                   ? hostLocalLobbyPatchPath
-                                                  : ownerLibraryReentryPatchPath,
+                                                  : edge === 19
+                                                    ? ownerLibraryReentryPatchPath
+                                                    : importOwnerClaimPatchPath,
           ),
           reverse,
         );
@@ -381,7 +392,8 @@ export function applyBaselineFixtureRelease(
       release === 'B17' ||
       release === 'B18' ||
       release === 'B19' ||
-      release === 'B20'
+      release === 'B20' ||
+      release === 'B21'
     ) {
       const supplied = readFileSync(join(sourceRoot, 'artifacts', path));
       assert.equal(sha(supplied), digest, 'supplied GM source bytes differ');
@@ -392,7 +404,7 @@ export function applyBaselineFixtureRelease(
   writeFileSync(join(projectRoot, 'artifacts/CHECKSUMS.sha256'), baselineFixtureManifest(release));
 }
 
-/** Exact B0–B20 sources use twenty reviewed Atlas patches and the three sealed B5–B20 art paths. */
+/** Exact B0–B21 sources use twenty-one reviewed Atlas patches and the three sealed B5–B21 art paths. */
 export function createBaselineLineageFixture(release: BaselineFixtureRelease = 'B0') {
   const directory = mkdtempSync(join(tmpdir(), 'symbiosis-baseline-lineage-'));
   const projectRoot = join(directory, 'project');

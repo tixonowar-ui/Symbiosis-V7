@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { beforeAll, expect, it } from 'vitest';
+import {
+  BASELINE_FIXTURE_IDS,
+  createBaselineLineageFixture,
+} from '../../tests/fixtures/baseline-lineage.js';
 import {
   createCreationFinalizationSetup,
   creationFinalSaveRequest,
@@ -29,7 +33,11 @@ import {
 } from './local-character-export.js';
 import { initializeNetworkInstallation } from './network-installation.js';
 
-async function externalFinal(baseline: LocalCharacterExportBaseline) {
+let currentBaseline: LocalCharacterExportBaseline;
+let final: ReturnType<typeof commitCreationFinalization>;
+
+beforeAll(async () => {
+  currentBaseline = await loadLocalCharacterExportBaseline(process.cwd());
   const source = await createCreationFinalizationSetup({
     prefix: 'gm-import-command-gate',
     raceChoice: 'FREE',
@@ -43,34 +51,56 @@ async function externalFinal(baseline: LocalCharacterExportBaseline) {
       'summary-receipt',
       source.dependencies,
     );
-    const final = commitCreationFinalization(
+    final = commitCreationFinalization(
       database,
       creationFinalSaveRequest(summary, 'save'),
       'save-receipt',
       source.dependencies,
     );
-    return deriveLocalFinalExport(
-      final,
-      { name: 'Внешний персонаж', description: null, artAssetKeyOrLocalFile: null },
-      0,
-      {
-        ownerContext: 'PLAYER_LOCAL',
-        sourceKind: 'LOCAL_FINAL',
-        originFormId: 'CHR-040',
-        returnFormId: 'CHR-040',
-        activeLocalOwnerIdOrNull: 'original-owner',
-        masterAuthorityRevisionOrNull: null,
-      },
-      baseline,
-    ).contentText;
   } finally {
     source.setup.database.close();
   }
+});
+
+function externalFinal(baseline: LocalCharacterExportBaseline) {
+  return deriveLocalFinalExport(
+    final,
+    { name: 'Внешний персонаж', description: null, artAssetKeyOrLocalFile: null },
+    0,
+    {
+      ownerContext: 'PLAYER_LOCAL',
+      sourceKind: 'LOCAL_FINAL',
+      originFormId: 'CHR-040',
+      returnFormId: 'CHR-040',
+      activeLocalOwnerIdOrNull: 'original-owner',
+      masterAuthorityRevisionOrNull: null,
+    },
+    baseline,
+  ).contentText;
 }
 
-it('keeps the file review private to its GM connection and only advertises or executes a safe commit', async () => {
-  const baseline = await loadLocalCharacterExportBaseline(process.cwd());
-  const site = createEnemyLibraryFixture(loadEnemySourceCatalog(process.cwd(), baseline), baseline);
+it('keeps the file review private to its GM connection and only advertises or executes a safe commit', () => {
+  verifyImport(process.cwd(), currentBaseline);
+});
+
+it('restores a B20 pending import from disk under B21 without replacing its receipt', async () => {
+  const previous = createBaselineLineageFixture('B20');
+  try {
+    const baseline = await loadLocalCharacterExportBaseline(previous.projectRoot);
+    expect(baseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B20);
+    expect(currentBaseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B21);
+    verifyImport(previous.projectRoot, baseline, currentBaseline);
+  } finally {
+    previous.close();
+  }
+});
+
+function verifyImport(
+  root: string,
+  baseline: LocalCharacterExportBaseline,
+  afterRestart?: LocalCharacterExportBaseline,
+) {
+  const site = createEnemyLibraryFixture(loadEnemySourceCatalog(root, baseline), baseline);
   try {
     site.nav('ENM-001::CTA::013');
     const { scope, db } = site;
@@ -86,10 +116,10 @@ it('keeps the file review private to its GM connection and only advertises or ex
       return { ...scope, ...profile, revisions: source.cursor.revisions, parentEntryIdOrNull };
     };
     let safe = true;
-    const connect = (preview: GmImportPreview) =>
+    const connect = (preview: GmImportPreview, installed = baseline) =>
       createGmImportApplication({
-        db,
-        baseline,
+        db: site.db,
+        baseline: installed,
         preview,
         authority,
         available: () => safe,
@@ -101,7 +131,7 @@ it('keeps the file review private to its GM connection and only advertises or ex
           characters: [],
         }),
       });
-    const owner = connect({});
+    let owner = connect({});
     const nav = (
       sourceFormId: FormActionIntentV2Message['sourceFormId'],
       actionKey: FormActionIntentV2Message['actionKey'],
@@ -180,7 +210,7 @@ it('keeps the file review private to its GM connection and only advertises or ex
       actionKey: 'CHR-043::CTA::004',
       expectedProjectionRevision: restored.revisions.projectionRevision,
     } as const;
-    const exportedFile = Buffer.from(await externalFinal(baseline), 'utf8').toString('base64');
+    const exportedFile = Buffer.from(externalFinal(baseline), 'utf8').toString('base64');
     owner.technical({
       ...file,
       operationId: randomUUID(),
@@ -225,6 +255,38 @@ it('keeps the file review private to its GM connection and only advertises or ex
         fileChecksum: confirmation.reportOrNull.checksum,
       },
     } as const;
+    if (afterRestart !== undefined) {
+      const saved = owner.command(commit);
+      expect(saved.replayed).toBe(false);
+      expect(saved.receipt.result).toMatchObject({
+        status: 'PENDING_OWNER_LINK',
+        importId: p.importId,
+        documentChecksum: commit.payload.fileChecksum,
+      });
+      site.restartFromDisk();
+      const beforeReplay = site.db.serialize();
+      owner = connect({}, afterRestart);
+      // Replaying the signed receipt alone would skip validation of the stored document.
+      expect(owner.project()?.base.roleFilteredPayload).toMatchObject({
+        formId: 'CHR-045',
+        selectedFileOrNull: null,
+        committedReceiptOrNull: saved.receipt.result,
+        reportOrNull: {
+          validationStatus: 'COMPATIBLE',
+          declaredBaselineVersion: baseline.baselineVersion,
+          checksum: commit.payload.fileChecksum,
+        },
+      });
+      for (const repeat of [commit, { ...commit, commandId: randomUUID() }]) {
+        expect(owner.command(repeat)).toEqual({ replayed: true, receipt: saved.receipt });
+      }
+      expect(site.db.serialize().equals(beforeReplay)).toBe(true);
+      nav('CHR-045', 'CHR-045::CTA::003');
+      expect(owner.project()?.base.roleFilteredPayload['pendingCandidates']).toEqual([
+        { ...saved.receipt.result, name: 'Внешний персонаж' },
+      ]);
+      return;
+    }
     safe = false;
     expect(owner.project()?.base.availableActionKeys).toEqual([]);
     expect(() => owner.command(commit)).toThrow();
@@ -385,4 +447,4 @@ it('keeps the file review private to its GM connection and only advertises or ex
   } finally {
     site.close();
   }
-});
+}
