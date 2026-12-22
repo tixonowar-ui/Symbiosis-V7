@@ -1,3 +1,4 @@
+import { knownMigration } from './migrations/index.js';
 import { migration0026 } from './migrations/0026-local-seat-handoff.js';
 import { migration0025 } from './migrations/0025-enemy-art-upload.js';
 import { migration0023 } from './migrations/0023-enemy-template-versions.js';
@@ -120,7 +121,10 @@ function withBatchHash(value: Omit<NetworkPreparedBatch, 'batchSha256'>): Networ
   };
   return { ...body, batchSha256: sha(canonical(body)) };
 }
-const open = (filename = ':memory:', legacy: boolean | 22 | 23 | 24 | 25 | 26 = false) => {
+const open = (
+  filename = ':memory:',
+  legacy: boolean | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 = false,
+) => {
   const db = legacy ? new Database(filename) : openPersistenceDatabase(filename);
   if (legacy) {
     configurePersistenceDatabase(db);
@@ -152,7 +156,10 @@ const open = (filename = ':memory:', legacy: boolean | 22 | 23 | 24 | 25 | 26 = 
             ...(legacy >= 23 ? [migration0023] : []),
             ...(legacy >= 24 ? [migration0024] : []),
             ...(legacy >= 25 ? [migration0025] : []),
-            ...(legacy === 26 ? [migration0026] : []),
+            ...(legacy >= 26 ? [migration0026] : []),
+            ...(legacy >= 27
+              ? Array.from({ length: legacy - 26 }, (_, i) => knownMigration(i + 27)!)
+              : []),
           ]
         : []),
     ]);
@@ -162,7 +169,7 @@ const open = (filename = ':memory:', legacy: boolean | 22 | 23 | 24 | 25 | 26 = 
 };
 function setup(
   filename = ':memory:',
-  legacy: boolean | 22 | 23 | 24 | 25 | 26 = false,
+  legacy: boolean | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 = false,
   existing?: { db: Database.Database; draftId: string },
 ) {
   const db = existing?.db ?? open(filename, legacy),
@@ -385,7 +392,10 @@ function submission(
     schemaVersion === 24 ||
     schemaVersion === 25 ||
     schemaVersion === 26 ||
-    schemaVersion === 27
+    schemaVersion === 27 ||
+    schemaVersion === 28 ||
+    schemaVersion === 29 ||
+    schemaVersion === 30
       ? { schemaVersion: 2 as const, localControllerSeatId: randomUUID() }
       : {}),
     requestId,
@@ -2312,10 +2322,10 @@ describe('hosted network session and addressed request journal', () => {
       ),
     ).toThrow('STALE_REVISION');
   });
-  it.each([22, 23, 24, 25, 26, 27] as const)(
+  it.each([22, 23, 24, 25, 26, 27, 28, 29, 30] as const)(
     'rejects a v1 batch on schema %s without writes',
     (version) => {
-      const p = setup(':memory:', version === 27 ? false : version),
+      const p = setup(':memory:', version === 30 ? false : version),
         opening = connect(p),
         request = submission(p, opening);
       expect(p.db.prepare('SELECT MAX(version) AS version FROM schema_migration').get()).toEqual({

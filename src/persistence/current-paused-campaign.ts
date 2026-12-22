@@ -153,6 +153,25 @@ function header(
       )
       .all(campaignId) as Record<string, unknown>[];
     const revisions = changes.map((change) => change.revision);
+    if (db.prepare('SELECT 1 FROM schema_migration WHERE version=29').get() !== undefined) {
+      const imported = db
+        .prepare(
+          'SELECT * FROM master_admission_event WHERE campaign_id=? AND checkpoint_revision IS NOT NULL',
+        )
+        .all(campaignId) as Record<string, unknown>[];
+      for (const row of imported) {
+        const record = s.object(s.checked(row)),
+          revision = s.integer(row['checkpoint_revision']);
+        if (
+          s.object(record['scope'])['campaignId'] !== campaignId ||
+          record['checkpointRevisionOrNull'] !== revision ||
+          (start !== undefined && revision > start.campaignRevision)
+        )
+          return fail();
+        admissionRevisions.add(revision);
+        revisions.push(revision);
+      }
+    }
     for (const row of admissionRows) {
       const record = s.object(s.checked(row));
       if (

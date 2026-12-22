@@ -1,3 +1,4 @@
+import { removeEmptyImportSchema } from '../../tests/fixtures/empty-import-schema.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -34,7 +35,7 @@ beforeEach(() => {
   );
   db = new Database(filename, { fileMustExist: true });
   configurePersistenceDatabase(db);
-  expect(applyMigrations(db)).toBe(27);
+  expect(applyMigrations(db)).toBe(30);
   const views = db
     .prepare<[], GmRequestReviewScope>(
       'SELECT owner_device_id AS ownerDeviceId, context_id AS gmLocalContextId, campaign_id AS campaignId FROM gm_request_queue_view',
@@ -127,8 +128,7 @@ it('refuses a missing blob for a stored upload on the open historical version at
 });
 
 it('refuses an unexpected empty upload table on an otherwise valid schema24 prefix', () => {
-  db.exec('DROP TABLE gm_import_candidate; DROP TABLE gm_import_head; DROP TABLE gm_import_event');
-  expect(db.prepare('DELETE FROM schema_migration WHERE version=27').run().changes).toBe(1);
+  removeEmptyImportSchema(db);
   db.exec('DROP TABLE local_seat_handoff_head');
   db.exec('DROP TABLE local_seat_handoff_event');
   expect(db.prepare('DELETE FROM schema_migration WHERE version=26').run().changes).toBe(1);

@@ -166,6 +166,48 @@ export async function createNetworkBrowserProcess(finalCount: number) {
       sourceIds,
       errors,
       operationTimeoutMs: config.transfer.timeoutMs + config.channel.rpcTimeoutMs,
+      inspectOwnerLink() {
+        const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+        try {
+          return {
+            playerEvents: db
+              .prepare('SELECT count(*) FROM local_import_recipient_event')
+              .pluck()
+              .get(),
+            links: db
+              .prepare<
+                [],
+                {
+                  candidate_id: string;
+                  reserved_source_uuid: string | null;
+                  status: string;
+                  owner_claim_receipt_id: string | null;
+                  campaign_character_id: string | null;
+                  admission_batch_id: string | null;
+                }
+              >(
+                'SELECT candidate_id,reserved_source_uuid,status,owner_claim_receipt_id,campaign_character_id,admission_batch_id FROM gm_import_link ORDER BY rowid',
+              )
+              .all(),
+            events: db
+              .prepare('SELECT command_id,revision FROM gm_import_link_event ORDER BY rowid')
+              .all(),
+            offers: db
+              .prepare(
+                'SELECT offer_id FROM gm_import_link_event WHERE offer_id IS NOT NULL ORDER BY rowid',
+              )
+              .pluck()
+              .all(),
+            controllers: db
+              .prepare(
+                'SELECT campaign_character_id,owner_device_id,input_lane_id,local_controller_seat_id FROM master_admission_controller ORDER BY rowid',
+              )
+              .all(),
+          };
+        } finally {
+          db.close();
+        }
+      },
       inspectGmImport: (includeJournal = false) =>
         inspectGmImportCandidate(databasePath, includeJournal),
       get baseURL() {

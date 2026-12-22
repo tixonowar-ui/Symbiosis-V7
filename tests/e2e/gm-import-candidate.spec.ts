@@ -28,34 +28,7 @@ async function downloadExternalFinal(browser: Browser) {
     const context = await browser.newContext();
     cleanup.unshift(() => context.close());
     const page = await context.newPage();
-    await page.goto(source.baseURL);
-    await expect(networkForm(page, 'CHR-040')).toBeVisible();
-    await page.getByLabel('Локальное имя', { exact: true }).fill(name);
-    await page
-      .getByRole('button', { name: 'Сохранить локальные имя, описание или арт', exact: true })
-      .click();
-    await expect(
-      page.getByText('Локальные имя, описание и арт сохранены.', { exact: true }),
-    ).toBeVisible();
-    await atlasControl(page, 'CHR-040::CTA::001').click();
-    await expect(networkForm(page, 'APP-010')).toBeVisible();
-    const download = page.waitForEvent('download');
-    await page
-      .getByRole('button', { name: 'Экспортировать версионированный файл', exact: true })
-      .click();
-    const path = await (await download).path();
-    if (!path) throw new Error('The FINAL export did not create its download');
-    const bytes = await readFile(path);
-    const file = JSON.parse(bytes.toString('utf8')) as JsonObject;
-    expect(file).toMatchObject({
-      format: 'SYMBIOSIS_CHARACTER_EXPORT',
-      schemaVersion: 1,
-      sourceKind: 'LOCAL_FINAL',
-      ownerContext: 'PLAYER_LOCAL',
-      sourceUuid: source.sourceIds[0],
-      metadata: { name },
-    });
-    return { file, bytes, sourceDeviceId: source.deviceId };
+    return await downloadFromAuthor(page, source);
   } catch (error) {
     failure = error;
     throw error;
@@ -63,6 +36,504 @@ async function downloadExternalFinal(browser: Browser) {
     await disposeNetworkResources(cleanup, failure);
   }
 }
+
+async function downloadFromAuthor(
+  page: Page,
+  source: Awaited<ReturnType<typeof createNetworkBrowserProcess>>,
+) {
+  await page.goto(source.baseURL);
+  await expect(networkForm(page, 'CHR-040')).toBeVisible();
+  await page.getByLabel('Локальное имя', { exact: true }).fill(name);
+  await page
+    .getByRole('button', { name: 'Сохранить локальные имя, описание или арт', exact: true })
+    .click();
+  await expect(
+    page.getByText('Локальные имя, описание и арт сохранены.', { exact: true }),
+  ).toBeVisible();
+  await atlasControl(page, 'CHR-040::CTA::001').click();
+  await expect(networkForm(page, 'APP-010')).toBeVisible();
+  const download = page.waitForEvent('download');
+  await page
+    .getByRole('button', { name: 'Экспортировать версионированный файл', exact: true })
+    .click();
+  const path = await (await download).path();
+  if (!path) throw new Error('The FINAL export did not create its download');
+  const bytes = await readFile(path);
+  const file = JSON.parse(bytes.toString('utf8')) as JsonObject;
+  expect(file).toMatchObject({
+    format: 'SYMBIOSIS_CHARACTER_EXPORT',
+    schemaVersion: 1,
+    sourceKind: 'LOCAL_FINAL',
+    ownerContext: 'PLAYER_LOCAL',
+    sourceUuid: source.sourceIds[0],
+    metadata: { name },
+  });
+  return { file, bytes, sourceDeviceId: source.deviceId };
+}
+
+async function importAdmissionScenario(browser: Browser, accept: boolean) {
+  const resources: (() => Promise<unknown>)[] = [];
+  let failure: unknown;
+  const errors: string[] = [];
+  const playerFrames: string[] = [],
+    observerFrames: string[] = [],
+    gmFrames: string[] = [],
+    sourceFrames: string[] = [];
+  const wireSequence: string[] = [];
+  let inspect: () => unknown = () => null;
+  function diagnostic(event: string, payload: string | Buffer) {
+    const frame = JSON.parse(String(payload)) as JsonObject;
+    const presentation = frame['presentation'] as JsonObject | undefined;
+    const base = presentation?.['base'] as JsonObject | undefined;
+    const refusal = frame['refusal'] as JsonObject | undefined;
+    wireSequence.push(
+      [event, frame['messageType'], frame['workflowCommandId'], base?.['formId'], refusal?.['code']]
+        .filter((entry): entry is string => typeof entry === 'string')
+        .join(' '),
+    );
+  }
+  const watch = (page: Page, frames: string[]) => {
+    page.on('pageerror', () => errors.push('browser runtime error'));
+    page.on('websocket', (socket) => {
+      const tag =
+        frames === playerFrames
+          ? 'player'
+          : frames === gmFrames
+            ? 'gm'
+            : frames === observerFrames
+              ? 'observer'
+              : null;
+      if (tag) {
+        socket.on('close', () => wireSequence.push(tag + ' closed'));
+        socket.on('framesent', ({ payload }) => diagnostic(tag + ' sent', payload));
+      }
+      socket.on('framereceived', ({ payload }) => {
+        frames.push(String(payload));
+        if (tag) diagnostic(tag + ' got', payload);
+      });
+    });
+  };
+  const action = (page: Page, key: string) => atlasControl(page, key).click();
+  const label = (page: Page, name: string) => page.getByLabel(name, { exact: true });
+  const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+  try {
+    const author = await createNetworkBrowserProcess(1);
+    resources.unshift(() => author.close());
+    const sourceContext = await browser.newContext();
+    resources.unshift(() => sourceContext.close());
+    const source = await sourceContext.newPage();
+    watch(source, sourceFrames);
+    const { bytes, file } = await downloadFromAuthor(source, author);
+    const scenario = await createNetworkBrowserScenario(browser, 0);
+    resources.unshift(() => scenario.close());
+    const { gm, player, masterPage: master, playerPage: owner } = scenario;
+    inspect = () => ({
+      links: gm.inspectOwnerLink().links.map((l) => l.status),
+      copies: gm.inspect().copies.length,
+      controllers: gm.inspectOwnerLink().controllers.length,
+      commands: player.inspectOwnerLink().playerEvents,
+    });
+    const reply = { timeout: player.operationTimeoutMs };
+    const foreign = await browser.newContext();
+    resources.unshift(() => foreign.close());
+    const observer = await foreign.newPage();
+    watch(observer, observerFrames);
+    watch(master, gmFrames);
+    watch(owner, playerFrames);
+    // Drop one command before SQLite sees it. In the other scenario the real
+    // host receives a well-formed but incorrect fingerprint and answers live.
+    const sent: string[] = [];
+    const lookups: string[][] = [];
+    const refusals: string[] = [];
+    let interrupted: JsonObject | null = null;
+    const restored: JsonObject[] = [];
+    await master.routeWebSocket('**/state', (route) => {
+      const server = route.connectToServer();
+      let cut = false;
+      const interrupt = (reason: string) => {
+        cut = true;
+        void Promise.all([route.close({ code: 1012, reason }), server.close()]).catch(
+          (error: unknown) => errors.push(String(error)),
+        );
+      };
+      route.onMessage((message) => {
+        if (cut) return;
+        const request = JSON.parse(String(message)) as JsonObject;
+        if (request['messageType'] === 'campaign.local-context.resume')
+          lookups.push(request['unacknowledgedCommandIds'] as string[]);
+        if (request['workflowCommandId'] === 'UI-CMD-IMPORT-SOURCE-REQUEST') {
+          sent.push(wireText(request, 'commandId'));
+          if (accept && sent.length === 1) {
+            interrupt('Lost before write');
+            return;
+          }
+        }
+        server.send(message);
+      });
+      server.onMessage((message) => {
+        if (cut) return;
+        const frame = JSON.parse(String(message)) as JsonObject;
+        if (frame['messageType'] === 'command.refusal') refusals.push(wireText(frame, 'commandId'));
+        const receipt = frame['receipt'] as JsonObject | undefined;
+        if (!accept && receipt && sent.length === 2 && receipt['commandId'] === sent[1]) {
+          if (frame['messageType'] === 'command.result' && !interrupted) {
+            interrupted = receipt;
+            interrupt('Lost after write');
+            return;
+          }
+          if (frame['messageType'] === 'command.replay') restored.push(receipt);
+        }
+        route.send(message);
+      });
+    });
+    expect(new Set([author.deviceId, gm.deviceId, player.deviceId]).size).toBe(3);
+    await createNetworkCampaign(master, gm.baseURL);
+    if (accept) {
+      await observer.goto(player.baseURL);
+      await expect(networkForm(observer, 'APP-001')).toBeVisible();
+      await action(observer, 'APP-001::CTA::001');
+      await expect(networkForm(observer, 'APP-002')).toBeVisible();
+    }
+    await connectOrdinaryPlayer(scenario);
+    expect(player.inspect().sources).toEqual([]);
+    const mark = accept ? 'Стол у окна' : 'Стол у двери';
+    await label(owner, 'Метка места для сверки с мастером').fill(mark);
+    await action(owner, 'NET-003::CTA::006');
+    await expect(owner.getByText('Место предложено мастеру', { exact: true })).toBeVisible(reply);
+    const seat = await owner
+      .locator('dt')
+      .filter({ hasText: /^Место ввода$/u })
+      .locator('+ dd')
+      .innerText();
+    await action(master, 'CMP-006::CTA::001');
+    await action(master, 'CMP-007::CTA::004');
+    await action(master, 'GM-001::CTA::001');
+    await action(master, 'GM-002::CTA::006');
+    await upload(master, 'external.json', bytes);
+    await action(master, 'CHR-044::CTA::001');
+    await action(master, 'CHR-045::CTA::004');
+    await expect(label(master, 'Идентификатор кандидата')).toBeVisible(reply);
+    const record = gm.inspectGmImport().candidates[0]!;
+    expect(record.fileSha256).toBe(createHash('sha256').update(bytes).digest('hex'));
+    await action(master, 'CHR-045::CTA::003');
+    await action(master, 'GM-002::CTA::007');
+    await expect(label(master, 'Идентификатор кандидата')).toHaveValue(record.candidateId);
+    await expect(atlasControl(master, 'CHR-045::CTA::004')).toHaveCount(0);
+    await expect(atlasControl(master, 'CHR-045::CTA::005')).toHaveCount(0);
+    await button(source, 'Обновить квитанции').click();
+    await expect(label(source, 'Идентификатор источника')).toHaveValue(author.deviceId, reply);
+    const fingerprint = await label(source, 'Отпечаток источника').inputValue();
+    const requestSource = async (id: string, hash: string) => {
+      await label(master, 'Идентификатор источника').fill(id);
+      await label(master, 'Отпечаток источника').fill(hash);
+      await label(master, 'Я сверил обе установки и отпечатки ключей').check();
+      await action(master, 'CHR-045::CTA::008');
+    };
+    const unchanged = gm.inspectOwnerLink();
+    const resumes = lookups.length;
+    await requestSource(
+      accept ? author.deviceId : gm.deviceId,
+      accept ? fingerprint : '0'.repeat(64),
+    );
+    if (accept) await button(master, 'Переподключиться').click(reply);
+    await expect.poll(() => lookups.length, reply).toBeGreaterThan(resumes);
+    await expect(label(master, 'Идентификатор кандидата')).toHaveValue(record.candidateId, reply);
+    await expect(atlasControl(master, 'CHR-045::CTA::003')).toBeEnabled(reply);
+    expect(sent).toHaveLength(1);
+    expect(lookups.slice(resumes)).toEqual([accept ? sent : []]);
+    expect(refusals).toEqual(sent);
+    expect(gm.inspectOwnerLink()).toEqual(unchanged);
+    let second: Page | undefined;
+    if (!accept) {
+      const opening = master.waitForEvent('popup', reply);
+      await master.evaluate("void window.open('about:blank', '_blank')");
+      second = await opening;
+      watch(second, gmFrames);
+      await second.goto(gm.baseURL);
+      await expect(label(second, 'Идентификатор кандидата')).toHaveValue(record.candidateId, reply);
+    }
+    await requestSource(author.deviceId, fingerprint);
+    if (second) {
+      await expect(button(master, 'Переподключиться')).toBeVisible(reply);
+      expect(interrupted).not.toBeNull();
+      await expect(second.getByText(/Ожидается подтверждение автора/u)).toBeVisible(reply);
+      await action(second, 'CHR-045::CTA::003');
+      await action(second, 'GM-002::CTA::007');
+      await expect(label(second, 'Идентификатор кандидата')).toHaveValue(record.candidateId, reply);
+      const signed = gm.inspectOwnerLink();
+      expect(signed.events).toEqual([{ command_id: sent[1], revision: 1 }]);
+      await second.close();
+      await button(master, 'Переподключиться').click(reply);
+      await expect(master.getByText(/Ожидается подтверждение автора/u)).toBeVisible(reply);
+      expect(lookups.at(-1)).toEqual([sent[1]]);
+      expect(restored).toEqual([interrupted]);
+      expect(gm.inspectOwnerLink()).toEqual(signed);
+    }
+    await expect(master.getByText(/Ожидается подтверждение автора/u)).toBeVisible(reply);
+    expect(sent).toHaveLength(2);
+    expect(new Set(sent).size).toBe(2);
+    await expect(networkForm(owner, 'NET-028')).toHaveCount(0);
+    await label(source, 'Квитанция экспорта').selectOption({ index: 1 });
+    await label(source, 'Адрес хоста').fill(gm.baseURL);
+    await label(source, 'Отпечаток хоста').fill(
+      await label(master, 'Отпечаток хоста').inputValue(),
+    );
+    await label(source, 'Кандидат').fill(record.candidateId);
+    await button(source, 'Запросить сведения о проверке').click();
+    await expect(source.getByText(gm.deviceId, { exact: true })).toBeVisible(reply);
+    await label(source, 'Я сверил обе установки и разрешаю проверку этой версии').check();
+    await button(source, 'Подтвердить историю экспорта').click();
+    await expect(source.getByText(/История подтверждена\. Квитанция/u)).toBeVisible(reply);
+    await expect(master.getByText(/История создания подтверждена/u)).toBeVisible(reply);
+    // Keep an unrelated menu open on CLAIM. On DECLINE let two more seats
+    // register the very same label after proof, while the GM stays on CHR-045.
+    let other: Page | undefined;
+    const otherFrames: string[] = [];
+    if (!accept) {
+      observer.setDefaultTimeout(reply.timeout);
+      await connectOrdinaryPlayer({ ...scenario, playerPage: observer });
+      const guest = await createNetworkBrowserProcess(0);
+      resources.unshift(() => guest.close());
+      expect(new Set([author.deviceId, gm.deviceId, player.deviceId, guest.deviceId]).size).toBe(4);
+      const guestContext = await browser.newContext();
+      resources.unshift(() => guestContext.close());
+      other = await guestContext.newPage();
+      watch(other, otherFrames);
+      other.setDefaultTimeout(reply.timeout);
+      await connectOrdinaryPlayer({ ...scenario, player: guest, playerPage: other });
+      const seats = new Set([seat]);
+      for (const peer of [observer, other]) {
+        await label(peer, 'Метка места для сверки с мастером').fill(mark);
+        await action(peer, 'NET-003::CTA::006');
+        await expect(peer.getByText('Место предложено мастеру', { exact: true })).toBeVisible(
+          reply,
+        );
+        seats.add(
+          await peer
+            .locator('dt')
+            .filter({ hasText: /^Место ввода$/u })
+            .locator('+ dd')
+            .innerText(),
+        );
+      }
+      expect(seats.size).toBe(3);
+    }
+    const offer = async () => {
+      const selector = master.getByRole('combobox', { name: 'Получатель', exact: true });
+      await expect(selector).toBeVisible(reply);
+      const matching = selector.locator('option').filter({ hasText: mark });
+      await expect(matching).toHaveCount(accept ? 1 : 3, reply);
+      const option = matching.filter({ hasText: seat });
+      await expect(option).toContainText(seat, reply);
+      await selector.selectOption(await option.getAttribute('value'));
+      await action(master, 'CHR-045::CTA::005');
+      await expect(networkForm(owner, 'NET-028')).toBeVisible(reply);
+      await expect(owner.getByText(name, { exact: true })).toBeVisible();
+    };
+    await offer();
+    if (other) {
+      for (const peer of [observer, other]) {
+        await expect(networkForm(peer, 'NET-003')).toBeVisible();
+        await expect(networkForm(peer, 'NET-028')).toHaveCount(0);
+        await assertPlayerPrivacy(peer, peer === observer ? observerFrames : otherFrames, [
+          name,
+          record.sourceUuid,
+          record.candidateId,
+          record.receiptId,
+          'NET-028::CTA::',
+        ]);
+      }
+    }
+    if (accept) {
+      const first = gm.inspectOwnerLink();
+      await action(master, 'CHR-045::CTA::006');
+      await expect(networkForm(owner, 'NET-003')).toBeVisible(reply);
+      await assertPlayerPrivacy(
+        owner,
+        [],
+        [record.candidateId, name, wireText(file, 'sourceUuid')],
+      );
+      await offer();
+      expect(gm.inspectOwnerLink().offers).toHaveLength(2);
+      expect(new Set(gm.inspectOwnerLink().offers).size).toBe(2);
+      expect(first.offers).toHaveLength(1);
+    }
+    expect(gm.inspect().requests).toEqual([]);
+    expect(gm.inspect().copies).toEqual([]);
+    expect(gm.inspectOwnerLink().controllers).toEqual([]);
+    await action(owner, accept ? 'NET-028::CTA::001' : 'NET-028::CTA::002');
+    if (!accept) {
+      await expect(networkForm(owner, 'APP-002')).toBeVisible(reply);
+      await expect(master.getByText(/Игрок отказался от персонажа/u)).toBeVisible(reply);
+      expect(gm.inspect().copies).toEqual([]);
+      expect(gm.inspectOwnerLink().links).toMatchObject([
+        {
+          status: 'DECLINE',
+          reserved_source_uuid: null,
+          admission_batch_id: null,
+          campaign_character_id: null,
+        },
+      ]);
+      expect(gm.inspectOwnerLink().links[0]?.owner_claim_receipt_id).toBeTruthy();
+      await action(master, 'CHR-045::CTA::003');
+      await expect(atlasControl(master, 'GM-002::CTA::007')).toHaveCount(0);
+      await action(master, 'GM-002::CTA::005');
+      await action(master, 'GM-001::CTA::001');
+      await action(master, 'GM-002::CTA::006');
+      await upload(master, 'same-source.json', bytes);
+      await expect(atlasControl(master, 'CHR-044::CTA::001')).toBeVisible();
+      await assertPlayerPrivacy(owner, [], [record.candidateId, name, record.sourceUuid]);
+    } else {
+      await expect(owner.getByText(/Владение подтверждено/u)).toBeVisible(reply);
+      await expect(master.getByText(/Игрок подтвердил владение/u)).toBeVisible(reply);
+      const claim = gm.inspectOwnerLink().links[0]!;
+      expect(claim).toMatchObject({
+        status: 'CLAIM',
+        reserved_source_uuid: record.sourceUuid,
+        candidate_id: record.candidateId,
+      });
+      expect(claim.owner_claim_receipt_id).toBeTruthy();
+      expect(gm.inspect().copies).toMatchObject([
+        {
+          campaign_character_id: claim.campaign_character_id,
+          source_uuid: record.sourceUuid,
+          lifecycle_state: 'PROPOSED',
+        },
+      ]);
+      expect(gm.inspectOwnerLink().controllers).toEqual([]);
+      await action(master, 'CHR-045::CTA::003');
+      await action(master, 'GM-002::CTA::005');
+      await action(master, 'GM-001::CTA::013');
+      await action(master, 'CMP-007::CTA::006');
+      await action(master, 'CMP-006::CTA::002');
+      await expect(networkForm(master, 'NET-017')).toBeVisible(reply);
+      await button(master, 'Проверить лист — ' + name).click();
+      await action(master, 'NET-018::CTA::002');
+      await label(master, 'Масса одобрена').check();
+      await label(master, 'Деньги определены').check();
+      await label(master, 'Сумма стартовых денег').fill('42');
+      await label(master, 'Состав имущества подтверждён').check();
+      const unresolved = button(master, 'Исходные неопределённые позиции разобраны');
+      if (await unresolved.count()) await unresolved.click();
+      await button(master, 'Сохранить правки копии').click();
+      await expect(atlasControl(master, 'NET-019::CTA::002')).toBeEnabled(reply);
+      while (await atlasControl(master, 'NET-019::CTA::004').count()) {
+        await action(master, 'NET-019::CTA::004');
+        await master
+          .getByRole('combobox', { name: 'Исходная заявка', exact: true })
+          .selectOption({ index: 1 });
+        await button(master, 'Проверить и сохранить решение по оружию').click();
+        await action(master, 'GM-019::CTA::005');
+        await expect(networkForm(master, 'NET-019')).toBeVisible(reply);
+      }
+      await action(master, 'NET-019::CTA::002');
+      await action(master, 'NET-018::CTA::003');
+      await master.getByRole('combobox', { name: 'Группа', exact: true }).selectOption('START');
+      await label(master, 'Локация').fill('Лагерь');
+      await button(master, 'Сохранить правки копии').click();
+      await action(master, 'NET-020::CTA::002');
+      await action(master, 'NET-018::CTA::004');
+      await expect(networkForm(master, 'NET-021')).toBeVisible(reply);
+      await action(master, 'NET-021::CTA::005');
+      await expect(networkForm(owner, 'NET-027')).toBeVisible(reply);
+      await expect(
+        owner.getByRole('region', { name: 'Допуск импортированной копии' }),
+      ).toContainText('Лагерь');
+      expect(gm.inspectOwnerLink().controllers).toEqual([]);
+      await action(owner, 'NET-027::CTA::003');
+      await expect(networkForm(owner, 'NET-006')).toBeVisible(reply);
+      const accepted = gm.inspectOwnerLink(),
+        copies = gm.inspect().copies;
+      expect(accepted.controllers).toEqual([
+        {
+          campaign_character_id: claim.campaign_character_id,
+          owner_device_id: player.deviceId,
+          input_lane_id: seat,
+          local_controller_seat_id: seat,
+        },
+      ]);
+      expect(copies).toMatchObject([
+        { campaign_character_id: claim.campaign_character_id, lifecycle_state: 'ACTIVE' },
+      ]);
+      await expect(atlasControl(owner, 'NET-006::CTA::003')).toBeEnabled(reply);
+      await expect(atlasControl(owner, 'NET-006::CTA::004')).toHaveCount(0);
+      await action(owner, 'NET-006::CTA::003');
+      await expect(atlasControl(owner, 'NET-006::CTA::004')).toBeEnabled(reply);
+      await expect(owner.getByText('Ваше устройство готово.', { exact: true })).toBeVisible(reply);
+      await expect(atlasControl(owner, 'NET-006::CTA::003')).toHaveCount(0);
+      const lobbySightings = () =>
+        playerFrames.filter((s) => s.includes('"formId":"NET-006"')).length;
+      const beforeRestart = lobbySightings();
+      await gm.restart();
+      await player.restart();
+      await expect(owner.getByText(/Место занято\. Управление закреплено/u)).toBeVisible(reply);
+      await expect.poll(lobbySightings, reply).toBeGreaterThan(beforeRestart);
+      await expect(atlasControl(owner, 'NET-006::CTA::004')).toBeEnabled(reply);
+      await action(owner, 'NET-006::CTA::004');
+      await expect(atlasControl(owner, 'NET-006::CTA::003')).toBeEnabled(reply);
+      await expect(owner.getByText('Ваше устройство не готово.', { exact: true })).toBeVisible(
+        reply,
+      );
+      await expect(atlasControl(owner, 'NET-006::CTA::004')).toHaveCount(0);
+      expect(gm.inspectOwnerLink()).toEqual(accepted);
+      expect(gm.inspect().copies).toEqual(copies);
+    }
+    expect(gm.inspect().requests).toHaveLength(0);
+    expect(gm.inspectGmImport().candidates).toEqual([record]);
+    expect(player.inspect().sources).toEqual([]);
+    if (other)
+      await assertPlayerPrivacy(other, otherFrames, [
+        name,
+        record.sourceUuid,
+        record.candidateId,
+        record.receiptId,
+        'NET-028::CTA::',
+      ]);
+    await assertPlayerPrivacy(observer, observerFrames, [
+      name,
+      ...(accept ? [mark] : []),
+      record.sourceUuid,
+      record.candidateId,
+      record.receiptId,
+    ]);
+    await assertPlayerPrivacy(owner, playerFrames, [
+      'pendingCandidates',
+      'completedCandidates',
+      'importedReviews',
+      'gmLocalContextId',
+      'canonicalWitnessText',
+      'privateKeyPkcs8Base64',
+      'sourceProvenanceAndNaturalRolls',
+    ]);
+    expect(
+      [...gmFrames, ...sourceFrames].some(
+        (frame) =>
+          frame.includes('canonicalWitnessText') || frame.includes('privateKeyPkcs8Base64'),
+      ),
+    ).toBe(false);
+    expect(errors).toEqual([]);
+  } catch (error) {
+    failure = error;
+    if (error instanceof Error)
+      error.message += '\n' + JSON.stringify({ states: inspect(), wire: wireSequence.slice(-24) });
+    throw error;
+  } finally {
+    await disposeNetworkResources(resources, failure);
+  }
+}
+
+test('Remote import binds a proven external FINAL to one claimant and restores the admitted copy after both nodes restart', async ({
+  browser,
+}) => {
+  test.setTimeout(300_000);
+  await importAdmissionScenario(browser, true);
+});
+test('Remote import decline returns to the player menu and frees only the unclaimed source', async ({
+  browser,
+}) => {
+  test.setTimeout(240_000);
+  await importAdmissionScenario(browser, false);
+});
 
 async function upload(page: Page, filename: string, buffer: Buffer) {
   const selecting = page.waitForEvent('filechooser');
@@ -678,7 +1149,8 @@ test('GM imports a real external FINAL with zero PCs, preserves privacy and repl
       live.wire.diagnostics.events.filter((event) => event.type === 'panel-system-event').length;
     const beforeReturn = panelEventCount();
     await atlasControl(masterPage, 'CHR-045::CTA::003').click();
-    await expect(networkForm(masterPage, 'GM-002')).toBeVisible();
+    // A concurrent refresh on the resumed GM tab can precede this navigation response.
+    await expect(networkForm(masterPage, 'GM-002')).toBeVisible({ timeout: 10_000 });
     const afterReturn = gm.inspectGmImport(true);
     expect(afterReturn.journalSha256).toMatch(/^[a-f0-9]{64}$/u);
     expect(afterReturn.journalSha256).not.toBe(beforeAliases?.journalSha256);

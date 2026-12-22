@@ -26,6 +26,9 @@ import { migration0023 } from './0023-enemy-template-versions.js';
 import { migration0025 } from './0025-enemy-art-upload.js';
 import { migration0026 } from './0026-local-seat-handoff.js';
 import { migration0027 } from './0027-gm-character-import.js';
+import { migration0028 } from './0028-import-owner-link.js';
+import { migration0029 } from './0029-master-import-admission.js';
+import { migration0030 } from './0030-import-recipient.js';
 import { migration0024 } from './0024-monster-stat-roll-once.js';
 import { migration0020 } from './0020-enemy-library.js';
 import { migration0019 } from './0019-npc-poison-coating-identities.js';
@@ -71,7 +74,14 @@ const MIGRATIONS: readonly Migration[] = [
   migration0025,
   migration0026,
   migration0027,
+  migration0028,
+  migration0029,
+  migration0030,
 ];
+
+/** Reuse the canonical sequence rather than a second version-to-SQL table. */
+export const knownMigration = (version: number) =>
+  MIGRATIONS.find((migration) => migration.version === version);
 
 const CREATE_MIGRATION_REGISTRY_SQL = `CREATE TABLE schema_migration (
   version INTEGER NOT NULL PRIMARY KEY CHECK (version > 0),

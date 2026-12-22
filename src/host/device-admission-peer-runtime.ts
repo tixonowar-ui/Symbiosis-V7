@@ -103,6 +103,10 @@ import {
   type LocalCharacterExportBaseline,
 } from './local-character-export.js';
 
+import { createImportSourcePeer, isImportSourcePeerRequest } from './import-source-peer.js';
+import { createImportRecipientPeer, isImportRecipientRequest } from './import-peer.js';
+import { hasImportRegistration } from '../persistence/import-recipient.js';
+
 export interface DeviceAdmissionPeerRequestConnectionFact {
   readonly requestId: string;
   readonly requestOwnerDeviceId: string;
@@ -266,16 +270,8 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
     maxWitnessBytes: limits.maxWitnessBytes,
     timeoutMs: limits.timeoutMs,
   };
-  const admission = createCampaignAdmissionPeerRuntime({
-    database: d.database,
-    baseline: d.baseline,
-    ...(d.npc === undefined ? {} : { npc: d.npc }),
-    executor: d.executor,
-    limits: admissionLimits,
-    validateOwner,
-    source,
-    principal: authenticatedPrincipal,
-    reserve: (bytes) => {
+  const transferBudget = {
+    reserve: (bytes: number) => {
       if (
         activeTransfers >= limits.maxActiveTransfers ||
         bytes > limits.maxStagedBytes - stagedBytes
@@ -285,10 +281,34 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
       stagedBytes += bytes;
       return true;
     },
-    release: (bytes) => {
+    release: (bytes: number) => {
       activeTransfers--;
       stagedBytes -= bytes;
     },
+  };
+  const sourcePeer = createImportSourcePeer({
+    database: d.database,
+    baseline: d.baseline,
+    limits,
+    ...transferBudget,
+  });
+  const recipientPeer = createImportRecipientPeer<Connection>({
+    ...d,
+    ...transferBudget,
+    source,
+    principal: authenticatedPrincipal,
+    validateOwner,
+  });
+  const admission = createCampaignAdmissionPeerRuntime({
+    database: d.database,
+    baseline: d.baseline,
+    ...(d.npc === undefined ? {} : { npc: d.npc }),
+    executor: d.executor,
+    limits: admissionLimits,
+    validateOwner,
+    source,
+    principal: authenticatedPrincipal,
+    ...transferBudget,
   });
   function requireCompatibleBaseline(id: string): void {
     if (!isStoredLocalCharacterExportBaselineCompatible(d.baseline, id))
@@ -887,6 +907,8 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
       }),
       known = knownSubmit(c, command, lease);
     if (known !== null) return known;
+    if (hasImportRegistration(d.database, principal, command.technicalSessionId, null))
+      return fail('UNAVAILABLE');
     if (c.stage !== null) {
       if (c.stage.beginText !== body) return fail('TRANSFER_UNAVAILABLE');
       return {
@@ -1033,6 +1055,15 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
         return savedResponse(c, command.operation, existing, stage.lease, 'REPLAY');
       }
       if (batch.schemaVersion !== 2) return fail('INVALID_CANDIDATE');
+      if (
+        hasImportRegistration(
+          d.database,
+          principal,
+          batch.technicalSessionId,
+          batch.localControllerSeatId,
+        )
+      )
+        return fail('UNAVAILABLE');
       const receiptId = randomUUID();
       const header: PeerRequestHeader = {
         requestId: batch.requestId,
@@ -1239,6 +1270,19 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
             continue;
           }
           if (c.gate === null || c.gate !== currentGate(c)) return fail('UNAVAILABLE');
+          if (isImportSourcePeerRequest(request.bodyJson)) {
+            const body = await d.executor.run(handle, () =>
+              sourcePeer.respond(c.channel, source(c).principal, request.bodyJson),
+            );
+            await channel.respond(request.sequenceNumber, body);
+            continue;
+          }
+          if (isImportRecipientRequest(request.bodyJson)) {
+            if (c.stage !== null) return fail('TRANSFER_UNAVAILABLE');
+            const body = await recipientPeer.respond(c, request.bodyJson);
+            await channel.respond(request.sequenceNumber, body);
+            continue;
+          }
           const lobbyCheck = decodeCampaignLobbyCheckCommand(request.bodyJson);
           if (lobbyCheck !== null) {
             d.executor.assertChannel(handle);
@@ -1293,6 +1337,8 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
           throw new DeviceAdmissionPeerRuntimeError('CHANNEL_FAILED');
         }
       } finally {
+        sourcePeer.close(c.channel);
+        recipientPeer.close(c);
         admission.close(c);
         if (c.stage !== null) drop(c.stage);
         connections.delete(c);
@@ -1425,6 +1471,7 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
         closed ||
         active.length !== captured.length ||
         active.some((c) => !captured.includes(c)) ||
+        captured.some((c) => sourcePeer.active(c.channel)) ||
         counts.queuedCommandCount !== 0 ||
         counts.executingCommandCount !== 0 ||
         d.executor.pendingTransferCount(campaignId, deviceId) !== 0
@@ -1464,6 +1511,8 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
     closed = true;
     const tasks: Promise<void>[] = [];
     for (const c of connections) {
+      sourcePeer.close(c.channel);
+      recipientPeer.close(c);
       admission.close(c);
       if (c.stage !== null) drop(c.stage);
       c.channel.close();
@@ -1482,12 +1531,19 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
       if (closed) throw new DeviceAdmissionPeerRuntimeError('CLOSED');
       return (
         d.executor.hasPending(campaignId) ||
-        [...connections].some((c) => c.handle.campaignId === campaignId && c.stage !== null)
+        [...connections].some(
+          (c) =>
+            c.handle.campaignId === campaignId &&
+            (c.stage !== null || sourcePeer.active(c.channel)),
+        )
       );
     },
     hasStagedUpload(campaignId: string): boolean {
       if (closed) throw new DeviceAdmissionPeerRuntimeError('CLOSED');
-      return [...connections].some((c) => c.handle.campaignId === campaignId && c.stage !== null);
+      return [...connections].some(
+        (c) =>
+          c.handle.campaignId === campaignId && (c.stage !== null || sourcePeer.active(c.channel)),
+      );
     },
   });
 }

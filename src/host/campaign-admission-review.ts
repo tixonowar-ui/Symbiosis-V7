@@ -39,7 +39,7 @@ export interface AdmissionReviewCatalogs {
 function fail(detail: string): never {
   throw new Error(`admission review: ${detail}`);
 }
-function initialInputs(
+export function initialInputs(
   source: ValidatedFinalAdmissionReviewSource,
   identities: readonly AdmissionReviewItemIdentity[],
 ): AdmissionReviewInputs {
@@ -131,7 +131,8 @@ export function verifyInitialAdmissionReviewState(
       fail('initial review differs from immutable source input');
   });
 }
-function decisionRefs(copy: AdmissionReviewCopyState): readonly AdmissionWeaponDecisionRef[] {
+type ReviewData = Omit<AdmissionReviewCopyState, 'reviewCopyId'>;
+function decisionRefs(copy: ReviewData): readonly AdmissionWeaponDecisionRef[] {
   return copy.weaponDecisions.map((decision) => {
     const input = decision.input.weaponReviewInput;
     return input.kind === 'VALIDATED_REQUEST'
@@ -157,48 +158,56 @@ function verifyReviewInputs(
   const groupNames = new Map<string, string>();
   state.copies.forEach((copy, index) => {
     const source = boundSource(state, sources, index);
-    deriveAdmissionMechanicalCores(source, catalogs.baseline, copy.inputs);
-    validateAdmissionInventorySelection(
-      deriveAdmissionSourceProperties(source),
-      copy.reviewItemIdentities,
-      copy.inputs.inventoryReview,
-      catalogs.items,
-    );
-    if (!isDeepStrictEqual(copy.inputs.weaponDecisionRefs, decisionRefs(copy)))
-      fail('staged weapon references are read-only');
-    const group = copy.inputs.groupAssignmentOrNull;
-    if (group?.kind === 'NEW') {
-      if (groupNames.has(group.groupDraftId) && groupNames.get(group.groupDraftId) !== group.name)
-        fail('new group identity has conflicting names');
-      groupNames.set(group.groupDraftId, group.name);
-    }
-    for (const entry of copy.inputs.inventoryReview.entries) {
-      if (entry.weaponDecisionReceiptIdOrNull === null) continue;
-      const decision = copy.weaponDecisions.find(
-        (d) => d.receiptId === entry.weaponDecisionReceiptIdOrNull,
-      );
-      if (decision === undefined) fail('unknown staged decision on inventory entry');
-      const input = decision.input.weaponReviewInput;
-      if (
-        entry.item.kind !== 'CATALOG' ||
-        entry.item.itemTypeId !== decision.afterProfile.weaponTypeId
-      )
-        fail('staged decision item type differs');
-      if (input.kind === 'ADMISSION_GRANT') {
-        if (input.reviewItemId !== entry.reviewItemId || entry.sourceEntryIdOrNull !== null)
-          fail('foreign grant inventory binding');
-      } else {
-        const sourceEntry = deriveAdmissionSourceProperties(source).find(
-          (p) => p.sourceEntryId === entry.sourceEntryIdOrNull,
-        );
-        if (
-          sourceEntry?.weaponRequestOrNull?.requestId !== input.requestId ||
-          sourceEntry.weaponRequestOrNull.validationReceiptId !== input.validationReceiptId
-        )
-          fail('foreign source weapon inventory binding');
-      }
-    }
+    verifyAdmissionCopyInputs(copy, source, catalogs, groupNames);
   });
+}
+export function verifyAdmissionCopyInputs(
+  copy: ReviewData,
+  source: ValidatedFinalAdmissionReviewSource,
+  catalogs: AdmissionReviewCatalogs,
+  groupNames = new Map<string, string>(),
+): void {
+  deriveAdmissionMechanicalCores(source, catalogs.baseline, copy.inputs);
+  validateAdmissionInventorySelection(
+    deriveAdmissionSourceProperties(source),
+    copy.reviewItemIdentities,
+    copy.inputs.inventoryReview,
+    catalogs.items,
+  );
+  if (!isDeepStrictEqual(copy.inputs.weaponDecisionRefs, decisionRefs(copy)))
+    fail('staged weapon references are read-only');
+  const group = copy.inputs.groupAssignmentOrNull;
+  if (group?.kind === 'NEW') {
+    if (groupNames.has(group.groupDraftId) && groupNames.get(group.groupDraftId) !== group.name)
+      fail('new group identity has conflicting names');
+    groupNames.set(group.groupDraftId, group.name);
+  }
+  for (const entry of copy.inputs.inventoryReview.entries) {
+    if (entry.weaponDecisionReceiptIdOrNull === null) continue;
+    const decision = copy.weaponDecisions.find(
+      (d) => d.receiptId === entry.weaponDecisionReceiptIdOrNull,
+    );
+    if (decision === undefined) fail('unknown staged decision on inventory entry');
+    const input = decision.input.weaponReviewInput;
+    if (
+      entry.item.kind !== 'CATALOG' ||
+      entry.item.itemTypeId !== decision.afterProfile.weaponTypeId
+    )
+      fail('staged decision item type differs');
+    if (input.kind === 'ADMISSION_GRANT') {
+      if (input.reviewItemId !== entry.reviewItemId || entry.sourceEntryIdOrNull !== null)
+        fail('foreign grant inventory binding');
+    } else {
+      const sourceEntry = deriveAdmissionSourceProperties(source).find(
+        (p) => p.sourceEntryId === entry.sourceEntryIdOrNull,
+      );
+      if (
+        sourceEntry?.weaponRequestOrNull?.requestId !== input.requestId ||
+        sourceEntry.weaponRequestOrNull.validationReceiptId !== input.validationReceiptId
+      )
+        fail('foreign source weapon inventory binding');
+    }
+  }
 }
 
 /** Pure replay of one historical draft mutation; the store owns authority, ordering and rollback. */
@@ -223,65 +232,83 @@ export function applyAdmissionReviewMutation(
     if (index < 0) fail('unknown review copy');
     const old = current.copies[index]!,
       source = boundSource(current, sources, index);
-    let copy: AdmissionReviewCopyState = old;
-    if (mutation.kind === 'ALLOCATE_ITEM')
-      copy = {
-        ...old,
-        reviewItemIdentities: [
-          ...old.reviewItemIdentities,
-          { reviewItemId: mutation.reviewItemId, sourceEntryIdOrNull: null },
-        ],
-      };
-    else if (mutation.kind === 'EDIT') copy = { ...old, inputs: structuredClone(mutation.inputs) };
-    else {
-      const review = mutation.input.weaponReviewInput;
-      if (
-        old.weaponDecisions.some((d) => {
-          const p = d.input.weaponReviewInput;
-          return review.kind === 'VALIDATED_REQUEST'
-            ? p.kind === 'VALIDATED_REQUEST' && p.requestId === review.requestId
-            : p.kind === 'ADMISSION_GRANT' && p.reviewItemId === review.reviewItemId;
-        })
-      )
-        fail('weapon review already has a terminal staged decision');
-      const resolution = deriveAdmissionWeaponResolution(
-        source,
-        catalogs.weapons,
-        old.reviewItemIdentities,
-        old.inputs,
-        mutation.input,
-      );
-      copy = {
-        ...old,
-        weaponDecisions: [
-          ...old.weaponDecisions,
-          admissionStagedWeaponDecision(receiptId, resolution),
-        ],
-      };
-      const properties = deriveAdmissionSourceProperties(source);
-      copy = {
-        ...copy,
-        inputs: {
-          ...copy.inputs,
-          weaponDecisionRefs: decisionRefs(copy),
-          inventoryReview: {
-            ...copy.inputs.inventoryReview,
-            entries: copy.inputs.inventoryReview.entries.map((entry) => {
-              const matches =
-                review.kind === 'ADMISSION_GRANT'
-                  ? entry.reviewItemId === review.reviewItemId
-                  : properties.find((p) => p.sourceEntryId === entry.sourceEntryIdOrNull)
-                      ?.weaponRequestOrNull?.requestId === review.requestId;
-              return matches ? { ...entry, weaponDecisionReceiptIdOrNull: receiptId } : entry;
-            }),
-          },
-        },
-      };
-    }
+    const copy = {
+      ...applyAdmissionCopyMutation(old, source, mutation, receiptId, catalogs),
+      reviewCopyId: old.reviewCopyId,
+    };
     next = { ...next, copies: next.copies.map((c, i) => (i === index ? copy : c)) };
   }
   verifyReviewInputs(next, sources, catalogs);
   return next;
+}
+
+/** Copy-local edits have the same rules for a submitted FINAL and an owner-confirmed import. */
+export function applyAdmissionCopyMutation(
+  old: ReviewData,
+  source: ValidatedFinalAdmissionReviewSource,
+  mutation:
+    | { kind: 'ALLOCATE_ITEM'; reviewItemId: string }
+    | { kind: 'EDIT'; inputs: AdmissionReviewInputs }
+    | Pick<Extract<AdmissionReviewMutation, { kind: 'WEAPON' }>, 'kind' | 'input'>,
+  receiptId: string,
+  catalogs: AdmissionReviewCatalogs,
+): ReviewData {
+  let copy: ReviewData;
+  if (mutation.kind === 'ALLOCATE_ITEM')
+    copy = {
+      ...old,
+      reviewItemIdentities: [
+        ...old.reviewItemIdentities,
+        { reviewItemId: mutation.reviewItemId, sourceEntryIdOrNull: null },
+      ],
+    };
+  else if (mutation.kind === 'EDIT') copy = { ...old, inputs: structuredClone(mutation.inputs) };
+  else {
+    const review = mutation.input.weaponReviewInput;
+    if (
+      old.weaponDecisions.some((d) => {
+        const p = d.input.weaponReviewInput;
+        return review.kind === 'VALIDATED_REQUEST'
+          ? p.kind === 'VALIDATED_REQUEST' && p.requestId === review.requestId
+          : p.kind === 'ADMISSION_GRANT' && p.reviewItemId === review.reviewItemId;
+      })
+    )
+      fail('weapon review already has a terminal staged decision');
+    const resolution = deriveAdmissionWeaponResolution(
+      source,
+      catalogs.weapons,
+      old.reviewItemIdentities,
+      old.inputs,
+      mutation.input,
+    );
+    copy = {
+      ...old,
+      weaponDecisions: [
+        ...old.weaponDecisions,
+        admissionStagedWeaponDecision(receiptId, resolution),
+      ],
+    };
+    const properties = deriveAdmissionSourceProperties(source);
+    copy = {
+      ...copy,
+      inputs: {
+        ...copy.inputs,
+        weaponDecisionRefs: decisionRefs(copy),
+        inventoryReview: {
+          ...copy.inputs.inventoryReview,
+          entries: copy.inputs.inventoryReview.entries.map((entry) => {
+            const matches =
+              review.kind === 'ADMISSION_GRANT'
+                ? entry.reviewItemId === review.reviewItemId
+                : properties.find((p) => p.sourceEntryId === entry.sourceEntryIdOrNull)
+                    ?.weaponRequestOrNull?.requestId === review.requestId;
+            return matches ? { ...entry, weaponDecisionReceiptIdOrNull: receiptId } : entry;
+          }),
+        },
+      },
+    };
+  }
+  return copy;
 }
 
 /** Call only with a state whose complete mutation history has been verified by the journal. */

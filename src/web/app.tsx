@@ -36,15 +36,18 @@ import {
 } from './forms/cmp/campaign-lifecycle-fields.js';
 import { isCampaignOwnerProjection } from '@shared/campaign-lobby-presentation.js';
 import { isCampaignLobbyGmForm, type InitialCampaignTimeInput } from '@shared/campaign-lobby.js';
-import { gmImportProjectionValue, isGmImportForm } from '@shared/gm-import.js';
+import { gmImportProjectionValue, isGmImportForm, GM_LINK_COMMANDS } from '@shared/gm-import.js';
 import { GmImportFields } from './forms/chr/gm-import-fields.js';
 import type { NetworkGmRequestDraftClientState } from './ws-client.js';
 import {
   CampaignLobbyFields,
   CampaignOwnerFields,
   AdmissionGmFields,
+  ImportedReviewQueue,
   AdmissionOwnerFields,
+  ImportedOwnerFields,
 } from './forms/net/admission-fields.js';
+import { importPeerCurrentValue } from '@shared/import-recipient.js';
 import {
   isAdmissionGmForm,
   isAdmissionOwnerForm,
@@ -308,6 +311,7 @@ function HostProjection({ snapshot }: { readonly snapshot: ConfirmedProjectionSn
     isCampaignOwnerProjection(snapshot.projection) ||
     isAdmissionGmForm(snapshot.formId) ||
     isAdmissionOwnerForm(snapshot.formId) ||
+    snapshot.formId === 'NET-028' ||
     isNetworkApplicationForm(snapshot.formId) ||
     snapshot.formId === 'CHR-032' ||
     snapshot.formId === 'CHR-025' ||
@@ -2742,6 +2746,7 @@ export function App(): ReactElement {
   const selectedHostFinals = useRef<{ scope: string; ids: readonly string[] } | null>(null);
   const targetHostSeat = useRef<{ scope: string; id: string } | null>(null);
   const connectionRef = useRef<ProjectionConnection | null>(null);
+  const recipientLabel = useRef<HTMLInputElement | null>(null);
   const fetchNativeArtwork = useCallback(
     (url: URL, signal: AbortSignal) =>
       connectionRef.current?.fetchNativeGmArtwork(url, signal) ?? null,
@@ -2842,6 +2847,10 @@ export function App(): ReactElement {
     (campaignPeerState === null ||
       campaignPeerState.connectionState !== 'CONNECTED' ||
       campaignPeerState.formOrNull !== null);
+  const recipient = snapshot?.projection['importedRecipient']
+    ? importPeerCurrentValue(snapshot.projection['importedRecipient'])
+    : null;
+  const recipientOffer = recipient?.offerOrNull;
   const intelligenceFloorRollScope =
     snapshot?.formId === 'CHR-041' &&
     'compositionDraftRevision' in snapshot.projection &&
@@ -2865,6 +2874,8 @@ export function App(): ReactElement {
   )?.filter(
     (actionKey) =>
       actionKey !== 'CHR-043::CTA::001' &&
+      actionKey !== 'GM-002::CTA::007' &&
+      !Object.hasOwn(GM_LINK_COMMANDS, actionKey) &&
       actionKey !== CHR_017_MANUAL_CARD_ACTION_KEY &&
       actionKey !== CHR_018_MANUAL_BINDING_ACTION_KEY &&
       actionKey !== CHR_041_MANUAL_IW_ACTION_KEY &&
@@ -2876,6 +2887,7 @@ export function App(): ReactElement {
       actionKey !== 'CHR-040::CTA::004' &&
       actionKey !== 'APP-010::CTA::004' &&
       actionKey !== 'APP-010::CTA::005' &&
+      actionKey !== 'APP-010::CTA::006' &&
       (actionKey !== CHR_023_SUBMIT_ACTION_KEY ||
         snapshot?.projection['requestStatus'] !== 'DRAFT'),
   );
@@ -3199,7 +3211,80 @@ export function App(): ReactElement {
                 onTimeChange={changeLobbyTime}
               />
             ) : null}
-            {isCampaignOwnerProjection(snapshot.projection) ? (
+            {snapshot.formId === 'NET-003' &&
+            snapshot.availableActionKeys.includes('NET-003::CTA::006') ? (
+              <section aria-label="Получение персонажа от мастера">
+                <h2>Получить персонажа от мастера</h2>
+                <label>
+                  Метка места для сверки с мастером
+                  <input
+                    key={snapshot.projection['networkScopeId'] as string}
+                    ref={recipientLabel}
+                    autoComplete="off"
+                  />
+                </label>
+                <p>
+                  Выберите «Предложить место для импорта». Выбор своего персонажа не требуется.
+                  Игровое место появится только после полного допуска.
+                </p>
+              </section>
+            ) : null}
+            {recipient ? (
+              <section aria-label="Импорт персонажа мастером">
+                <h2>{recipientOffer ? 'Ваш персонаж от мастера' : 'Место предложено мастеру'}</h2>
+                <dl>
+                  <dt>Метка места</dt>
+                  <dd>{recipient.registration.address.label}</dd>
+                  <dt>Игрок</dt>
+                  <dd>{recipient.registration.address.claimingPlayerId}</dd>
+                  <dt>Устройство</dt>
+                  <dd>{recipient.registration.address.controllingDeviceId}</dd>
+                  <dt>Место ввода</dt>
+                  <dd>{recipient.registration.address.controllerSeat}</dd>
+                  <dt>Ревизия регистрации</dt>
+                  <dd>{recipient.registration.address.registrationRevision}</dd>
+                </dl>
+                {recipient.admissionOrNull ? (
+                  <ImportedOwnerFields
+                    current={recipient.admissionOrNull}
+                    showReview={snapshot.formId === 'NET-027'}
+                  />
+                ) : recipientOffer ? (
+                  <>
+                    <h3>{recipientOffer.name}</h3>
+                    <dl>
+                      <dt>Кандидат</dt>
+                      <dd>{recipientOffer.candidateId}</dd>
+                      <dt>Предложение</dt>
+                      <dd>{recipientOffer.offerId}</dd>
+                      <dt>Ревизия предложения</dt>
+                      <dd>{recipientOffer.offerRevision}</dd>
+                      <dt>Идентификатор источника</dt>
+                      <dd>{recipientOffer.sourceUuid}</dd>
+                      <dt>Контрольная сумма</dt>
+                      <dd>{recipientOffer.documentChecksum}</dd>
+                    </dl>
+                    {recipientOffer.receiptOrNull ? (
+                      <p role="status">
+                        Владение подтверждено. Квитанция{' '}
+                        {recipientOffer.receiptOrNull.ownerClaimReceiptId}. Дождитесь решения
+                        мастера. Игровое место ещё не занято.
+                      </p>
+                    ) : (
+                      <p>
+                        При подтверждении мастер получит одну копию для проверки. Перед допуском вы
+                        сможете сравнить обе версии и принять решение. При отказе предложение
+                        завершится без копии, и вы вернётесь в меню игрока.
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <p role="status">
+                    Сверьте с мастером метку и идентификаторы. Ожидается предложение персонажа.
+                  </p>
+                )}
+              </section>
+            ) : isCampaignOwnerProjection(snapshot.projection) ? (
               <CampaignOwnerFields formId={snapshot.formId} projection={snapshot.projection} />
             ) : isAdmissionOwnerForm(snapshot.formId) ? (
               <AdmissionOwnerFields formId={snapshot.formId} projection={snapshot.projection} />
@@ -3218,18 +3303,31 @@ export function App(): ReactElement {
               />
             ) : null}
             {snapshot.formId === 'NET-017' ? (
-              <NetworkGmRequestFields
-                projection={snapshot.projection}
-                state={gmRequestDraft}
-                onChange={(values) => {
-                  const result = connectionRef.current?.replaceNetworkGmRequestDraft(values);
-                  if (result?.ok === false) setActionNotice(result.detail);
-                  else setActionNotice(null);
-                }}
-              />
+              <>
+                <ImportedReviewQueue
+                  projection={snapshot.projection}
+                  onEdit={(edit) => {
+                    const result = connectionRef.current?.replaceAdmissionDraft(edit);
+                    setActionNotice(
+                      result?.ok
+                        ? null
+                        : 'Не удалось открыть импортированную копию. Проверьте соединение.',
+                    );
+                  }}
+                />
+                <NetworkGmRequestFields
+                  projection={snapshot.projection}
+                  state={gmRequestDraft}
+                  onChange={(values) => {
+                    const result = connectionRef.current?.replaceNetworkGmRequestDraft(values);
+                    if (result?.ok === false) setActionNotice(result.detail);
+                    else setActionNotice(null);
+                  }}
+                />
+              </>
             ) : null}
-            {(snapshot.formId === 'NET-003' || snapshot.formId === 'NET-004') &&
-            snapshot.projection['campaignStatus'] === 'HOSTING' ? (
+            {recipient ? null : (snapshot.formId === 'NET-003' || snapshot.formId === 'NET-004') &&
+              snapshot.projection['campaignStatus'] === 'HOSTING' ? (
               <p role="status">
                 Кампания уже началась. Новые заявки на персонажей сейчас недоступны.
               </p>
@@ -3283,6 +3381,9 @@ export function App(): ReactElement {
             />
             <PostSaveFields
               formId={snapshot.formId}
+              onSourceConfirmation={(input) =>
+                connectionRef.current?.confirmImportSource?.(input) ?? Promise.resolve(null)
+              }
               projection={snapshot.projection}
               availableActionKeys={snapshot.availableActionKeys}
               onMetadata={(values) => {
@@ -3710,6 +3811,15 @@ export function App(): ReactElement {
                       gmImportView.projectionRevision,
                     ].join(':')}
                     projection={gmImportView}
+                    manage={(key, selection) => {
+                      const result = connectionRef.current?.requestFormAction(key, null, null, {
+                        selection,
+                      });
+                      setActionNotice(
+                        result?.ok ? null : (result?.detail ?? 'Нет соединения с мастером.'),
+                      );
+                    }}
+                    blocked={peerBlocked}
                     fileRefused={snapshot.gmImportFileRefused === true}
                     uploadEnabled={
                       !peerBlocked && snapshot.availableActionKeys.includes('CHR-043::CTA::001')
@@ -3750,6 +3860,7 @@ export function App(): ReactElement {
                 isCampaignOwnerProjection(snapshot.projection) ||
                 isAdmissionGmForm(snapshot.formId) ||
                 isAdmissionOwnerForm(snapshot.formId) ||
+                snapshot.formId === 'NET-028' ||
                 isNetworkApplicationForm(snapshot.formId)
               }
               availableActionKeys={
@@ -3877,7 +3988,11 @@ export function App(): ReactElement {
                       : null
                     : undefined,
                   selection.actionKey === 'NET-016::CTA::004' ? lobbyTimeRef.current : null,
-                  isCampaignLifecycleForm(snapshot.formId) ? takeLifecycleInputs() : undefined,
+                  selection.actionKey === 'NET-003::CTA::006'
+                    ? { recipientLabel: recipientLabel.current?.value.trim() }
+                    : isCampaignLifecycleForm(snapshot.formId)
+                      ? takeLifecycleInputs()
+                      : undefined,
                 );
                 setActionNotice(result.ok ? null : `Переход не отправлен: ${result.detail}.`);
               }}

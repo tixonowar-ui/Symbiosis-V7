@@ -1,3 +1,6 @@
+import { IMPORT_OWNER_IDENTITIES } from './migrations/0028-import-owner-link.js';
+import { MASTER_IMPORT_IDENTITIES } from './migrations/0029-master-import-admission.js';
+import { IMPORT_RECIPIENT_IDENTITIES } from './migrations/0030-import-recipient.js';
 import { GM_IMPORT_IDENTITIES } from './migrations/0027-gm-character-import.js';
 import { LOCAL_SEAT_HANDOFF_IDENTITIES } from './migrations/0026-local-seat-handoff.js';
 import {
@@ -678,7 +681,10 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 24 ||
     version === 25 ||
     version === 26 ||
-    version === 27
+    version === 27 ||
+    version === 28 ||
+    version === 29 ||
+    version === 30
       ? ([
           ['local_network_application_event', ['event_id', 'receipt_id']],
           ['hosted_network_command', ['command_id', 'receipt_id']],
@@ -706,7 +712,10 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 24 ||
     version === 25 ||
     version === 26 ||
-    version === 27
+    version === 27 ||
+    version === 28 ||
+    version === 29 ||
+    version === 30
       ? ([
           ['hosted_device_request_decision', ['command_id', 'receipt_id']],
           ['hosted_device_request_lane_binding', ['command_id', 'receipt_id']],
@@ -730,11 +739,21 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 24 ||
     version === 25 ||
     version === 26 ||
-    version === 27
+    version === 27 ||
+    version === 28 ||
+    version === 29 ||
+    version === 30
       ? [
           ...CAMPAIGN_ADMISSION_IDENTITIES,
-          ...(version === 26 || version === 27 ? LOCAL_SEAT_HANDOFF_IDENTITIES : []),
-          ...(version === 27 ? GM_IMPORT_IDENTITIES : []),
+          ...(version === 26 || version === 27 || version === 28 || version === 29 || version === 30
+            ? LOCAL_SEAT_HANDOFF_IDENTITIES
+            : []),
+          ...(version === 27 || version === 28 || version === 29 || version === 30
+            ? GM_IMPORT_IDENTITIES
+            : []),
+          ...(version === 28 || version === 29 || version === 30 ? IMPORT_OWNER_IDENTITIES : []),
+          ...(version === 29 || version === 30 ? MASTER_IMPORT_IDENTITIES : []),
+          ...(version === 30 ? IMPORT_RECIPIENT_IDENTITIES : []),
         ]
       : [];
   if (
@@ -752,7 +771,10 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 24 ||
     version === 25 ||
     version === 26 ||
-    version === 27
+    version === 27 ||
+    version === 28 ||
+    version === 29 ||
+    version === 30
   )
     for (const [table, columns] of [
       ...CAMPAIGN_LOBBY_IDENTITIES,
@@ -2041,7 +2063,7 @@ const admissionCauseTables = {
   PLAYER_DECISION: 'campaign_admission_player_decision',
 } as const;
 export interface GmAdmissionSourceCause {
-  readonly kind: keyof typeof admissionCauseTables;
+  readonly kind: keyof typeof admissionCauseTables | 'MASTER_IMPORT';
   readonly admissionBatchId: string;
   readonly commandId: string;
   readonly recordSha256: string;
@@ -2049,7 +2071,13 @@ export interface GmAdmissionSourceCause {
 function admissionCause(value: unknown): GmAdmissionSourceCause {
   const row = queueObject(value, ['kind', 'admissionBatchId', 'commandId', 'recordSha256']);
   const kind = row['kind'];
-  if (kind !== 'REVIEW_EDIT' && kind !== 'GM_DECISION' && kind !== 'PLAYER_DECISION') return fail();
+  if (
+    kind !== 'REVIEW_EDIT' &&
+    kind !== 'GM_DECISION' &&
+    kind !== 'PLAYER_DECISION' &&
+    kind !== 'MASTER_IMPORT'
+  )
+    return fail();
   return {
     kind,
     admissionBatchId: text(row['admissionBatchId']),
@@ -2067,6 +2095,27 @@ function verifyAdmissionCause(
   cause: GmAdmissionSourceCause,
   batchAnchor = (id: string) => admissionBatchAnchor(db, scope, id),
 ) {
+  if (cause.kind === 'MASTER_IMPORT') {
+    const row = rowAt(db, 'master_admission_event', 'command_id', cause.commandId) ?? fail();
+    const event = checkedJson(row);
+    if (
+      row['campaign_id'] !== scope.campaignId ||
+      !same(event['scope'], scope) ||
+      row['admission_batch_id'] !== cause.admissionBatchId ||
+      event['admissionBatchId'] !== cause.admissionBatchId ||
+      row['record_sha256'] !== cause.recordSha256 ||
+      event['commandId'] !== cause.commandId ||
+      row['checkpoint_revision'] !== event['checkpointRevisionOrNull']
+    )
+      return fail();
+    const revision = row['checkpoint_revision'];
+    return {
+      client: null,
+      actorVisibilityChanged: revision !== null,
+      reviewRevision: null,
+      checkpointRevisionOrNull: revision === null ? null : count(revision),
+    };
+  }
   batchAnchor(cause.admissionBatchId);
   const row = rowAt(db, admissionCauseTables[cause.kind], 'command_id', cause.commandId) ?? fail();
   const saved = checkedJson(row),
@@ -2909,6 +2958,16 @@ function reduceQueue(
     };
   } else if (mutation.kind === 'SOURCE_ADVANCE') {
     const proof = proofs.admission(mutation.cause);
+    if (mutation.cause.kind === 'MASTER_IMPORT') {
+      const row =
+        rowAt(db, 'master_admission_event', 'command_id', mutation.cause.commandId) ?? fail();
+      const op = object(checkedJson(row)['operation']);
+      if (
+        op['kind'] === 'GM' &&
+        (old.formId !== 'NET-017' || !same(op['revisions'], presentationRevisions(old)))
+      )
+        return fail();
+    }
     document = {
       ...document,
       stateRevision: next(old.stateRevision),
@@ -3140,7 +3199,10 @@ function queueSchema(db: Database.Database): void {
     row['version'] !== 24 &&
     row['version'] !== 25 &&
     row['version'] !== 26 &&
-    row['version'] !== 27
+    row['version'] !== 27 &&
+    row['version'] !== 28 &&
+    row['version'] !== 29 &&
+    row['version'] !== 30
   )
     return fail();
   for (const table of DEVICE_REQUEST_REVIEW_TABLES)
@@ -3161,7 +3223,10 @@ function queueSchema(db: Database.Database): void {
     row['version'] === 24 ||
     row['version'] === 25 ||
     row['version'] === 26 ||
-    row['version'] === 27
+    row['version'] === 27 ||
+    row['version'] === 28 ||
+    row['version'] === 29 ||
+    row['version'] === 30
   )
     for (const table of CAMPAIGN_ADMISSION_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -3330,6 +3395,22 @@ function verifyAdmissionSourceMirrors(
       actual.set(cause.commandId, cause);
     }
   }
+  if (db.prepare('SELECT 1 FROM schema_migration WHERE version=29').get() !== undefined) {
+    const rows = db
+      .prepare('SELECT * FROM master_admission_event WHERE campaign_id=? ORDER BY sequence')
+      .all(scope.campaignId) as Row[];
+    for (const row of rows) {
+      const cause: GmAdmissionSourceCause = {
+        kind: 'MASTER_IMPORT',
+        admissionBatchId: text(row['admission_batch_id']),
+        commandId: text(row['command_id']),
+        recordSha256: queueHash(row['record_sha256']),
+      };
+      if (actual.has(cause.commandId)) return fail();
+      actual.set(cause.commandId, cause);
+    }
+  }
+  let importSequence = 0;
   const batches = new Map<string, { reviewRevision: number; gm: boolean; player: boolean }>();
   let checkpointRevision = 0;
   // Even an empty queue must verify the current ledger heads and mirror coverage.
@@ -3374,6 +3455,15 @@ function verifyAdmissionSourceMirrors(
     if (!actual.has(cause.commandId) || !same(actual.get(cause.commandId), cause)) return fail();
     actual.delete(cause.commandId);
     const proof = proofs.admission(cause);
+    if (cause.kind === 'MASTER_IMPORT') {
+      const row = rowAt(db, 'master_admission_event', 'command_id', cause.commandId) ?? fail();
+      if (row['sequence'] !== ++importSequence) return fail();
+      if (proof.checkpointRevisionOrNull !== null) {
+        if (proof.checkpointRevisionOrNull !== next(checkpointRevision)) return fail();
+        checkpointRevision = proof.checkpointRevisionOrNull;
+      }
+      continue;
+    }
     if (
       proof.client !== null &&
       db

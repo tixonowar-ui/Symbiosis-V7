@@ -1,4 +1,8 @@
 import { campaignSourcesInUse } from './gm-character-import.js';
+import {
+  importedCampaignStream,
+  type ImportedAdmissionRules,
+} from './campaign-admission-import.js';
 import type { GmRequestReviewViewState } from './campaign-creation.js';
 import { campaignLobbySnapshotRevision } from './campaign-lobby-state.js';
 import type { InitialCampaignTime } from '@shared/campaign-lobby.js';
@@ -126,6 +130,7 @@ export interface AdmissionDecisionRead {
   readonly playerDecisionOrNull: StoredAdmissionPlayerDecision | null;
 }
 export interface AdmissionPublicationRules extends AdmissionReviewRules {
+  readonly imported?: ImportedAdmissionRules;
   /** Required once a committed NPC exists; no generic JSON or identity-reader fallback. */
   readonly npc?: NpcDomainReaders & NpcRequestReader & NpcHistoricalSourceReader;
   readonly lifecycle?: CampaignLifecycleRules;
@@ -699,7 +704,9 @@ function rebuildCampaignStructure(
     source.creationOrigin.payload,
     source.privateOwner.verifier,
   );
+  const master = importedCampaignStream(db, source.scope, rules.imported);
   const changes = [
+    ...master.changes,
     ...lifecycleEvents.map((event) => ({
       kind: 'LIFECYCLE' as const,
       revision: event.receipt.campaignRevision,
@@ -722,11 +729,14 @@ function rebuildCampaignStructure(
       )
     : undefined;
   const advanceNonAdmissionBefore = (revision: number): void => {
+    master.replayPending(history);
     while (changeIndex < changes.length) {
       const change = changes[changeIndex]!;
       if (change.revision >= revision) break;
       if (change.revision !== s.increment(checkpoint.stateRevision)) return s.fail();
-      if (change.kind === 'NPC') {
+      if (change.kind === 'MASTER_IMPORT') {
+        checkpoint = master.replay(change.sequence, history);
+      } else if (change.kind === 'NPC') {
         if (!s.same(change.event.operation.beforeCheckpoint, checkpoint)) return s.fail();
         checkpoint = change.event.operation.afterCheckpoint;
       } else {
@@ -741,6 +751,7 @@ function rebuildCampaignStructure(
         checkpoint = replay.checkpoint;
       }
       history.checkpoint = checkpoint;
+      master.replayPending(history);
       admissionCheckpoints.set(checkpoint.stateRevision, checkpoint);
       changeIndex += 1;
     }
@@ -760,6 +771,7 @@ function rebuildCampaignStructure(
     .all(source.scope.campaignId) as Row[];
   if (events.length !== decisions.length + playerDecisions.length) return s.fail();
   const history: AdmissionHistory = {
+    imported: master.state,
     checkpoint,
     lobbyOrNull: null,
     decisions: verified,
@@ -812,6 +824,7 @@ function rebuildCampaignStructure(
     admissionCheckpoints.set(next.stateRevision, next);
   }
   advanceNonAdmissionBefore(start === undefined ? Infinity : s.increment(start.campaignRevision));
+  master.finish();
   if (hasCampaignLobbySchema(db)) {
     history.lobbyOrNull = readCampaignLobbyContinuation(
       db,
@@ -1081,6 +1094,11 @@ export function readAdmissionDecisionDeliveryByRequest(
 /** Compatibility callers without final-admission rules may operate only before any such journal exists. */
 export function assertNoCampaignAdmissionEvidence(db: Database.Database): void {
   if (!db.inTransaction) return s.fail('INVALID_INPUT');
+  if (
+    db.prepare('SELECT 1 FROM schema_migration WHERE version=29').get() &&
+    db.prepare('SELECT 1 FROM master_admission_event LIMIT 1').get()
+  )
+    return s.fail('UNAVAILABLE');
   for (const table of CAMPAIGN_ADMISSION_TABLES)
     if (db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined)
       return s.fail('UNAVAILABLE');
@@ -1133,7 +1151,10 @@ export function readCampaignAdmissionAvailability(
       version !== 24 &&
       version !== 25 &&
       version !== 26 &&
-      version !== 27
+      version !== 27 &&
+      version !== 28 &&
+      version !== 29 &&
+      version !== 30
     )
       return s.fail();
     return readGmRequestReviewSourceWith(db, scope, validate, (source) => {
@@ -1151,7 +1172,7 @@ function readAvailabilityFromHistory(
   rules: AdmissionPublicationRules,
   history: Pick<
     AdmissionHistory,
-    'checkpoint' | 'decisions' | 'occupiedCampaignPlaceCount' | 'activePcCount'
+    'checkpoint' | 'decisions' | 'occupiedCampaignPlaceCount' | 'activePcCount' | 'imported'
   >,
 ) {
   const releasedRequestIds: string[] = [];
@@ -1188,12 +1209,19 @@ function readAvailabilityFromHistory(
     occupiedCampaignPlaceCount: history.occupiedCampaignPlaceCount,
     activePcCount: history.activePcCount,
     releasedRequestIds,
-    importedSources: [...history.decisions.values()].flatMap((current) =>
-      current.gmDecisionOrNull!.copies.map((copy) => ({
-        sourceUuid: copy.sourceUuid,
-        ownerDeviceId: copy.ownerDeviceId,
-      })),
-    ),
+    importedSources: [...history.decisions.values()]
+      .flatMap((current) =>
+        current.gmDecisionOrNull!.copies.map((copy) => ({
+          sourceUuid: copy.sourceUuid,
+          ownerDeviceId: copy.ownerDeviceId,
+        })),
+      )
+      .concat(
+        [...(history.imported?.batches.values() ?? [])].map((state) => ({
+          sourceUuid: state.claim.sourceUuid,
+          ownerDeviceId: state.ownerProvenance.controllingDeviceId,
+        })),
+      ),
   };
 }
 

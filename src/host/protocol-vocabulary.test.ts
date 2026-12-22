@@ -346,7 +346,7 @@ describe('host protocol vocabulary implemented presentation support', () => {
 });
 
 describe('GM request queue route boundary', () => {
-  it('admits queue and final review only at inherited campaign addresses, leaving master import closed', async () => {
+  it('admits queue and final review only at inherited campaign addresses', async () => {
     const vocabulary = await loadProtocolVocabulary(PROJECT_ROOT);
     const route = '/master/campaigns/:campaignId/network/net-017';
     const value = '00000000-0000-4000-8000-000000000001';
@@ -387,15 +387,42 @@ describe('GM request queue route boundary', () => {
           bindings,
         ),
       ).toBe(false);
+  });
+
+  it('requires both inherited campaign and candidate bindings for NET-028', async () => {
+    const vocabulary = await loadProtocolVocabulary(PROJECT_ROOT);
+    const route = '/campaigns/:campaignId/imported-candidate/:candidateId/owner-link';
+    const campaign = {
+      parameterIndex: 0,
+      source: 'inherited',
+      value: '00000000-0000-4000-8000-000000000001',
+    } as const;
+    const candidate = {
+      parameterIndex: 1,
+      source: 'inherited',
+      value: '00000000-0000-4000-8000-000000000002',
+    } as const;
+    expect(vocabulary.isPresentedForm('NET-028', 'screen', route, [campaign, candidate])).toBe(
+      true,
+    );
+    for (const bindings of [
+      [],
+      [campaign],
+      [candidate],
+      [candidate, campaign],
+      [campaign, candidate, candidate],
+      [{ ...campaign, source: 'client-selected' as const }, candidate],
+      [campaign, { ...candidate, source: 'client-selected' as const }],
+      [{ ...campaign, value: 'unbound:' + campaign.value }, candidate],
+      [campaign, { ...candidate, value: 'unbound:' + candidate.value }],
+    ])
+      expect(vocabulary.isPresentedForm('NET-028', 'screen', route, bindings)).toBe(false);
     expect(
       vocabulary.isPresentedForm(
         'NET-028',
         'screen',
-        '/campaigns/:campaignId/imported-candidate/:candidateId/owner-link',
-        [
-          { parameterIndex: 0, source: 'inherited', value },
-          { parameterIndex: 1, source: 'inherited', value: '00000000-0000-4000-8000-000000000002' },
-        ],
+        '/master/campaigns/:campaignId/network/net-017',
+        [campaign, candidate],
       ),
     ).toBe(false);
   });

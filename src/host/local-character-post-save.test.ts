@@ -1,4 +1,17 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { bootstrapDeviceIdentity } from '../persistence/device-identity.js';
+import { randomUUID } from 'node:crypto';
+import { initializeNetworkInstallation } from './network-installation.js';
+import { campaignPeerPublicIdentity } from './campaign-peer-identity.js';
+import {
+  createImportSourceChallenge,
+  importHostPeer,
+  prepareImportProof,
+  selectedSourceExport,
+  sourceExportChoices,
+  verifyImportProof,
+} from './import-source-proof.js';
+import { createImportSealKey, createImportSeal, openImportSeal } from './import-source-peer.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -139,6 +152,139 @@ function request(
   };
 }
 describe('local post-save authority', () => {
+  it('APP-010 proves the original file from an earlier scope after edits, re-export and SQLite reopen', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'symbiosis-source-proof-'));
+    directories.push(root);
+    const path = join(root, 'source.sqlite');
+    const { d, head } = await source(true, path);
+    initializeNetworkInstallation(d.database);
+    const author = importHostPeer(d.database);
+    const host = openPersistenceDatabase(':memory:');
+    reopenedDatabases.push(host);
+    bootstrapDeviceIdentity(host);
+    const hostIdentity = campaignPeerPublicIdentity(initializeNetworkInstallation(host));
+    const exportHead = navigateLocalPostSave(d, head, 'APP-010');
+    const noVariant = () => {
+      throw new Error('proof may not allocate a character');
+    };
+    const original = commitLocalPostSave(
+      d,
+      request(exportHead, 'EXPORT'),
+      'first-receipt',
+      noVariant,
+    );
+    const first = selectedSourceExport(d, exportHead, original.command.commandId);
+    const challenge = createImportSourceChallenge(
+      host,
+      randomUUID(),
+      randomUUID(),
+      first.documentText,
+      author,
+    );
+    const values = {
+      name: 'После передачи файла',
+      description: null,
+      artAssetKeyOrLocalFile: null,
+    };
+    const editor = navigateLocalPostSave(d, exportHead, 'CHR-040');
+    const renamed = commitLocalPostSave(
+      d,
+      request(editor, 'METADATA_PATCH', values),
+      'changed-name',
+      noVariant,
+    );
+    const second = navigateLocalPostSave(d, renamed.head, 'APP-010');
+    commitLocalPostSave(
+      d,
+      { ...request(second, 'EXPORT'), commandId: 'second' },
+      'second-receipt',
+      noVariant,
+    );
+    const latest = selectedSourceExport(d, second, 'second');
+    expect(latest.documentText).toContain(values.name);
+    expect(first.documentText).not.toContain(values.name);
+    d.database.close();
+    const db = openPersistenceDatabase(path);
+    reopenedDatabases.push(db);
+    const current = dependencies(db, d.symbiontCatalog);
+    const active = navigateLocalPostSave(
+      current,
+      openPlayerPostSave(current, head.scope.entityId, 'APP-004', 'APP-004', randomUUID()),
+      'APP-010',
+    );
+    expect(sourceExportChoices(current, active).map((c) => c.exportReceiptId)).toEqual([
+      'second-receipt',
+      'first-receipt',
+    ]);
+    const limits = { maxWitnessBytes: 16 * 1024 * 1024 };
+    const commandId = randomUUID();
+    const prepare = (receiptId = 'first-receipt', selected = challenge) =>
+      prepareImportProof(
+        current,
+        active,
+        null,
+        original.command.commandId,
+        receiptId,
+        hostIdentity,
+        selected,
+        commandId,
+        limits,
+      );
+    const proof = prepare();
+    const result = verifyImportProof(host, baseline, first.documentText, challenge, proof, limits);
+    expect(result.candidate.descriptor).toEqual(first.descriptor);
+    expect(result.checkpoint.localCharacter).toEqual(readLocalCharacter(db, head.scope.entityId));
+    expect(prepare()).toEqual(proof);
+    expect(() => prepare('second-receipt')).toThrow();
+    expect(() => prepare('first-receipt', { ...challenge, candidateId: randomUUID() })).toThrow();
+    for (const text of [
+      latest.documentText,
+      '\uFEFF' + first.documentText,
+      first.documentText.trimEnd(),
+    ])
+      expect(() => verifyImportProof(host, baseline, text, challenge, proof, limits)).toThrow();
+    for (const changed of [
+      { ...proof, commandId: randomUUID() },
+      { ...proof, sourceIdentity: hostIdentity },
+      { ...proof, canonicalWitnessText: proof.canonicalWitnessText + ' ' },
+    ])
+      expect(() =>
+        verifyImportProof(host, baseline, first.documentText, challenge, changed, limits),
+      ).toThrow();
+    expect(() =>
+      verifyImportProof(db, baseline, first.documentText, challenge, proof, limits),
+    ).toThrow();
+    expect(() =>
+      verifyImportProof(host, baseline, first.documentText, challenge, proof, {
+        maxWitnessBytes: 1,
+      }),
+    ).toThrow();
+    const archive = first.documentText.replace('"LOCAL_FINAL"', '"COMPLETED_CAMPAIGN_COPY"');
+    expect(() =>
+      createImportSourceChallenge(
+        host,
+        challenge.campaignId,
+        challenge.candidateId,
+        archive,
+        author,
+      ),
+    ).toThrow();
+  });
+  it('rejects altered ciphertext, wrong destinations and unrelated X25519 keys before parsing a proof', () => {
+    const pair = createImportSealKey();
+    const plaintext = Buffer.from('private creation history');
+    const context = randomUUID();
+    const encrypted = createImportSeal(pair.publicKey, context, plaintext);
+    expect(encrypted.includes(plaintext)).toBe(false);
+    expect(openImportSeal(pair.privateKey, context, encrypted)).toEqual(plaintext);
+    expect(() => openImportSeal(pair.privateKey, randomUUID(), encrypted)).toThrow();
+    expect(() => openImportSeal(createImportSealKey().privateKey, context, encrypted)).toThrow();
+    for (const index of [0, Math.floor(encrypted.length / 2), encrypted.length - 1]) {
+      const damaged = Buffer.from(encrypted);
+      damaged[index] = damaged[index]! ^ 1;
+      expect(() => openImportSeal(pair.privateKey, context, damaged)).toThrow();
+    }
+  });
   it('uses exactly the source APP-009 character dispatch allowlist', () => {
     const transitions = JSON.parse(
       readFileSync('generated/spec/atlas/transitions.json', 'utf8'),

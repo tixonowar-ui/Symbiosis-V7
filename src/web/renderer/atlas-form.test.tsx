@@ -23,6 +23,7 @@ reactTestGlobal.IS_REACT_ACT_ENVIRONMENT = true;
 
 /** Exact literals are intentional: applied traceability requires every implemented form in a test. */
 const TEST_IMPLEMENTED_FORM_IDS = [
+  'NET-028',
   'GM-002',
   'CHR-043',
   'CHR-044',
@@ -301,7 +302,8 @@ describe('atlas implemented-form renderer', () => {
     // #259 adds the delivered ENM-017 version editor screen; no dialog is added.
     // #260 adds the delivered ENM-018/019 screens; no dialog is added.
     // #266 adds the GM character panel and three character-import screens.
-    expect(screens).toBe(108);
+    // #267 adds the addressed imported-owner decision screen.
+    expect(screens).toBe(109);
     expect(dialogs).toBe(10);
     expect(components).toBe(4);
   });
@@ -506,8 +508,8 @@ describe('atlas implemented-form renderer', () => {
   });
 
   it('rejects an atlas form outside the implemented allowlist and lists the boundary', () => {
-    expect(() => getAtlasFormModel('NET-028')).toThrow(
-      `form "NET-028" is not implemented; implemented forms: ${TEST_IMPLEMENTED_FORM_IDS.join(', ')}`,
+    expect(() => getAtlasFormModel('NET-024')).toThrow(
+      `form "NET-024" is not implemented; implemented forms: ${TEST_IMPLEMENTED_FORM_IDS.join(', ')}`,
     );
   });
 

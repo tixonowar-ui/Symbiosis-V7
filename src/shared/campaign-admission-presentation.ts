@@ -16,7 +16,11 @@ import {
   admissionPublicWeaponProfileValue,
   admissionSheetSkillEntriesValue,
 } from './campaign-admission-sheet.js';
-import { admissionFullCopyDiffValue } from './campaign-admission-proposal.js';
+import {
+  admissionFullCopyDiffValue,
+  importedFullCopyDiffValue,
+} from './campaign-admission-proposal.js';
+import { importedProvenanceValue } from './campaign-admission-import.js';
 import {
   admissionOwnerPublicationValue,
   admissionPlayerDecisionReceiptValue,
@@ -26,6 +30,7 @@ import {
 import type { WorkflowCommandRequestMessage } from './wire-protocol.js';
 import {
   ADMISSION_GM_VIEW_FORM_IDS,
+  importedBinding,
   admissionGmViewValuesValue,
   admissionWeaponResolutionInputValue,
   type AdmissionGmViewFormId,
@@ -83,8 +88,8 @@ export interface AdmissionGmProjection extends JsonObject, RevisionVector {
   readonly contextId: string;
   readonly campaignId: string;
   readonly admissionBatchId: string;
-  readonly selectedReviewCopyId: string;
-  readonly reviewRevisionOrNull: number;
+  readonly selectedReviewCopyId: string | null;
+  readonly reviewRevisionOrNull: number | null;
   readonly editable: boolean;
 }
 const bool = (v: unknown, p: string) => {
@@ -96,7 +101,7 @@ const hash = (v: unknown, p: string) => {
 const equal = (a: unknown, b: unknown, p: string) => {
   if (!admissionJsonEqual(a, b)) r.invalid(p, 'matching admission fields', null);
 };
-function capacity(value: unknown, path: string): void {
+function capacity(value: unknown, path: string, imported = false): void {
   const c = r.exact(
     value,
     'evaluatedCampaignRevision activePlayerCapacity occupiedCampaignPlaceCount activePcCount candidateCount fitsCurrentCapacity',
@@ -109,13 +114,15 @@ function capacity(value: unknown, path: string): void {
   if (
     limit > 5 ||
     count > 3 ||
-    Number(c['activePcCount']) > Number(c['occupiedCampaignPlaceCount']) ||
-    Number(c['occupiedCampaignPlaceCount']) > limit
+    Number(c['activePcCount']) > Math.min(limit, Number(c['occupiedCampaignPlaceCount'])) ||
+    Number(c['occupiedCampaignPlaceCount']) > 5 ||
+    (Number(c['occupiedCampaignPlaceCount']) > limit &&
+      (!imported || c['fitsCurrentCapacity'] !== false))
   )
     r.invalid(path, 'campaign capacity bounds', null);
   bool(c['fitsCurrentCapacity'], `${path}.fitsCurrentCapacity`);
 }
-function blockers(value: unknown, path: string): void {
+function blockers(value: unknown, path: string, importedId?: string): void {
   r.list(value, path).forEach((v, index) => {
     const p = `${path}[${index}]`,
       b = r.exact(
@@ -124,7 +131,11 @@ function blockers(value: unknown, path: string): void {
         p,
       );
     r.oneOf(b['kind'], ['MASS_PENDING', 'STARTING_PROPERTY_PENDING'], `${p}.kind`);
-    r.uuid(b['reviewCopyIdOrNull'], `${p}.reviewCopyIdOrNull`);
+    if (importedId === undefined) r.uuid(b['reviewCopyIdOrNull'], `${p}.reviewCopyIdOrNull`);
+    else {
+      equal(b['reviewCopyIdOrNull'], null, p);
+      equal(b['campaignCharacterIdOrNull'], importedId, p);
+    }
     r.nullable(b['campaignCharacterIdOrNull'], `${p}.campaignCharacterIdOrNull`, r.uuid);
     r.nullable(b['sourceEntryIdOrNull'], `${p}.sourceEntryIdOrNull`, r.text);
     r.text(b['message'], `${p}.message`);
@@ -227,24 +238,72 @@ function weaponRequests(value: unknown, path: string): void {
   });
 }
 /** Separate GM allowlist: no checkpoint, transport witness or private authority object. */
+export function importedViewValues(value: unknown) {
+  const row = r.exact(
+    value,
+    'selectedReviewCopyId rejectionReason weaponDraftOrNull',
+    '$.viewValues',
+  );
+  equal(row['selectedReviewCopyId'], null, '$.viewValues.selectedReviewCopyId');
+  return {
+    selectedReviewCopyId: null,
+    rejectionReason: r.raw(row['rejectionReason'], '$.rejectionReason'),
+    weaponDraftOrNull: r.nullable(
+      row['weaponDraftOrNull'],
+      '$.weaponDraftOrNull',
+      admissionWeaponResolutionInputValue,
+    ),
+  };
+}
 export function admissionGmProjectionValue(
   formId: AdmissionGmViewFormId,
   value: unknown,
 ): AdmissionGmProjection {
-  const p = r.exact(value, `${COMMON} ${FIELDS[formId]}`, '$.gmAdmission');
+  const master = w.record(value, '$.gmAdmission')['admissionOrigin'] === 'MASTER_IMPORT';
+  const allowed = `${COMMON} ${FIELDS[formId]}`;
+  const p = r.exact(
+    value,
+    master
+      ? [
+          ...new Set(
+            (
+              allowed.replace(
+                'deviceRequestId',
+                'candidateId campaignCharacterId ownerClaimReceiptId proposalRevision reviewCopyIdOrNull admissionOrigin ownerProvenance',
+              ) + (formId === 'GM-019' ? ' weaponRequestIdOrNull' : '')
+            ).split(' '),
+          ),
+        ].join(' ')
+      : allowed,
+    '$.gmAdmission',
+  );
   w.jsonObject(p, '$.gmAdmission');
+  const binding = master ? importedBinding(p) : null;
+  if (binding) {
+    const owner = importedProvenanceValue(p['ownerProvenance']);
+    equal(owner.candidateId, binding.candidateId, '$.candidateId');
+    equal(owner.ownerClaimReceiptId, binding.ownerClaimReceiptId, '$.ownerClaimReceiptId');
+    for (const key of [
+      'selectedReviewCopyId',
+      'requestIdOrNull',
+      'reviewRevisionOrNull',
+      'reviewCopyIdOrNull',
+    ])
+      equal(p[key], null, '$.' + key);
+    if (formId === 'GM-019')
+      r.nullable(p['weaponRequestIdOrNull'], '$.weaponRequestIdOrNull', r.text);
+  }
   for (const key of [
     'contextId',
     'campaignId',
     'admissionBatchId',
-    'deviceRequestId',
-    'selectedReviewCopyId',
+    ...(master ? [] : ['deviceRequestId', 'selectedReviewCopyId']),
   ])
     r.uuid(p[key], `$.${key}`);
-  if (formId === 'GM-019') r.nullable(p['requestIdOrNull'], '$.requestIdOrNull', r.text);
-  else equal(p['requestIdOrNull'], p['deviceRequestId'], '$.requestIdOrNull');
+  if (!master && formId === 'GM-019') r.nullable(p['requestIdOrNull'], '$.requestIdOrNull', r.text);
+  else if (!master) equal(p['requestIdOrNull'], p['deviceRequestId'], '$.requestIdOrNull');
   for (const key of [
-    'reviewRevisionOrNull',
+    ...(master ? [] : ['reviewRevisionOrNull']),
     'stateRevision',
     'projectionRevision',
     'actorVisibilityRevision',
@@ -268,16 +327,49 @@ export function admissionGmProjectionValue(
   };
   const copies = r.list(p['batchReviewCopies'], '$.batchReviewCopies').map((v, index) => {
     const at = `$.batchReviewCopies[${index}]`,
-      c = r.exact(v, 'reviewCopyId sourceUuid name', at);
+      c = r.exact(v, 'reviewCopyId sourceUuid name' + (binding ? ' campaignCharacterId' : ''), at);
     r.text(c['sourceUuid'], `${at}.sourceUuid`);
     r.text(c['name'], `${at}.name`);
+    if (binding) {
+      equal(c['campaignCharacterId'], binding.campaignCharacterId, at);
+      equal(c['reviewCopyId'], null, at);
+      return binding.campaignCharacterId;
+    }
     return r.uuid(c['reviewCopyId'], `${at}.reviewCopyId`);
   });
-  if (copies.length < 1 || copies.length > 3 || !copies.includes(String(p['selectedReviewCopyId'])))
+  if (
+    binding
+      ? copies.length !== 1
+      : copies.length < 1 ||
+        copies.length > 3 ||
+        !copies.includes(String(p['selectedReviewCopyId']))
+  )
     r.invalid('$.batchReviewCopies', 'selected copy within ordered batch', null);
   r.unique(copies, '$.batchReviewCopies');
   const scope = w.record(p['reviewScope'], '$.reviewScope');
-  if (scope['kind'] === 'ORDINARY_DRAFT') {
+  if (binding) {
+    const kind = r.oneOf(
+      scope['kind'],
+      ['IMPORTED_REVIEW', 'PUBLISHED_COPY'],
+      '$.reviewScope.kind',
+    );
+    equal(
+      scope,
+      kind === 'IMPORTED_REVIEW'
+        ? { ...binding, kind }
+        : {
+            kind,
+            admissionBatchId: binding.admissionBatchId,
+            campaignCharacterId: binding.campaignCharacterId,
+            proposalRevision: binding.proposalRevision,
+            origin: 'MASTER_IMPORT',
+            requestIdOrNull: null,
+            reviewCopyIdOrNull: null,
+          },
+      '$.reviewScope',
+    );
+    if (kind === 'PUBLISHED_COPY') equal(p['editable'], false, '$.editable');
+  } else if (scope['kind'] === 'ORDINARY_DRAFT') {
     r.exact(scope, 'kind admissionBatchId requestId reviewCopyId reviewRevision', '$.reviewScope');
     equal(scope['requestId'], p['deviceRequestId'], '$.reviewScope.requestId');
     equal(scope['reviewCopyId'], p['selectedReviewCopyId'], '$.reviewScope.reviewCopyId');
@@ -304,7 +396,15 @@ export function admissionGmProjectionValue(
   const back = r.exact(p['returnContext'], 'formId campaignId', '$.returnContext');
   w.literal(back['formId'], 'NET-017', '$.returnContext.formId');
   equal(back['campaignId'], p['campaignId'], '$.returnContext.campaignId');
-  const values = admissionGmViewValuesValue(p['viewValues']);
+  const values = master
+    ? importedViewValues(p['viewValues'])
+    : admissionGmViewValuesValue(p['viewValues']);
+  const readDiff = (v: unknown) => {
+    if (!binding) return admissionFullCopyDiffValue(v);
+    const diff = importedFullCopyDiffValue(v);
+    equal(diff.campaignCharacterIdOrNull, binding.campaignCharacterId, '$.campaignCharacterId');
+    return diff;
+  };
   equal(
     values.selectedReviewCopyId,
     p['selectedReviewCopyId'],
@@ -317,16 +417,18 @@ export function admissionGmProjectionValue(
   for (const key of ['campaignCopyDiff', 'diff'])
     if (Object.hasOwn(p, key))
       r.nullable(p[key], `$.${key}`, (value) => {
-        const diff = admissionFullCopyDiffValue(value);
+        const diff = readDiff(value);
         checkSheetGroup(diff.beforeSheet);
         checkSheetGroup(diff.afterSheet);
         return diff;
       });
-  if (Object.hasOwn(p, 'blockers')) blockers(p['blockers'], '$.blockers');
+  if (Object.hasOwn(p, 'blockers'))
+    blockers(p['blockers'], '$.blockers', binding?.campaignCharacterId);
   if (Object.hasOwn(p, 'missingRequiredFields'))
     r.list(p['missingRequiredFields'], '$.missingRequiredFields').forEach((v) => {
-      const row = r.exact(v, 'reviewCopyId code', '$.missingRequiredField');
-      if (!copies.includes(r.uuid(row['reviewCopyId'], '$.missingRequiredField.reviewCopyId')))
+      const field = master ? 'campaignCharacterId' : 'reviewCopyId';
+      const row = r.exact(v, field + ' code', '$.missingRequiredField');
+      if (!copies.includes(r.uuid(row[field], '$.missingRequiredField.reviewCopyId')))
         r.invalid('$.missingRequiredField', 'own batch copy', null);
       r.oneOf(
         row['code'],
@@ -340,7 +442,8 @@ export function admissionGmProjectionValue(
         '$.missingRequiredField.code',
       );
     });
-  if (Object.hasOwn(p, 'capacityPreview')) capacity(p['capacityPreview'], '$.capacityPreview');
+  if (Object.hasOwn(p, 'capacityPreview'))
+    capacity(p['capacityPreview'], '$.capacityPreview', master);
   if (Object.hasOwn(p, 'validatedWeaponRequests'))
     weaponRequests(p['validatedWeaponRequests'], '$.validatedWeaponRequests');
   if (formId === 'NET-019') {
@@ -392,15 +495,17 @@ export function admissionGmProjectionValue(
   }
   if (formId === 'NET-021' || formId === 'NET-022') {
     w.literal(p['commandId'], null, '$.commandId');
-    w.literal(p['admissionOrigin'], 'DEVICE_REQUEST', '$.admissionOrigin');
-    const owner = r.exact(
-      p['ownerProvenance'],
-      'kind requestId requestOwnerDeviceId',
-      '$.ownerProvenance',
-    );
-    w.literal(owner['kind'], 'DEVICE_REQUEST', '$.ownerProvenance.kind');
-    equal(owner['requestId'], p['deviceRequestId'], '$.ownerProvenance.requestId');
-    r.uuid(owner['requestOwnerDeviceId'], '$.ownerProvenance.requestOwnerDeviceId');
+    if (!master) {
+      w.literal(p['admissionOrigin'], 'DEVICE_REQUEST', '$.admissionOrigin');
+      const owner = r.exact(
+        p['ownerProvenance'],
+        'kind requestId requestOwnerDeviceId',
+        '$.ownerProvenance',
+      );
+      w.literal(owner['kind'], 'DEVICE_REQUEST', '$.ownerProvenance.kind');
+      equal(owner['requestId'], p['deviceRequestId'], '$.ownerProvenance.requestId');
+      r.uuid(owner['requestOwnerDeviceId'], '$.ownerProvenance.requestOwnerDeviceId');
+    }
   }
   if (formId === 'GM-020') {
     const draft = admissionReviewInputsValue(p['reviewDraft']);
@@ -452,9 +557,7 @@ export function admissionGmProjectionValue(
     });
   }
   if (formId === 'NET-021') {
-    const diffs = r
-      .list(p['fullCampaignCopyDiffs'], '$.fullCampaignCopyDiffs')
-      .map((v) => admissionFullCopyDiffValue(v));
+    const diffs = r.list(p['fullCampaignCopyDiffs'], '$.fullCampaignCopyDiffs').map(readDiff);
     admissionGroupLabelsValue(p['groupLabels'], admissionExistingGroupIds(diffs));
     bool(p['allRequiredFieldsValid'], '$.allRequiredFieldsValid');
     bool(p['published'], '$.published');
@@ -462,7 +565,10 @@ export function admissionGmProjectionValue(
     if (
       (p['allRequiredFieldsValid'] === true &&
         (diffs.length !== copies.length || p['proposalChecksum'] === null)) ||
-      diffs.some((diff, index) => diff.reviewCopyIdOrNull !== copies[index])
+      diffs.some(
+        (diff, index) =>
+          (binding ? diff.campaignCharacterIdOrNull : diff.reviewCopyIdOrNull) !== copies[index],
+      )
     )
       r.invalid('$.fullCampaignCopyDiffs', 'whole ordered batch diff', null);
     equal(
@@ -476,8 +582,17 @@ export function admissionGmProjectionValue(
     );
     const incomplete = r.list(p['incompleteReviews'], '$.incompleteReviews');
     incomplete.forEach((v, index) => {
-      const row = r.exact(v, 'reviewCopyId beforeSheet afterCore inputs', '$.incompleteReview');
-      equal(row['reviewCopyId'], copies[index], '$.incompleteReview.reviewCopyId');
+      const row = r.exact(
+        v,
+        'reviewCopyId beforeSheet afterCore inputs' + (master ? ' campaignCharacterId' : ''),
+        '$.incompleteReview',
+      );
+      if (master) equal(row['reviewCopyId'], null, '$.incompleteReview.reviewCopyId');
+      equal(
+        row[master ? 'campaignCharacterId' : 'reviewCopyId'],
+        copies[index],
+        '$.incompleteReview.copy',
+      );
       checkSheetGroup(admissionMechanicalSheetValue(row['beforeSheet']));
       admissionMechanicalCoreValue(row['afterCore']);
       admissionReviewInputsValue(row['inputs']);
@@ -499,22 +614,25 @@ export function admissionGmProjectionValue(
       'profileVersionOrStagedDecisionPreview',
     ])
       r.nullable(p[key], `$.${key}`, admissionPublicWeaponProfileValue);
-    const owner = r.exact(
-      p['weaponOwnerScope'],
-      'kind admissionBatchId requestId reviewCopyId reviewRevision',
-      '$.weaponOwnerScope',
-    );
-    equal(
-      owner,
-      {
-        kind: 'ADMISSION_REVIEW',
-        admissionBatchId: p['admissionBatchId'],
-        requestId: p['deviceRequestId'],
-        reviewCopyId: p['selectedReviewCopyId'],
-        reviewRevision: p['reviewRevisionOrNull'],
-      },
-      '$.weaponOwnerScope',
-    );
+    if (binding) equal(p['weaponOwnerScope'], scope, '$.weaponOwnerScope');
+    else {
+      const owner = r.exact(
+        p['weaponOwnerScope'],
+        'kind admissionBatchId requestId reviewCopyId reviewRevision',
+        '$.weaponOwnerScope',
+      );
+      equal(
+        owner,
+        {
+          kind: 'ADMISSION_REVIEW',
+          admissionBatchId: p['admissionBatchId'],
+          requestId: p['deviceRequestId'],
+          reviewCopyId: p['selectedReviewCopyId'],
+          reviewRevision: p['reviewRevisionOrNull'],
+        },
+        '$.weaponOwnerScope',
+      );
+    }
     for (const key of ['weaponInstanceIdOrNull', 'profileVersionBeforeOrNull', 'commandId'])
       w.literal(p[key], null, `$.${key}`);
     for (const key of ['validationReceiptIdOrNull', 'weaponTypeId', 'reason'])
@@ -599,7 +717,9 @@ export function admissionGmPresentationValue(
       'selectedReviewCopyId',
       'reviewRevisionOrNull',
       'viewValues',
-      'deviceRequestId',
+      ...(first['admissionOrigin'] === 'MASTER_IMPORT'
+        ? ['admissionOrigin', 'ownerProvenance', 'campaignCharacterId', 'proposalRevision']
+        : ['deviceRequestId']),
       'reviewScope',
       'editable',
       'batchReviewCopies',

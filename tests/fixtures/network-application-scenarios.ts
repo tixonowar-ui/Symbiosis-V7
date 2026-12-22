@@ -1,4 +1,47 @@
 import { createFixtureHostedCampaign } from './hosted-campaign-birth.js';
+import { GM_IMPORT_COMMAND } from '../../src/host/gm-import-application.js';
+import { GM_LINK_COMMANDS, gmImportProjectionValue } from '@shared/gm-import.js';
+import { importedBinding, type ImportedEdit } from '../../src/shared/campaign-admission-review.js';
+import { importedOwnerAdmissionValue } from '../../src/shared/campaign-admission-import.js';
+import { processImportedAdmission } from '../../src/persistence/campaign-admission-import.js';
+import { planPlacement } from '../../src/persistence/campaign-admission-player.js';
+import { admissionDecisionStorage } from '../../src/persistence/campaign-admission-decision.js';
+import { readLocalGmProfile } from '../../src/persistence/campaign-creation.js';
+import {
+  createGmImportStore,
+  acceptImportProof,
+  decideImportOwner,
+  readImportRecipient,
+} from '../../src/persistence/gm-character-import.js';
+import {
+  prepareImportProof,
+  createImportSourceChallenge,
+  verifyImportProof,
+  importHostPeer,
+  selectedSourceExport,
+} from '../../src/host/import-source-proof.js';
+import {
+  commitLocalPostSave,
+  openPlayerPostSave,
+  navigateLocalPostSave,
+  postSaveRevisions,
+  postSaveCommon,
+  type LocalPostSaveDependencies,
+} from '../../src/host/local-character-post-save.js';
+import {
+  importPeerCurrentValue,
+  importRecipientCurrentValue,
+  verifyImportedProposalDigest,
+  type ImportRecipientAddress,
+} from '@shared/import-recipient.js';
+import {
+  assertImportRecipient,
+  exchangeImport,
+  listImportRecipients,
+} from '../../src/host/import-peer.js';
+import * as importTransport from '../../src/host/import-peer.js';
+import { readLocalRecipient } from '../../src/persistence/import-recipient.js';
+import { importBrowserCommand, recipientPresentationValue } from '@shared/import-recipient.js';
 import { createTestPhaseDiagnostics } from './test-phase-diagnostics.js';
 import { encodeDeviceAdmissionPeerCommand } from '../../src/host/device-admission-peer-commands.js';
 import { decodeDeviceAdmissionPeerResponse } from '../../src/host/device-admission-peer-response.js';
@@ -74,6 +117,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import {
   ADMISSION_GM_WORKFLOW_IDS,
   admissionOwnerProjectionValue,
+  admissionGmProjectionValue,
 } from '../../src/shared/campaign-admission-presentation.js';
 import { admissionReviewInputsValue } from '../../src/shared/campaign-admission-codec.js';
 import { readLocalAdmission } from '../../src/persistence/local-campaign-admission.js';
@@ -942,7 +986,7 @@ async function submitConnectedPlayer(
         h.db.prepare('SELECT * FROM hosted_network_command WHERE command_id=?').get(commandId),
       ).toEqual(originalHostedSubmit);
       expect(h.db.prepare('SELECT MAX(version) AS version FROM schema_migration').get()).toEqual({
-        version: 27,
+        version: 30,
       });
     });
   if (loseFirstBindingAck)
@@ -1113,7 +1157,1827 @@ function emptySeatRecords(p: Awaited<ReturnType<typeof client>>) {
   };
 }
 
+async function separateImportAuthor() {
+  const author = await createCreationFinalizationSetup({
+    prefix: 'independent-import-author',
+    characterDraftId: randomUUID(),
+    raceChoice: 'FREE',
+    diceInputMode: 'AUTO',
+  });
+  const { database: db, catalog, characterDraftId: sourceUuid } = author.setup;
+  cleaners.push(() => {
+    if (db.open) db.close();
+    return Promise.resolve();
+  });
+  const summary = commitCreationFinalization(
+    db,
+    creationPropertySummaryRequest(author.current, randomUUID()),
+    randomUUID(),
+    author.dependencies,
+  );
+  commitCreationFinalization(
+    db,
+    creationFinalSaveRequest(summary, randomUUID()),
+    randomUUID(),
+    author.dependencies,
+  );
+  initializeNetworkInstallation(db);
+  return { db, catalog, sourceUuid };
+}
+async function prepareFinalForImport(
+  h: Awaited<ReturnType<typeof host>>,
+  parentEntryIdOrNull: string,
+  independent = false,
+) {
+  const author = independent
+    ? await separateImportAuthor()
+    : {
+        db: (await client()).db,
+        catalog: player.setup.catalog,
+        sourceUuid: player.setup.characterDraftId,
+      };
+  const { catalog, sourceUuid } = author;
+  const d: LocalPostSaveDependencies = {
+    database: author.db,
+    baseline,
+    symbiontCatalog: catalog,
+    loadCheckpoint: (id) =>
+      loadCreationWizardCheckpoint(author.db, id, catalog.skillStage, catalog),
+    resumeForm: (c) => c.nextStageEnvelope.formId,
+  };
+  let editor = openPlayerPostSave(d, sourceUuid);
+  if (independent) {
+    editor = commitLocalPostSave(
+      d,
+      {
+        messageType: 'command.request',
+        protocolVersion: 1,
+        commandKind: 'workflow-command',
+        role: 'player',
+        expectedRevisions: postSaveRevisions(editor),
+        workflowCommandId: 'UI-CMD-CHAR-LOCAL-METADATA-PATCH',
+        commandId: randomUUID(),
+        payload: {
+          ...postSaveCommon(editor),
+          variant: 'METADATA_PATCH',
+          sourceFormId: 'CHR-040',
+          stage: 'LOCAL_CHARACTER_POST_SAVE',
+          expectedMetadataRevisionOrNull: editor.metadataRevision,
+          values: { name: 'Персонаж автора', description: null, artAssetKeyOrLocalFile: null },
+        },
+      },
+      randomUUID(),
+      randomUUID,
+    ).head;
+  }
+  const head = navigateLocalPostSave(d, editor, 'APP-010');
+  const exportCommandId = randomUUID(),
+    exportReceiptId = randomUUID();
+  commitLocalPostSave(
+    d,
+    {
+      messageType: 'command.request',
+      protocolVersion: 1,
+      commandKind: 'workflow-command',
+      role: 'player',
+      expectedRevisions: postSaveRevisions(head),
+      workflowCommandId: 'UI-CMD-CHAR-EXPORT',
+      commandId: exportCommandId,
+      payload: {
+        ...postSaveCommon(head),
+        variant: 'EXPORT',
+        sourceFormId: 'APP-010',
+        stage: 'LOCAL_CHARACTER_POST_SAVE',
+        expectedMetadataRevisionOrNull: head.metadataRevision,
+      },
+    },
+    exportReceiptId,
+    randomUUID,
+  );
+  const { documentText, descriptor } = selectedSourceExport(d, head, exportCommandId);
+  const { db, campaignId, gmLocalContextId } = h,
+    ownerDeviceId = loadDeviceId(db);
+  const { masterProfileId, masterAuthorityRevision } = readLocalGmProfile(db, ownerDeviceId)!;
+  const { revisions } = readCampaignCreationCursor(db, gmLocalContextId);
+  const store = createGmImportStore(
+    db,
+    () => ({
+      ownerDeviceId,
+      campaignId,
+      gmLocalContextId,
+      masterProfileId,
+      masterAuthorityRevision,
+      revisions,
+      parentEntryIdOrNull,
+    }),
+    () => new Date().toISOString(),
+  );
+  const panel = store.openPanel(randomUUID())!,
+    picker = store.beginImport(randomUUID(), panel.revision)!;
+  const documentChecksum = descriptor.exportChecksum;
+  const { candidateId } = store.commit(
+    {
+      origin: picker.origin!,
+      commandId: randomUUID(),
+      // The confirmed picker is followed by FILE and the CHR-044 review.
+      expectedRevisions: {
+        ...revisions,
+        projectionRevision: revisions.projectionRevision + picker.revision + 2,
+      },
+      sourceUuid,
+      documentChecksum,
+      documentText,
+    },
+    () => ({ sourceUuid, documentChecksum }),
+    picker.revision,
+  );
+  const challenge = createImportSourceChallenge(
+    db,
+    campaignId,
+    candidateId,
+    documentText,
+    importHostPeer(author.db),
+  );
+  const manage = (revision: number, body: unknown) => ({
+    commandId: randomUUID(),
+    candidateId,
+    revision,
+    expectedRevisions: revisions,
+    requestSha256: postSaveSha256(canonicalPostSaveJson(body)),
+  });
+  store.manage(
+    manage(0, challenge),
+    () => ({ kind: 'CHALLENGE', challenge }),
+    () => {
+      throw new Error('proof missing');
+    },
+  );
+  const proof = prepareImportProof(
+    d,
+    head,
+    null,
+    exportCommandId,
+    exportReceiptId,
+    campaignPeerPublicIdentity(loadNetworkInstallation(db)),
+    challenge,
+    randomUUID(),
+    limits,
+  );
+  const verify = () => {
+    verifyImportProof(db, baseline, documentText, challenge, proof, limits);
+  };
+  acceptImportProof(db, campaignId, candidateId, challenge, proof, verify);
+  return {
+    candidateId,
+    sourceUuid,
+    authorDeviceId: loadDeviceId(author.db),
+    revoke: (offerId: string) =>
+      store.manage(manage(3, offerId), () => ({ kind: 'REVOKE', offerId }), verify),
+    offer: (address: ImportRecipientAddress, revision: 2 | 4) =>
+      store.manage(manage(revision, address), () => ({ kind: 'OFFER', address }), verify),
+  };
+}
+async function offerFinalToRegisteredPlayer(
+  h: Awaited<ReturnType<typeof host>>,
+  address: ImportRecipientAddress,
+  independent = false,
+) {
+  const prepared = await prepareFinalForImport(h, randomUUID(), independent);
+  if (independent)
+    expect(
+      new Set([prepared.authorDeviceId, address.controllingDeviceId, loadDeviceId(h.db)]).size,
+    ).toBe(3);
+  prepared.offer(address, 2);
+  return { ...prepared, offerAgain: () => prepared.offer(address, 4) };
+}
+async function visitGmPanel(
+  gm: ReturnType<typeof gmClient>,
+  sourceFormId: FormActionIntentV2Message['sourceFormId'],
+  actionKey: FormActionIntentV2Message['actionKey'],
+) {
+  const { revisions } = await gm.campaign.project(gm.c);
+  const navigationRequestId = randomUUID();
+  await gm.send({
+    messageType: 'navigation.form-action',
+    protocolVersion: 2,
+    navigationRequestId,
+    sourceFormId,
+    actionKey,
+    expectedProjectionRevision: revisions.projectionRevision,
+  });
+  expect(gm.sent[0]?.messageType).toBe('projection.snapshot');
+  return navigationRequestId;
+}
 const transportCases = () => {
+  it('refreshes CHR-045 for late import registrations and refuses a departed seat with the same label', async () => {
+    const h = await host();
+    const gm = gmClient(h);
+    gm.c.executableReview = [
+      ...NETWORK_GM_REQUEST_REVIEW_WORKFLOW_IDS,
+      GM_IMPORT_COMMAND,
+      ...Object.values(GM_LINK_COMMANDS),
+    ];
+    await visitGmPanel(gm, 'CMP-006', 'CMP-006::CTA::001');
+    const entry = await visitGmPanel(gm, 'CMP-007', 'CMP-007::CTA::004');
+    const { candidateId, authorDeviceId } = await prepareFinalForImport(h, entry, true);
+    const action = 'CHR-045::CTA::005';
+    const timeout = { timeout: 15000 };
+    // Observe the actual GM subscription. A fresh call to project() here would
+    // miss a stale roster left on screen after a peer joins or drops.
+    const roster = (...expected: ImportRecipientAddress[]) =>
+      vi.waitFor(() => {
+        const frame = gm.sent.at(-1);
+        if (
+          frame?.messageType !== 'projection.snapshot' ||
+          frame.protocolVersion !== 2 ||
+          frame.presentation.assignment.reason !== 'HOST_SYSTEM_EVENT' ||
+          frame.presentation.base.formId !== 'CHR-045'
+        )
+          throw new Error('Waiting for live CHR-045');
+        const view = gmImportProjectionValue(frame.presentation.base.roleFilteredPayload);
+        if (view.formId !== 'CHR-045' || !view.ownerLink) throw new Error('Missing recipient list');
+        const link = view.ownerLink;
+        expect(view.committedReceiptOrNull?.candidateId).toBe(candidateId);
+        expect(link).toMatchObject({ verified: true, status: 'WAITING', revision: 2, offer: null });
+        expect(link.recipients).toHaveLength(expected.length);
+        for (const address of expected) expect(link.recipients).toContainEqual(address);
+        expect(view.safeBoundary).toBe(true);
+        expect(frame.presentation.base.availableActionKeys.includes(action)).toBe(
+          expected.length > 0,
+        );
+        return (address: ImportRecipientAddress) =>
+          ({
+            messageType: 'command.request',
+            protocolVersion: 1,
+            commandKind: 'workflow-command',
+            role: 'gm',
+            commandId: randomUUID(),
+            workflowCommandId: GM_LINK_COMMANDS[action],
+            expectedRevisions: frame.revisions,
+            payload: {
+              contextId: view.contextId,
+              campaignId: view.campaignId,
+              masterAuthorityRevision: view.masterAuthorityRevision,
+              candidateId,
+              importId: view.importId,
+              linkRevision: link.revision,
+              importJournalRevision: view.importJournalRevision,
+              selection: { ...address },
+            },
+          }) as const;
+      }, timeout);
+    const register = async () => {
+      const tab = await connectedPlayer(h);
+      await tab.send(
+        importBrowserCommand(
+          'NET-003::CTA::006',
+          randomUUID(),
+          vector(tab.state()),
+          tab.payload(),
+          'У окна',
+        ),
+      );
+      const { address } = recipientPresentationValue('NET-003', tab.payload()).importedRecipient
+        .registration;
+      expect(address.controllingDeviceId).not.toBe(authorDeviceId);
+      return { tab, address };
+    };
+    await roster();
+    const first = await register();
+    await roster(first.address);
+    const second = await register();
+    expect(second.address.controllingDeviceId).toBe(first.address.controllingDeviceId);
+    expect(second.address.controllerSeat).not.toBe(first.address.controllerSeat);
+    const stale = (await roster(first.address, second.address))(first.address);
+    first.tab.disconnect();
+    const fresh = (await roster(second.address))(second.address);
+    expect(fresh.expectedRevisions.projectionRevision).toBeGreaterThan(
+      stale.expectedRevisions.projectionRevision,
+    );
+    await gm.send(stale);
+    expect(gm.sent[0]?.messageType).toBe('command.refusal');
+    expect(readImportRecipient(h.db, first.address)).toBeNull();
+    expect(readImportRecipient(h.db, second.address)).toBeNull();
+    await gm.send(fresh);
+    expect(gm.sent[0]?.messageType).toBe('command.result');
+    await vi.waitFor(
+      () =>
+        expect(second.tab.sent.at(-1)).toMatchObject({
+          messageType: 'projection.snapshot',
+          presentation: { base: { formId: 'NET-028' } },
+        }),
+      timeout,
+    );
+    const owner = recipientPresentationValue('NET-028', second.tab.payload()).importedRecipient;
+    expect(owner.registration.address).toEqual(second.address);
+    expect(owner.offerOrNull).toMatchObject({ candidateId, offerRevision: 3, receiptOrNull: null });
+    expect(readImportRecipient(h.db, first.address)).toBeNull();
+    expect(h.db.prepare('SELECT * FROM hosted_device_request').all()).toEqual([]);
+    expect(h.db.prepare('SELECT * FROM campaign_character_copy').all()).toEqual([]);
+  }, 60000);
+
+  it('refuses an altered offer and restores the exact NET-028 DECLINE before replaying its lost APP-002 exit', async () => {
+    const h = await host(),
+      p = await connectedPlayer(h);
+    await gmClient(h).nav();
+    const scope = p.scope();
+    await p.send(
+      importBrowserCommand(
+        'NET-003::CTA::006',
+        randomUUID(),
+        vector(p.state()),
+        p.payload(),
+        'Отказ',
+      ),
+    );
+    const { address } = recipientPresentationValue('NET-003', p.payload()).importedRecipient
+      .registration;
+    const { candidateId } = await offerFinalToRegisteredPlayer(h, address);
+    await vi.waitFor(
+      () =>
+        expect(p.sent.at(-1)).toMatchObject({
+          messageType: 'projection.snapshot',
+          presentation: { base: { formId: 'NET-028' } },
+        }),
+      { timeout: 15000 },
+    );
+    const offered = recipientPresentationValue('NET-028', p.payload());
+    const intent = importBrowserCommand(
+      'NET-028::CTA::002',
+      randomUUID(),
+      vector(offered),
+      p.payload(),
+    );
+    const links = () =>
+      h.db
+        .prepare('SELECT * FROM gm_import_link_event WHERE candidate_id=? ORDER BY revision')
+        .all(candidateId);
+    const local = () => readLocalRecipient(p.db, scope);
+    const before = links(),
+      revision = local().revision;
+    for (const fields of [
+      { offerId: randomUUID() },
+      { candidateId: randomUUID() },
+      { authorityRevision: 999 },
+      { claimingPlayerId: randomUUID() },
+      { signature: 'A'.repeat(86) + '==' },
+    ]) {
+      await p.send({ ...intent, payload: { ...intent.payload, ...fields } });
+      expect(p.sent).toMatchObject([{ messageType: 'command.refusal' }]);
+      expect(links()).toEqual(before);
+      expect(local().revision).toBe(revision);
+    }
+    p.loseNextExit();
+    await expect(p.send(intent)).rejects.toThrow();
+    const receipt = local().receipts.get(intent.commandId)!;
+    expect(receipt.result).toMatchObject({
+      acknowledgement: {
+        kind: 'CLAIM',
+        receipt: {
+          candidateId,
+          decision: 'DECLINE',
+          campaignCharacterId: null,
+          admissionBatchId: null,
+        },
+      },
+    });
+    expect(p.sent).toMatchObject([{ messageType: 'command.result', receipt }]);
+    const committed = links();
+    expect(committed).toHaveLength(before.length + 1);
+    expect(
+      h.db
+        .prepare('SELECT status,reserved_source_uuid FROM gm_import_link WHERE candidate_id=?')
+        .get(candidateId),
+    ).toEqual({ status: 'DECLINE', reserved_source_uuid: null });
+    expect(
+      h.db.prepare('SELECT * FROM campaign_character_copy WHERE campaign_id=?').all(h.campaignId),
+    ).toEqual([]);
+    await p.restart([intent.commandId], scope.networkScopeId);
+    expect(p.sent).toMatchObject([
+      { messageType: 'command.replay', receipt },
+      { messageType: 'session.reconnect.capabilities' },
+      { messageType: 'projection.snapshot', presentation: { base: { formId: 'APP-002' } } },
+    ]);
+    expect(p.payload()).not.toHaveProperty('importedRecipient');
+    expect(links()).toEqual(committed);
+    expect(listImportRecipients(h.db, h.campaignId)).toEqual([]);
+  });
+
+  it('fences a colliding CLAIM after another address used its command ID to DECLINE', async () => {
+    const h = await host();
+    await gmClient(h).nav();
+    const offer = async (label: string, independent: boolean) => {
+      const prepared = await prepareFinalForImport(h, randomUUID(), independent);
+      const p = await connectedPlayer(h);
+      await p.send(
+        importBrowserCommand(
+          'NET-003::CTA::006',
+          randomUUID(),
+          vector(p.state()),
+          p.payload(),
+          label,
+        ),
+      );
+      const { address } = recipientPresentationValue('NET-003', p.payload()).importedRecipient
+        .registration;
+      prepared.offer(address, 2);
+      await vi.waitFor(
+        () =>
+          expect(p.sent.at(-1)).toMatchObject({
+            messageType: 'projection.snapshot',
+            presentation: { base: { formId: 'NET-028' } },
+          }),
+        { timeout: 15000 },
+      );
+      const view = recipientPresentationValue('NET-028', p.payload());
+      expect(view.importedRecipient.offerOrNull?.candidateId).toBe(prepared.candidateId);
+      return { p, address, view, scope: p.scope() };
+    };
+    const first = await offer('Первый', false);
+    const id = randomUUID();
+    await first.p.send(
+      importBrowserCommand('NET-028::CTA::002', id, vector(first.view), first.p.payload()),
+    );
+    const declined = readLocalRecipient(first.p.db, first.scope).receipts.get(id)!;
+    expect(declined.result).toMatchObject({
+      acknowledgement: { kind: 'CLAIM', receipt: { decision: 'DECLINE' } },
+    });
+    const { p, address, view, scope } = await offer('Второй', true);
+    expect(address.claimingPlayerId).not.toBe(first.address.claimingPlayerId);
+    const claim = importBrowserCommand('NET-028::CTA::001', id, vector(view), p.payload());
+    const local = () => readLocalRecipient(p.db, scope);
+    const decisions = () =>
+      h.db.prepare('SELECT * FROM gm_import_link_event WHERE command_id=?').all(id);
+    const original = decisions();
+    expect(original).toHaveLength(1);
+    await expect(p.send(claim)).rejects.toThrow();
+    expect(local().pending?.request).toEqual(claim);
+    expect(decisions()).toEqual(original);
+    await p.restart([id]);
+    expect(p.sent).toMatchObject([
+      { messageType: 'command.refusal', commandId: id, refusal: { code: 'GUARD_REJECTED' } },
+      { messageType: 'session.reconnect.capabilities' },
+      { messageType: 'projection.snapshot', presentation: { base: { formId: 'NET-028' } } },
+    ]);
+    expect(JSON.stringify(p.sent)).not.toContain(declined.receiptId);
+    expect(local().pending).toBeNull();
+    expect(local().receipts.has(id)).toBe(false);
+    const restored = recipientPresentationValue('NET-028', p.payload());
+    expect(restored.importedRecipient).toEqual(view.importedRecipient);
+    expect(readImportRecipient(h.db, address)?.receiptOrNull).toBeNull();
+    const fresh = importBrowserCommand(
+      'NET-028::CTA::001',
+      randomUUID(),
+      vector(restored),
+      p.payload(),
+    );
+    await p.send(fresh);
+    expect(readImportRecipient(h.db, address)?.receiptOrNull).toMatchObject({
+      commandId: fresh.commandId,
+      decision: 'CLAIM',
+    });
+    expect(decisions()).toEqual(original);
+    expect(h.db.prepare('SELECT * FROM campaign_character_copy').all()).toHaveLength(1);
+  }, 60000);
+
+  it('encrypts the recipient request and reply and checks the tab again for every read', async () => {
+    const h = await host();
+    const p = await connectedPlayer(h);
+    const current = p.peerForTest.current(p.scope().networkScopeId)!;
+    const session = p.state().sessionOrNull!;
+    const binding = {
+      technicalSessionId: session.technicalSessionId,
+      receiptId: session.receiptId,
+      controllerSeat: p.state().tabId,
+    };
+    const transcript: string[] = [];
+    const channel: peerChannelModule.CampaignPeerClientChannel = {
+      deviceIdentity: current.deviceIdentity,
+      hostIdentity: current.hostIdentity,
+      campaign: current.campaign,
+      get closed() {
+        return current.closed;
+      },
+      get needsHostPin() {
+        return current.needsHostPin;
+      },
+      close: () => current.close(),
+      confirmHostPin: (identity) => current.confirmHostPin(identity),
+      async call(request) {
+        transcript.push(request);
+        const reply = await current.call(request);
+        transcript.push(reply);
+        return reply;
+      },
+    };
+    const intent = {
+      kind: 'REGISTER',
+      label: 'Private recipient label',
+      commandId: randomUUID(),
+      requestSha256: postSaveSha256(randomUUID()),
+    } as const;
+    const check = () => expect(channel.closed).toBe(false);
+    const first = await exchangeImport(
+      channel,
+      { binding, registrationId: null, mode: 'APPLY', intent, knownDigest: null },
+      config.transfer,
+      check,
+    );
+    if (first === 'UNCHANGED' || !first.current) throw new Error('Missing registration');
+    const registration = first.current.registration;
+    expect(registration.address.label).toBe(intent.label);
+    const read = {
+      binding,
+      registrationId: registration.receiptId,
+      mode: 'READ',
+      intent: null,
+      knownDigest: postSaveSha256(canonicalPostSaveJson(first.current)),
+    } as const;
+    expect(await exchangeImport(channel, read, config.transfer, check)).toBe('UNCHANGED');
+    const wire = transcript.join('\n');
+    expect(wire).toContain('IMPORT_PLAYER_CHUNK');
+    for (const value of [
+      intent.label,
+      registration.address.claimingPlayerId,
+      registration.receiptId,
+      intent.commandId,
+      binding.controllerSeat,
+      binding.technicalSessionId,
+    ])
+      expect(wire).not.toContain(value);
+    await expect(
+      exchangeImport(
+        channel,
+        { ...read, binding: { ...binding, controllerSeat: randomUUID() } },
+        config.transfer,
+        check,
+      ),
+    ).rejects.toThrow();
+    expect(h.db.prepare('SELECT count(*) AS n FROM hosted_import_recipient').get()).toEqual({
+      n: 1,
+    });
+  });
+
+  it('registers only the authenticated remote tab, without a SUBMIT, and fences forged identities', async () => {
+    const h = await host();
+    const p = await connectedPlayer(h);
+    const open = p.state();
+    const cmd = importBrowserCommand(
+      'NET-003::CTA::006',
+      randomUUID(),
+      vector(open),
+      p.payload(),
+      'Первое место',
+    );
+    const requestCount = () =>
+      h.db.prepare('SELECT count(*) AS n FROM hosted_device_request').get();
+    const registered = () => listImportRecipients(h.db, h.campaignId);
+    expect(registered()).toEqual([]);
+    await p.send({ ...cmd, payload: { ...cmd.payload, claimingPlayerId: randomUUID() } });
+    expect(p.sent).toMatchObject([{ messageType: 'command.refusal' }]);
+    await p.send({
+      ...cmd,
+      payload: {
+        ...cmd.payload,
+        label: 'Я'.repeat(peerChannelModule.CAMPAIGN_PEER_CHANNEL_MAX_BYTES),
+      },
+    });
+    expect(p.sent).toMatchObject([{ messageType: 'command.refusal' }]);
+    expect(readLocalRecipient(p.db, p.scope()).revision).toBe(0);
+    p.dropPeer();
+    await p.send(cmd);
+    expect(p.sent).toMatchObject([
+      { messageType: 'command.result' },
+      {
+        messageType: 'projection.snapshot',
+        presentation: { base: { formId: 'NET-003', availableActionKeys: [] } },
+      },
+    ]);
+    const { registration } = recipientPresentationValue('NET-003', p.payload()).importedRecipient;
+    expect(registration.address).toMatchObject({
+      campaignId: h.campaignId,
+      technicalSessionId: open.sessionOrNull!.technicalSessionId,
+      controllingDeviceId: p.scope().ownerDeviceId,
+      controllerSeat: open.tabId,
+      label: 'Первое место',
+    });
+    expect(registered()).toEqual([registration.address]);
+    expect(requestCount()).toEqual({ n: 0 });
+    const first = p.sent[0];
+    if (first?.messageType !== 'command.result') throw new Error('Expected own receipt');
+    const receipt = first.receipt;
+    await p.send({ ...cmd, payload: { ...cmd.payload, label: 'Подмена' } });
+    expect(p.sent).toMatchObject([{ messageType: 'command.refusal' }]);
+    await p.send(cmd);
+    expect(p.sent[0]).toMatchObject({ messageType: 'command.replay', receipt });
+    expect(p.state()).toEqual(open);
+    await expect(p.additionalOwnerView()).rejects.toThrow();
+    const sibling = await connectedPlayer(h);
+    expect(sibling.payload()).not.toHaveProperty('importedRecipient');
+    expect(sibling.scope().ownerDeviceId).toBe(p.scope().ownerDeviceId);
+    const next = importBrowserCommand(
+      'NET-003::CTA::006',
+      randomUUID(),
+      vector(sibling.state()),
+      sibling.payload(),
+      'Второе место',
+    );
+    await sibling.send(next);
+    const other = recipientPresentationValue('NET-003', sibling.payload()).importedRecipient
+      .registration.address;
+    expect(other.claimingPlayerId).not.toBe(registration.address.claimingPlayerId);
+    expect(other.controllerSeat).not.toBe(registration.address.controllerSeat);
+    expect(other.technicalSessionId).not.toBe(registration.address.technicalSessionId);
+    expect(registered()).toHaveLength(2);
+    expect(() =>
+      assertImportRecipient(h.db, {
+        ...other,
+        claimingPlayerId: registration.address.claimingPlayerId,
+      }),
+    ).toThrow();
+    p.disconnect();
+    await vi.waitFor(() => expect(registered()).toEqual([other]));
+    expect(() => assertImportRecipient(h.db, registration.address)).toThrow();
+    h.db
+      .prepare('UPDATE hosted_import_recipient SET player_id=? WHERE player_id=?')
+      .run(randomUUID(), other.claimingPlayerId);
+    expect(registered()).toEqual([]);
+    expect(requestCount()).toEqual({ n: 0 });
+  });
+
+  it('recovers the exact OPEN and SESSION once if an idle channel closes during an import read', async () => {
+    const h = await host(),
+      p = await connectedPlayer(h);
+    await p.send(
+      importBrowserCommand(
+        'NET-003::CTA::006',
+        randomUUID(),
+        vector(p.state()),
+        p.payload(),
+        'У окна',
+      ),
+    );
+    const scope = p.scope();
+    const first = p.peerForTest.current(scope.networkScopeId)!;
+    const before = readLocalRecipient(p.db, scope);
+    const attempts = p.reconnectCount(),
+      responses = p.responses.length;
+    const exchange = importTransport.exchangeImport;
+    let restored = false;
+    const lookup = vi
+      .spyOn(importTransport, 'exchangeImport')
+      .mockImplementationOnce((...args) => {
+        const request = exchange(...args);
+        first.close();
+        return request;
+      })
+      .mockImplementationOnce(async (...args) => {
+        const reply = await exchange(...args);
+        restored = reply === 'UNCHANGED';
+        return reply;
+      });
+    try {
+      await vi.waitFor(() => expect(restored).toBe(true), { timeout: 15000 });
+      expect(listImportRecipients(h.db, h.campaignId)).toEqual([before.registration?.address]);
+      expect(lookup.mock.calls.slice(0, 2).map(([, request]) => request.mode)).toEqual([
+        'READ',
+        'READ',
+      ]);
+      expect(p.reconnectCount()).toBe(attempts + 1);
+      expect(p.responses.slice(responses)).toMatchObject([
+        {
+          outcome: 'ACK',
+          operation: 'CONNECTION_RECOVER',
+          current: { kind: 'SESSION', session: p.state().sessionOrNull },
+        },
+      ]);
+      const second = p.peerForTest.current(scope.networkScopeId);
+      expect(second).not.toBe(first);
+      expect(second?.hostIdentity).toEqual(first.hostIdentity);
+      expect(readLocalRecipient(p.db, scope)).toEqual(before);
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it('restores ordinary NET-003 on the first reconnect when REGISTER never reached the host', async () => {
+    const h = await host();
+    const p = await connectedPlayer(h);
+    const available = p.payload()['capacityForecast'];
+    const session = p.state().sessionOrNull;
+    const register = (label: string) =>
+      importBrowserCommand(
+        'NET-003::CTA::006',
+        randomUUID(),
+        vector(p.state()),
+        p.payload(),
+        label,
+      );
+    const lost = register('У окна');
+    const transport = vi
+      .spyOn(importTransport, 'exchangeImport')
+      .mockRejectedValueOnce(Error('Disconnected before REGISTER dispatch'));
+    try {
+      await expect(p.send(lost)).rejects.toThrow('Disconnected before REGISTER dispatch');
+    } finally {
+      transport.mockRestore();
+    }
+    expect(readLocalRecipient(p.db, p.scope()).pending?.request).toEqual(lost);
+    expect(listImportRecipients(h.db, h.campaignId)).toEqual([]);
+    await p.restart([lost.commandId]);
+    expect(p.sent).toMatchObject([
+      { messageType: 'command.refusal', commandId: lost.commandId },
+      { messageType: 'session.reconnect.capabilities' },
+      { messageType: 'projection.snapshot', presentation: { base: { formId: 'NET-003' } } },
+    ]);
+    expect(p.payload()).not.toHaveProperty('importedRecipient');
+    expect(p.payload()['capacityForecast']).toEqual(available);
+    expect(p.state().sessionOrNull).toEqual(session);
+    expect(readLocalRecipient(p.db, p.scope())).toMatchObject({
+      pending: null,
+      registration: null,
+    });
+    expect(listImportRecipients(h.db, h.campaignId)).toEqual([]);
+    const next = register('У двери');
+    await p.send(next);
+    expect(readLocalRecipient(p.db, p.scope()).registration?.commandId).toBe(next.commandId);
+    expect(listImportRecipients(h.db, h.campaignId)).toMatchObject([{ label: 'У двери' }]);
+  });
+
+  it('recovers the committed registration after losing the local ACK and rejects a rewritten journal', async () => {
+    const h = await host();
+    const p = await connectedPlayer(h);
+    const cmd = importBrowserCommand(
+      'NET-003::CTA::006',
+      randomUUID(),
+      vector(p.state()),
+      p.payload(),
+      'Получатель',
+    );
+    p.db
+      .exec(`CREATE TEMP TRIGGER lose_registration_ack BEFORE INSERT ON local_import_recipient_event
+      WHEN json_extract(NEW.record_json,'$.event.kind')='ACK'
+      BEGIN SELECT RAISE(ABORT,'lost registration ACK'); END;`);
+    await expect(p.send(cmd)).rejects.toThrow();
+    expect(readLocalRecipient(p.db, p.scope()).pending?.request).toEqual(cmd);
+    const row = () => h.db.prepare('SELECT * FROM hosted_import_recipient').all();
+    const before = row();
+    expect(before).toHaveLength(1);
+    await p.restart([cmd.commandId]);
+    expect(p.sent).toMatchObject([
+      { messageType: 'command.replay', receipt: { commandId: cmd.commandId } },
+      { messageType: 'session.reconnect.capabilities' },
+      { messageType: 'projection.snapshot', presentation: { base: { formId: 'NET-003' } } },
+    ]);
+    const local = readLocalRecipient(p.db, p.scope());
+    expect(local.pending).toBeNull();
+    expect(listImportRecipients(h.db, h.campaignId)).toEqual([local.registration?.address]);
+    expect(row()).toEqual(before);
+    p.db
+      .prepare(
+        `UPDATE local_import_recipient_event SET record_json=json_set(record_json,'$.origin.tabId',?)
+      WHERE revision=1`,
+      )
+      .run(randomUUID());
+    expect(() => readLocalRecipient(p.db, p.scope())).toThrow();
+  });
+
+  const importOutcomes = [
+    'ACTIVE',
+    'PROPOSED',
+    'GM_REJECTED',
+    'PLAYER_DECLINED',
+    'PLAYER_DECLINED_AFTER_CAPACITY_CHANGE',
+  ] as const;
+  const importFlow = {
+    async run(
+      outcome: (typeof importOutcomes)[number] | 'OVER_LIMIT' | 'BLOCKED_SIBLING',
+      ordinary?: Awaited<ReturnType<ReturnType<typeof createAdmissionScenario>['importSite']>>,
+    ) {
+      const resize = outcome === 'PLAYER_DECLINED_AFTER_CAPACITY_CHANGE';
+      const blocked = outcome === 'PROPOSED' || outcome === 'BLOCKED_SIBLING';
+      const directory =
+        resize || outcome === 'PROPOSED' ? mkdtempSync(join(tmpdir(), 'master-import-')) : null;
+      if (directory) dirs.push(directory);
+      const path = directory ? join(directory, 'host.sqlite') : ':memory:';
+      let h = ordinary?.h ?? (await host({ capacity: 1, path }));
+      const p = await connectedPlayer(h);
+      let gm = ordinary?.gm ?? gmClient(h);
+      const workflows = [
+        ...NETWORK_GM_REQUEST_REVIEW_WORKFLOW_IDS,
+        ...ADMISSION_GM_WORKFLOW_IDS,
+        ...(resize || ordinary ? CAMPAIGN_LIFECYCLE_WORKFLOW_IDS : []),
+      ];
+      gm.c.executableReview = workflows;
+      const separate = outcome === 'ACTIVE';
+      if (!separate && !ordinary) await gm.nav();
+      await p.send(
+        importBrowserCommand(
+          'NET-003::CTA::006',
+          randomUUID(),
+          vector(p.state()),
+          p.payload(),
+          'Владелец',
+        ),
+      );
+      const { address } = recipientPresentationValue('NET-003', p.payload()).importedRecipient
+        .registration;
+      if (separate) {
+        await visitGmPanel(gm, 'CMP-006', 'CMP-006::CTA::001');
+        await visitGmPanel(gm, 'CMP-007', 'CMP-007::CTA::004');
+      }
+      const { candidateId, sourceUuid, revoke, offerAgain } = await offerFinalToRegisteredPlayer(
+        h,
+        address,
+        separate || !!ordinary,
+      );
+      expect(importRecipientCurrentValue(readImportRecipient(h.db, address))).toMatchObject({
+        candidateId,
+        sourceUuid,
+        returnMode: 'REMOTE_PLAYER',
+        returnFormId: 'APP-002',
+        handoffIdOrNull: null,
+        receiptOrNull: null,
+      });
+      const waitFor = async (form: 'NET-003' | 'NET-028' | 'NET-027' | 'NET-006' | 'NET-007') => {
+        await vi.waitFor(
+          () =>
+            expect(p.sent.at(-1)).toMatchObject({
+              messageType: 'projection.snapshot',
+              presentation: { base: { formId: form } },
+            }),
+          { timeout: 15000 },
+        );
+        return recipientPresentationValue(form, p.payload());
+      };
+      let owner = await waitFor('NET-028');
+      let stale: ReturnType<typeof importBrowserCommand> | null = null;
+      if (separate) {
+        const first = owner.importedRecipient.offerOrNull!;
+        expect(first.name).toBe('Персонаж автора');
+        stale = importBrowserCommand('NET-028::CTA::001', randomUUID(), vector(owner), p.payload());
+        revoke(first.offerId);
+        expect((await waitFor('NET-003')).importedRecipient.offerOrNull).toBeNull();
+        offerAgain();
+        owner = await waitFor('NET-028');
+        expect(owner.importedRecipient.offerOrNull?.offerId).not.toBe(first.offerId);
+      }
+      const claim = importBrowserCommand(
+        'NET-028::CTA::001',
+        randomUUID(),
+        vector(owner),
+        p.payload(),
+      );
+      if (stale) {
+        await p.send(stale);
+        expect(p.sent).toMatchObject([{ messageType: 'command.refusal' }]);
+        expect(readImportRecipient(h.db, address)?.receiptOrNull).toBeNull();
+      }
+      const copies = () =>
+        ordinary
+          ? h.db
+              .prepare(
+                'SELECT * FROM campaign_character_copy WHERE campaign_id=? AND source_uuid=?',
+              )
+              .all(h.campaignId, sourceUuid)
+          : h.db
+              .prepare('SELECT * FROM campaign_character_copy WHERE campaign_id=?')
+              .all(h.campaignId);
+      expect(copies()).toHaveLength(0);
+      if (outcome === 'ACTIVE') {
+        const { offerId, offerRevision, authorityRevision, signature } =
+          owner.importedRecipient.offerOrNull!;
+        const noop = vi.fn(() => undefined);
+        const snapshot = h.db.serialize();
+        expect(() =>
+          decideImportOwner(
+            h.db,
+            address,
+            {
+              candidateId,
+              offerId,
+              offerRevision,
+              authorityRevision,
+              signature,
+              commandId: claim.commandId,
+              decision: 'CLAIM',
+              requestSha256: postSaveSha256(canonicalPostSaveJson(claim)),
+            },
+            () => noop,
+          ),
+        ).toThrow();
+        expect(noop).toHaveBeenCalledTimes(1);
+        expect(h.db.serialize().equals(snapshot)).toBe(true);
+        expect(readImportRecipient(h.db, address)?.receiptOrNull).toBeNull();
+      }
+      if (outcome === 'PROPOSED') {
+        p.db.exec(`CREATE TEMP TRIGGER lose_claim_ack BEFORE INSERT ON local_import_recipient_event
+          WHEN json_extract(NEW.record_json,'$.event.kind')='ACK'
+          BEGIN SELECT RAISE(ABORT,'lost claim ACK'); END;`);
+        await expect(p.send(claim)).rejects.toThrow();
+        expect(readLocalRecipient(p.db, p.scope()).pending?.request).toEqual(claim);
+        const committed = readImportRecipient(h.db, address)?.receiptOrNull;
+        expect(committed).toMatchObject({
+          candidateId,
+          decision: 'CLAIM',
+          commandId: claim.commandId,
+        });
+        const snapshot = () => ({
+          copies: copies(),
+          links: h.db
+            .prepare('SELECT * FROM gm_import_link_event WHERE command_id=?')
+            .all(claim.commandId),
+          admissions: h.db
+            .prepare('SELECT * FROM master_admission_event WHERE campaign_id=?')
+            .all(h.campaignId),
+        });
+        const before = snapshot();
+        expect(before.copies).toHaveLength(1);
+        expect(before.links).toHaveLength(1);
+        expect(before.admissions).toHaveLength(1);
+        const { campaignId, port } = h;
+        gm.runtime.close();
+        gm.gmScheduler.close();
+        await h.close();
+        h = await host({ path, port, campaignId });
+        gm = gmClient(h);
+        gm.c.executableReview = workflows;
+        expect(readImportRecipient(h.db, address)?.receiptOrNull).toEqual(committed);
+        expect(snapshot()).toEqual(before);
+        expect(h.db.prepare('SELECT * FROM master_admission_controller').all()).toEqual([]);
+        await p.restart([claim.commandId]);
+        expect(p.sent[0]).toMatchObject({
+          messageType: 'command.replay',
+          receipt: { commandId: claim.commandId },
+        });
+        expect(readLocalRecipient(p.db, p.scope()).pending).toBeNull();
+        expect((await waitFor('NET-028')).importedRecipient.offerOrNull?.receiptOrNull).toEqual(
+          committed,
+        );
+        expect(snapshot()).toEqual(before);
+      } else {
+        await p.send(claim);
+      }
+      expect(readImportRecipient(h.db, address)?.receiptOrNull).toMatchObject({
+        candidateId,
+        commandId: claim.commandId,
+        decision: 'CLAIM',
+      });
+      const claimed = await waitFor('NET-028');
+      const receipt = claimed.importedRecipient.offerOrNull!.receiptOrNull!;
+      expect(receipt).toMatchObject({ candidateId, decision: 'CLAIM' });
+      expect(claimed.importedRecipient.admissionOrNull).toBeNull();
+      const { campaignCharacterId, admissionBatchId, ownerClaimReceiptId } = receipt;
+      expect(copies()).toMatchObject([
+        {
+          campaign_character_id: campaignCharacterId,
+          source_uuid: sourceUuid,
+          lifecycle_state: 'PROPOSED',
+        },
+      ]);
+      expect(h.db.prepare('SELECT * FROM hosted_device_request').all()).toHaveLength(
+        ordinary ? 1 : 0,
+      );
+      expect(h.db.prepare('SELECT * FROM master_admission_controller').all()).toEqual([]);
+      const claimedCopy = copies();
+      await p.restart([claim.commandId]);
+      expect((await waitFor('NET-028')).importedRecipient.offerOrNull?.receiptOrNull).toEqual(
+        receipt,
+      );
+      expect(copies()).toEqual(claimedCopy);
+      if (separate) {
+        await visitGmPanel(gm, 'GM-001', 'GM-001::CTA::013');
+        await visitGmPanel(gm, 'CMP-007', 'CMP-007::CTA::006');
+        await gm.nav();
+      }
+      const view = async () => {
+        const current = await gm.runtime.project(gm.c),
+          active = current.layers?.at(-1) ?? current.base;
+        return {
+          id: active.formId,
+          p: active.roleFilteredPayload,
+          revisions: current.revisions,
+          actions: active.availableActionKeys,
+        };
+      };
+      const queue = await view();
+      expect(queue.id).toBe('NET-017');
+      expect(queue.p['importedReviews']).toMatchObject([
+        {
+          kind: 'IMPORTED_REVIEW',
+          admissionBatchId,
+          ownerClaimReceiptId,
+          candidateId,
+          campaignCharacterId,
+          requestIdOrNull: null,
+        },
+      ]);
+      const edit = async (
+        sourceFormId: 'NET-017' | 'NET-019' | 'NET-020' | 'NET-022' | 'GM-019',
+        values: ImportedEdit,
+      ) => {
+        const { id, p: payload, revisions } = await view();
+        expect(id).toBe(sourceFormId);
+        const binding = importedBinding(
+          sourceFormId === 'NET-017' ? (payload['importedReviews'] as JsonObject[])[0] : payload,
+        );
+        const update = {
+          messageType: 'network.admission-view.replace',
+          protocolVersion: 3,
+          admissionOrigin: 'MASTER_IMPORT',
+          draftUpdateId: randomUUID(),
+          contextId: h.gmLocalContextId,
+          campaignId: h.campaignId,
+          sourceFormId,
+          ...binding,
+          expectedRevisions: revisions,
+          values,
+        } as const;
+        await gm.send({ ...update, ownerClaimReceiptId: randomUUID() });
+        expect(gm.sent[0]?.messageType).toBe('network.admission-draft.refusal');
+        await gm.send(update);
+        expect(gm.sent[0]?.messageType).toBe('network.admission-draft.result');
+      };
+      const nav = async (
+        sourceFormId: FormActionIntentV2Message['sourceFormId'],
+        actionKey: FormActionIntentV2Message['actionKey'],
+      ) => {
+        const { id, revisions, actions } = await view();
+        expect(id).toBe(sourceFormId);
+        expect(actions).toContain(actionKey);
+        await gm.send({
+          messageType: 'navigation.form-action',
+          protocolVersion: 2,
+          navigationRequestId: randomUUID(),
+          sourceFormId,
+          actionKey,
+          expectedProjectionRevision: revisions.projectionRevision,
+        });
+        expect(gm.sent[0]?.messageType).toBe('projection.snapshot');
+      };
+      await edit('NET-017', { kind: 'OPEN', actionKey: 'NET-017::CTA::001' });
+      await nav('NET-018', 'NET-018::CTA::004');
+      expect((await view()).actions).not.toContain('NET-021::CTA::005');
+      if (outcome === 'GM_REJECTED') {
+        await nav('NET-021', 'NET-021::CTA::002');
+        expect((await view()).actions).not.toContain('NET-022::CTA::003');
+        const reason = 'Персонаж не подходит для этой кампании.';
+        await edit('NET-022', { kind: 'REASON', reason });
+        const current = await view();
+        expect(current.actions).toContain('NET-022::CTA::003');
+        const reject = {
+          messageType: 'command.request',
+          protocolVersion: 1,
+          commandKind: 'workflow-command',
+          role: 'gm',
+          commandId: randomUUID(),
+          workflowCommandId: 'UI-CMD-ADMISSION-GM-REJECT',
+          expectedRevisions: current.revisions,
+          payload: {
+            ...importedBinding(current.p),
+            contextId: h.gmLocalContextId,
+            campaignId: h.campaignId,
+            admissionOrigin: 'MASTER_IMPORT',
+            expectedCampaignRevision: (current.p['capacityPreview'] as JsonObject)[
+              'evaluatedCampaignRevision'
+            ]!,
+            previewChecksumOrNull: null,
+            reasonOrNull: reason,
+          },
+        } as const;
+        await gm.send(reject);
+        expect(gm.sent[0]?.messageType).toBe('command.result');
+        const rejected = await waitFor('NET-007');
+        expect(rejected.importedRecipient.admissionOrNull).toMatchObject({
+          result: outcome,
+          gmReasonOrNull: reason,
+          proposalOrNull: null,
+          playerDecisionOrNull: null,
+        });
+        await gm.send(reject);
+        expect(gm.sent[0]?.messageType).toBe('command.replay');
+        expect(h.db.prepare('SELECT * FROM master_admission_controller').all()).toEqual([]);
+        expect(copies()).toMatchObject([
+          {
+            campaign_character_id: campaignCharacterId,
+            source_uuid: sourceUuid,
+            lifecycle_state: 'DECLINED',
+          },
+        ]);
+        return;
+      }
+      await nav('NET-021', 'NET-021::CTA::001');
+      await edit('NET-017', { kind: 'OPEN', actionKey: 'NET-017::CTA::001' });
+      await nav('NET-018', 'NET-018::CTA::003');
+      const draft = admissionReviewInputsValue((await view()).p['reviewDraft']);
+      if (outcome === 'ACTIVE') {
+        const before = await view();
+        const changes = () => h.db.prepare('SELECT total_changes() AS n').get();
+        const count = changes();
+        await gm.send({
+          messageType: 'network.admission-view.replace',
+          protocolVersion: 3,
+          admissionOrigin: 'MASTER_IMPORT',
+          draftUpdateId: randomUUID(),
+          contextId: h.gmLocalContextId,
+          campaignId: h.campaignId,
+          sourceFormId: 'NET-020',
+          ...importedBinding(before.p),
+          expectedRevisions: before.revisions,
+          values: {
+            kind: 'EDIT',
+            inputs: {
+              ...draft,
+              groupAssignmentOrNull: { kind: 'EXISTING', groupId: randomUUID() },
+              locationAssignmentOrNull: { location: 'Лагерь', subLocationOrNull: null },
+            },
+          },
+        });
+        expect(gm.sent[0]?.messageType).toBe('network.admission-draft.refusal');
+        expect(changes()).toEqual(count);
+        expect(await view()).toEqual(before);
+      }
+      await edit('NET-020', {
+        kind: 'EDIT',
+        inputs: {
+          ...draft,
+          groupAssignmentOrNull: { kind: 'START' },
+          locationAssignmentOrNull: { location: 'Лагерь', subLocationOrNull: null },
+        },
+      });
+      await nav('NET-020', 'NET-020::CTA::002');
+      await nav('NET-018', 'NET-018::CTA::002');
+      const inputs = admissionReviewInputsValue((await view()).p['reviewDraft']);
+      await edit('NET-019', {
+        kind: 'EDIT',
+        inputs: {
+          ...inputs,
+          massReview: {
+            ...inputs.massReview,
+            decision: blocked ? 'PENDING_MASTER_APPROVAL' : 'APPROVED',
+          },
+          inventoryReview: {
+            ...inputs.inventoryReview,
+            status: 'FINAL',
+            unresolvedSourceEntryIds: [],
+          },
+          moneyReview: { status: 'FINAL', amountOrNull: 42 },
+        },
+      });
+      const weaponRequests = (await view()).p['validatedWeaponRequests'] as readonly {
+        requestId: string;
+        validationReceiptId: string;
+      }[];
+      for (const { requestId, validationReceiptId } of weaponRequests) {
+        await nav('NET-019', 'NET-019::CTA::004');
+        const input = {
+          weaponReviewInput: { kind: 'VALIDATED_REQUEST', requestId, validationReceiptId },
+          decision: 'APPROVE',
+          overrideProfileOrNull: null,
+          reasonOrNull: null,
+        } as const;
+        await edit('GM-019', { kind: 'WEAPON_DRAFT', input });
+        const preview = await view();
+        expect(preview.p['requestIdOrNull']).toBeNull();
+        expect(preview.p['weaponRequestIdOrNull']).toBe(requestId);
+        expect(preview.actions).toContain('GM-019::CTA::005');
+        await gm.send({
+          messageType: 'command.request',
+          protocolVersion: 1,
+          commandKind: 'workflow-command',
+          role: 'gm',
+          commandId: randomUUID(),
+          workflowCommandId: 'UI-CMD-GM-WEAPON-REQUEST-RESOLVE',
+          expectedRevisions: preview.revisions,
+          payload: {
+            ...importedBinding(preview.p),
+            contextId: h.gmLocalContextId,
+            campaignId: h.campaignId,
+            admissionOrigin: 'MASTER_IMPORT',
+            input,
+          },
+        });
+        expect(gm.sent[0]?.messageType).toBe('command.result');
+      }
+      await nav('NET-019', 'NET-019::CTA::002');
+      await nav('NET-018', 'NET-018::CTA::004');
+      const ready = await view();
+      expect(ready.p['missingRequiredFields']).toEqual([]);
+      expect(ready.p['fullCampaignCopyDiffs']).toMatchObject([
+        {
+          reviewCopyIdOrNull: null,
+          campaignCharacterIdOrNull: campaignCharacterId,
+          sourceUuid,
+          blockers: blocked
+            ? [
+                {
+                  kind: 'MASS_PENDING',
+                  campaignCharacterIdOrNull: campaignCharacterId,
+                  reviewCopyIdOrNull: null,
+                },
+              ]
+            : [],
+        },
+      ]);
+      expect(ready.actions).toContain('NET-021::CTA::005');
+      // CMP-014 may shrink to one ACTIVE while an accepted PROPOSED still holds a second place.
+      const resized = {
+        activePlayerCapacity: 1,
+        activePcCount: 1,
+        occupiedCampaignPlaceCount: 2,
+        fitsCurrentCapacity: false,
+      };
+      if (outcome === 'ACTIVE') {
+        const preview = (overrides: JsonObject) =>
+          admissionGmProjectionValue('NET-021', {
+            ...ready.p,
+            capacityPreview: {
+              ...(ready.p['capacityPreview'] as JsonObject),
+              ...resized,
+              ...overrides,
+            },
+          });
+        expect(preview({})).toMatchObject({ capacityPreview: resized });
+        expect(() => preview({ activePcCount: 2 })).toThrow();
+        expect(() => preview({ occupiedCampaignPlaceCount: 6 })).toThrow();
+        expect(() => preview({ fitsCurrentCapacity: true })).toThrow();
+      }
+      const publish = {
+        messageType: 'command.request',
+        protocolVersion: 1,
+        commandKind: 'workflow-command',
+        role: 'gm',
+        commandId: randomUUID(),
+        workflowCommandId: 'UI-CMD-ADMISSION-GM-ACCEPT',
+        expectedRevisions: ready.revisions,
+        payload: {
+          ...importedBinding(ready.p),
+          contextId: h.gmLocalContextId,
+          campaignId: h.campaignId,
+          admissionOrigin: 'MASTER_IMPORT',
+          expectedCampaignRevision: (ready.p['capacityPreview'] as JsonObject)[
+            'evaluatedCampaignRevision'
+          ]!,
+          previewChecksumOrNull: ready.p['proposalChecksum']!,
+          reasonOrNull: null,
+        },
+      } as const;
+      await gm.send({
+        ...publish,
+        payload: { ...publish.payload, previewChecksumOrNull: '0'.repeat(64) },
+      });
+      expect(gm.sent[0]?.messageType).toBe('command.refusal');
+      await gm.send(publish);
+      expect(gm.sent[0]?.messageType).toBe('command.result');
+      expect(h.db.prepare('SELECT * FROM master_admission_controller').all()).toEqual([]);
+      const rules = createCampaignAdmissionRules(baseline, config.transfer.maxWitnessBytes).rules;
+      const publication = processImportedAdmission(
+        h.db,
+        gm.scope,
+        h.validate,
+        rules,
+        address,
+        receipt,
+        null,
+        () => assertImportRecipient(h.db, address),
+      );
+      const remote = importPeerCurrentValue({
+        registration: claimed.importedRecipient.registration,
+        offerOrNull: readImportRecipient(h.db, address),
+        admissionOrNull: publication.current,
+      });
+      expect(remote.admissionOrNull?.formId).toBe('NET-027');
+      verifyImportedProposalDigest(remote, (value) => postSaveSha256(canonicalPostSaveJson(value)));
+      const review = await waitFor('NET-027');
+      const packet = review.importedRecipient.admissionOrNull!;
+      expect(packet).toEqual(remote.admissionOrNull);
+      expect(packet.proposalOrNull?.fullCampaignCopyDiffs).toEqual(
+        ready.p['fullCampaignCopyDiffs'],
+      );
+      if (outcome === 'OVER_LIMIT') {
+        expect(packet).toMatchObject({
+          canAccept: false,
+          capacityRecheck: { ...resized, activePlayerCapacity: 2 },
+        });
+        const pending = await connectedPlayer(h);
+        const registration = importBrowserCommand(
+          'NET-003::CTA::006',
+          randomUUID(),
+          vector(pending.state()),
+          pending.payload(),
+          'У двери',
+        );
+        pending.db
+          .exec(`CREATE TEMP TRIGGER lose_registration_ack BEFORE INSERT ON local_import_recipient_event
+          WHEN json_extract(NEW.record_json,'$.event.kind')='ACK'
+          BEGIN SELECT RAISE(ABORT,'lost registration ACK'); END;`);
+        await expect(pending.send(registration)).rejects.toThrow();
+        expect(readLocalRecipient(pending.db, pending.scope()).pending?.request).toEqual(
+          registration,
+        );
+        const registrations = () =>
+          h.db.prepare('SELECT * FROM hosted_import_recipient ORDER BY player_id').all();
+        const saved = registrations();
+        expect(saved).toHaveLength(2);
+        await nav('NET-021', 'NET-021::CTA::001');
+        await gm.nav(false);
+        await visitGmPanel(gm, 'CMP-006', 'CMP-006::CTA::001');
+        await visitGmPanel(gm, 'CMP-007', 'CMP-007::CTA::003');
+        await visitGmPanel(gm, 'CMP-008', 'CMP-008::CTA::005');
+        const settings = lifecycleProjection(await gm.runtime.project(gm.c));
+        expect(settings.currentCapacity).toBe(2);
+        await gm.send(
+          campaignLifecycleGmRequest(settings, 'CMP-014::CTA::002', randomUUID(), {
+            newCapacity: 1,
+          }),
+        );
+        expect(gm.sent[0]?.messageType).toBe('command.result');
+        await pending.restart([registration.commandId]);
+        expect(pending.sent[0]).toMatchObject({
+          messageType: 'command.replay',
+          receipt: { commandId: registration.commandId },
+        });
+        expect(readLocalRecipient(pending.db, pending.scope()).pending).toBeNull();
+        expect(
+          recipientPresentationValue('NET-003', pending.payload()).importedRecipient.registration
+            .commandId,
+        ).toBe(registration.commandId);
+        expect(registrations()).toEqual(saved);
+        await p.restart();
+        const refreshed = await waitFor('NET-027');
+        const updated = refreshed.importedRecipient.admissionOrNull!;
+        expect(updated.proposalOrNull).toEqual(packet.proposalOrNull);
+        expect(updated).toMatchObject({
+          canAccept: false,
+          campaignRevision: packet.campaignRevision + 1,
+          capacityRecheck: { ...resized, evaluatedCampaignRevision: packet.campaignRevision + 1 },
+        });
+        await p.send(
+          importBrowserCommand('NET-027::CTA::004', randomUUID(), vector(refreshed), p.payload()),
+        );
+        expect((await waitFor('NET-007')).importedRecipient.admissionOrNull?.result).toBe(
+          'PLAYER_DECLINED',
+        );
+        expect(readCampaignAdmissionAvailability(h.db, gm.scope, h.validate, rules)).toMatchObject({
+          occupiedCampaignPlaceCount: 2,
+          activePcCount: 1,
+        });
+        return;
+      }
+      if (outcome === 'BLOCKED_SIBLING') {
+        const activeIds = ordinary!.copies.map((copy) => copy.campaignCharacterId).sort();
+        expect(activeIds).toHaveLength(2);
+        expect(packet.canAccept).toBe(true);
+        await p.send(
+          importBrowserCommand('NET-027::CTA::003', randomUUID(), vector(review), p.payload()),
+        );
+        const checkLobby = async () => {
+          const current = (await waitFor('NET-006')).importedRecipient.admissionOrNull!;
+          const lobby = current.lobbyOrNull!;
+          expect(lobby.selectedCopy).toMatchObject({
+            campaignCharacterId,
+            lifecycleState: 'PROPOSED',
+            controller: {
+              deviceId: address.controllingDeviceId,
+              localControllerSeatId: address.controllerSeat,
+            },
+          });
+          expect(lobby.ready).toBe(true);
+          expect(lobby.includedCampaignCharacterIds).toEqual(activeIds);
+          expect(lobby.ownCopies.map((copy) => copy.campaignCharacterId)).toEqual(
+            [...activeIds, campaignCharacterId].sort(),
+          );
+          for (const copy of lobby.ownCopies) {
+            expect(Object.keys(copy).sort()).toEqual([
+              'blockers',
+              'campaignCharacterId',
+              'lifecycleState',
+              'name',
+            ]);
+            expect(copy.lifecycleState).toBe(
+              copy.campaignCharacterId === campaignCharacterId ? 'PROPOSED' : 'ACTIVE',
+            );
+          }
+          expect(lobby.peaceOrNull).toBeNull();
+          return current;
+        };
+        const admitted = await checkLobby();
+        await p.restart();
+        expect(await checkLobby()).toEqual(admitted);
+        return;
+      }
+      expect(packet.canAccept).toBe(true);
+      if (outcome === 'ACTIVE') {
+        const full = {
+          ...packet,
+          canAccept: false,
+          capacityRecheck: { ...packet.capacityRecheck, ...resized },
+        };
+        expect(importedOwnerAdmissionValue(full)).toMatchObject({
+          canAccept: false,
+          capacityRecheck: resized,
+        });
+        expect(() => importedOwnerAdmissionValue({ ...full, canAccept: true })).toThrow();
+        expect(() =>
+          importedOwnerAdmissionValue({
+            ...full,
+            capacityRecheck: { ...full.capacityRecheck, activePcCount: 2 },
+          }),
+        ).toThrow();
+        expect(() =>
+          importedOwnerAdmissionValue({
+            ...full,
+            capacityRecheck: { ...full.capacityRecheck, occupiedCampaignPlaceCount: 6 },
+          }),
+        ).toThrow();
+      }
+      expect(() =>
+        importedOwnerAdmissionValue({ ...packet, requestIdOrNull: randomUUID() }),
+      ).toThrow();
+      expect(() =>
+        importedOwnerAdmissionValue({
+          ...packet,
+          controllerDeviceRecheck: { ...packet.controllerDeviceRecheck, valid: false },
+        }),
+      ).toThrow();
+      expect(() =>
+        importedOwnerAdmissionValue({
+          ...packet,
+          capacityRecheck: { ...packet.capacityRecheck, occupiedCampaignPlaceCount: 1 },
+        }),
+      ).toThrow();
+      expect(() =>
+        importedOwnerAdmissionValue({
+          ...packet,
+          ownerProvenance: { ...packet.ownerProvenance, documentText: 'private' },
+        }),
+      ).toThrow();
+      const proposal = packet.proposalOrNull!;
+      if (outcome === 'ACTIVE') {
+        const decision = {
+          decision: 'ACCEPT',
+          commandId: randomUUID(),
+          campaignId: h.campaignId,
+          admissionBatchId: packet.admissionBatchId,
+          ownerClaimReceiptId: packet.ownerProvenance.ownerClaimReceiptId,
+          proposalChecksum: proposal.proposalChecksum,
+          proposalRevision: proposal.proposalRevision,
+          expectedCampaignRevision: packet.campaignRevision,
+        } as const;
+        const attempt = {
+          decision,
+          requestSha256: postSaveSha256(canonicalPostSaveJson(decision)),
+          recovery: false,
+        };
+        const before = copies();
+        const changes = () => h.db.prepare('SELECT total_changes() AS n').get();
+        const n = changes();
+        const retired = vi.fn(() => {
+          throw new Error('retired controller');
+        });
+        for (const commandId of [publish.commandId, h.gmLocalContextId]) {
+          const collision = { ...decision, commandId };
+          const lookup = (recovery: boolean) =>
+            processImportedAdmission(
+              h.db,
+              gm.scope,
+              h.validate,
+              rules,
+              address,
+              receipt,
+              {
+                decision: collision,
+                requestSha256: postSaveSha256(canonicalPostSaveJson(collision)),
+                recovery,
+              },
+              retired,
+            );
+          expect(() => lookup(false)).toThrow('IDEMPOTENCY_CONFLICT');
+          expect(lookup(true)).toEqual({ current: packet, receiptOrNull: null });
+        }
+        expect(() =>
+          processImportedAdmission(
+            h.db,
+            gm.scope,
+            h.validate,
+            rules,
+            address,
+            receipt,
+            {
+              ...attempt,
+              decision: { ...decision, expectedCampaignRevision: packet.campaignRevision - 1 },
+            },
+            () => undefined,
+          ),
+        ).toThrow('STALE_REVISION');
+        expect(() =>
+          processImportedAdmission(
+            h.db,
+            gm.scope,
+            h.validate,
+            rules,
+            { ...address, controllerSeat: randomUUID() },
+            receipt,
+            attempt,
+            retired,
+          ),
+        ).toThrow();
+        expect(retired).not.toHaveBeenCalled();
+        expect(() =>
+          processImportedAdmission(
+            h.db,
+            gm.scope,
+            h.validate,
+            rules,
+            address,
+            receipt,
+            attempt,
+            retired,
+          ),
+        ).toThrow('retired controller');
+        expect(retired).toHaveBeenCalledTimes(1);
+        expect(changes()).toEqual(n);
+        expect(copies()).toEqual(before);
+      }
+      expect(JSON.stringify(p.payload())).not.toMatch(
+        /canonicalWitnessText|gmLocalContextId|sourceProvenanceAndNaturalRolls|importedReviews|privateOwner|documentText/u,
+      );
+      if (outcome === 'PLAYER_DECLINED' || resize) {
+        let current = review;
+        if (resize) {
+          await nav('NET-021', 'NET-021::CTA::001');
+          await gm.nav(false);
+          await visitGmPanel(gm, 'CMP-006', 'CMP-006::CTA::001');
+          await visitGmPanel(gm, 'CMP-007', 'CMP-007::CTA::003');
+          await visitGmPanel(gm, 'CMP-008', 'CMP-008::CTA::005');
+          const settings = lifecycleProjection(await gm.runtime.project(gm.c));
+          expect(settings.currentCapacity).toBe(1);
+          await gm.send(
+            campaignLifecycleGmRequest(settings, 'CMP-014::CTA::002', randomUUID(), {
+              newCapacity: 2,
+            }),
+          );
+          expect(gm.sent[0]?.messageType).toBe('command.result');
+          const reopened = openPersistenceDatabase(h.db.name);
+          try {
+            const history = admissionDecisionStorage.readHistory(
+              reopened,
+              gm.scope,
+              h.validate,
+              rules,
+            );
+            expect(history.checkpoint.stateRevision).toBe(packet.campaignRevision + 1);
+            expect(history.imported?.active).toBeNull();
+            expect(history.imported?.batches.get(packet.admissionBatchId)?.proposalOrNull).toEqual(
+              proposal,
+            );
+          } finally {
+            reopened.close();
+          }
+          await p.restart();
+          current = await waitFor('NET-027');
+          const refreshed = current.importedRecipient.admissionOrNull!;
+          expect(refreshed.proposalOrNull).toEqual(proposal);
+          expect(refreshed).toMatchObject({
+            campaignRevision: packet.campaignRevision + 1,
+            capacityRecheck: {
+              activePlayerCapacity: 2,
+              evaluatedCampaignRevision: packet.campaignRevision + 1,
+            },
+          });
+        }
+        const decline = importBrowserCommand(
+          'NET-027::CTA::004',
+          randomUUID(),
+          vector(current),
+          p.payload(),
+        );
+        await p.send(decline);
+        const declined = (await waitFor('NET-007')).importedRecipient.admissionOrNull!;
+        expect(declined).toMatchObject({
+          result: 'PLAYER_DECLINED',
+          gmReasonOrNull: null,
+          playerDecisionOrNull: {
+            decision: 'DECLINE',
+            capacityProofOrNull: null,
+            controllerProofOrNull: null,
+          },
+        });
+        expect(h.db.prepare('SELECT * FROM master_admission_controller').all()).toEqual([]);
+        expect(copies()).toMatchObject([
+          {
+            campaign_character_id: campaignCharacterId,
+            source_uuid: sourceUuid,
+            lifecycle_state: 'DECLINED',
+          },
+        ]);
+        await p.restart([decline.commandId]);
+        expect((await waitFor('NET-007')).importedRecipient.admissionOrNull).toEqual(declined);
+        return;
+      }
+      const presented = p.payload();
+      if (outcome === 'ACTIVE') {
+        const collision = importBrowserCommand(
+          'NET-027::CTA::003',
+          packet.admissionBatchId,
+          vector(review),
+          presented,
+        );
+        const changes = () =>
+          [p.db, h.db].map((db) => db.prepare('SELECT total_changes() AS n').get());
+        const before = changes();
+        await p.send(collision);
+        expect(p.sent[0]).toMatchObject({
+          messageType: 'command.refusal',
+          commandId: packet.admissionBatchId,
+        });
+        expect(readLocalRecipient(p.db, p.scope()).pending).toBeNull();
+        expect(changes()).toEqual(before);
+      }
+      const accept = importBrowserCommand(
+        'NET-027::CTA::003',
+        randomUUID(),
+        vector(review),
+        presented,
+      );
+      await p.send(accept);
+      const admitted = (await waitFor('NET-006')).importedRecipient.admissionOrNull!;
+      expect(admitted.lobbyOrNull?.selectedCopy).toMatchObject({
+        campaignCharacterId,
+        admissionBatchId,
+        lifecycleState: outcome,
+        controller: {
+          deviceId: address.controllingDeviceId,
+          inputLaneId: address.controllerSeat,
+          localControllerSeatId: address.controllerSeat,
+        },
+      });
+      const terminal = copies();
+      expect(terminal).toMatchObject([
+        { campaign_character_id: campaignCharacterId, lifecycle_state: outcome },
+      ]);
+      expect(admitted.lobbyOrNull?.includedCampaignCharacterIds).toEqual(
+        outcome === 'ACTIVE' ? [campaignCharacterId] : [],
+      );
+      expect(readCampaignAdmissionAvailability(h.db, gm.scope, h.validate, rules)).toMatchObject({
+        occupiedCampaignPlaceCount: 1,
+        activePcCount: outcome === 'ACTIVE' ? 1 : 0,
+        importedSources: [{ sourceUuid, ownerDeviceId: address.controllingDeviceId }],
+      });
+      const history = admissionDecisionStorage.readHistory(h.db, gm.scope, h.validate, rules);
+      const controller = {
+        ...admitted.lobbyOrNull!.selectedCopy.controller,
+        campaignCharacterId: randomUUID(),
+      };
+      const proposed = [{ sheet: proposal.fullCampaignCopyDiffs[0].afterSheet }];
+      expect(() => planPlacement(history, proposal, proposed, [controller], randomUUID)).toThrow(
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect(() =>
+        planPlacement(
+          history,
+          proposal,
+          proposed,
+          [{ ...controller, deviceId: randomUUID() }],
+          randomUUID,
+        ),
+      ).toThrow('CAPACITY_EXCEEDED');
+      await p.restart([accept.commandId]);
+      expect(
+        (await waitFor('NET-006')).importedRecipient.admissionOrNull?.playerDecisionOrNull,
+      ).toEqual(admitted.playerDecisionOrNull);
+      expect(p.sent.at(-1)).toMatchObject({
+        presentation: {
+          base: {
+            availableActionKeys:
+              outcome === 'ACTIVE'
+                ? ['NET-006::CTA::001', 'NET-006::CTA::003']
+                : ['NET-006::CTA::001'],
+          },
+        },
+      });
+      if (outcome === 'ACTIVE') {
+        const lobby = admitted.lobbyOrNull!;
+        const ledger = () =>
+          h.db
+            .prepare("SELECT * FROM campaign_lobby_event WHERE kind='READY' ORDER BY command_id")
+            .all();
+        const local = () => readLocalRecipient(p.db, p.scope());
+        const ready = importBrowserCommand(
+          'NET-006::CTA::003',
+          randomUUID(),
+          vector(recipientPresentationValue('NET-006', p.payload())),
+          p.payload(),
+        );
+        expect(ready.payload).toEqual({
+          campaignId: h.campaignId,
+          expectedLobbySnapshotRevision: lobby.lobbySnapshotRevision,
+          ready: true,
+        });
+        for (const fields of [
+          { controllerSeat: address.controllerSeat },
+          { expectedLobbySnapshotRevision: '0'.repeat(64) },
+          { ready: false },
+        ]) {
+          await p.send({ ...ready, payload: { ...ready.payload, ...fields } });
+          expect(p.sent).toMatchObject([{ messageType: 'command.refusal' }]);
+          expect(local().commands.has(ready.commandId)).toBe(false);
+          expect(ledger()).toHaveLength(0);
+        }
+        p.db.exec(`CREATE TEMP TRIGGER lose_ready_ack BEFORE INSERT ON local_import_recipient_event
+          WHEN json_extract(NEW.record_json,'$.event.kind')='ACK'
+          BEGIN SELECT RAISE(ABORT,'lost Ready ACK'); END;`);
+        await expect(p.send(ready)).rejects.toThrow();
+        expect(local().pending?.request).toEqual(ready);
+        const committed = ledger();
+        expect(committed).toHaveLength(1);
+        await p.restart([ready.commandId]);
+        const afterReady = await waitFor('NET-006');
+        const receipt = local().receipts.get(ready.commandId)!;
+        expect(receipt.result).toMatchObject({
+          acknowledgement: {
+            kind: 'READY',
+            receipt: {
+              workflowCommandId: 'UI-CMD-CAMPAIGN-READY-SET',
+              commandId: ready.commandId,
+              ownerDeviceId: address.controllingDeviceId,
+              includedCampaignCharacterIds: [campaignCharacterId],
+              lobbySnapshotRevision: lobby.lobbySnapshotRevision,
+              readinessRevision: lobby.readinessRevision + 1,
+              ready: true,
+            },
+          },
+        });
+        expect(afterReady.importedRecipient.admissionOrNull?.lobbyOrNull).toMatchObject({
+          ready: true,
+          readinessRevision: lobby.readinessRevision + 1,
+        });
+        expect(p.sent).toMatchObject([
+          { messageType: 'command.replay', receipt },
+          { messageType: 'session.reconnect.capabilities' },
+          {
+            presentation: {
+              base: { availableActionKeys: ['NET-006::CTA::001', 'NET-006::CTA::004'] },
+            },
+          },
+        ]);
+        expect(local().pending).toBeNull();
+        expect(ledger()).toEqual(committed);
+        const cancel = importBrowserCommand(
+          'NET-006::CTA::004',
+          randomUUID(),
+          vector(afterReady),
+          p.payload(),
+        );
+        await p.send(cancel);
+        expect(p.sent[0]).toMatchObject({
+          messageType: 'command.result',
+          receipt: { commandId: cancel.commandId },
+        });
+        const afterCancel = (await waitFor('NET-006')).importedRecipient;
+        expect(afterCancel.admissionOrNull?.lobbyOrNull).toMatchObject({
+          ready: false,
+          readinessRevision: lobby.readinessRevision + 2,
+          lobbySnapshotRevision: lobby.lobbySnapshotRevision,
+        });
+        const cancelled = ledger();
+        expect(cancelled).toHaveLength(2);
+        await p.restart([ready.commandId]);
+        expect(p.sent[0]).toMatchObject({ messageType: 'command.replay', receipt });
+        expect((await waitFor('NET-006')).importedRecipient).toEqual(afterCancel);
+        expect(ledger()).toEqual(cancelled);
+      }
+      expect(copies()).toEqual(terminal);
+      expect(h.db.prepare('SELECT * FROM master_admission_controller').all()).toHaveLength(1);
+      expect(h.db.prepare('SELECT * FROM hosted_device_request').all()).toEqual([]);
+      h.db
+        .prepare('UPDATE master_admission_event SET signature=? WHERE command_id=?')
+        .run('0'.repeat(88), publish.commandId);
+      await expect(view()).rejects.toThrow();
+    },
+  };
+  it.each(importOutcomes)(
+    'preserves a MASTER_IMPORT claim through review, receipt loss and restart: %s',
+    (outcome) => importFlow.run(outcome),
+    120000,
+  );
+  describe.each(['MIXED', 'TWO_ACTIVE'] as const)(
+    'MASTER_IMPORT sharing a device with %s',
+    (kind) => {
+      const mixed = kind === 'MIXED';
+      const suite = createAdmissionScenario(kind, undefined, mixed ? 2 : 3);
+      it(
+        mixed
+          ? 'recovers the owner and an interrupted registration after CMP-014 lowers the limit below occupied places'
+          : 'shows the full Ready set to a blocked third seat without exposing the other sheets',
+        async () => {
+          await importFlow.run(mixed ? 'OVER_LIMIT' : 'BLOCKED_SIBLING', await suite.importSite());
+        },
+        180000,
+      );
+    },
+  );
+
   it('replays the exact empty-seat return on a new socket after the old reconnect closes', async () => {
     const h = await host();
     const p = await connectedPlayer(h);
@@ -2587,7 +4451,11 @@ type SubmittedSite = {
   requestId: string;
   resumeGmQueue?: () => Promise<ReturnType<typeof gmClient>>;
 };
-function createAdmissionScenario(scenario: AdmissionScenario, existing?: () => SubmittedSite) {
+function createAdmissionScenario(
+  scenario: AdmissionScenario,
+  existing?: () => SubmittedSite,
+  capacity?: number,
+) {
   let h: Awaited<ReturnType<typeof host>>,
     p: Awaited<ReturnType<typeof client>>,
     gm: Awaited<ReturnType<typeof gmClient>>,
@@ -2653,7 +4521,7 @@ function createAdmissionScenario(scenario: AdmissionScenario, existing?: () => S
     });
   };
   beforeEach(async () => {
-    h = existing ? existing().h : await host();
+    h = existing ? existing().h : await host(capacity === undefined ? {} : { capacity });
   });
   beforeEach(async () => {
     p = existing ? existing().p : await connectedPlayer(h, twoSources);
@@ -2952,6 +4820,36 @@ function createAdmissionScenario(scenario: AdmissionScenario, existing?: () => S
     // Later recovery/fault assertions retain their separate 30s scenario budget.
     if (!existing) await p.restart();
   }, 30000);
+  const acceptPreparedSeats = async () => {
+    const owner = p.payload();
+    await p.send({
+      messageType: 'command.request',
+      protocolVersion: 1,
+      commandKind: 'workflow-command',
+      role: 'player',
+      commandId: randomUUID(),
+      workflowCommandId: 'UI-CMD-ADMISSION-PLAYER-DECIDE',
+      expectedRevisions: vector(p.state()),
+      payload: {
+        contextId: p.c.contextId!,
+        networkScopeId: p.scope().networkScopeId,
+        campaignId: h.campaignId,
+        requestId,
+        admissionBatchId: owner['admissionBatchId']!,
+        proposalRevision: owner['proposalRevision']!,
+        proposalChecksum: owner['proposalChecksum']!,
+        expectedCampaignRevision: owner['campaignRevisionOrNull']!,
+        decision: 'ACCEPT',
+      },
+    });
+    expect(p.sent[0]?.messageType).toBe('command.result');
+    const admission = readLocalAdmission(p.db, p.scope(), requestId)!;
+    expect(admission.receiptOrNull!.copies.map((c) => c.lifecycleState)).toEqual([
+      'ACTIVE',
+      scenario === 'TWO_ACTIVE' ? 'ACTIVE' : 'PROPOSED',
+    ]);
+    return admission;
+  };
   const preparedTabs = (firstTargetViewAtAck = false) => {
     const suiteName = firstTargetViewAtAck
       ? 'first target view at ACK'
@@ -2970,33 +4868,7 @@ function createAdmissionScenario(scenario: AdmissionScenario, existing?: () => S
           return m.presentation.base.roleFilteredPayload;
         };
         beforeEach(async () => {
-          const owner = p.payload();
-          await p.send({
-            messageType: 'command.request',
-            protocolVersion: 1,
-            commandKind: 'workflow-command',
-            role: 'player',
-            commandId: randomUUID(),
-            workflowCommandId: 'UI-CMD-ADMISSION-PLAYER-DECIDE',
-            expectedRevisions: vector(p.state()),
-            payload: {
-              contextId: p.c.contextId!,
-              networkScopeId: p.scope().networkScopeId,
-              campaignId: h.campaignId,
-              requestId,
-              admissionBatchId: owner['admissionBatchId']!,
-              proposalRevision: owner['proposalRevision']!,
-              proposalChecksum: owner['proposalChecksum']!,
-              expectedCampaignRevision: owner['campaignRevisionOrNull']!,
-              decision: 'ACCEPT',
-            },
-          });
-          expect(p.sent[0]?.messageType).toBe('command.result');
-          const admission = readLocalAdmission(p.db, p.scope(), requestId)!;
-          expect(admission.receiptOrNull!.copies.map((c) => c.lifecycleState)).toEqual([
-            'ACTIVE',
-            scenario === 'TWO_ACTIVE' ? 'ACTIVE' : 'PROPOSED',
-          ]);
+          const admission = await acceptPreparedSeats();
           tabScope = admission.additionalTabs[0]!.networkScopeId;
         }, 30000);
         beforeEach(async () => {
@@ -4752,6 +6624,45 @@ function createAdmissionScenario(scenario: AdmissionScenario, existing?: () => S
       });
   };
   const results = () => {
+    if (scenario === 'REJECT' && !existing) {
+      it('registers the same session for an import after the GM rejects the ordinary batch and the player reselects', async () => {
+        const technicalSessionId = p.state().sessionOrNull!.technicalSessionId;
+        const requests = () => readGmDeviceRequestQueue(h.db, gm.scope, h.validate).requests;
+        expect(requests()).toMatchObject([
+          { requestStatus: 'IN_REVIEW', submittedRequest: { requestId, technicalSessionId } },
+        ]);
+        expect(p.payload()['gmReasonOrNull']).toBe('Нужно другое снаряжение');
+        await p.nav('NET-007::CTA::002', 'NET-007');
+        expect(p.sent.at(-1)).toMatchObject({
+          messageType: 'projection.snapshot',
+          presentation: {
+            base: {
+              formId: 'NET-003',
+              availableActionKeys: expect.arrayContaining(['NET-003::CTA::006']) as unknown,
+            },
+          },
+        });
+        expect(p.state().sessionOrNull?.technicalSessionId).toBe(technicalSessionId);
+        const register = importBrowserCommand(
+          'NET-003::CTA::006',
+          randomUUID(),
+          vector(p.state()),
+          p.payload(),
+          'Возвращённое место',
+        );
+        await p.send(register);
+        expect(p.sent[0]).toMatchObject({
+          messageType: 'command.result',
+          receipt: { commandId: register.commandId },
+        });
+        const { address } = recipientPresentationValue('NET-003', p.payload()).importedRecipient
+          .registration;
+        expect(address.technicalSessionId).toBe(technicalSessionId);
+        expect(listImportRecipients(h.db, h.campaignId)).toEqual([address]);
+        expect(requests()).toHaveLength(1);
+        expect(h.db.prepare('SELECT * FROM campaign_character_copy').all()).toEqual([]);
+      }, 30000);
+    }
     if (scenario !== 'MIXED') {
       it('delivers the complete owner result, preserves source and recovers original decisions after SQLite reopen', async () => {
         expect(p.sent.at(-1), JSON.stringify({ sent: p.sent, errors: p.peerErrors })).toMatchObject(
@@ -5129,6 +7040,30 @@ function createAdmissionScenario(scenario: AdmissionScenario, existing?: () => S
   };
   return {
     preparedTabs,
+    async importSite() {
+      const admission = await acceptPreparedSeats();
+      if (scenario === 'TWO_ACTIVE') {
+        const owner = campaignLobbyPlayerProjectionValue(p.payload());
+        await p.send({
+          messageType: 'command.request',
+          protocolVersion: 1,
+          commandKind: 'workflow-command',
+          role: 'player',
+          commandId: randomUUID(),
+          workflowCommandId: 'UI-CMD-CAMPAIGN-READY-SET',
+          expectedRevisions: vector(owner),
+          payload: {
+            campaignId: h.campaignId,
+            expectedLobbySnapshotRevision: owner.lobby.lobbySnapshotRevision,
+            ready: true,
+          },
+        });
+        expect(p.sent[0]?.messageType).toBe('command.result');
+      }
+      p.disconnect();
+      await gmNav('NET-021', 'NET-021::CTA::001');
+      return { h, gm, copies: admission.receiptOrNull!.copies };
+    },
     ready: () => registerReadyAndPeace(({ ready }) => ready()),
     peace: () => registerReadyAndPeace(({ peace }) => peace()),
     results,

@@ -6,6 +6,8 @@ import type {
 } from '@shared/campaign-admission.js';
 import {
   admissionFullCopyDiffValue,
+  importedFullCopyDiffValue,
+  type ImportedFullCopyDiff,
   admissionLobbyBlockers,
   admissionProposalValue,
   type AdmissionFullCopyDiff,
@@ -26,6 +28,7 @@ import {
 import { deriveAdmissionMechanicalCores } from './campaign-admission-mechanics.js';
 import {
   deriveAdmissionPublishedInventory,
+  type VerifiedImportedWeaponDecision,
   type VerifiedAdmissionWeaponDecision,
 } from './campaign-admission-weapon.js';
 import {
@@ -74,7 +77,29 @@ export function deriveAdmissionFullCopyDiff(
   baseline: LocalCharacterExportBaseline,
   itemCatalog: FiveStartingPositionsCatalog,
 ): AdmissionFullCopyDiff {
-  const { source, draft, identities, reviewCopyId, campaignCharacterIdOrNull, decisions } = input,
+  return admissionFullCopyDiffValue(publicationDiff(input, baseline, itemCatalog));
+}
+type ImportedPublicationInput = Omit<
+  AdmissionCopyPublicationInput,
+  'reviewCopyId' | 'campaignCharacterIdOrNull' | 'decisions'
+> & {
+  readonly campaignCharacterIdOrNull: string;
+  readonly decisions: readonly VerifiedImportedWeaponDecision[];
+};
+export function deriveImportedFullCopyDiff(
+  input: ImportedPublicationInput,
+  baseline: LocalCharacterExportBaseline,
+  itemCatalog: FiveStartingPositionsCatalog,
+): ImportedFullCopyDiff {
+  return importedFullCopyDiffValue(publicationDiff(input, baseline, itemCatalog));
+}
+function publicationDiff(
+  input: AdmissionCopyPublicationInput | ImportedPublicationInput,
+  baseline: LocalCharacterExportBaseline,
+  itemCatalog: FiveStartingPositionsCatalog,
+) {
+  const reviewCopyIdOrNull = 'reviewCopyId' in input ? input.reviewCopyId : null;
+  const { source, draft, identities, campaignCharacterIdOrNull, decisions } = input,
     { beforeSheet: before, afterCore } = deriveAdmissionReviewMechanicalSheets(
       source,
       baseline,
@@ -86,7 +111,9 @@ export function deriveAdmissionFullCopyDiff(
     massReview: draft.massReview,
     inventoryReview: deriveAdmissionPublishedInventory(
       source,
-      reviewCopyId,
+      'reviewCopyId' in input
+        ? input.reviewCopyId
+        : { campaignCharacterId: input.campaignCharacterIdOrNull },
       identities,
       draft,
       decisions,
@@ -99,15 +126,15 @@ export function deriveAdmissionFullCopyDiff(
   const result = {
     sourceUuid: source.candidate.descriptor.sourceUuid,
     sourceSnapshotChecksum: source.candidate.descriptor.sourceChecksum,
-    reviewCopyIdOrNull: reviewCopyId,
+    reviewCopyIdOrNull,
     campaignCharacterIdOrNull,
     characterName: before.identity.name,
     beforeSheet: before,
     afterSheet: after,
     changes: admissionMechanicalChanges(before, after),
-    blockers: admissionLobbyBlockers(after, reviewCopyId, campaignCharacterIdOrNull),
+    blockers: admissionLobbyBlockers(after, reviewCopyIdOrNull, campaignCharacterIdOrNull),
   };
-  return admissionFullCopyDiffValue(result);
+  return result;
 }
 
 /** Fresh capacity and controller proofs are separate: they do not mutate this proposal. */

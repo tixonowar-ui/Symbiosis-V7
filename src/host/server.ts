@@ -436,6 +436,12 @@ import {
 import { loadSymbiontMediaCatalog } from './symbiont-media.js';
 import { createCampaignNetworkRuntime } from './campaign-network-runtime.js';
 import { loadNetworkApplicationConfig } from './network-application-config.js';
+import {
+  pendingImportSourceRequest,
+  readImportSource,
+  sendImportSource,
+} from './import-source-peer.js';
+import { requireSource } from './import-source-proof.js';
 import { createLocalNetworkPeer } from './network-local-peer.js';
 import {
   createLocalNetworkRuntime,
@@ -586,6 +592,7 @@ interface LibraryRevisionRuntime {
   readonly read: () => number;
 }
 interface NavigationDependencies {
+  readonly networkConfig: Awaited<ReturnType<typeof loadNetworkApplicationConfig>>;
   readonly candidate?: {
     readonly targetLocalOwnerId: string;
     readonly handoffId: string;
@@ -6898,6 +6905,143 @@ export function confirmedHostedContext(
   }
 }
 
+async function handleImportSource(
+  socket: WebSocket,
+  message: LocalNetworkClientMessage,
+  connection: ConnectionNavigation,
+  dependencies: NavigationDependencies,
+): Promise<boolean> {
+  if (
+    message.messageType !== 'network.import-source.read' &&
+    !(
+      message.messageType === 'command.request' &&
+      message.commandKind === 'workflow-command' &&
+      message.workflowCommandId === 'UI-CMD-IMPORT-SOURCE-PROVE'
+    )
+  )
+    return false;
+  const { vocabulary } = dependencies;
+  const local = postSaveDependencies(dependencies);
+  const current = connection.current;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  socket.once('close', abort);
+  const active = () => {
+    requireSource(
+      current &&
+        connection.current === current &&
+        connection.sessionEstablished &&
+        currentDelivery(socket) &&
+        socket.readyState === socket.OPEN &&
+        connection.network.trusted() &&
+        connection.network.transportClosed?.() === false &&
+        current.formId === 'APP-010' &&
+        current.postSaveScopeId !== undefined &&
+        current.entityLocalCharacterId !== null &&
+        connection.campaign.gmLocalContextId === null &&
+        connection.network.networkScopeId === null &&
+        !dependencies.network.ordinaryLocked(connection.network) &&
+        connection.activeLayer === null &&
+        connection.executableWorkflowCommandIds.has('UI-CMD-IMPORT-SOURCE-PROVE') &&
+        confirmedPlayerContext(current, dependencies) &&
+        characterVisibleToOwner(dependencies, current.deviceId, current.entityLocalCharacterId) &&
+        (dependencies.candidate === undefined || dependencies.candidate.stillActive()),
+    );
+    const head = loadPlayerPostSave(local, current.postSaveScopeId);
+    requireSource(
+      head.scope.entityKind === 'LOCAL_FINAL' &&
+        head.scope.entityId === current.entityLocalCharacterId &&
+        head.scope.ownerContext === 'PLAYER_LOCAL' &&
+        head.presentation['formId'] === 'APP-010',
+    );
+    return head;
+  };
+  const options = {
+    local,
+    active,
+    config: dependencies.networkConfig,
+    targetLocalOwnerId: dependencies.candidate?.targetLocalOwnerId ?? null,
+    signal: controller.signal,
+  };
+  try {
+    const head = active();
+    requireSource(validatePostSaveSource(local, head));
+    if (message.messageType === 'network.import-source.read') {
+      const view = await readImportSource(
+        options,
+        message.postSaveScopeId,
+        message.expectedRevisions,
+        message.selection,
+      );
+      active();
+      sendCheckedV3(
+        socket,
+        {
+          messageType: 'network.import-source.result',
+          protocolVersion: 3,
+          requestId: message.requestId,
+          postSaveScopeId: message.postSaveScopeId,
+          view,
+        },
+        vocabulary,
+      );
+    } else {
+      const response = await sendImportSource(options, message);
+      active();
+      sendChecked(
+        socket,
+        response.replayed ? commandReplay(response.receipt) : commandResult(response.receipt),
+        vocabulary,
+      );
+    }
+  } catch {
+    if (message.messageType === 'network.import-source.read') {
+      sendCheckedV3(
+        socket,
+        {
+          messageType: 'network.import-source.result',
+          protocolVersion: 3,
+          requestId: message.requestId,
+          postSaveScopeId: message.postSaveScopeId,
+          view: null,
+        },
+        vocabulary,
+      );
+    } else {
+      // An interrupted COMMIT may already have reached the other installation. A negative
+      // receipt would be false. The author can resume the same proof from the durable outbox.
+      if (
+        pendingImportSourceRequest(options, message) &&
+        typeof message.payload['postSaveScopeId'] === 'string'
+      )
+        sendCheckedV3(
+          socket,
+          {
+            messageType: 'network.import-source.result',
+            protocolVersion: 3,
+            requestId: message.commandId,
+            postSaveScopeId: message.payload['postSaveScopeId'],
+            view: null,
+          },
+          vocabulary,
+        );
+      else
+        sendChecked(
+          socket,
+          commandRefusal(
+            message.commandId,
+            { code: 'GUARD_REJECTED' },
+            currentNavigationRevisions(connection, dependencies),
+          ),
+          vocabulary,
+        );
+    }
+  } finally {
+    socket.off('close', abort);
+  }
+  return true;
+}
+
 async function handleFrame(
   socket: WebSocket,
   data: RawData,
@@ -6924,6 +7068,12 @@ async function handleFrame(
       if (await binding.runtime.handle(binding.client, message)) return true;
       const authority = binding.runtime.authority(binding.client);
       if (!currentDelivery(socket)) return true;
+      if (
+        (authority.role === 'LEGACY' ||
+          (authority.role === 'CANDIDATE' && authority.networkScopeIdOrNull === null)) &&
+        (await handleImportSource(socket, message, connection, dependencies))
+      )
+        return true;
       if (authority.role === 'CANDIDATE' && authority.networkScopeIdOrNull === null) {
         if (
           (message.messageType === 'navigation.form-action' &&
@@ -7554,6 +7704,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
     > & { commandJournal: CommandJournal }
   >();
   const dependencies: NavigationDependencies = {
+    networkConfig,
     network: localNetwork,
     campaignCreation,
     gmNetwork,
@@ -7624,6 +7775,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
           return role === 'LEGACY' || role === 'CANDIDATE' || role === 'PLAYER';
         },
         transportClosed: () => socket.readyState !== socket.OPEN || request.raw.socket.destroyed,
+        retireImport: () => socket.close(1011, 'Import authority unavailable'),
       },
       campaign: {
         gmLocalContextId: null,

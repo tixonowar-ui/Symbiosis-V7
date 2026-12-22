@@ -18,6 +18,7 @@ import {
 import { wireCodecPrimitives as w } from '@shared/wire-codec.js';
 import {
   ADMISSION_GM_WORKFLOW_IDS,
+  importedViewValues,
   admissionGmProjectionValue,
   isAdmissionGmForm,
   isAdmissionOwnerForm,
@@ -32,6 +33,9 @@ import {
 } from '@shared/campaign-admission-proposal.js';
 import {
   admissionGmClientBindingValue,
+  importedBinding,
+  type ImportedEdit,
+  type ImportedReviewBinding,
   admissionGmViewValuesValue,
   type AdmissionGmClientV3Message,
   type AdmissionGmViewValues,
@@ -51,6 +55,11 @@ export type AdmissionBrowserRequest = WorkflowCommandRequestMessage<
   (typeof ADMISSION_GM_WORKFLOW_IDS)[number]
 >;
 export type AdmissionBrowserEdit =
+  | {
+      readonly kind: 'IMPORTED';
+      readonly binding: ImportedReviewBinding;
+      readonly values: ImportedEdit;
+    }
   | { readonly kind: 'VIEW'; readonly values: AdmissionGmViewValues }
   | {
       readonly kind: 'REVIEW';
@@ -274,6 +283,37 @@ export function admissionBrowserDraft(
   id: string,
 ): AdmissionGmClientV3Message {
   const active = source.layers.at(-1) ?? source;
+  if (edit.kind === 'IMPORTED') {
+    const form = active.formId,
+      p = active.projection;
+    if (form === 'NET-017') {
+      const entries = r.list(p['importedReviews'], '$.importedReviews');
+      if (
+        edit.values.kind !== 'OPEN' ||
+        !entries.some((row) => admissionJsonEqual(importedBinding(row), edit.binding))
+      )
+        throw new Error('Claimed review unavailable');
+    } else if (
+      !isAdmissionGmForm(form) ||
+      p['admissionOrigin'] !== 'MASTER_IMPORT' ||
+      !p['editable'] ||
+      !admissionJsonEqual(importedBinding(p), edit.binding)
+    ) {
+      throw new Error('Imported review editing unavailable');
+    }
+    return {
+      messageType: 'network.admission-view.replace',
+      protocolVersion: 3,
+      draftUpdateId: id,
+      admissionOrigin: 'MASTER_IMPORT',
+      contextId: r.uuid(p['contextId'], '$.contextId'),
+      campaignId: r.uuid(p['campaignId'], '$.campaignId'),
+      sourceFormId: form,
+      expectedRevisions: source.revisions,
+      ...edit.binding,
+      values: edit.values,
+    };
+  }
   if (!isAdmissionGmForm(active.formId)) throw new Error('Admission form is unavailable');
   const p = admissionGmProjectionValue(active.formId, active.projection),
     common = {
@@ -284,6 +324,7 @@ export function admissionBrowserDraft(
       admissionBatchId: p.admissionBatchId,
       expectedRevisions: source.revisions,
     };
+  if (p.reviewRevisionOrNull === null) throw new Error('Ordinary review unavailable');
   if (edit.kind === 'VIEW')
     return {
       ...common,
@@ -311,6 +352,43 @@ export function admissionDraftDestinationMatches(
 ): boolean {
   const active = next.layers.at(-1) ?? next,
     before = source.layers.at(-1) ?? source;
+  if ('admissionOrigin' in request) {
+    const p = active.projection,
+      values = request.values;
+    const change =
+      values.kind === 'EDIT' || values.kind === 'ALLOCATE_GROUP' || values.kind === 'ALLOCATE_ITEM';
+    if (
+      active.formId !== (values.kind === 'OPEN' ? 'NET-018' : request.sourceFormId) ||
+      p['admissionOrigin'] !== 'MASTER_IMPORT' ||
+      !admissionJsonEqual(importedBinding(p), {
+        ...importedBinding(request),
+        proposalRevision: request.proposalRevision + (change ? 1 : 0),
+      })
+    )
+      return false;
+    if (values.kind === 'OPEN') return p['editable'] === true;
+    if (values.kind === 'EDIT') return admissionJsonEqual(p['reviewDraft'], values.inputs);
+    if (values.kind === 'REASON') return p['reason'] === values.reason;
+    if (values.kind === 'WEAPON_DRAFT')
+      return admissionJsonEqual(p['weaponDraftOrNull'], values.input);
+    const field = values.kind === 'ALLOCATE_ITEM' ? 'reviewItemIdentities' : 'groupDraftIds',
+      a = before.projection[field],
+      b = p[field];
+    if (
+      !Array.isArray(a) ||
+      !Array.isArray(b) ||
+      b.length !== a.length + 1 ||
+      !a.every((v, i) => admissionJsonEqual(v, b[i]))
+    )
+      return false;
+    if (values.kind === 'ALLOCATE_GROUP')
+      return typeof b.at(-1) === 'string' && !a.includes(b.at(-1));
+    const added = b.at(-1) as JsonObject;
+    return (
+      added['sourceEntryIdOrNull'] === null &&
+      !a.some((value) => (value as JsonObject)['reviewItemId'] === added['reviewItemId'])
+    );
+  }
   if (
     active.formId !== request.sourceFormId ||
     active.projection['admissionBatchId'] !== request.admissionBatchId
@@ -403,18 +481,32 @@ export function admissionBrowserCommand(
   } else {
     if (!isAdmissionGmForm(active.formId)) return null;
     const p = admissionGmProjectionValue(active.formId, active.projection);
-    const common = {
-      contextId: p.contextId,
-      campaignId: p.campaignId,
-      admissionBatchId: p.admissionBatchId,
-      reviewRevision: p.reviewRevisionOrNull,
-    };
+    const imported = p['admissionOrigin'] === 'MASTER_IMPORT';
+    const common: JsonObject = imported
+      ? {
+          contextId: p.contextId,
+          campaignId: p.campaignId,
+          ...importedBinding(p),
+          admissionOrigin: 'MASTER_IMPORT',
+        }
+      : {
+          contextId: p.contextId,
+          campaignId: p.campaignId,
+          admissionBatchId: p.admissionBatchId,
+          reviewRevision: p.reviewRevisionOrNull,
+        };
     if (active.formId === 'GM-019' && action === 'GM-019::CTA::005') {
-      const values = admissionGmViewValuesValue(p['viewValues']);
+      const values = imported
+        ? importedViewValues(p['viewValues'])
+        : admissionGmViewValuesValue(p['viewValues']);
       if (values.weaponDraftOrNull === null) return null;
       workflow = 'UI-CMD-GM-WEAPON-REQUEST-RESOLVE';
       payload = w.jsonObject(
-        { ...common, reviewCopyId: p.selectedReviewCopyId, input: values.weaponDraftOrNull },
+        {
+          ...common,
+          ...(imported ? {} : { reviewCopyId: p.selectedReviewCopyId }),
+          input: values.weaponDraftOrNull,
+        },
         '$.payload',
       );
     } else if (
@@ -443,7 +535,8 @@ export function admissionBrowserCommand(
     expectedRevisions: snapshot.revisions,
     payload,
   } as const;
-  if (workflow !== 'UI-CMD-ADMISSION-REVIEW-OPEN') admissionGmClientBindingValue(request);
+  if (workflow !== 'UI-CMD-ADMISSION-REVIEW-OPEN' && payload['admissionOrigin'] !== 'MASTER_IMPORT')
+    admissionGmClientBindingValue(request);
   return request;
 }
 const same = (a: unknown, b: unknown, path: string) => {
@@ -468,7 +561,11 @@ export function admissionBrowserReceipt(
   same(
     v.actorVisibilityRevision,
     expected.actorVisibilityRevision +
-      (request.workflowCommandId === 'UI-CMD-ADMISSION-GM-ACCEPT' ? 1 : 0),
+      (request.workflowCommandId === 'UI-CMD-ADMISSION-GM-ACCEPT' ||
+      (request.workflowCommandId === 'UI-CMD-ADMISSION-GM-REJECT' &&
+        request.payload['admissionOrigin'] === 'MASTER_IMPORT')
+        ? 1
+        : 0),
     '$.revisions.actorVisibilityRevision',
   );
   const active = source.layers.at(-1) ?? source;
@@ -478,6 +575,24 @@ export function admissionBrowserReceipt(
   same(result['campaignId'], request.payload['campaignId'], '$.campaignId');
   r.uuid(result['admissionBatchId'], '$.admissionBatchId');
   r.text(result['timestamp'], '$.timestamp');
+  if (request.payload['admissionOrigin'] === 'MASTER_IMPORT') {
+    r.exact(
+      result,
+      'workflowCommandId contextId campaignId admissionBatchId candidateId ownerClaimReceiptId campaignCharacterId proposalRevision admissionOrigin timestamp proposalChecksumOrNull reasonOrNull campaignCharacterIds',
+      '$.result',
+    );
+    same(result['admissionOrigin'], 'MASTER_IMPORT', '$.admissionOrigin');
+    same(importedBinding(result), importedBinding(request.payload), '$.binding');
+    same(importedBinding(result), importedBinding(active.projection), '$.binding');
+    same(result['campaignCharacterIds'], [result['campaignCharacterId']], '$.campaignCharacterIds');
+    same(
+      result['proposalChecksumOrNull'],
+      request.payload['previewChecksumOrNull'] ?? null,
+      '$.checksum',
+    );
+    same(result['reasonOrNull'], request.payload['reasonOrNull'] ?? null, '$.reason');
+    return value;
+  }
   if (request.workflowCommandId === 'UI-CMD-ADMISSION-REVIEW-OPEN') {
     r.exact(
       result,

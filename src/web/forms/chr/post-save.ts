@@ -29,6 +29,19 @@ import {
 import { creationValidationPublicText, startingPropertyFields } from './creation-validation.js';
 import { decodeFiveStartingPositionSnapshots } from './five-starting-positions.js';
 
+import type {
+  ImportSourcePreview,
+  ImportSourceSelection,
+  ImportSourceView,
+} from '@shared/wire-v3-protocol.js';
+export type SourceConfirmationInput =
+  | { kind: 'READ'; selection: ImportSourceSelection | null }
+  | { kind: 'PROVE'; preview: ImportSourcePreview }
+  | { kind: 'RETRY'; confirmation: ImportSourceView['confirmations'][number] };
+export type SourceConfirmationAction = (
+  input: SourceConfirmationInput,
+) => Promise<ImportSourceView | string | null>;
+
 export const POST_SAVE_FORMS = ['CHR-026', 'CHR-039', 'CHR-040', 'APP-009', 'APP-010'] as const;
 export const LIBRARY_ROUTES = {
   'CHR-026': '/player/characters/:localCharacterId/create/chr-026',
@@ -551,6 +564,9 @@ export function expectedPostSaveActions(
           ? ['APP-010::CTA::004' as const]
           : []),
         ...(can('EXPORT') ? ['APP-010::CTA::005' as const] : []),
+        ...(capabilities.includes('UI-CMD-IMPORT-SOURCE-PROVE')
+          ? ['APP-010::CTA::006' as const]
+          : []),
         p['returnFormId'] === 'APP-004'
           ? 'APP-010::CTA::001'
           : p['returnFormId'] === 'CHR-040'

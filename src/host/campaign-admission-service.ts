@@ -1,4 +1,17 @@
+import type { ImportedReview } from '../persistence/campaign-admission-import.js';
 import { isIP } from 'node:net';
+import { verifyImportProof } from './import-source-proof.js';
+import {
+  initialInputs,
+  applyAdmissionCopyMutation,
+  verifyAdmissionCopyInputs,
+} from './campaign-admission-review.js';
+import {
+  completeAdmissionReviewInputs,
+  admissionReviewInputsValue,
+} from '../shared/campaign-admission-codec.js';
+import { deriveImportedFullCopyDiff } from './campaign-admission-proposal.js';
+import { importedProposalValue } from '../shared/campaign-admission-import.js';
 import { campaignSettingsValue } from '../shared/campaign-lifecycle.js';
 import { validateCampaignMetadata, validateCampaignMode } from './campaign-draft-validation.js';
 import { validateMasterSecretVerifier } from './campaign-secret.js';
@@ -44,13 +57,14 @@ import { admissionPendingReviewBlockers } from '../shared/campaign-admission-pro
 import {
   admissionExistingGroupIds,
   type AdmissionFullCopyDiff,
+  type ImportedFullCopyDiff,
   type AdmissionGroupLabel,
 } from '../shared/campaign-admission-proposal.js';
 import type { AdmissionGroup } from '../persistence/campaign-admission-player.js';
 
 /** Only assignments in the frozen sheets may disclose names from the verified campaign history. */
 export function admissionSelectedGroupLabels(
-  diffs: readonly AdmissionFullCopyDiff[],
+  diffs: readonly (AdmissionFullCopyDiff | ImportedFullCopyDiff)[],
   groups: readonly AdmissionGroup[],
 ): readonly AdmissionGroupLabel[] {
   return admissionExistingGroupIds(diffs).map((groupId) => {
@@ -114,6 +128,90 @@ export function createCampaignAdmissionRules(
     return result;
   };
   const rules: AdmissionPublicationRules = {
+    imported: {
+      items: catalogs.items.entries
+        .filter((entry) => entry.kind === 'CATALOGUE')
+        .map((entry) => ({ itemTypeId: entry.itemTypeIdOrStoryType, name: entry.name })),
+      open(db, claim, allocate) {
+        const source = verifyImportProof(
+          db,
+          baseline,
+          claim.documentText,
+          claim.challenge,
+          claim.proof,
+          { maxWitnessBytes },
+        );
+        const descriptor = source.candidate.descriptor;
+        if (descriptor.sourceUuid !== claim.sourceUuid)
+          throw new Error('Imported admission source differs');
+        const reviewItemIdentities = deriveAdmissionSourceProperties(source).map((p) => ({
+          reviewItemId: allocate(),
+          sourceEntryIdOrNull: p.sourceEntryId,
+        }));
+        return {
+          source,
+          copy: {
+            sourceUuid: descriptor.sourceUuid,
+            sourceSnapshotId: descriptor.sourceSnapshotId,
+            snapshotChecksum: descriptor.sourceChecksum,
+            reviewItemIdentities,
+            inputs: initialInputs(source, reviewItemIdentities),
+            weaponDecisions: [],
+          },
+        };
+      },
+      reduce(state, mutation, receiptId) {
+        const copy = applyAdmissionCopyMutation(
+          state.copy,
+          state.source,
+          mutation,
+          receiptId,
+          catalogs,
+        );
+        admissionReviewInputsValue(copy.inputs);
+        verifyAdmissionCopyInputs(copy, state.source, catalogs);
+        return copy;
+      },
+      sheets(state) {
+        return deriveAdmissionReviewMechanicalSheets(
+          state.source,
+          baseline,
+          state.copy.inputs,
+          state.copy.reviewItemIdentities,
+        );
+      },
+      proposal(state) {
+        const { campaignCharacterId, campaignId, admissionBatchId } = state.claim;
+        const diff = deriveImportedFullCopyDiff(
+          {
+            source: state.source,
+            campaignCharacterIdOrNull: campaignCharacterId,
+            identities: state.copy.reviewItemIdentities,
+            draft: completeAdmissionReviewInputs(state.copy.inputs),
+            decisions: state.copy.weaponDecisions.map((decision) => ({
+              ...decision,
+              campaignCharacterId,
+            })),
+          },
+          baseline,
+          catalogs.items,
+        );
+        const body = {
+          campaignId,
+          admissionBatchId,
+          admissionOrigin: 'MASTER_IMPORT',
+          ownerProvenance: state.ownerProvenance,
+          reviewRevisionOrNull: null,
+          proposalRevision: state.proposalRevision,
+          fullCampaignCopyDiffs: [diff],
+          blockers: diff.blockers,
+        };
+        return importedProposalValue({
+          ...body,
+          proposalChecksum: postSaveSha256(canonicalPostSaveJson(body)),
+        });
+      },
+    },
     ...(npc === undefined ? {} : { npc }),
     lifecycle: campaignLifecycleReplayRules,
     verifyInitial: (request, state) => verifyInitialAdmissionReviewState(state, sources(request)),
@@ -147,8 +245,136 @@ export function createCampaignAdmissionRules(
       });
     },
   };
+  const preview = (
+    source: ValidatedFinalAdmissionReviewSource,
+    copy: ImportedReview['copy'],
+    input: AdmissionWeaponResolutionInput,
+  ) => {
+    const requested = input.weaponReviewInput;
+    const known = copy.weaponDecisions.find((decision) => {
+      const prior = decision.input.weaponReviewInput;
+      return requested.kind === 'VALIDATED_REQUEST'
+        ? prior.kind === 'VALIDATED_REQUEST' && prior.requestId === requested.requestId
+        : prior.kind === 'ADMISSION_GRANT' && prior.reviewItemId === requested.reviewItemId;
+    });
+    if (known !== undefined) {
+      if (canonicalPostSaveJson(known.input) !== canonicalPostSaveJson(input))
+        throw new Error('admission weapon: changed terminal staged decision');
+      return {
+        beforeProfileOrNull: known.beforeProfileOrNull,
+        afterProfile: known.afterProfile,
+        reasonOrNull: known.reasonOrNull,
+      };
+    }
+    const result = deriveAdmissionWeaponResolution(
+      source,
+      catalogs.weapons,
+      copy.reviewItemIdentities,
+      copy.inputs,
+      input,
+    );
+    // A preview does not allocate a receipt. Only the mechanics cross to the renderer.
+    return {
+      beforeProfileOrNull:
+        result.beforeProfileOrNull === null
+          ? null
+          : projectAdmissionWeaponProfile(result.beforeProfileOrNull),
+      afterProfile: projectAdmissionWeaponProfile(result.afterProfile),
+      reasonOrNull: result.reasonOrNull,
+    };
+  };
+  const mechanics = (source: ValidatedFinalAdmissionReviewSource, copy: ImportedReview['copy']) => {
+    const mechanical = deriveAdmissionReviewMechanicalSheets(
+      source,
+      baseline,
+      copy.inputs,
+      copy.reviewItemIdentities,
+    );
+    const descriptor = source.candidate.descriptor;
+    const properties = deriveAdmissionSourceProperties(source);
+    const unresolvedWeapons = admissionUnresolvedWeapons(
+      properties,
+      copy.inputs.inventoryReview,
+      copy.weaponDecisions,
+    );
+    const missing = [
+      ...(copy.inputs.groupAssignmentOrNull === null ? ['GROUP_REQUIRED'] : []),
+      ...(copy.inputs.locationAssignmentOrNull === null ? ['LOCATION_REQUIRED'] : []),
+      ...unresolvedWeapons.requestIds.map(() => 'WEAPON_REQUEST_REQUIRED'),
+      ...unresolvedWeapons.reviewItemIds.map(() => 'WEAPON_PROFILE_REQUIRED'),
+    ];
+    return {
+      sourceUuid: copy.sourceUuid,
+      sourceSnapshotId: copy.sourceSnapshotId,
+      snapshotChecksum: copy.snapshotChecksum,
+      ...mechanical,
+      inputs: structuredClone(copy.inputs),
+      provenance: {
+        registryVersion: baseline.registryVersion,
+        catalogVersion: baseline.catalogVersion,
+        builtAgainstTuple: baseline.builtAgainstTuple,
+        sourceUuid: descriptor.sourceUuid,
+        sourceSnapshotId: descriptor.sourceSnapshotId,
+        sourceChecksum: descriptor.sourceChecksum,
+        metadataRevision: descriptor.metadataRevision,
+        finalSnapshotVersion: descriptor.finalSnapshotVersion,
+      },
+      naturalRolls: localCreationRandomReceipts(source.checkpoint),
+      reviewItemIdentities: structuredClone(copy.reviewItemIdentities),
+      weaponRequests: properties.flatMap((property) => {
+        if (property.weaponRequestOrNull === null) return [];
+        const stage = source.checkpoint.weaponProfileStage,
+          proof = stage?.records.at(-1)?.proofOrNull;
+        if (stage?.kind !== 'FORMULA' || proof == null)
+          throw new Error('admission presentation: validated request proof is missing');
+        const witness = wireCodecPrimitives.record(proof['commonWitness'], '$.commonWitness');
+        const witnessNumber = (key: string): number => {
+          const value = witness[key];
+          if (typeof value !== 'number' || !Number.isFinite(value))
+            throw new Error('admission presentation: validated witness number is missing');
+          return value;
+        };
+        return [
+          {
+            ...property.weaponRequestOrNull,
+            proposedWeaponProfile: property.weaponProfileOrNull,
+            commonWitness: {
+              L: witnessNumber('L'),
+              Lw: witnessNumber('Lw'),
+              Ls: witnessNumber('Ls'),
+            },
+            decisionOrNull:
+              copy.weaponDecisions.find((decision) => {
+                const input = decision.input.weaponReviewInput;
+                return (
+                  input.kind === 'VALIDATED_REQUEST' &&
+                  input.requestId === property.weaponRequestOrNull?.requestId
+                );
+              }) ?? null,
+          },
+        ];
+      }),
+      unresolvedWeapons,
+      missing,
+    };
+  };
   return {
     rules,
+    importedPresentation: (state: ImportedReview) => {
+      const copy = mechanics(state.source, state.copy);
+      return {
+        ...copy,
+        reviewCopyId: null,
+        blockers: admissionPendingReviewBlockers(
+          copy.inputs,
+          null,
+          state.claim.campaignCharacterId,
+        ),
+        preview: state.weaponDraftOrNull
+          ? preview(state.source, state.copy, state.weaponDraftOrNull)
+          : null,
+      };
+    },
     catalogs: {
       items: catalogs.items.entries
         .filter((item) => item.kind === 'CATALOGUE')
@@ -180,38 +406,7 @@ export function createCampaignAdmissionRules(
         source = sources(review.request)[index];
       if (copy === undefined || source === undefined)
         throw new Error('admission weapon: unknown review copy');
-      const requested = input.weaponReviewInput;
-      const known = copy.weaponDecisions.find((decision) => {
-        const prior = decision.input.weaponReviewInput;
-        return requested.kind === 'VALIDATED_REQUEST'
-          ? prior.kind === 'VALIDATED_REQUEST' && prior.requestId === requested.requestId
-          : prior.kind === 'ADMISSION_GRANT' && prior.reviewItemId === requested.reviewItemId;
-      });
-      if (known !== undefined) {
-        if (canonicalPostSaveJson(known.input) !== canonicalPostSaveJson(input))
-          throw new Error('admission weapon: changed terminal staged decision');
-        return {
-          beforeProfileOrNull: known.beforeProfileOrNull,
-          afterProfile: known.afterProfile,
-          reasonOrNull: known.reasonOrNull,
-        };
-      }
-      const result = deriveAdmissionWeaponResolution(
-        source,
-        catalogs.weapons,
-        copy.reviewItemIdentities,
-        copy.inputs,
-        input,
-      );
-      // A preview does not allocate a receipt. Only the mechanics cross to the renderer.
-      return {
-        beforeProfileOrNull:
-          result.beforeProfileOrNull === null
-            ? null
-            : projectAdmissionWeaponProfile(result.beforeProfileOrNull),
-        afterProfile: projectAdmissionWeaponProfile(result.afterProfile),
-        reasonOrNull: result.reasonOrNull,
-      };
+      return preview(source, copy, input);
     },
     /** Private projection input: never export the validated checkpoints or their witnesses. */
     reviewPresentation: (review: AdmissionReviewRead) => {
@@ -226,80 +421,10 @@ export function createCampaignAdmissionRules(
           source.candidate.descriptor.sourceChecksum !== copy.snapshotChecksum
         )
           throw new Error('admission presentation: immutable source order differs');
-        const mechanical = deriveAdmissionReviewMechanicalSheets(
-          source,
-          baseline,
-          copy.inputs,
-          copy.reviewItemIdentities,
-        );
-        const descriptor = source.candidate.descriptor;
-        const properties = deriveAdmissionSourceProperties(source);
-        const unresolvedWeapons = admissionUnresolvedWeapons(
-          properties,
-          copy.inputs.inventoryReview,
-          copy.weaponDecisions,
-        );
-        const missing = [
-          ...(copy.inputs.groupAssignmentOrNull === null ? ['GROUP_REQUIRED'] : []),
-          ...(copy.inputs.locationAssignmentOrNull === null ? ['LOCATION_REQUIRED'] : []),
-          ...unresolvedWeapons.requestIds.map(() => 'WEAPON_REQUEST_REQUIRED'),
-          ...unresolvedWeapons.reviewItemIds.map(() => 'WEAPON_PROFILE_REQUIRED'),
-        ];
         return {
+          ...mechanics(source, copy),
           reviewCopyId: copy.reviewCopyId,
-          sourceUuid: copy.sourceUuid,
-          sourceSnapshotId: copy.sourceSnapshotId,
-          snapshotChecksum: copy.snapshotChecksum,
-          ...mechanical,
-          inputs: structuredClone(copy.inputs),
           blockers: admissionPendingReviewBlockers(copy.inputs, copy.reviewCopyId),
-          provenance: {
-            registryVersion: baseline.registryVersion,
-            catalogVersion: baseline.catalogVersion,
-            builtAgainstTuple: baseline.builtAgainstTuple,
-            sourceUuid: descriptor.sourceUuid,
-            sourceSnapshotId: descriptor.sourceSnapshotId,
-            sourceChecksum: descriptor.sourceChecksum,
-            metadataRevision: descriptor.metadataRevision,
-            finalSnapshotVersion: descriptor.finalSnapshotVersion,
-          },
-          naturalRolls: localCreationRandomReceipts(source.checkpoint),
-          reviewItemIdentities: structuredClone(copy.reviewItemIdentities),
-          weaponRequests: properties.flatMap((property) => {
-            if (property.weaponRequestOrNull === null) return [];
-            const stage = source.checkpoint.weaponProfileStage,
-              proof = stage?.records.at(-1)?.proofOrNull;
-            if (stage?.kind !== 'FORMULA' || proof == null)
-              throw new Error('admission presentation: validated request proof is missing');
-            const witness = wireCodecPrimitives.record(proof['commonWitness'], '$.commonWitness');
-            const witnessNumber = (key: string): number => {
-              const value = witness[key];
-              if (typeof value !== 'number' || !Number.isFinite(value))
-                throw new Error('admission presentation: validated witness number is missing');
-              return value;
-            };
-            return [
-              {
-                ...property.weaponRequestOrNull,
-                proposedWeaponProfile: property.weaponProfileOrNull,
-                commonWitness: {
-                  L: witnessNumber('L'),
-                  Lw: witnessNumber('Lw'),
-                  Ls: witnessNumber('Ls'),
-                },
-                decisionOrNull:
-                  copy.weaponDecisions.find((decision) => {
-                    const input = decision.input.weaponReviewInput;
-                    return (
-                      input.kind === 'VALIDATED_REQUEST' &&
-                      input.requestId === property.weaponRequestOrNull?.requestId
-                    );
-                  }) ?? null,
-              },
-            ];
-          }),
-          unresolvedWeapons,
-          missing,
         };
       });
       return {

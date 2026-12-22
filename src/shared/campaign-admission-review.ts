@@ -123,7 +123,45 @@ export interface AdmissionGmViewReplaceV3Message {
   readonly expectedRevisions: RevisionVector;
   readonly values: AdmissionGmViewValues;
 }
-export type AdmissionGmClientV3Message = AdmissionGmEditV3Message | AdmissionGmViewReplaceV3Message;
+export interface ImportedReviewBinding {
+  readonly admissionBatchId: string;
+  readonly candidateId: string;
+  readonly campaignCharacterId: string;
+  readonly ownerClaimReceiptId: string;
+  readonly proposalRevision: number;
+}
+export type ImportedEdit =
+  | { kind: 'OPEN'; actionKey: 'NET-017::CTA::001' }
+  | { kind: 'EDIT'; inputs: AdmissionReviewInputs }
+  | { kind: 'ALLOCATE_ITEM' }
+  | { kind: 'ALLOCATE_GROUP' }
+  | { kind: 'REASON'; reason: string }
+  | { kind: 'WEAPON_DRAFT'; input: AdmissionWeaponResolutionInput };
+export interface ImportedDraftRequest extends ImportedReviewBinding {
+  readonly messageType: 'network.admission-view.replace';
+  readonly protocolVersion: 3;
+  readonly admissionOrigin: 'MASTER_IMPORT';
+  readonly draftUpdateId: string;
+  readonly contextId: string;
+  readonly campaignId: string;
+  readonly expectedRevisions: RevisionVector;
+  readonly sourceFormId: 'NET-017' | AdmissionGmViewFormId;
+  readonly values: ImportedEdit;
+}
+export const IMPORTED_BINDING_KEYS =
+  'admissionBatchId candidateId campaignCharacterId ownerClaimReceiptId proposalRevision';
+export function importedBinding(value: unknown): ImportedReviewBinding {
+  const row = wireCodecPrimitives.record(value, '$.binding');
+  return {
+    admissionBatchId: uuid(row['admissionBatchId'], '$.batch'),
+    candidateId: uuid(row['candidateId'], '$.candidate'),
+    campaignCharacterId: uuid(row['campaignCharacterId'], '$.copy'),
+    ownerClaimReceiptId: uuid(row['ownerClaimReceiptId'], '$.ownerClaim'),
+    proposalRevision: integer(row['proposalRevision'], '$.proposalRevision', 1),
+  };
+}
+export type AdmissionGmClientV3Message =
+  AdmissionGmEditV3Message | AdmissionGmViewReplaceV3Message | ImportedDraftRequest;
 interface AdmissionGmDraftCorrelation {
   readonly protocolVersion: 3;
   readonly draftUpdateId: string;
@@ -149,6 +187,49 @@ export type AdmissionGmHostV3Message =
     });
 export function admissionGmClientValue(value: unknown, path = '$'): AdmissionGmClientV3Message {
   const raw = wireCodecPrimitives.record(value, path);
+  if (raw['admissionOrigin'] === 'MASTER_IMPORT') {
+    const row = exact(
+      raw,
+      IMPORTED_BINDING_KEYS +
+        ' messageType protocolVersion draftUpdateId contextId campaignId sourceFormId expectedRevisions admissionOrigin values',
+      path,
+    );
+    importedBinding(row);
+    wireCodecPrimitives.literal(row['messageType'], 'network.admission-view.replace', path);
+    wireCodecPrimitives.literal(row['protocolVersion'], 3, path);
+    text(row['draftUpdateId'], path);
+    uuid(row['contextId'], path);
+    uuid(row['campaignId'], path);
+    wireCodecPrimitives.revisions(row['expectedRevisions'], path);
+    const form = oneOf(row['sourceFormId'], [...ADMISSION_GM_VIEW_FORM_IDS, 'NET-017'], path);
+    const input = wireCodecPrimitives.record(row['values'], path);
+    switch (input['kind']) {
+      case 'OPEN':
+        exact(input, 'kind actionKey', path);
+        if (form !== 'NET-017' || input['actionKey'] !== 'NET-017::CTA::001')
+          invalid(path, 'imported review', null);
+        break;
+      case 'EDIT':
+        exact(input, 'kind inputs', path);
+        admissionReviewInputsValue(input['inputs']);
+        break;
+      case 'ALLOCATE_ITEM':
+      case 'ALLOCATE_GROUP':
+        exact(input, 'kind', path);
+        break;
+      case 'REASON':
+        exact(input, 'kind reason', path);
+        admissionCodecReaders.raw(input['reason'], path);
+        break;
+      case 'WEAPON_DRAFT':
+        exact(input, 'kind input', path);
+        admissionWeaponResolutionInputValue(input['input']);
+        break;
+      default:
+        invalid(path, 'imported edit', null);
+    }
+    return validated(row);
+  }
   if (raw['messageType'] === 'network.admission-review.edit') {
     admissionGmClientBindingValue(value, path);
     return validated(value);

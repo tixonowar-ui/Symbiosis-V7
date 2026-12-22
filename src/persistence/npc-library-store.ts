@@ -1,11 +1,3 @@
-import { migration0027 } from './migrations/0027-gm-character-import.js';
-import { migration0026 } from './migrations/0026-local-seat-handoff.js';
-import { migration0022 } from './migrations/0022-custom-monster-v1.js';
-import { migration0023 } from './migrations/0023-enemy-template-versions.js';
-import { migration0025 } from './migrations/0025-enemy-art-upload.js';
-import { migration0024 } from './migrations/0024-monster-stat-roll-once.js';
-import { migration0021 } from './migrations/0021-sentient-enemy-v1.js';
-import { migration0020 } from './migrations/0020-enemy-library.js';
 import type { DiseaseId } from '@generated/types/effects.js';
 import type Database from 'better-sqlite3';
 import { npcLifeStateRollFactValue, type NpcLifeStateRollFact } from './npc-life-facts.js';
@@ -41,12 +33,8 @@ import {
   loadCampaignCheckpoint,
   type CampaignCheckpoint,
 } from './store.js';
-import { migration0015, NPC_TABLES } from './migrations/0015-persistent-npc.js';
-import { migration0016 } from './migrations/0016-npc-wound-identities.js';
-import { migration0017 } from './migrations/0017-npc-linked-sets.js';
-import { migration0018 } from './migrations/0018-npc-custom-profile-identities.js';
-import { migration0019 } from './migrations/0019-npc-poison-coating-identities.js';
-import { readAppliedMigrationVersion } from './migrations/index.js';
+import { NPC_TABLES } from './migrations/0015-persistent-npc.js';
+import { readAppliedMigrationVersion, knownMigration } from './migrations/index.js';
 import {
   campaignParts,
   closedDocument,
@@ -149,48 +137,7 @@ function schema(db: Database.Database): boolean {
         return s.fail();
     return false;
   }
-  if (
-    version !== 15 &&
-    version !== 16 &&
-    version !== 17 &&
-    version !== 18 &&
-    version !== 19 &&
-    version !== 20 &&
-    version !== 21 &&
-    version !== 22 &&
-    version !== 23 &&
-    version !== 24 &&
-    version !== 25 &&
-    version !== 26 &&
-    version !== 27
-  )
-    return s.fail();
-  const expectedMigration =
-    version === 15
-      ? migration0015
-      : version === 16
-        ? migration0016
-        : version === 17
-          ? migration0017
-          : version === 18
-            ? migration0018
-            : version === 19
-              ? migration0019
-              : version === 20
-                ? migration0020
-                : version === 21
-                  ? migration0021
-                  : version === 22
-                    ? migration0022
-                    : version === 23
-                      ? migration0023
-                      : version === 24
-                        ? migration0024
-                        : version === 25
-                          ? migration0025
-                          : version === 26
-                            ? migration0026
-                            : migration0027;
+  const expectedMigration = knownMigration(version) ?? s.fail();
   const row = db
     .prepare(
       'SELECT version,name,checksum_sha256 FROM schema_migration ORDER BY version DESC LIMIT 1',

@@ -43,6 +43,9 @@ export interface AdmissionWeaponResolution {
 export interface VerifiedAdmissionWeaponDecision extends AdmissionStagedWeaponDecision {
   readonly reviewCopyId: string;
 }
+export interface VerifiedImportedWeaponDecision extends AdmissionStagedWeaponDecision {
+  readonly campaignCharacterId: string;
+}
 export function admissionStagedWeaponDecision(
   receiptId: string,
   resolution: AdmissionWeaponResolution,
@@ -216,7 +219,7 @@ export function deriveAdmissionWeaponResolution(
   });
 }
 
-function decisionRef(decision: VerifiedAdmissionWeaponDecision): AdmissionWeaponDecisionRef {
+function decisionRef(decision: AdmissionStagedWeaponDecision): AdmissionWeaponDecisionRef {
   const input = decision.input.weaponReviewInput;
   return input.kind === 'VALIDATED_REQUEST'
     ? {
@@ -239,20 +242,28 @@ function decisionRef(decision: VerifiedAdmissionWeaponDecision): AdmissionWeapon
  */
 export function deriveAdmissionPublishedInventory(
   source: ValidatedFinalAdmissionReviewSource,
-  reviewCopyId: string,
+  copy: string | { readonly campaignCharacterId: string },
   identities: readonly AdmissionReviewItemIdentity[],
   draft: AdmissionReviewDraft,
-  decisions: readonly VerifiedAdmissionWeaponDecision[],
+  decisions: readonly (VerifiedAdmissionWeaponDecision | VerifiedImportedWeaponDecision)[],
   catalog: FiveStartingPositionsCatalog,
 ): AdmissionMechanicalSheetV1['inventoryReview'] {
   admissionReviewDraftValue(draft);
   const properties = deriveAdmissionSourceProperties(source);
   validateAdmissionInventorySelection(properties, identities, draft.inventoryReview, catalog);
-  const byReceipt = new Map<string, VerifiedAdmissionWeaponDecision>();
+  const byReceipt = new Map<string, AdmissionStagedWeaponDecision>();
   const targets = new Set<string>();
   for (const decision of decisions) {
     admissionCodecReaders.uuid(decision.receiptId, '$.weaponDecision.receiptId');
-    if (decision.reviewCopyId !== reviewCopyId || byReceipt.has(decision.receiptId))
+    const own =
+      typeof copy === 'string'
+        ? 'reviewCopyId' in decision &&
+          !('campaignCharacterId' in decision) &&
+          decision.reviewCopyId === copy
+        : 'campaignCharacterId' in decision &&
+          !('reviewCopyId' in decision) &&
+          decision.campaignCharacterId === copy.campaignCharacterId;
+    if (!own || byReceipt.has(decision.receiptId))
       fail('foreign or repeated staged decision receipt');
     const input = decision.input.weaponReviewInput;
     const key =
