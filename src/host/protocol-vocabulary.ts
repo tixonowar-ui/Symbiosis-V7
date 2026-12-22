@@ -92,6 +92,7 @@ const PRESENTED_FORM_IDS: ReadonlySet<string> = new Set([
   'NET-006',
   'NET-007',
   'NET-027',
+  'NET-028',
   'NET-001',
   'NET-002',
   'NET-003',
@@ -325,6 +326,18 @@ export async function loadProtocolVocabulary(
       if (form === undefined || form.type !== formType || form.route !== routeTemplate)
         return false;
       if (formId === 'CHR-043') return bindings.length === 0;
+      if (formId === 'NET-028')
+        return (
+          bindings.length === 2 &&
+          bindings.every(
+            (binding, i) =>
+              binding.parameterIndex === i &&
+              binding.source === 'inherited' &&
+              /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(
+                binding.value,
+              ),
+          )
+        );
       if (
         formId === 'GM-002' ||
         formId === 'CHR-044' ||

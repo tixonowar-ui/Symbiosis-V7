@@ -561,6 +561,10 @@ export function createCampaignCreationRuntime(d: Dependencies) {
               id === 'UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW' ||
               id === HOST_OWNER_PROFILE_CREATE ||
               id === 'UI-CMD-CHAR-IMPORT-COMMIT' ||
+              id === 'UI-CMD-IMPORT-OWNER-OFFER' ||
+              id === 'UI-CMD-IMPORT-OWNER-REVOKE' ||
+              id === 'UI-CMD-IMPORT-CLOSE-WAITING' ||
+              id === 'UI-CMD-IMPORT-SOURCE-REQUEST' ||
               id === HOST_SEAT_ACK ||
               id === 'UI-CMD-DEVICE-REQUEST-REJECT' ||
               id === 'UI-CMD-ADMISSION-REVIEW-OPEN' ||

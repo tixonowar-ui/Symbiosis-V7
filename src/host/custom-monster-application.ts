@@ -67,7 +67,7 @@ export function prepareCustomMonsterCommand(
     request.workflowCommandId === 'UI-CMD-MONSTER-STATS-ROLL-ONCE' ||
     request.payload.stage === 'MONSTER_STAT_DRAFT'
   ) {
-    if (![24, 25, 26, 27].includes(readAppliedMigrationVersion(db)))
+    if (![24, 25, 26, 27, 28, 29, 30].includes(readAppliedMigrationVersion(db)))
       return s.fail('SOURCE_CHANGED');
     const prepared = prepareMonsterStatRollCommand(
       source.viewOrNull?.enemyAuthoring ?? s.fail('UNAVAILABLE'),

@@ -126,7 +126,9 @@ function schema(db: Database.Database): void {
   s.schema(db);
   if (
     !(
-      [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27] as readonly unknown[]
+      [
+        12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+      ] as readonly unknown[]
     ).includes(
       (db.prepare('SELECT MAX(version) AS version FROM schema_migration').get() as Row)['version'],
     )
@@ -836,6 +838,7 @@ export function commitAdmissionViewValues(
   const request = s.input(() => admissionGmClientValue(JSON.parse(s.canonical(value)) as unknown));
   if (
     request.messageType !== 'network.admission-view.replace' ||
+    'admissionOrigin' in request ||
     request.contextId !== scope.gmLocalContextId ||
     request.campaignId !== scope.campaignId
   )

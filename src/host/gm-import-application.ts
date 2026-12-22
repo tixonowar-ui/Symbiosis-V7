@@ -1,5 +1,13 @@
 import { isDeepStrictEqual } from 'node:util';
+import { assertImportRecipient, listImportRecipients } from './import-peer.js';
+import {
+  createImportSourceChallenge,
+  verifyImportProof,
+  importHostPeer,
+} from './import-source-proof.js';
+import { canonicalPostSaveJson, postSaveSha256 } from './local-character-export.js';
 import type Database from 'better-sqlite3';
+import { networkApplicationStorage } from '../persistence/network-local-application.js';
 import {
   createGmImportStore,
   GmImportReplayConflict,
@@ -11,6 +19,11 @@ import type { StoredGmRequestQueueEvent } from '../persistence/campaign-creation
 import type { GmRequestReviewSource } from '../persistence/network-device-request.js';
 import {
   GM_IMPORT_NAV_TARGETS,
+  GM_LINK_COMMANDS,
+  isLinkWorkflow,
+  linkInput,
+  reopenPrefix,
+  type LinkAction,
   gmImportReturnPrefix,
   gmImportActions,
   gmImportProjectionValue,
@@ -87,10 +100,31 @@ export function createGmImportApplication(d: {
   authority: () => GmImportAuthority;
   baseline: LocalCharacterExportBaseline;
   preview: GmImportPreview;
+  management?: boolean;
+  maxWitnessBytes?: number;
   available: () => boolean;
   panel: (selected: string | null) => JsonObject;
 }) {
-  const store = createGmImportStore(d.db, d.authority, () => new Date().toISOString());
+  const storeFor = (authority: () => GmImportAuthority) =>
+    createGmImportStore(d.db, authority, () => new Date().toISOString());
+  const store = storeFor(d.authority);
+  // One synchronous read transaction sees one validated parent. A second tab,
+  // even in the same process, must resolve its own authority again.
+  function readSnapshot<T>(read: (authority: GmImportAuthority, reader: typeof store) => T) {
+    return d.db
+      .transaction(() => {
+        const before = networkApplicationStorage.changes(d.db);
+        const authority = d.authority();
+        const result = read(
+          authority,
+          storeFor(() => authority),
+        );
+        if (!d.db.inTransaction || networkApplicationStorage.changes(d.db) !== before)
+          unavailable();
+        return result;
+      })
+      .deferred();
+  }
   const currentReview = (cursor: GmImportCursor) =>
     cursor.formId === 'CHR-043' &&
     cursor.origin &&
@@ -100,13 +134,21 @@ export function createGmImportApplication(d: {
   const validate = (bytes: Buffer, collision: (uuid: string) => boolean) =>
     validateGmImportBytes(bytes, d.baseline, collision);
 
-  function position(cursor: GmImportCursor, authority: GmImportAuthority) {
+  function position(cursor: GmImportCursor, authority: GmImportAuthority, reader = store) {
     const review = currentReview(cursor);
     const formId = review?.formId ?? cursor.formId;
     const committed = cursor.receipt
-      ? (store.committed(cursor.receipt.commandId) ?? unavailable())
+      ? (reader.committed(cursor.receipt.commandId) ?? unavailable())
       : null;
     const parent = authority.revisions;
+    const links = d.management && (formId === 'GM-002' || committed) ? reader.linkHistory() : [];
+    const link =
+      committed && d.management
+        ? (links.find((item) => item.receipt.candidateId === committed.receipt.candidateId) ??
+          unavailable())
+        : null;
+    const changes =
+      formId === 'GM-002' ? links.reduce((n, item) => n + item.revision, 0) : (link?.revision ?? 0);
     if (
       committed &&
       (parent.stateRevision < committed.parentRevisions.stateRevision ||
@@ -118,18 +160,23 @@ export function createGmImportApplication(d: {
     const offset = committed
       ? committed.expectedRevisions.projectionRevision -
         committed.parentRevisions.projectionRevision +
-        1
+        1 +
+        cursor.revision -
+        committed.commitRevision
       : cursor.revision + (review?.sequence ?? 0);
     const revisions: RevisionVector = {
-      stateRevision: parent.stateRevision + (committed ? 1 : 0),
-      projectionRevision: parent.projectionRevision + offset,
+      stateRevision: parent.stateRevision + (committed ? 1 : 0) + changes,
+      projectionRevision: parent.projectionRevision + offset + changes,
       actorVisibilityRevision: parent.actorVisibilityRevision,
     };
-    return { review, formId, committed, revisions };
+    return { review, formId, committed, revisions, link, links, changes };
   }
-  function project(cursor: GmImportCursor) {
-    const authority = d.authority();
-    const { review, formId, committed, revisions } = position(cursor, authority);
+  function project(cursor: GmImportCursor, authority = d.authority(), reader = store) {
+    const { review, formId, committed, revisions, link, links, changes } = position(
+      cursor,
+      authority,
+      reader,
+    );
     const common = {
       formId,
       contextId: authority.gmLocalContextId,
@@ -145,7 +192,15 @@ export function createGmImportApplication(d: {
       binding = authority.campaignId;
       fields = {
         ...d.panel(cursor.selectedCampaignCharacterIdOrNull),
-        pendingCandidates: store.listCandidates((text) => {
+        ...(d.management
+          ? {
+              candidateRevision: changes,
+              completedCandidates: links
+                .filter((l) => l.status !== 'WAITING' && l.status !== 'OFFERED')
+                .map((l) => l.receipt),
+            }
+          : {}),
+        pendingCandidates: reader.listCandidates((text) => {
           const saved = validate(Buffer.from(text, 'utf8'), () => false);
           if (saved.validationStatus !== 'COMPATIBLE') return unavailable();
           return saved.name;
@@ -155,12 +210,13 @@ export function createGmImportApplication(d: {
       const origin = cursor.origin ?? unavailable();
       const file = review?.file;
       let report = file?.report ?? null;
+      let ownerLink;
       if (committed) {
-        const saved = store.readCommittedDocument(origin.importId);
+        const saved = reader.readCommittedDocument(origin.importId);
         // This document already owns the candidate row. Other sources still undergo the collision check.
         const checked = validate(
           Buffer.from(saved, 'utf8'),
-          (id) => id !== committed.receipt.sourceUuid && store.hasSourceCollision(id),
+          (id) => id !== committed.receipt.sourceUuid && reader.hasSourceCollision(id),
         );
         if (
           checked.validationStatus !== 'COMPATIBLE' ||
@@ -169,6 +225,27 @@ export function createGmImportApplication(d: {
         )
           unavailable();
         report = checked.report;
+        if (link) {
+          const { receipt: _receipt, ...current } = link;
+          const recipients =
+            link.verified && link.status === 'WAITING'
+              ? listImportRecipients(d.db, authority.campaignId).filter(
+                  (address) =>
+                    !links.some(
+                      (l) =>
+                        l.offer &&
+                        l.status !== 'DECLINE' &&
+                        isDeepStrictEqual(l.offer.address, address),
+                    ),
+                )
+              : [];
+          ownerLink = {
+            ...current,
+            host: importHostPeer(d.db),
+            sourceKind: checked.document['sourceKind'],
+            recipients,
+          };
+        }
       }
       if (formId !== 'CHR-043') binding = origin.importId;
       fields = {
@@ -183,6 +260,7 @@ export function createGmImportApplication(d: {
         selectedFileOrNull: file ? { name: file.name, sizeBytes: file.bytes.length } : null,
         reportOrNull: report,
         committedReceiptOrNull: cursor.receipt,
+        ...(ownerLink ? { ownerLink } : {}),
       };
     }
     const payload = gmImportProjectionValue({ ...common, ...fields });
@@ -252,6 +330,13 @@ export function createGmImportApplication(d: {
       unavailable();
     const id = m.navigationRequestId;
     switch (m.actionKey) {
+      case 'GM-002::CTA::007': {
+        const candidateId = id.split('/')[1] ?? unavailable();
+        const prefix = reopenPrefix(candidateId);
+        if (!d.management || !id.startsWith(prefix)) unavailable();
+        store.restoreCandidate(id.slice(prefix.length), candidateId, current.revision);
+        break;
+      }
       case 'GM-002::CTA::005':
         store.closePanel(id, current.revision);
         break;
@@ -280,7 +365,110 @@ export function createGmImportApplication(d: {
     }
     delete d.preview.current;
   }
+  type LinkRecord = NonNullable<ReturnType<typeof store.managementReceipt>>;
+  function linkReceipt(event: LinkRecord): CommandReceipt {
+    const expected = event.expectedRevisions ?? unavailable();
+    const flow = {
+      CHALLENGE: 'UI-CMD-IMPORT-SOURCE-REQUEST',
+      CLOSE: 'UI-CMD-IMPORT-CLOSE-WAITING',
+      REVOKE: 'UI-CMD-IMPORT-OWNER-REVOKE',
+      OFFER: 'UI-CMD-IMPORT-OWNER-OFFER',
+    } as const;
+    if (event.action.kind === 'DECIDE' || event.action.kind === 'PROOF') unavailable();
+    return {
+      commandId: event.commandId,
+      receiptId: event.receiptId,
+      revisions: {
+        ...expected,
+        projectionRevision: expected.projectionRevision + 1,
+        stateRevision: expected.stateRevision + 1,
+      },
+      result: {
+        workflowCommandId: flow[event.action.kind],
+        candidateId: event.candidateId,
+        linkRevision: event.revision,
+        campaignId: event.campaignId,
+        masterAuthorityRevision: event.masterAuthorityRevision,
+        requestSha256: event.requestSha256,
+      },
+    };
+  }
+  function management(m: WorkflowCommandRequestMessage) {
+    if (!d.management || !isLinkWorkflow(m.workflowCommandId) || m.role !== 'gm') unavailable();
+    const a = d.authority();
+    const digest = postSaveSha256(canonicalPostSaveJson(m));
+    const old = store.managementReceipt(m.commandId);
+    if (old) {
+      if (old.requestSha256 !== digest) throw new GmImportReplayConflict();
+      return { replayed: true, receipt: linkReceipt(old) };
+    }
+    const { cursor, view } = checked(store.readPanel(), 'CHR-045');
+    same(view.revisions, m.expectedRevisions);
+    const p = gmImportProjectionValue(view.base.roleFilteredPayload);
+    if (
+      p.formId !== 'CHR-045' ||
+      !p.ownerLink ||
+      !cursor.receipt ||
+      !view.base.availableActionKeys.some(
+        (key) =>
+          Object.hasOwn(GM_LINK_COMMANDS, key) &&
+          GM_LINK_COMMANDS[key as LinkAction] === m.workflowCommandId,
+      )
+    )
+      unavailable();
+    const candidateId = cursor.receipt.candidateId,
+      link = p.ownerLink;
+    const value = m.payload['selection'];
+    same(m.payload, {
+      contextId: a.gmLocalContextId,
+      campaignId: a.campaignId,
+      masterAuthorityRevision: a.masterAuthorityRevision,
+      candidateId,
+      importId: cursor.receipt.importId,
+      linkRevision: link.revision,
+      importJournalRevision: cursor.revision,
+      selection: value,
+    });
+    const input = linkInput(m.workflowCommandId, value, a.campaignId);
+    const saved = store.manage(
+      {
+        candidateId,
+        commandId: m.commandId,
+        requestSha256: digest,
+        revision: link.revision,
+        expectedRevisions: m.expectedRevisions,
+      },
+      (text) => {
+        if (!d.available()) unavailable();
+        same(d.authority(), a);
+        if (input.kind === 'CHALLENGE')
+          return {
+            kind: 'CHALLENGE',
+            challenge: createImportSourceChallenge(
+              d.db,
+              a.campaignId,
+              candidateId,
+              text,
+              input.source,
+            ),
+          };
+        if (input.kind === 'OFFER') {
+          if (!link.recipients.some((recipient) => isDeepStrictEqual(recipient, input.address)))
+            unavailable();
+          assertImportRecipient(d.db, input.address);
+        }
+        return input;
+      },
+      (text, challenge, proof) => {
+        verifyImportProof(d.db, d.baseline, text, challenge, proof, {
+          maxWitnessBytes: d.maxWitnessBytes ?? unavailable(),
+        });
+      },
+    );
+    return { replayed: false, receipt: linkReceipt(saved) };
+  }
   function command(m: WorkflowCommandRequestMessage) {
+    if (isLinkWorkflow(m.workflowCommandId)) return management(m);
     if (m.role !== 'gm' || m.workflowCommandId !== GM_IMPORT_COMMAND) unavailable();
     const a = d.authority();
     const importId = m.payload['importId'];
@@ -350,15 +538,21 @@ export function createGmImportApplication(d: {
       return childVisible && cursor ? position(cursor, authority).revisions : authority.revisions;
     },
     confirm(form: string, revisions: RevisionVector) {
-      const current = position(store.readPanel() ?? unavailable(), d.authority());
-      same(current.formId, form);
-      same(current.revisions, revisions);
+      readSnapshot((authority, reader) => {
+        const current = position(reader.readPanel() ?? unavailable(), authority, reader);
+        same(current.formId, form);
+        same(current.revisions, revisions);
+      });
     },
     project() {
-      const cursor = store.readPanel();
-      return cursor ? project(cursor) : null;
+      return readSnapshot((authority, reader) => {
+        const cursor = reader.readPanel();
+        return cursor ? project(cursor, authority, reader) : null;
+      });
     },
     receipt(id: string) {
+      const managed = d.management ? store.managementReceipt(id) : null;
+      if (managed) return linkReceipt(managed);
       const prior = store.committed(id);
       return prior ? gmImportWireReceipt(prior.receipt, prior.expectedRevisions) : null;
     },

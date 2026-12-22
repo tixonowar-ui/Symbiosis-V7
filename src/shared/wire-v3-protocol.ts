@@ -148,7 +148,57 @@ export interface IdentityDraftRefusalV3Message extends WireV3Envelope<'character
   readonly refusal: IdentityDraftRefusal;
 }
 
+export interface ImportSourceSelection {
+  readonly address: string;
+  readonly hostFingerprint: string;
+  readonly candidateId: string;
+  readonly exportCommandId: string;
+  readonly exportReceiptId: string;
+}
+
+export interface ImportSourcePreview extends ImportSourceSelection {
+  readonly campaignId: string;
+  readonly hostDeviceId: string;
+  readonly challengeId: string;
+  readonly challengeSignature: string;
+}
+
+/** APP-010 private owner lookup. Only the explicit workflow command may send a witness. */
+export interface ImportSourceRead extends WireV3Envelope<'network.import-source.read'> {
+  readonly requestId: string;
+  readonly postSaveScopeId: string;
+  readonly expectedRevisions: RevisionVector;
+  readonly selection: ImportSourceSelection | null;
+}
+
+export interface ImportSourceView {
+  readonly sourceDeviceId: string;
+  readonly sourceFingerprint: string;
+  readonly exports: readonly {
+    readonly exportCommandId: string;
+    readonly exportReceiptId: string;
+    readonly metadataRevision: number;
+    readonly baselineVersion: string;
+    readonly exportBytesSha256: string;
+  }[];
+  readonly confirmations: readonly {
+    readonly commandId: string;
+    readonly receiptId: string | null;
+    readonly postSaveScopeId: string;
+    readonly expectedRevisions: RevisionVector;
+    readonly preview: ImportSourcePreview;
+  }[];
+  readonly preview: ImportSourcePreview | null;
+}
+
+export interface ImportSourceResult extends WireV3Envelope<'network.import-source.result'> {
+  readonly requestId: string;
+  readonly postSaveScopeId: string;
+  readonly view: ImportSourceView | null;
+}
+
 export type ClientToHostV3Message =
+  | ImportSourceRead
   | GmImportFileRequest
   | OrdinarySeatControlV3Message
   | HostSeatControlV3Message
@@ -163,6 +213,7 @@ export type ClientToHostV3Message =
   | CampaignDraftReplaceV3Message
   | CampaignLocalContextResumeV3Message;
 export type HostToClientV3Message =
+  | ImportSourceResult
   | GmImportRefusal
   | EnemyLibrarySelectionResponse
   | NpcArtReadResult

@@ -26,6 +26,9 @@ import {
 } from '../persistence/index.js';
 import {
   ensureLocalGmProfile,
+  readLocalGmProfile,
+  readActiveLocalGmContext,
+  readCampaignCreationCursor,
   createLocalGmContext,
   createCampaignDraft,
   readCampaignDraft,
@@ -36,6 +39,37 @@ import {
   type RedactedCampaignDraftRequest,
 } from '../persistence/campaign-creation.js';
 import { readHostedCurrentPausedCampaign } from '../persistence/current-paused-campaign.js';
+import { createGmImportStore, readImportChallenge } from '../persistence/gm-character-import.js';
+import { sourceConsent } from '../persistence/import-source.js';
+import {
+  ackHostLocalSeatHandoff,
+  beginHostLocalSeatHandoff,
+  bindHostLocalFinals,
+  createHostSeatProfile,
+  openHostLocalSeatSetup,
+  readHostLocalSeatHandoff,
+  selectHostBindingFinals,
+} from '../persistence/host-local-seat.js';
+import {
+  pendingImportSourceRequest,
+  readImportSource,
+  sendImportSource,
+} from './import-source-peer.js';
+import {
+  createImportSourceChallenge,
+  importHostPeer,
+  selectedSourceExport,
+} from './import-source-proof.js';
+import { loadNetworkApplicationConfig } from './network-application-config.js';
+import {
+  commitLocalPostSave,
+  loadPlayerPostSave,
+  navigateLocalPostSave,
+  openPlayerPostSave,
+  postSaveCommon,
+  postSaveRevisions,
+  type LocalPostSaveDependencies,
+} from './local-character-post-save.js';
 import {
   readHostedNetworkCommand,
   readGmRequestReviewSource,
@@ -77,6 +111,7 @@ import {
 } from '@shared/campaign-admission-proposal.js';
 import type { AdmissionReviewMutation } from '@shared/campaign-admission-review.js';
 import type { NetworkPreparedBatch } from '../persistence/network-local-application.js';
+import { assertCompatibleHostPins } from '../persistence/network-local-application.js';
 import { loadCampaignCheckpoint } from '../persistence/store.js';
 import {
   createCreationFinalizationSetup,
@@ -267,7 +302,6 @@ async function host(
     };
     ensureLocalGmProfile(db, { ownerDeviceId: owner, masterProfileId: randomUUID() }, owned);
     // read the real profile id through its public owner reader rather than inventing another owner.
-    const { readLocalGmProfile } = await import('../persistence/campaign-creation.js');
     createLocalGmContext(
       db,
       {
@@ -614,6 +648,339 @@ async function transferred(
     }),
   };
 }
+
+function assignExportedFinal(h: Host, descriptor: typeof candidate.descriptor) {
+  const { db, campaignId } = h;
+  const device = loadDeviceId(db);
+  const origin = {
+    campaignId,
+    gmContextId: readActiveLocalGmContext(db, device)!.gmLocalContextId,
+    gmDeliveryProof: postSaveSha256(randomUUID()),
+    returnFormId: 'CMP-009',
+  };
+  const state = () => readHostLocalSeatHandoff(db, device);
+  const mutation = () => ({
+    commandId: randomUUID(),
+    expectedRevision: state().revision,
+    activeProof: state().activeProof,
+  });
+  const allow = () => undefined;
+  const activate = () => {
+    const { handoffId, signedReturnContext } = state().pending!;
+    ackHostLocalSeatHandoff(
+      db,
+      device,
+      {
+        commandId: randomUUID(),
+        expectedRevision: state().revision,
+        handoffId,
+        signedReturnContext,
+        recipientProof: postSaveSha256(randomUUID()),
+        role: 'player',
+        decision: 'ACTIVATE_TARGET',
+      },
+      allow,
+    );
+  };
+  openHostLocalSeatSetup(
+    db,
+    device,
+    { ...mutation(), setupProof: postSaveSha256(randomUUID()), origin, mode: 'BIND_EXISTING' },
+    allow,
+  );
+  const profile = { targetLocalOwnerId: randomUUID(), targetProfileLabel: 'За столом' };
+  createHostSeatProfile(db, device, { ...mutation(), origin, profile }, allow);
+  beginHostLocalSeatHandoff(
+    db,
+    device,
+    { ...mutation(), target: { kind: 'SELECTOR', origin, profile } },
+    allow,
+  );
+  activate();
+  const { sourceUuid, finalSnapshotVersion, metadataRevision, sourceChecksum } = descriptor;
+  const selectedFinals = [
+    {
+      sourceUuid,
+      finalSnapshotVersion,
+      metadataRevision,
+      candidateSnapshotChecksum: sourceChecksum,
+    },
+  ];
+  selectHostBindingFinals(db, device, { ...mutation(), selectedFinals }, allow);
+  const selector = state().selectorOrNull!;
+  const fields = mutation();
+  bindHostLocalFinals(
+    db,
+    device,
+    {
+      ...fields,
+      payload: {
+        ...profile,
+        commandId: fields.commandId,
+        deviceId: device,
+        installationId: importHostPeer(db).keyFingerprintSha256,
+        selectorHandoffReceiptId: selector.selectorHandoffReceiptId,
+        signedReturnContext: selector.signedReturnContext,
+        selectedFinals,
+        selectionRevision: selector.selectionRevision,
+        stateRevision: fields.expectedRevision,
+        projectionRevision: fields.expectedRevision,
+      },
+    },
+    allow,
+  );
+  activate();
+  expect(state().active).toMatchObject({ kind: 'CANDIDATE', profile });
+  return profile.targetLocalOwnerId;
+}
+
+it.each([false, true])(
+  'APP-010 resumes the exact proof after a lost local receipt and isolates a subsequent profile binding (source is host: %s)',
+  async (sameInstallation) => {
+    const dir = mkdtempSync(join(tmpdir(), 'symbiosis-source-proof-peer-'));
+    dirs.push(dir);
+    const path = join(dir, 'author.sqlite');
+    await player.setup.database.backup(path);
+    const h = await host(sameInstallation ? { path } : {});
+    let db = sameInstallation ? h.db : openPersistenceDatabase(path);
+    if (!sameInstallation)
+      cleaners.push(() => {
+        if (db.open) db.close();
+        return Promise.resolve();
+      });
+    const catalog = player.setup.catalog;
+    const local = (): LocalPostSaveDependencies => ({
+      database: db,
+      baseline,
+      symbiontCatalog: catalog,
+      loadCheckpoint: (id) => loadCreationWizardCheckpoint(db, id, catalog.skillStage, catalog),
+      resumeForm: (c) => c.nextStageEnvelope.formId,
+    });
+    const { sourceUuid } = candidate.descriptor;
+    const head = navigateLocalPostSave(local(), openPlayerPostSave(local(), sourceUuid), 'APP-010');
+    const exportCommandId = randomUUID(),
+      exportReceiptId = randomUUID();
+    const expectedRevisions = postSaveRevisions(head),
+      postSaveScopeId = head.scope.scopeId;
+    const workflow = {
+      messageType: 'command.request',
+      protocolVersion: 1,
+      commandKind: 'workflow-command',
+      role: 'player',
+      expectedRevisions,
+    } as const;
+    commitLocalPostSave(
+      local(),
+      {
+        ...workflow,
+        workflowCommandId: 'UI-CMD-CHAR-EXPORT',
+        commandId: exportCommandId,
+        payload: {
+          ...postSaveCommon(head),
+          variant: 'EXPORT',
+          sourceFormId: 'APP-010',
+          stage: 'LOCAL_CHARACTER_POST_SAVE',
+          expectedMetadataRevisionOrNull: head.metadataRevision,
+        },
+      },
+      exportReceiptId,
+      randomUUID,
+    );
+    const { documentText, descriptor } = selectedSourceExport(local(), head, exportCommandId);
+    const ownerDeviceId = loadDeviceId(h.db),
+      campaignId = h.campaignId;
+    const { gmLocalContextId } = readActiveLocalGmContext(h.db, ownerDeviceId)!;
+    const { masterProfileId, masterAuthorityRevision } = readLocalGmProfile(h.db, ownerDeviceId)!;
+    const { revisions } = readCampaignCreationCursor(h.db, gmLocalContextId);
+    const parentEntryIdOrNull = randomUUID();
+    const store = createGmImportStore(
+      h.db,
+      () => ({
+        ownerDeviceId,
+        campaignId,
+        gmLocalContextId,
+        masterProfileId,
+        masterAuthorityRevision,
+        revisions,
+        parentEntryIdOrNull,
+      }),
+      () => new Date().toISOString(),
+    );
+    const panel = store.openPanel(randomUUID())!,
+      picker = store.beginImport(randomUUID(), panel.revision)!;
+    const documentChecksum = descriptor.exportChecksum;
+    const { candidateId } = store.commit(
+      {
+        origin: picker.origin!,
+        commandId: randomUUID(),
+        expectedRevisions: revisions,
+        sourceUuid,
+        documentChecksum,
+        documentText,
+      },
+      () => ({ sourceUuid, documentChecksum }),
+      picker.revision,
+    );
+    const challenge = createImportSourceChallenge(
+      h.db,
+      campaignId,
+      candidateId,
+      documentText,
+      importHostPeer(db),
+    );
+    store.manage(
+      {
+        commandId: randomUUID(),
+        candidateId,
+        revision: 0,
+        expectedRevisions: revisions,
+        requestSha256: postSaveSha256(canonicalPostSaveJson(challenge)),
+      },
+      () => ({ kind: 'CHALLENGE', challenge }),
+      () => {
+        throw new Error('proof not yet supplied');
+      },
+    );
+    const config = await loadNetworkApplicationConfig(process.cwd());
+    const d = () => ({
+      local: local(),
+      config,
+      active: () => loadPlayerPostSave(local(), postSaveScopeId),
+      targetLocalOwnerId: null,
+      signal: new AbortController().signal,
+    });
+    const selection = {
+      address: campaignQrPayload('127.0.0.1', h.port, campaignId),
+      hostFingerprint: importHostPeer(h.db).keyFingerprintSha256,
+      candidateId,
+      exportCommandId,
+      exportReceiptId,
+    };
+    await expect(
+      readImportSource(d(), postSaveScopeId, expectedRevisions, {
+        ...selection,
+        hostFingerprint: '0'.repeat(64),
+      }),
+    ).rejects.toThrow();
+    const { preview } = await readImportSource(d(), postSaveScopeId, expectedRevisions, selection);
+    expect(preview?.challengeId).toBe(challenge.challengeId);
+    const replacement = campaignPeerPublicIdentity(
+      generateDeviceInstallationIdentityMaterial(ownerDeviceId),
+    );
+    expect(() => assertCompatibleHostPins(db, loadDeviceId(db), randomUUID(), replacement)).toThrow(
+      'KEY_CONFLICT',
+    );
+    const wrongDevice = campaignPeerPublicIdentity(
+      generateDeviceInstallationIdentityMaterial(randomUUID()),
+    );
+    expect(() => assertCompatibleHostPins(db, loadDeviceId(db), campaignId, wrongDevice)).toThrow(
+      'KEY_CONFLICT',
+    );
+    const commandId = randomUUID();
+    const request = {
+      ...workflow,
+      workflowCommandId: 'UI-CMD-IMPORT-SOURCE-PROVE',
+      commandId,
+      payload: { confirmed: true, postSaveScopeId, preview: { ...preview! } },
+    } as const;
+    await expect(
+      sendImportSource(d(), { ...request, payload: { ...request.payload, confirmed: false } }),
+    ).rejects.toThrow();
+    expect(sourceConsent(db, commandId)).toBeUndefined();
+    db.exec(
+      "CREATE TRIGGER lose_receipt BEFORE UPDATE ON import_source_consent BEGIN SELECT RAISE(FAIL,'lost result'); END",
+    );
+    await expect(sendImportSource(d(), request)).rejects.toThrow('lost result');
+    db.exec('DROP TRIGGER lose_receipt');
+    expect(readImportChallenge(h.db, campaignId, candidateId).accepting).toBe(false);
+    const outbox = sourceConsent(db, commandId)!;
+    expect(outbox.result_json).toBeNull();
+    if (!sameInstallation) {
+      db.close();
+      db = openPersistenceDatabase(path);
+    }
+    const recovered = await readImportSource(d(), postSaveScopeId, expectedRevisions, null);
+    expect(recovered.confirmations).toMatchObject([{ commandId, preview, receiptId: null }]);
+    expect(pendingImportSourceRequest(d(), request)).toBe(true);
+    await expect(
+      sendImportSource(d(), {
+        ...request,
+        payload: { ...request.payload, preview: { ...preview!, address: 'http://127.0.0.1:1' } },
+      }),
+    ).rejects.toThrow();
+    const replay = await sendImportSource(d(), request);
+    expect(replay.replayed).toBe(true);
+    expect(await sendImportSource(d(), request)).toEqual(replay);
+    expect(sourceConsent(db, commandId)?.consent_json).toEqual(outbox.consent_json);
+    const hostEvents = h.db
+      .prepare<[string], { command_id: string; receipt_id: string }>(
+        'SELECT command_id,receipt_id FROM gm_import_link_event WHERE candidate_id=? ORDER BY revision',
+      )
+      .all(candidateId);
+    expect(hostEvents).toHaveLength(2);
+    expect(hostEvents[1]?.command_id).not.toBe(commandId);
+    expect(hostEvents[1]?.receipt_id).toBe(replay.receipt.receiptId);
+
+    if (!sameInstallation) return;
+    const targetLocalOwnerId = assignExportedFinal(h, descriptor);
+    const current = navigateLocalPostSave(
+      local(),
+      openPlayerPostSave(local(), sourceUuid, 'APP-004', 'APP-004', randomUUID()),
+      'APP-010',
+    );
+    const newCommandId = randomUUID();
+    const newReceiptId = randomUUID();
+    commitLocalPostSave(
+      local(),
+      {
+        ...workflow,
+        expectedRevisions: postSaveRevisions(current),
+        workflowCommandId: 'UI-CMD-CHAR-EXPORT',
+        commandId: newCommandId,
+        payload: {
+          ...postSaveCommon(current),
+          variant: 'EXPORT',
+          sourceFormId: 'APP-010',
+          stage: 'LOCAL_CHARACTER_POST_SAVE',
+          expectedMetadataRevisionOrNull: current.metadataRevision,
+        },
+      },
+      newReceiptId,
+      randomUUID,
+    );
+    const bound = {
+      ...d(),
+      targetLocalOwnerId,
+      active: () => loadPlayerPostSave(local(), current.scope.scopeId),
+    };
+    const list = () =>
+      readImportSource(bound, current.scope.scopeId, postSaveRevisions(current), null);
+    const view = await list();
+    expect(view.exports[0]).toMatchObject({
+      exportCommandId: newCommandId,
+      exportReceiptId: newReceiptId,
+    });
+    expect(view.confirmations).toEqual([]);
+    await expect(sendImportSource(bound, request)).rejects.toThrow();
+    await expect(sendImportSource(d(), request)).rejects.toThrow();
+    expect(sourceConsent(db, commandId)?.consent_json).toBe(outbox.consent_json);
+
+    // The signed outbox before the lost reply cannot be resumed by the new profile either.
+    db.prepare('UPDATE import_source_consent SET result_json = NULL WHERE command_id = ?').run(
+      commandId,
+    );
+    expect((await list()).confirmations).toEqual([]);
+    expect(pendingImportSourceRequest(bound, request)).toBe(false);
+    await expect(sendImportSource(bound, request)).rejects.toThrow();
+    expect(sourceConsent(db, commandId)).toEqual(outbox);
+
+    // A forged owner field must not bypass validation by being filtered out.
+    db.prepare(
+      "UPDATE import_source_consent SET consent_json = json_set(consent_json,'$.localOwner',?) WHERE command_id = ?",
+    ).run(randomUUID(), commandId);
+    await expect(list()).rejects.toThrow();
+  },
+);
 
 describe('final admission over the actual authenticated peer channel', () => {
   let p: Host,

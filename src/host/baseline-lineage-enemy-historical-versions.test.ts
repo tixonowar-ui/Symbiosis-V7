@@ -16,6 +16,9 @@ import { migration0024 } from '../persistence/migrations/0024-monster-stat-roll-
 import { migration0025 } from '../persistence/migrations/0025-enemy-art-upload.js';
 import { migration0026 } from '../persistence/migrations/0026-local-seat-handoff.js';
 import { migration0027 } from '../persistence/migrations/0027-gm-character-import.js';
+import { migration0028 } from '../persistence/migrations/0028-import-owner-link.js';
+import { migration0029 } from '../persistence/migrations/0029-master-import-admission.js';
+import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
 import type { GmRequestReviewScope } from '../persistence/campaign-creation.js';
 import { readGmRequestReviewSourceWith } from '../persistence/network-device-request.js';
 import { loadLocalCharacterExportBaseline } from './local-character-export.js';
@@ -121,6 +124,9 @@ it.each([
                   migration0025,
                   migration0026,
                   migration0027,
+                  migration0028,
+                  migration0029,
+                  migration0030,
                 ]
                   .filter((migration) => migration.version > fixture.schema)
                   .map((migration) => ({
@@ -138,6 +144,17 @@ it.each([
         { name: 'gm_import_event', rows: [] },
         { name: 'gm_import_head', rows: [] },
         { name: 'gm_import_candidate', rows: [] },
+        { name: 'gm_import_link', rows: [] },
+        { name: 'gm_import_link_event', rows: [] },
+        { name: 'import_source_consent', rows: [] },
+        { name: 'import_source_pin', rows: [] },
+        { name: 'master_admission_controller', rows: [] },
+        { name: 'master_admission_event', rows: [] },
+        { name: 'master_admission_head', rows: [] },
+        { name: 'master_admission_identity', rows: [] },
+        { name: 'hosted_import_recipient', rows: [] },
+        { name: 'local_import_recipient_event', rows: [] },
+        { name: 'local_import_recipient_head', rows: [] },
       );
       expected.sort((left, right) =>
         Buffer.compare(Buffer.from(left.name), Buffer.from(right.name)),

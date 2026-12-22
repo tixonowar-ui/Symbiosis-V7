@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import type { ActionKey } from '@generated/types/atlas.js';
 import { LOCAL_CHARACTER_PORTRAIT_ASSET_KEYS } from '@generated/types/local-character-portraits.js';
 import type { JsonObject, JsonValue } from '@shared/index.js';
 import type { PostSaveCommandResult, PostSaveMetadata } from '@shared/local-character-post-save.js';
 import { CHARACTER_ART_ACCEPT, characterArtFromFile } from '../../character-art.js';
+import type { ImportSourcePreview, ImportSourceView } from '@shared/wire-v3-protocol.js';
+import type { SourceConfirmationAction, SourceConfirmationInput } from './post-save.js';
 
 /** Download the exact host bytes; parsing/re-stringifying would break the byte-stable receipt. */
 export function downloadPostSaveFile(
@@ -449,7 +451,246 @@ export function MetadataFields({
     </section>
   );
 }
+function ImportConfirmation({ send }: { readonly send: SourceConfirmationAction }): ReactElement {
+  const [view, setView] = useState<ImportSourceView | null>(null);
+  const [selected, setSelected] = useState('');
+  const [address, setAddress] = useState('');
+  const [hostFingerprint, setFingerprint] = useState('');
+  const [candidateId, setCandidate] = useState('');
+  const [confirmed, setConfirmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [preview, setPreview] = useState<ImportSourcePreview | null>(null);
+  const receipt = view?.exports.find((e) => e.exportCommandId === selected);
+  const id = useRef<object | null>(null);
+  const dispatch = useRef(send);
+  useEffect(() => {
+    dispatch.current = send;
+  }, [send]);
+  const reset = useCallback(() => {
+    setConfirmed(false);
+    setPreview(null);
+    setNotice('');
+  }, []);
+  const submit = useCallback(
+    async (input: SourceConfirmationInput) => {
+      const token = {};
+      id.current = token;
+      reset();
+      setBusy(true);
+      try {
+        const result = await dispatch.current(input);
+        if (id.current !== token) return;
+        if (input.kind === 'READ') {
+          if (!result || typeof result === 'string') {
+            setNotice(
+              input.selection
+                ? 'Не удалось сверить запрос. Проверьте адрес хоста, отпечаток, кандидата и версию файла.'
+                : 'Квитанции недоступны. Обновите список.',
+            );
+            return;
+          }
+          setView(result);
+          setPreview(result.preview);
+          return;
+        }
+        const latest = await dispatch.current({ kind: 'READ', selection: null });
+        if (id.current !== token) return;
+        if (latest && typeof latest !== 'string') setView(latest);
+        setNotice(
+          typeof result === 'string'
+            ? 'Хост подтвердил историю экспорта. Квитанция ' + result
+            : 'Подтверждение не получено. Проверьте состояние запроса ниже.',
+        );
+      } catch {
+        if (id.current === token) setNotice('Связь прервана. Обновите сведения о подтверждении.');
+      } finally {
+        if (id.current === token) setBusy(false);
+      }
+    },
+    [reset],
+  );
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void submit({ kind: 'READ', selection: null });
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      id.current = null;
+    };
+  }, [submit]);
+  return (
+    <section aria-label="Подтверждение источника">
+      <h3>Подтверждение истории экспорта</h3>
+      <p>
+        Передайте мастеру идентификатор и отпечаток этой установки. Сверьте его ответ перед
+        подтверждением.
+      </p>
+      <fieldset disabled={busy}>
+        <button type="button" onClick={() => void submit({ kind: 'READ', selection: null })}>
+          Обновить квитанции
+        </button>
+        {view && (
+          <>
+            <label>
+              Идентификатор источника
+              <input readOnly value={view.sourceDeviceId} />
+            </label>
+            <label>
+              Отпечаток источника
+              <input readOnly value={view.sourceFingerprint} />
+            </label>
+            {view.exports.length === 0 ? (
+              <p>Для подтверждения сначала экспортируйте файл.</p>
+            ) : (
+              <>
+                <label>
+                  Квитанция экспорта
+                  <select
+                    aria-label="Квитанция экспорта"
+                    value={selected}
+                    onChange={(event) => {
+                      reset();
+                      setSelected(event.target.value);
+                    }}
+                  >
+                    <option value="">Выберите экспорт</option>
+                    {view.exports.map((item) => (
+                      <option key={item.exportCommandId} value={item.exportCommandId}>
+                        Версия метаданных {item.metadataRevision} · {item.exportReceiptId}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {receipt && (
+                  <dl>
+                    <dt>Версия данных</dt>
+                    <dd>{receipt.baselineVersion}</dd>
+                    <dt>SHA-256 файла</dt>
+                    <dd>{receipt.exportBytesSha256}</dd>
+                  </dl>
+                )}
+                <label>
+                  Адрес хоста
+                  <input
+                    value={address}
+                    onChange={(event) => {
+                      reset();
+                      setAddress(event.target.value);
+                    }}
+                  />
+                </label>
+                <label>
+                  Отпечаток хоста
+                  <input
+                    value={hostFingerprint}
+                    onChange={(event) => {
+                      reset();
+                      setFingerprint(event.target.value.trim());
+                    }}
+                  />
+                </label>
+                <label>
+                  Кандидат
+                  <input
+                    value={candidateId}
+                    onChange={(event) => {
+                      reset();
+                      setCandidate(event.target.value.trim());
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={
+                    !receipt ||
+                    !address.trim() ||
+                    !/^[a-f0-9]{64}$/u.test(hostFingerprint) ||
+                    !candidateId
+                  }
+                  onClick={() => {
+                    if (receipt)
+                      void submit({
+                        kind: 'READ',
+                        selection: {
+                          address: address.trim(),
+                          hostFingerprint,
+                          candidateId,
+                          exportCommandId: receipt.exportCommandId,
+                          exportReceiptId: receipt.exportReceiptId,
+                        },
+                      });
+                  }}
+                >
+                  Запросить сведения о проверке
+                </button>
+                {preview && (
+                  <>
+                    <dl>
+                      <dt>Кампания</dt>
+                      <dd>{preview.campaignId}</dd>
+                      <dt>Идентификатор хоста</dt>
+                      <dd>{preview.hostDeviceId}</dd>
+                      <dt>Подписанный запрос</dt>
+                      <dd>{preview.challengeId}</dd>
+                      <dt>Подпись хоста</dt>
+                      <dd>{preview.challengeSignature}</dd>
+                    </dl>
+                    <p>
+                      Этому хосту будет передана закрытая история создания выбранной версии для
+                      проверки. Она может содержать прежние имена и портреты. Исходный файл
+                      останется без изменений.
+                    </p>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={confirmed}
+                        onChange={(event) => setConfirmed(event.target.checked)}
+                      />
+                      Я сверил обе установки и разрешаю проверку этой версии
+                    </label>
+                    <button
+                      type="button"
+                      disabled={!confirmed}
+                      onClick={() => void submit({ kind: 'PROVE', preview })}
+                    >
+                      Подтвердить историю экспорта
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+            {view.confirmations.map((c) => (
+              <article key={c.commandId}>
+                <p>
+                  Запрос {c.preview.challengeId} · экспорт {c.preview.exportReceiptId} · хост{' '}
+                  {c.preview.hostDeviceId}
+                </p>
+                {c.receiptId ? (
+                  <p>История подтверждена. Квитанция {c.receiptId}</p>
+                ) : (
+                  <>
+                    <p>Согласие сохранено. Результат проверки ещё неизвестен.</p>
+                    <button
+                      type="button"
+                      onClick={() => void submit({ kind: 'RETRY', confirmation: c })}
+                    >
+                      Повторить отправку подтверждения
+                    </button>
+                  </>
+                )}
+              </article>
+            ))}
+          </>
+        )}
+      </fieldset>
+      <p role="status">{busy ? 'Проверяем сведения…' : notice}</p>
+    </section>
+  );
+}
+
 export interface PostSaveFieldsProps {
+  readonly onSourceConfirmation?: SourceConfirmationAction;
   readonly formId: string;
   readonly projection: JsonObject;
   readonly availableActionKeys: readonly ActionKey[];
@@ -490,6 +731,7 @@ export function PostSaveFields({
   onMetadata,
   onVariant,
   onExport,
+  onSourceConfirmation,
   onSelectLibrary,
 }: PostSaveFieldsProps): ReactElement | null {
   if (formId === 'APP-004')
@@ -655,6 +897,11 @@ export function PostSaveFields({
           <button type="button" onClick={onExport}>
             Экспортировать версионированный файл
           </button>
+        ) : null}
+        {actions.includes('APP-010::CTA::006') &&
+        onSourceConfirmation &&
+        p['ownerContext'] === 'PLAYER_LOCAL' ? (
+          <ImportConfirmation key={text(p['postSaveScopeId'])} send={onSourceConfirmation} />
         ) : null}
       </section>
     );

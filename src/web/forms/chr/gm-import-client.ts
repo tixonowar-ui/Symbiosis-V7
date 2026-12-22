@@ -3,12 +3,18 @@ import { campaignLifecycleGmAnchorMonotonic } from '@shared/campaign-lifecycle.j
 import { reconnectFingerprint } from '@shared/reconnect-fingerprint.js';
 import {
   GM_IMPORT_NAV_TARGETS,
+  GM_LINK_COMMANDS,
+  linkInput,
+  reopenPrefix,
+  type LinkAction,
+  type LinkWorkflow,
   type GmImportReceipt,
   gmImportProjectionValue,
   isGmImportForm,
 } from '@shared/gm-import.js';
 import type {
   CommandReceipt,
+  JsonValue,
   RevisionVector,
   WorkflowCommandRequestMessage,
 } from '@shared/wire-protocol.js';
@@ -16,6 +22,169 @@ import type { FormActionIntentV2Message } from '@shared/wire-v2-protocol.js';
 import type { ConfirmedProjectionSnapshot } from '../../ws-client.js';
 
 export const GM_IMPORT_COMMAND = 'UI-CMD-CHAR-IMPORT-COMMIT';
+export type LinkRequest = WorkflowCommandRequestMessage<LinkWorkflow>;
+export function linkRequest(
+  snapshot: ConfirmedProjectionSnapshot,
+  key: LinkAction,
+  selection: unknown,
+  commandId: string,
+): LinkRequest {
+  const p = gmImportProjectionValue(snapshot.projection),
+    workflow = GM_LINK_COMMANDS[key];
+  if (
+    p.formId !== 'CHR-045' ||
+    !p.ownerLink ||
+    !p.committedReceiptOrNull ||
+    !snapshot.availableActionKeys.includes(key) ||
+    !snapshot.executableWorkflowCommandIds.includes(workflow)
+  )
+    throw new Error('Unconfirmed candidate');
+  const option = linkInput(workflow, selection, p.campaignId);
+  if (
+    (option.kind === 'OFFER' &&
+      !p.ownerLink.recipients.some((address) => admissionJsonEqual(address, option.address))) ||
+    (option.kind === 'REVOKE' && option.offerId !== p.ownerLink.offer?.offerId)
+  )
+    throw new Error('Recipient or offer is unavailable');
+  return {
+    messageType: 'command.request',
+    protocolVersion: 1,
+    commandKind: 'workflow-command',
+    role: 'gm',
+    workflowCommandId: workflow,
+    commandId,
+    expectedRevisions: snapshot.revisions,
+    payload: {
+      contextId: p.contextId,
+      campaignId: p.campaignId,
+      masterAuthorityRevision: p.masterAuthorityRevision,
+      candidateId: p.committedReceiptOrNull.candidateId,
+      importId: p.importId,
+      linkRevision: p.ownerLink.revision,
+      importJournalRevision: p.importJournalRevision,
+      selection: selection as JsonValue,
+    },
+  };
+}
+
+export function linkReceiptMatches(
+  value: CommandReceipt,
+  request: WorkflowCommandRequestMessage,
+  source: ConfirmedProjectionSnapshot,
+) {
+  const p = gmImportProjectionValue(source.projection);
+  if (
+    p.formId !== 'CHR-045' ||
+    !p.ownerLink ||
+    !p.committedReceiptOrNull ||
+    value.commandId !== request.commandId ||
+    value.commandId === value.receiptId
+  )
+    return false;
+  return (
+    admissionJsonEqual(value.revisions, gmImportReceiptRevisions(request)) &&
+    admissionJsonEqual(value.result, {
+      workflowCommandId: request.workflowCommandId,
+      candidateId: p.committedReceiptOrNull.candidateId,
+      linkRevision: p.ownerLink.revision + 1,
+      campaignId: p.campaignId,
+      masterAuthorityRevision: p.masterAuthorityRevision,
+      requestSha256: reconnectFingerprint(request),
+    })
+  );
+}
+
+export function linkDestinationMatches(
+  next: ConfirmedProjectionSnapshot,
+  source: ConfirmedProjectionSnapshot,
+  receipt: CommandReceipt,
+  replay: boolean,
+  request: WorkflowCommandRequestMessage,
+) {
+  if (!gmImportResumeProof(source)(next) || !linkReceiptMatches(receipt, request, source))
+    return false;
+  const before = gmImportProjectionValue(source.projection);
+  if (before.formId !== 'CHR-045' || !before.ownerLink) return false;
+  const p = gmImportProjectionValue(next.projection);
+  if (p.formId === 'GM-002') {
+    // An intervening RETURN can hide the child vector. The panel still counts every link event.
+    return (
+      replay &&
+      p.candidateRevision !== undefined &&
+      p.candidateRevision >= Number(receipt.result['linkRevision'])
+    );
+  }
+  if (!p.ownerLink || p.committedReceiptOrNull?.candidateId !== receipt.result['candidateId'])
+    return false;
+  if (
+    (!replay &&
+      (p.importJournalRevision !== before.importJournalRevision ||
+        !admissionJsonEqual(next.revisions, receipt.revisions))) ||
+    !admissionJsonEqual(p.ownerLink.host, before.ownerLink.host) ||
+    p.ownerLink.sourceKind !== before.ownerLink.sourceKind
+  )
+    return false;
+  const revision = Number(receipt.result['linkRevision']);
+  if (p.ownerLink.revision !== revision) return replay && p.ownerLink.revision > revision;
+  if (
+    request.workflowCommandId !== 'UI-CMD-IMPORT-SOURCE-REQUEST' &&
+    (!admissionJsonEqual(p.ownerLink.source, before.ownerLink.source) ||
+      p.ownerLink.verified !== before.ownerLink.verified ||
+      p.ownerLink.challengeId !== before.ownerLink.challengeId)
+  )
+    return false;
+  switch (receipt.result['workflowCommandId']) {
+    case 'UI-CMD-IMPORT-SOURCE-REQUEST':
+      return (
+        !!p.ownerLink.challengeId &&
+        p.ownerLink.challengeId !== before.ownerLink.challengeId &&
+        p.ownerLink.status === 'WAITING' &&
+        !p.ownerLink.verified &&
+        admissionJsonEqual(p.ownerLink.source, request.payload['selection'])
+      );
+    case 'UI-CMD-IMPORT-OWNER-OFFER':
+      return (
+        p.ownerLink.status === 'OFFERED' &&
+        !!p.ownerLink.offer &&
+        admissionJsonEqual(p.ownerLink.offer.address, request.payload['selection'])
+      );
+    case 'UI-CMD-IMPORT-OWNER-REVOKE':
+      return p.ownerLink.status === 'WAITING' && p.ownerLink.verified;
+    case 'UI-CMD-IMPORT-CLOSE-WAITING':
+      return p.ownerLink.status === 'CLOSED';
+    default:
+      return false;
+  }
+}
+
+function linkRevision(p: ConfirmedProjectionSnapshot) {
+  const payload = p.projection['ownerLink'];
+  return payload && typeof payload === 'object' && 'revision' in payload
+    ? Number(payload.revision)
+    : 0;
+}
+function matchesRestoration(
+  source: ConfirmedProjectionSnapshot,
+  next: ConfirmedProjectionSnapshot,
+  candidateId?: unknown,
+) {
+  const p = gmImportProjectionValue(source.projection),
+    view = gmImportProjectionValue(next.projection);
+  if (
+    p.formId !== 'GM-002' ||
+    view.formId !== 'CHR-045' ||
+    !view.committedReceiptOrNull ||
+    !view.ownerLink ||
+    view.importJournalRevision !== p.importJournalRevision + 1
+  )
+    return false;
+  const candidate = p.pendingCandidates.find(
+    (item) => item.candidateId === (candidateId ?? view.committedReceiptOrNull?.candidateId),
+  );
+  if (!candidate) return false;
+  const { name: _name, ...receipt } = candidate;
+  return admissionJsonEqual(receipt, view.committedReceiptOrNull);
+}
 export type GmImportCommitRequest = WorkflowCommandRequestMessage<
   typeof GM_IMPORT_COMMAND,
   {
@@ -103,6 +272,7 @@ function importPosition(s: ConfirmedProjectionSnapshot) {
   const panel = s.formId === 'GM-002';
   const lobby = s.formId === 'GM-001';
   const committed = !!s.projection['committedReceiptOrNull'];
+  const updates = panel ? Number(s.projection['candidateRevision'] ?? 0) : linkRevision(s);
   const journal = lobby ? 0 : Number(s.projection['importJournalRevision']);
   const durable =
     panel || lobby
@@ -110,8 +280,8 @@ function importPosition(s: ConfirmedProjectionSnapshot) {
       : Number(s.projection['pickerProjectionRevision']);
   return {
     journal,
-    state: s.revisions.stateRevision - Number(committed),
-    projection: durable - journal + Number(committed),
+    state: s.revisions.stateRevision - Number(committed) - updates,
+    projection: durable - journal + Number(committed) - (panel ? updates : 0),
     visibility: s.revisions.actorVisibilityRevision,
   };
 }
@@ -163,6 +333,7 @@ function peerNavigationProof(source: ConfirmedProjectionSnapshot) {
     if (committed || !inScope(next)) return false;
     const delta = importPosition(next).journal - journal;
     if (form === 'GM-001') return next.formId === 'GM-002';
+    if (form === 'GM-002' && next.formId === 'CHR-045') return matchesRestoration(source, next);
     if (form === 'GM-002')
       return (
         next.formId === 'GM-001' ||
@@ -204,12 +375,16 @@ export function gmImportReadAdvanced(
   source: ConfirmedProjectionSnapshot,
   next: ConfirmedProjectionSnapshot,
 ) {
+  const opening = source.formId === 'GM-002';
+  const parent = importPosition(source);
+  const destination = importPosition(next);
   return (
-    next.revisions.stateRevision === source.revisions.stateRevision &&
+    destination.state === parent.state &&
     next.revisions.actorVisibilityRevision === source.revisions.actorVisibilityRevision &&
-    next.revisions.projectionRevision === source.revisions.projectionRevision + 1 &&
-    importPosition(next).journal ===
-      importPosition(source).journal + Number(source.formId === 'GM-002') &&
+    (opening
+      ? destination.projection === parent.projection
+      : next.revisions.projectionRevision === source.revisions.projectionRevision + 1) &&
+    destination.journal === parent.journal + Number(opening) &&
     next.projection['pickerProjectionRevision'] ===
       (source.formId === 'GM-002'
         ? next.revisions.projectionRevision
@@ -232,8 +407,13 @@ export function gmImportRefreshMatches(
   return (
     importPosition(next).journal === importPosition(source).journal &&
     next.projection['importId'] === source.projection['importId'] &&
-    next.revisions.projectionRevision - Number(next.projection['pickerProjectionRevision']) ===
-      source.revisions.projectionRevision - Number(source.projection['pickerProjectionRevision']) &&
+    linkRevision(next) >= linkRevision(source) &&
+    next.revisions.projectionRevision -
+      Number(next.projection['pickerProjectionRevision']) -
+      linkRevision(next) ===
+      source.revisions.projectionRevision -
+        Number(source.projection['pickerProjectionRevision']) -
+        linkRevision(source) &&
     ['reportOrNull', 'selectedFileOrNull', 'committedReceiptOrNull'].every((key) =>
       admissionJsonEqual(source.projection[key], next.projection[key]),
     )
@@ -245,7 +425,7 @@ function panelReceipt(next: ConfirmedProjectionSnapshot, importId: string): GmIm
   if (panel.formId !== 'GM-002') return null;
   // The decoder enforces unique import, command, receipt, source and candidate IDs.
   const row = panel.pendingCandidates.find((candidate) => candidate.importId === importId);
-  if (!row) return null;
+  if (!row) return panel.completedCandidates?.find((c) => c.importId === importId) ?? null;
   const { name: _name, ...receipt } = row;
   return receipt;
 }
@@ -262,7 +442,11 @@ function committedProof(source: ConfirmedProjectionSnapshot, sentId?: string) {
   const report = reconnectFingerprint(p.reportOrNull);
   const receipt = p.committedReceiptOrNull && reconnectFingerprint(p.committedReceiptOrNull);
   const commitRevision = importJournalRevision + (receipt ? 0 : 1);
-  const resultOffset = p.projectionRevision - pickerProjectionRevision + (receipt ? 0 : 1);
+  const resultOffset =
+    p.projectionRevision -
+    pickerProjectionRevision +
+    (receipt ? 0 : 1) -
+    (p.ownerLink?.revision ?? 0);
   const expectedResult = pickerProjectionRevision + resultOffset;
   return (next: ConfirmedProjectionSnapshot): GmImportReceipt | null => {
     if ((next.formId !== 'CHR-045' && next.formId !== 'GM-002') || !inScope(next)) return null;
@@ -272,21 +456,38 @@ function committedProof(source: ConfirmedProjectionSnapshot, sentId?: string) {
       result = panelReceipt(next, importId);
     } else {
       const picker = Number(next.projection['pickerProjectionRevision']);
+      // RETURN + RESTORE cost two journal entries. Additional complete trips
+      // through GM-002 cost at least two more. Only an already committed view
+      // can prove a reopened link by its original immutable receipt.
+      const moves = importPosition(next).journal - commitRevision;
+      const reopened =
+        receipt !== null &&
+        p.ownerLink !== undefined &&
+        (moves === 2 || moves >= 4) &&
+        picker >= pickerProjectionRevision + moves;
       if (
         next.projection['importId'] !== importId ||
         next.projection['selectedFileOrNull'] !== null ||
         !next.projection['committedReceiptOrNull'] ||
-        importPosition(next).journal !== commitRevision ||
+        (moves !== 0 && !reopened) ||
         (sentId !== undefined && next.revisions.projectionRevision < expectedResult) ||
         reconnectFingerprint(next.projection['reportOrNull']) !== report
       )
         return null;
       const view = gmImportProjectionValue(next.projection);
       if (view.formId !== 'CHR-045') return null;
+      if (
+        p.ownerLink &&
+        (!view.ownerLink ||
+          !admissionJsonEqual(p.ownerLink.host, view.ownerLink.host) ||
+          p.ownerLink.sourceKind !== view.ownerLink.sourceKind)
+      )
+        return null;
       result = view.committedReceiptOrNull;
       // Another tab can have fewer local reads at the same expected revision if the
       // parent advanced. Its original receipt still has to match the request exactly.
-      const offset = next.revisions.projectionRevision - picker;
+      if (linkRevision(next) < (p.ownerLink?.revision ?? 0)) return null;
+      const offset = next.revisions.projectionRevision - picker - linkRevision(next);
       if (receipt || sentId === result?.commandId) {
         if (offset !== resultOffset) return null;
       } else if (sentId !== undefined && offset > resultOffset) return null;
@@ -369,11 +570,19 @@ export function gmImportNavigationMatches(
     return false;
   if (
     key === 'GM-001::CTA::001' &&
-    (next.revisions.stateRevision !== source.revisions.stateRevision ||
+    (importPosition(next).state !== importPosition(source).state ||
       next.revisions.actorVisibilityRevision !== source.revisions.actorVisibilityRevision ||
       next.revisions.projectionRevision <= source.revisions.projectionRevision)
   )
     return false;
+  if (key === 'GM-002::CTA::007') {
+    const id = action.navigationRequestId.split('/')[1];
+    return (
+      !!id &&
+      action.navigationRequestId.startsWith(reopenPrefix(id)) &&
+      matchesRestoration(source, next, id)
+    );
+  }
   if (source.formId === 'CHR-044') {
     if (source.projection['importId'] !== next.projection['importId']) return false;
     if (next.formId === 'CHR-045')

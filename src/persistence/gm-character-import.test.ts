@@ -1,3 +1,9 @@
+import {
+  applyMigrationSequence,
+  knownMigration,
+  readAppliedMigrationVersion,
+} from './migrations/index.js';
+import { removeEmptyImportSchema } from '../../tests/fixtures/empty-import-schema.js';
 import { createHash, createPrivateKey, randomUUID, sign } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -422,4 +428,123 @@ it('requires the current GM for candidate, source and outcome reads and fails cl
   db.prepare('DELETE FROM gm_import_candidate WHERE import_id=?').run(receipt.importId);
   expect(() => store().hasSourceCollision(sourceUuid)).toThrow();
   expect(() => store().readPanel()).toThrow();
+});
+
+it('upgrades a populated schema 27 without rewriting any signed import, file or reserved UUID', () => {
+  removeEmptyImportSchema(db);
+  expect(
+    applyMigrationSequence(
+      db,
+      Array.from({ length: 27 }, (_, index) => knownMigration(index + 1)!),
+    ),
+  ).toBe(27);
+  const { owner, picker, request } = openImport();
+  const receipt = owner.commit(request, verified, picker.revision);
+  const before = domainRows();
+  const original = eventRow(request.commandId);
+  expect(owner.readCommittedDocument(receipt.importId)).toBe(documentText);
+  reopen();
+  expect(readAppliedMigrationVersion(db)).toBe(30);
+  expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+  const after = store();
+  expect(domainRows()).toEqual(before);
+  expect(eventRow(request.commandId)).toEqual(original);
+  expect(after.committed(request.commandId)?.receipt).toEqual(receipt);
+  expect(after.readCommittedDocument(receipt.importId)).toBe(documentText);
+  expect(after.hasSourceCollision(receipt.sourceUuid)).toBe(true);
+  expect(after.linkHistory()).toMatchObject([
+    { receipt, status: 'WAITING', revision: 0, verified: false },
+  ]);
+  expect(after.commit(request, verified, picker.revision)).toEqual(receipt);
+  expect(db.prepare('SELECT candidate_id,reserved_source_uuid FROM gm_import_link').all()).toEqual([
+    { candidate_id: receipt.candidateId, reserved_source_uuid: sourceUuid },
+  ]);
+  expect(db.prepare('SELECT * FROM gm_import_link_event').all()).toEqual([]);
+});
+
+it('closes only the selected pre-copy reservation and preserves both import receipts over physical reopen', () => {
+  const { owner, picker, request } = openImport();
+  const first = owner.commit(request, verified, picker.revision);
+  const panel = owner.returnToPanel(randomUUID(), first.importId, owner.readPanel()!.revision)!;
+  const restored = owner.restoreCandidate(randomUUID(), first.candidateId, panel.revision)!;
+  expect(restored.receipt).toEqual(first);
+  expect(restored.origin).toEqual(request.origin);
+  expect(owner.hasSourceCollision(sourceUuid)).toBe(true);
+  const close = {
+    commandId: randomUUID(),
+    candidateId: first.candidateId,
+    revision: 0,
+    expectedRevisions: revisions,
+    requestSha256: s.sha('close'),
+  };
+  const apply = () =>
+    owner.manage(
+      close,
+      () => ({ kind: 'CLOSE' }),
+      () => {
+        throw Error('unexpected history for completed archive');
+      },
+    );
+  db.exec(
+    "CREATE TRIGGER stop_close BEFORE UPDATE ON gm_import_link BEGIN SELECT RAISE(ABORT,'FAILED_CLOSE'); END",
+  );
+  expect(apply).toThrow('FAILED_CLOSE');
+  expect(owner.managementReceipt(close.commandId)).toBeNull();
+  expect(owner.hasSourceCollision(sourceUuid)).toBe(true);
+  db.exec('DROP TRIGGER stop_close');
+  const closed = apply();
+  expect(owner.hasSourceCollision(sourceUuid)).toBe(false);
+  expect(owner.listCandidates(() => sourceUuid)).toHaveLength(0);
+  expect(apply).toThrow();
+  expect(owner.commit(request, verified, picker.revision)).toEqual(first);
+  const secondPanel = owner.returnToPanel(randomUUID(), first.importId, restored.revision)!;
+  expect(() =>
+    owner.restoreCandidate(randomUUID(), first.candidateId, secondPanel.revision),
+  ).toThrow();
+  const replaceOriginal = (bytes: string) =>
+    db
+      .prepare('UPDATE gm_import_candidate SET document_text=? WHERE import_id=?')
+      .run(bytes, first.importId);
+  replaceOriginal(documentText.trim());
+  reopen();
+  const damaged = store();
+  const before = db.serialize();
+  expect(() => damaged.hasSourceCollision(sourceUuid)).toThrow();
+  expect(() => campaignSourcesInUse(db, authority, [sourceUuid])).toThrow();
+  expect(() => damaged.beginImport(randomUUID(), secondPanel.revision)).toThrow();
+  expect(db.serialize().equals(before)).toBe(true);
+  replaceOriginal(documentText);
+  reopen();
+  const valid = store();
+  expect(valid.hasSourceCollision(sourceUuid)).toBe(false);
+  const secondPicker = valid.beginImport(randomUUID(), secondPanel.revision)!;
+  const second = valid.commit(
+    { ...request, commandId: randomUUID(), origin: secondPicker.origin! },
+    verified,
+    secondPicker.revision,
+  );
+  expect(second.candidateId).not.toBe(first.candidateId);
+  reopen();
+  const after = store();
+  expect(after.managementReceipt(close.commandId)).toEqual(closed);
+  expect(after.commit(request, verified, picker.revision)).toEqual(first);
+  expect(after.hasSourceCollision(sourceUuid)).toBe(true);
+  expect(after.listCandidates(() => sourceUuid)).toEqual([{ ...second, name: sourceUuid }]);
+  expect(after.linkHistory().map((item) => item.status)).toEqual(['CLOSED', 'WAITING']);
+  expect(
+    db.prepare('SELECT document_text FROM gm_import_candidate ORDER BY rowid').pluck().all(),
+  ).toEqual([documentText, documentText]);
+  db.prepare('DELETE FROM gm_import_link_event WHERE candidate_id=?').run(first.candidateId);
+  expect(() => after.hasSourceCollision(sourceUuid)).toThrow();
+});
+
+it('does not release the imported UUID when a relational reservation disappears without a signed decision', () => {
+  const { owner, picker, request } = openImport();
+  const first = owner.commit(request, verified, picker.revision);
+  db.prepare(
+    "UPDATE gm_import_link SET reserved_source_uuid=NULL,status='CLOSED' WHERE candidate_id=?",
+  ).run(first.candidateId);
+  expect(() => campaignSourcesInUse(db, authority, [sourceUuid])).toThrow();
+  expect(() => owner.readPanel()).toThrow();
+  expect(() => owner.committed(request.commandId)).toThrow();
 });

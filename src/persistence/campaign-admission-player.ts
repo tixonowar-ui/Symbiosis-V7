@@ -1,6 +1,8 @@
 import type { CampaignLifecycleState } from './campaign-lifecycle-state.js';
 import { campaignCheckpointParts } from './campaign-lifecycle-state.js';
 import type { CampaignLobbyState } from './campaign-lobby-state.js';
+import type { ImportedAdmissionHistory } from './campaign-admission-import.js';
+import type { AdmissionMechanicalSheetV1 } from '@shared/campaign-admission.js';
 import type Database from 'better-sqlite3';
 import {
   admissionPlayerDecisionRequestValue,
@@ -47,6 +49,7 @@ export interface AdmissionHistory {
   readonly decisions: Map<string, AdmissionDecisionRead>;
   readonly groups: Map<string, AdmissionGroup>;
   readonly controllers: Map<string, AdmissionControllerBinding>;
+  readonly imported?: ImportedAdmissionHistory;
   occupiedCampaignPlaceCount: number;
   activePcCount: number;
 }
@@ -75,7 +78,6 @@ function plan(
     return s.fail('STALE_REVISION');
   const accepted = request.decision === 'ACCEPT',
     preparation = request.controllerPreparationOrNull;
-  let capacity: AdmissionCapacityProof | null = null;
   if (accepted) {
     const lane = current.review.request.proof.laneProvenance;
     if (lane === null) return s.fail('FOREIGN_OWNER');
@@ -94,8 +96,65 @@ function plan(
       )
     )
       return s.fail('FOREIGN_OWNER');
+  }
+  const { capacity, createdGroups, groupIds } = planPlacement(
+    history,
+    proposal,
+    gm.copies,
+    preparation?.controllerBindings ?? null,
+    allocateId,
+  );
+  const receipt: AdmissionPlayerDecisionReceipt = {
+    receiptId,
+    commandId: request.commandId,
+    workflowCommandId: 'UI-CMD-ADMISSION-PLAYER-DECIDE',
+    campaignId: request.campaignId,
+    admissionBatchId: request.admissionBatchId,
+    requestId: proposal.ownerProvenance.requestId,
+    requestOwnerDeviceId: owner,
+    proposalRevision: proposal.proposalRevision,
+    proposalChecksum: proposal.proposalChecksum,
+    decision: request.decision,
+    capacityProofOrNull: capacity,
+    controllerProofOrNull:
+      preparation === null
+        ? null
+        : {
+            ownerProvenance: proposal.ownerProvenance,
+            controllerBindings: preparation.controllerBindings,
+            valid: true,
+            evaluatedCampaignRevision: history.checkpoint.stateRevision,
+          },
+    copies: gm.copies.map((copy, i) => ({
+      campaignCharacterId: copy.campaignCharacterId,
+      lifecycleState: !accepted
+        ? 'DECLINED'
+        : proposal.fullCampaignCopyDiffs[i]!.blockers.length === 0
+          ? 'ACTIVE'
+          : 'PROPOSED',
+      occupiesCampaignPlace: accepted,
+      groupIdOrNull: groupIds[i] ?? null,
+      locationAssignmentOrNull: accepted ? copy.sheet.locationAssignmentOrNull : null,
+      controllerBindingOrNull: preparation?.controllerBindings[i] ?? null,
+    })),
+    campaignRevision: s.increment(history.checkpoint.stateRevision),
+    timestamp,
+  };
+  return { scope: gm.scope, request, receipt, createdGroups };
+}
+
+/** Both origins compete for the same campaign places, controller lanes and groups. */
+export function planPlacement(
+  history: AdmissionHistory,
+  proposal: { campaignId: string; admissionBatchId: string },
+  copies: readonly { sheet: AdmissionMechanicalSheetV1 }[],
+  preparation: readonly AdmissionControllerBinding[] | null,
+  allocateId: () => string,
+) {
+  let capacity: AdmissionCapacityProof | null = null;
+  if (preparation !== null) {
     const bindings = [...history.controllers.values()];
-    for (const binding of preparation.controllerBindings)
+    for (const binding of preparation)
       if (
         bindings.some(
           (old) =>
@@ -113,8 +172,8 @@ function plan(
       activePlayerCapacity: limit,
       occupiedCampaignPlaceCount: history.occupiedCampaignPlaceCount,
       activePcCount: history.activePcCount,
-      candidateCount: gm.copies.length,
-      fitsCurrentCapacity: history.occupiedCampaignPlaceCount + gm.copies.length <= limit,
+      candidateCount: copies.length,
+      fitsCurrentCapacity: history.occupiedCampaignPlaceCount + copies.length <= limit,
       evaluatedCampaignRevision: history.checkpoint.stateRevision,
     };
     if (!capacity.fitsCurrentCapacity) return s.fail('CAPACITY_EXCEEDED');
@@ -122,7 +181,7 @@ function plan(
   const createdGroups: AdmissionGroup[] = [],
     groups = new Map(history.groups);
   const groupId = (index: number): string => {
-    const assignment = gm.copies[index]!.sheet.groupAssignmentOrNull ?? s.fail();
+    const assignment = copies[index]!.sheet.groupAssignmentOrNull ?? s.fail();
     if (assignment.kind === 'EXISTING') {
       const group = groups.get(assignment.groupId) ?? s.fail('INVALID_INPUT');
       if (group.campaignId !== proposal.campaignId) return s.fail('INVALID_INPUT');
@@ -154,43 +213,11 @@ function plan(
     createdGroups.push(group);
     return id;
   };
-  const receipt: AdmissionPlayerDecisionReceipt = {
-    receiptId,
-    commandId: request.commandId,
-    workflowCommandId: 'UI-CMD-ADMISSION-PLAYER-DECIDE',
-    campaignId: request.campaignId,
-    admissionBatchId: request.admissionBatchId,
-    requestId: proposal.ownerProvenance.requestId,
-    requestOwnerDeviceId: owner,
-    proposalRevision: proposal.proposalRevision,
-    proposalChecksum: proposal.proposalChecksum,
-    decision: request.decision,
-    capacityProofOrNull: capacity,
-    controllerProofOrNull:
-      preparation === null
-        ? null
-        : {
-            ownerProvenance: proposal.ownerProvenance,
-            controllerBindings: preparation.controllerBindings,
-            valid: true,
-            evaluatedCampaignRevision: history.checkpoint.stateRevision,
-          },
-    copies: gm.copies.map((copy, i) => ({
-      campaignCharacterId: copy.campaignCharacterId,
-      lifecycleState: !accepted
-        ? 'DECLINED'
-        : proposal.fullCampaignCopyDiffs[i]!.blockers.length === 0
-          ? 'ACTIVE'
-          : 'PROPOSED',
-      occupiesCampaignPlace: accepted,
-      groupIdOrNull: accepted ? groupId(i) : null,
-      locationAssignmentOrNull: accepted ? copy.sheet.locationAssignmentOrNull : null,
-      controllerBindingOrNull: preparation?.controllerBindings[i] ?? null,
-    })),
-    campaignRevision: s.increment(history.checkpoint.stateRevision),
-    timestamp,
+  return {
+    capacity,
+    createdGroups,
+    groupIds: preparation === null ? [] : copies.map((_, i) => groupId(i)),
   };
-  return { scope: gm.scope, request, receipt, createdGroups };
 }
 
 function readInTransaction(
@@ -292,7 +319,13 @@ function checkpoint(
     actorVisibilityRevision: s.increment(before.actorVisibilityRevision),
   };
 }
-function advance(history: AdmissionHistory, record: StoredAdmissionPlayerDecision): void {
+function advance(
+  history: AdmissionHistory,
+  record: {
+    createdGroups: readonly AdmissionGroup[];
+    receipt: Pick<AdmissionPlayerDecisionReceipt, 'copies'>;
+  },
+): void {
   for (const group of record.createdGroups) {
     if (history.groups.has(group.groupId)) return s.fail();
     history.groups.set(group.groupId, group);
@@ -325,10 +358,15 @@ function verifyLedger(db: Database.Database, campaignId: string, history: Admiss
     controllers = db
       .prepare('SELECT * FROM campaign_admission_controller WHERE campaign_id=?')
       .all(campaignId) as Row[];
-  if (groups.length !== history.groups.size || controllers.length !== history.controllers.size)
+  const imported = history.imported;
+  if (
+    groups.length + (imported?.createdGroupIds.size ?? 0) !== history.groups.size ||
+    controllers.length + (imported?.activeControllers.size ?? 0) !== history.controllers.size
+  )
     return s.fail();
   for (const row of groups) {
     const expected = history.groups.get(s.uuid(row['group_id'])) ?? s.fail();
+    if (imported?.createdGroupIds.has(expected.groupId)) return s.fail();
     if (
       row['admission_batch_id'] !== expected.admissionBatchId ||
       row['origin'] !== expected.origin ||
@@ -433,6 +471,7 @@ export function commitAdmissionPlayerDecision(
         for (const id of ids) s.assertUnused(db, id);
         for (const copy of record.receipt.copies) {
           const binding = copy.controllerBindingOrNull;
+          if (binding !== null) assertNoImportedController(db, binding);
           if (
             binding !== null &&
             db
@@ -559,3 +598,18 @@ export function commitAdmissionPlayerDecision(
 }
 
 export const admissionPlayerStorage = { readInTransaction, checkpoint, advance, verifyLedger };
+
+export function assertNoImportedController(
+  db: Database.Database,
+  binding: AdmissionControllerBinding,
+): void {
+  if (
+    db.prepare('SELECT 1 FROM schema_migration WHERE version=29').get() &&
+    db
+      .prepare(
+        'SELECT 1 FROM master_admission_controller WHERE owner_device_id=? AND (local_controller_seat_id=? OR input_lane_id=?)',
+      )
+      .get(binding.deviceId, binding.localControllerSeatId, binding.inputLaneId)
+  )
+    return s.fail('IDEMPOTENCY_CONFLICT');
+}

@@ -39,6 +39,9 @@ import type {
   IdentityDraftScope,
   IdentityDraftSex,
   IdentityDraftValues,
+  ImportSourcePreview,
+  ImportSourceSelection,
+  ImportSourceView,
   WireV3Vocabulary,
 } from './wire-v3-protocol.js';
 
@@ -471,6 +474,108 @@ function isNpcTechnicalInput(value: unknown): boolean {
   );
 }
 
+function sourceText(value: unknown, pattern: RegExp, path: string) {
+  const v = text(value, path);
+  return pattern.test(v) ? v : invalid(path, 'import confirmation field', null);
+}
+const sourceDigest = (v: unknown) => sourceText(v, /^[0-9a-f]{64}$/u, '$.sha256');
+const sourceId = (v: unknown) =>
+  sourceText(
+    v,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+    '$.installationOrCampaign',
+  );
+function sourceSelection(value: unknown): ImportSourceSelection {
+  const s = exact(
+    value,
+    'address hostFingerprint candidateId exportCommandId exportReceiptId',
+    '$.selection',
+  );
+  return {
+    address: text(s['address'], '$.address'),
+    hostFingerprint: sourceDigest(s['hostFingerprint']),
+    candidateId: sourceId(s['candidateId']),
+    exportCommandId: text(s['exportCommandId'], '$.exportCommandId'),
+    exportReceiptId: text(s['exportReceiptId'], '$.exportReceiptId'),
+  };
+}
+export function importSourcePreviewValue(value: unknown): ImportSourcePreview {
+  const { campaignId, hostDeviceId, challengeId, challengeSignature, ...selection } = record(
+    value,
+    '$.preview',
+  );
+  return {
+    ...sourceSelection(selection),
+    campaignId: sourceId(campaignId),
+    hostDeviceId: sourceId(hostDeviceId),
+    challengeId: sourceId(challengeId),
+    challengeSignature: sourceText(
+      challengeSignature,
+      /^[a-zA-Z0-9+/]{86}==$/u,
+      '$.challengeSignature',
+    ),
+  };
+}
+function sourceView(value: unknown): ImportSourceView {
+  const row = exact(
+    value,
+    'sourceDeviceId sourceFingerprint exports confirmations preview',
+    '$.view',
+  );
+  const exports = array(row['exports'], '$.exports').map((item) => {
+    const r = exact(
+      item,
+      'exportCommandId exportReceiptId metadataRevision baselineVersion exportBytesSha256',
+      '$.exports[]',
+    );
+    return {
+      exportCommandId: text(r['exportCommandId'], '$.exportCommandId'),
+      exportReceiptId: text(r['exportReceiptId'], '$.exportReceiptId'),
+      metadataRevision: integer(r['metadataRevision'], '$.metadataRevision'),
+      baselineVersion: sourceText(
+        r['baselineVersion'],
+        /^sha256:[a-f0-9]{64}$/u,
+        '$.baselineVersion',
+      ),
+      exportBytesSha256: sourceDigest(r['exportBytesSha256']),
+    };
+  });
+  const confirmations = array(row['confirmations'], '$.confirmations').map((item) => {
+    const r = exact(
+      item,
+      'commandId receiptId postSaveScopeId expectedRevisions preview',
+      '$.confirmations[]',
+    );
+    return {
+      commandId: text(r['commandId'], '$.commandId'),
+      receiptId: r['receiptId'] === null ? null : text(r['receiptId'], '$.receiptId'),
+      postSaveScopeId: text(r['postSaveScopeId'], '$.postSaveScopeId'),
+      expectedRevisions: revisions(r['expectedRevisions'], '$.expectedRevisions'),
+      preview: importSourcePreviewValue(r['preview']),
+    };
+  });
+  const preview = row['preview'] === null ? null : importSourcePreviewValue(row['preview']);
+  if (
+    new Set(exports.map((e) => e.exportCommandId)).size !== exports.length ||
+    new Set(exports.map((e) => e.exportReceiptId)).size !== exports.length ||
+    new Set(confirmations.map((c) => c.commandId)).size !== confirmations.length ||
+    [...confirmations.map((c) => c.preview), ...(preview ? [preview] : [])].some(
+      (p) =>
+        !exports.some(
+          (e) => e.exportCommandId === p.exportCommandId && e.exportReceiptId === p.exportReceiptId,
+        ),
+    )
+  )
+    return invalid('$.view', 'unique owned export references', null);
+  return {
+    sourceDeviceId: sourceId(row['sourceDeviceId']),
+    sourceFingerprint: sourceDigest(row['sourceFingerprint']),
+    exports,
+    confirmations,
+    preview,
+  };
+}
+
 const clientValue = (value: unknown): ClientToHostV3Message => {
   if (isNpcArt(value, false)) return npcArtWireValue(value, false);
   // A malformed NPC header must reach the closed reader before generic JSON diagnostics.
@@ -479,6 +584,21 @@ const clientValue = (value: unknown): ClientToHostV3Message => {
   if (object['messageType'] === 'network.enemy-selection.replace')
     return enemyLibrarySelectionRequestValue(value);
   if (object['messageType'] === 'network.gm-import.file') return gmImportFileRequestValue(value);
+  if (object['messageType'] === 'network.import-source.read') {
+    const r = exact(
+      value,
+      'messageType protocolVersion requestId postSaveScopeId expectedRevisions selection',
+      '$',
+    );
+    return {
+      messageType: 'network.import-source.read',
+      protocolVersion: 3,
+      requestId: text(r['requestId'], '$.requestId'),
+      postSaveScopeId: text(r['postSaveScopeId'], '$.postSaveScopeId'),
+      expectedRevisions: revisions(r['expectedRevisions'], '$.expectedRevisions'),
+      selection: r['selection'] === null ? null : sourceSelection(r['selection']),
+    };
+  }
   if (object['messageType'] === 'ordinary.seat.control') return ordinarySeatControlValue(value);
   if (object['messageType'] === 'host.seat.control') return hostSeatControlValue(value);
   if (object['messageType'] === 'network.peer-control') return campaignPeerControlValue(value);
@@ -518,6 +638,16 @@ const hostValue = (value: unknown, vocabulary: WireV3Vocabulary): HostToClientV3
   if (isNpcTechnicalResponseInput(value)) return npcTechnicalResponseValue(value);
   const object = base(value);
   if (object['messageType'] === 'network.gm-import.refusal') return gmImportRefusalValue(value);
+  if (object['messageType'] === 'network.import-source.result') {
+    const r = exact(value, 'messageType protocolVersion requestId postSaveScopeId view', '$');
+    return {
+      messageType: 'network.import-source.result',
+      protocolVersion: 3,
+      requestId: text(r['requestId'], '$.requestId'),
+      postSaveScopeId: text(r['postSaveScopeId'], '$.postSaveScopeId'),
+      view: r['view'] === null ? null : sourceView(r['view']),
+    };
+  }
   if (
     object['messageType'] === 'network.enemy-selection.result' ||
     object['messageType'] === 'network.enemy-selection.refusal'

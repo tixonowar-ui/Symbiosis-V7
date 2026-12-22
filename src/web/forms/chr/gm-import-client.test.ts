@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { GM_IMPORT_CHECKS } from '@shared/gm-import-report.js';
+import { GM_LINK_COMMANDS } from '@shared/gm-import.js';
+import { reconnectFingerprint } from '@shared/reconnect-fingerprint.js';
 import type { CommandReceipt, JsonObject, RevisionVector } from '@shared/wire-protocol.js';
 import type { FormActionIntentV2Message } from '@shared/wire-v2-protocol.js';
 import type { ConfirmedProjectionSnapshot } from '../../ws-client.js';
@@ -15,6 +17,8 @@ import {
   gmImportReceiptMatches,
   gmImportRefreshMatches,
   gmImportResumeProof,
+  linkRequest,
+  linkDestinationMatches,
 } from './gm-import-client.js';
 
 const uuid = (suffix: number) => '7d948223-4caa-4825-8454-' + String(suffix).padStart(12, '0');
@@ -100,6 +104,154 @@ function view(
 }
 
 describe('GM character import browser confirmation', () => {
+  it('binds owner commands to the exact device and seat, including a lost reply after another GM tab returned', () => {
+    const host = { ownerDeviceId: uuid(20), keyFingerprintSha256: '2'.repeat(64) };
+    const source = { ownerDeviceId: uuid(21), keyFingerprintSha256: '3'.repeat(64) };
+    const address = {
+      campaignId: p.campaignId,
+      technicalSessionId: uuid(22),
+      claimingPlayerId: uuid(23),
+      controllingDeviceId: uuid(24),
+      controllerSeat: uuid(25),
+      registrationRevision: 1,
+      label: 'Ива',
+    };
+    const link = {
+      status: 'WAITING',
+      sourceKind: 'LOCAL_FINAL',
+      host,
+      source: null,
+      challengeId: null,
+      verified: false,
+      offer: null,
+      recipients: [],
+    };
+    const key = 'CHR-045::CTA::008';
+    const offer = 'CHR-045::CTA::005';
+    const step = (
+      revision: number,
+      fields: JsonObject,
+      action: typeof key | typeof offer = key,
+    ): ConfirmedProjectionSnapshot => ({
+      ...view(
+        'CHR-045',
+        { ...revisions, stateRevision: 5 + revision, projectionRevision: 19 + revision },
+        {
+          selectedFileOrNull: null,
+          committedReceiptOrNull: result,
+          pickerProjectionRevision: 16,
+          ownerLink: { ...link, revision, ...fields },
+        },
+      ),
+      availableActionKeys: [action],
+      executableWorkflowCommandIds: [GM_LINK_COMMANDS[action]],
+    });
+    const acknowledgement = (
+      request: ReturnType<typeof linkRequest>,
+      revision: number,
+    ): CommandReceipt => ({
+      commandId: request.commandId,
+      receiptId: uuid(30 + revision),
+      revisions: { ...revisions, stateRevision: 5 + revision, projectionRevision: 19 + revision },
+      result: {
+        workflowCommandId: request.workflowCommandId,
+        candidateId: result.candidateId,
+        linkRevision: revision,
+        campaignId: p.campaignId,
+        masterAuthorityRevision: p.masterAuthorityRevision,
+        requestSha256: reconnectFingerprint(request),
+      },
+    });
+    const initial = step(0, {});
+    const ask = linkRequest(initial, key, source, uuid(26));
+    const ack = acknowledgement(ask, 1);
+    const challenge = { source, challengeId: uuid(27) };
+    expect(linkDestinationMatches(step(1, challenge), initial, ack, false, ask)).toBe(true);
+    // Another tab returned to GM-002 and restored this exact signed candidate.
+    const recorded = step(1, challenge);
+    if (recorded.formId !== 'CHR-045') throw new Error('Expected the committed import');
+    const reopened = {
+      ...recorded,
+      revisions: { ...recorded.revisions, projectionRevision: 22 },
+      projection: {
+        ...recorded.projection,
+        importJournalRevision: 5,
+        pickerProjectionRevision: 18,
+        projectionRevision: 22,
+      },
+    };
+    expect(linkDestinationMatches(reopened, initial, ack, true, ask)).toBe(true);
+    expect(linkDestinationMatches(reopened, initial, ack, false, ask)).toBe(false);
+    const mismatches: JsonObject[] = [
+      { importJournalRevision: 4 },
+      { pickerProjectionRevision: 17 },
+      { masterAuthorityRevision: 6 },
+      { committedReceiptOrNull: { ...result, receiptId: uuid(49) } },
+      { reportOrNull: { ...report, sourceUuid: 'changed-copy' } },
+    ];
+    for (const mismatch of mismatches) {
+      const altered = { ...reopened, projection: { ...reopened.projection, ...mismatch } };
+      expect(linkDestinationMatches(altered, initial, ack, true, ask)).toBe(false);
+    }
+    expect(
+      linkDestinationMatches(step(1, { ...challenge, source: host }), initial, ack, false, ask),
+    ).toBe(false);
+    const verified = { ...challenge, verified: true };
+    const ready = step(2, { ...verified, recipients: [address] }, offer);
+    const send = linkRequest(ready, offer, address, uuid(28));
+    const sent = acknowledgement(send, 3);
+    const offered = (seat: string) =>
+      step(3, {
+        ...verified,
+        status: 'OFFERED',
+        offer: {
+          offerId: uuid(29),
+          offerRevision: 3,
+          address: { ...address, controllerSeat: seat },
+        },
+      });
+    expect(linkDestinationMatches(offered(address.controllerSeat), ready, sent, false, send)).toBe(
+      true,
+    );
+    expect(linkDestinationMatches(offered(uuid(39)), ready, sent, false, send)).toBe(false);
+    const panel = (candidateRevision: number): ConfirmedProjectionSnapshot => {
+      const current = {
+        ...revisions,
+        stateRevision: 4 + candidateRevision,
+        projectionRevision: 18 + candidateRevision,
+      };
+      return {
+        ...initial,
+        formId: 'GM-002',
+        revisions: current,
+        projection: {
+          formId: 'GM-002',
+          ...current,
+          importJournalRevision: 4,
+          contextId: p.contextId,
+          campaignId: p.campaignId,
+          masterAuthorityRevision: p.masterAuthorityRevision,
+          safeBoundary: true,
+          pendingCandidates: [{ ...result, name: 'Ива' }],
+          candidateRevision,
+          completedCandidates: [],
+          characters: [],
+          campaignStatus: 'PAUSED',
+          characterPanelVariant: 'EMPTY_NO_CHARACTER',
+          selectedCampaignCharacterIdOrNull: null,
+          selectedCharacterOrNull: null,
+        },
+      };
+    };
+    expect(panel(1).revisions).toEqual(initial.revisions);
+    expect(linkDestinationMatches(panel(1), initial, ack, true, ask)).toBe(true);
+    expect(linkDestinationMatches(panel(0), initial, ack, true, ask)).toBe(false);
+    expect(linkDestinationMatches(panel(1), initial, ack, false, ask)).toBe(false);
+    expect(
+      linkDestinationMatches(panel(1), initial, { ...ack, commandId: uuid(35) }, true, ask),
+    ).toBe(false);
+  });
+
   it('accepts a peer replay when the parent advanced by the cost of a reselection', () => {
     const source = view('CHR-045', revisions, { pickerProjectionRevision: 14 });
     const request = gmImportCommitRequest(source, uuid(26));

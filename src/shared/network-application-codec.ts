@@ -649,10 +649,36 @@ export function networkGmRequestDraftValues(value: unknown): NetworkGmRequestDra
   return validated(row);
 }
 export function networkGmRequestProjectionValue(value: unknown): Net017Projection {
+  const imported = Object.hasOwn(record(value, '$.queue'), 'importedReviews');
   const row = exact(
     value,
-    'contextId campaignId stateRevision projectionRevision requestQueueRevision requests selectedRequestIdOrNull activePlayerCapacity occupiedActivePcCount decisionReason commandId returnContext selectedAdmissionOrNull',
+    'contextId campaignId stateRevision projectionRevision requestQueueRevision requests selectedRequestIdOrNull activePlayerCapacity occupiedActivePcCount decisionReason commandId returnContext selectedAdmissionOrNull' +
+      (imported ? ' importedReviews' : ''),
   );
+  if (imported) {
+    const entries = list(row['importedReviews'], '$.importedReviews');
+    if (!entries.length) invalid('$.importedReviews', 'nonempty claimed queue', null);
+    unique(
+      entries.map((value) => {
+        const copy = exact(
+          value,
+          'kind admissionBatchId candidateId ownerClaimReceiptId campaignCharacterId proposalRevision name returnMode requestIdOrNull reviewCopyIdOrNull reviewRevisionOrNull',
+          '$.importedReview',
+        );
+        literal(copy['kind'], 'IMPORTED_REVIEW', '$.kind');
+        literal(copy['returnMode'], 'REMOTE_PLAYER', '$.returnMode');
+        for (const field of ['requestIdOrNull', 'reviewCopyIdOrNull', 'reviewRevisionOrNull'])
+          literal(copy[field], null, '$.' + field);
+        for (const field of ['candidateId', 'ownerClaimReceiptId', 'campaignCharacterId'])
+          uuid(copy[field], '$.' + field);
+        text(copy['name'], '$.name');
+        if (revision(copy['proposalRevision'], '$.proposalRevision') === 0)
+          invalid('$.proposalRevision', 'current proposal revision', null);
+        return uuid(copy['admissionBatchId'], '$.batch');
+      }),
+      '$.importedReviews',
+    );
+  }
   uuid(row['contextId'], '$.contextId');
   if (row['selectedAdmissionOrNull'] !== null) {
     const admission = exact(

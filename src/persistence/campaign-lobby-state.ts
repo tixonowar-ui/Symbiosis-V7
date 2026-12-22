@@ -54,10 +54,38 @@ export interface CampaignLobbyState {
 
 /** The source is already mechanically rebuilt by the admission verifier, including every ACTIVE copy. */
 export function campaignLobbyCopies(
-  history: Pick<AdmissionHistory, 'decisions' | 'controllers' | 'groups'>,
+  history: Pick<AdmissionHistory, 'decisions' | 'controllers' | 'groups' | 'imported'>,
   revision: number,
 ): CampaignLobbyCopy[] {
   const copies: CampaignLobbyCopy[] = [];
+  for (const entry of history.imported?.batches.values() ?? []) {
+    const receipt = entry.playerDecisionOrNull;
+    if (!receipt || receipt.decision !== 'ACCEPT' || receipt.campaignRevision > revision) continue;
+    const result = receipt.copies[0],
+      diff = entry.proposalOrNull?.fullCampaignCopyDiffs[0] ?? s.fail();
+    const binding = result.controllerBindingOrNull ?? s.fail(),
+      groupId = result.groupIdOrNull ?? s.fail();
+    if (
+      !s.same(history.controllers.get(result.campaignCharacterId), binding) ||
+      !history.groups.has(groupId) ||
+      result.lifecycleState === 'DECLINED' ||
+      (result.lifecycleState === 'ACTIVE') !== (diff.blockers.length === 0) ||
+      !s.same(result.locationAssignmentOrNull, diff.afterSheet.locationAssignmentOrNull) ||
+      diff.campaignCharacterIdOrNull !== result.campaignCharacterId
+    )
+      return s.fail();
+    copies.push({
+      campaignCharacterId: result.campaignCharacterId,
+      admissionBatchId: entry.claim.admissionBatchId,
+      name: diff.characterName,
+      lifecycleState: result.lifecycleState,
+      groupId,
+      location: result.locationAssignmentOrNull ?? s.fail(),
+      controller: binding,
+      blockers: diff.blockers,
+      sheet: diff.afterSheet,
+    });
+  }
   for (const current of history.decisions.values()) {
     const decision = current.playerDecisionOrNull;
     if (
@@ -159,7 +187,7 @@ function lobbyRevision(
 }
 /** Same Ready hash at an already-verified historical checkpoint and exact processed lobby prefix. */
 export function campaignLobbySnapshotRevision(
-  history: Pick<AdmissionHistory, 'decisions' | 'controllers' | 'groups'>,
+  history: Pick<AdmissionHistory, 'decisions' | 'controllers' | 'groups' | 'imported'>,
   revision: number,
   initialTime: InitialCampaignTime | null,
   timeRevision: number,

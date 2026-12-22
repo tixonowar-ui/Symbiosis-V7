@@ -161,7 +161,7 @@ describe('local character symbiont presentation', () => {
     } as const;
     writeLocalCharacterSkillPresentation(database, skillStage);
 
-    expect(applyMigrations(database)).toBe(27);
+    expect(applyMigrations(database)).toBe(30);
     expect(
       database
         .prepare(

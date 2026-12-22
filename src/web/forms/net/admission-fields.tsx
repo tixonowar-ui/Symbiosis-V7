@@ -5,6 +5,7 @@ import {
 import {
   campaignLobbyPlayerProjectionValue,
   campaignPeaceProjectionValue,
+  type CampaignLobbyOwnerObservation,
 } from '@shared/campaign-lobby-presentation.js';
 import { initialCampaignTimeValue, type InitialCampaignTimeInput } from '@shared/campaign-lobby.js';
 import { campaignLobbyGmProjectionValue } from '@shared/campaign-lobby-presentation.js';
@@ -25,6 +26,8 @@ import {
 } from '@shared/campaign-admission-sheet.js';
 import {
   admissionFullCopyDiffValue,
+  importedFullCopyDiffValue,
+  type ImportedFullCopyDiff,
   type AdmissionFullCopyDiff,
   type AdmissionGroupLabel,
   admissionGroupLabelsValue,
@@ -36,10 +39,13 @@ import {
 } from '@shared/campaign-admission-codec.js';
 import {
   admissionGmViewValuesValue,
+  importedBinding,
+  type ImportedEdit,
   type AdmissionGmViewFormId,
 } from '@shared/campaign-admission-review.js';
 import {
   admissionGmProjectionValue,
+  importedViewValues,
   admissionOwnerProjectionValue,
   type AdmissionOwnerFormId,
 } from '@shared/campaign-admission-presentation.js';
@@ -48,6 +54,10 @@ import {
   admissionPlayerDecisionReceiptValue,
 } from '@shared/campaign-admission-proposal.js';
 import type { AdmissionBrowserEdit } from './admission-client.js';
+import {
+  importedOwnerAdmissionValue,
+  type ImportedOwnerAdmission,
+} from '@shared/campaign-admission-import.js';
 
 const STATS = ['S', 'D', 'M', 'Z', 'I', 'W', 'C'] as const;
 // Character registry Stats, imported as generated/spec/character/stats.json.
@@ -382,11 +392,14 @@ export function AdmissionDiff({
   items,
   groups,
 }: {
-  readonly diff: AdmissionFullCopyDiff;
+  readonly diff: AdmissionFullCopyDiff | ImportedFullCopyDiff;
   readonly items: readonly ItemLabel[];
   readonly groups: readonly AdmissionGroupLabel[];
 }): ReactElement {
-  const d = admissionFullCopyDiffValue(diff);
+  const d =
+    diff.reviewCopyIdOrNull === null
+      ? importedFullCopyDiffValue(diff)
+      : admissionFullCopyDiffValue(diff);
   return (
     <section aria-label={`Изменения: ${d.characterName}`}>
       <h3>{d.characterName}</h3>
@@ -526,8 +539,109 @@ export function AdmissionOwnerFields({
     </section>
   );
 }
+export function ImportedOwnerFields({
+  current,
+  showReview = false,
+}: {
+  current: ImportedOwnerAdmission;
+  showReview?: boolean;
+}): ReactElement {
+  const p = importedOwnerAdmissionValue(current),
+    diff = p.proposalOrNull?.fullCampaignCopyDiffs[0],
+    lobby = p.lobbyOrNull;
+  if (p.gmDecision.decision === 'REJECT')
+    return (
+      <section aria-label="Решение мастера">
+        <h3>Мастер отклонил допуск</h3>
+        <p>{p.gmDecision.reasonOrNull}</p>
+      </section>
+    );
+  if (!diff) throw new Error('Imported admission missing complete diff');
+  return (
+    <section aria-label="Допуск импортированной копии">
+      {lobby && !showReview ? (
+        <>
+          <h3>{lobby.selectedCopy.name}</h3>
+          <p>
+            {lobby.selectedCopy.lifecycleState === 'ACTIVE'
+              ? 'Персонаж допущен.'
+              : 'Персонаж остаётся в лобби до подтверждения условий.'}{' '}
+            Место занято. Управление закреплено за вашим устройством.
+          </p>
+          <p>Группа — {lobby.groupNameOrNull ?? 'Стартовая группа'}.</p>
+          <DeviceLobbyRoster lobby={lobby} />
+          <details>
+            <summary>Полный кампанийный лист</summary>
+            <AdmissionSheet sheet={diff.afterSheet} items={p.itemLabels} groups={p.groupLabels} />
+          </details>
+        </>
+      ) : (
+        <>
+          {p.playerDecisionOrNull?.decision === 'DECLINE' ? (
+            <p>Вы отказались от допуска. Место не занято.</p>
+          ) : null}
+          {p.capacityRecheck ? (
+            <p>
+              Мест занято {p.capacityRecheck.occupiedCampaignPlaceCount} из{' '}
+              {p.capacityRecheck.activePlayerCapacity}. Активных персонажей —{' '}
+              {p.capacityRecheck.activePcCount}.
+            </p>
+          ) : null}
+          {p.controllerDeviceRecheck ? (
+            <p>
+              Место управления на вашем устройстве{' '}
+              {p.controllerDeviceRecheck.valid ? 'доступно.' : 'уже занято.'}
+            </p>
+          ) : null}
+          {p.formId === 'NET-027' && !p.canAccept ? (
+            <p role="status">
+              Принятие недоступно. Проверьте вместимость кампании и место управления.
+            </p>
+          ) : null}
+          <AdmissionDiff diff={diff} items={p.itemLabels} groups={p.groupLabels} />
+        </>
+      )}
+    </section>
+  );
+}
+export function ImportedReviewQueue({
+  projection,
+  onEdit,
+}: Pick<Props, 'projection' | 'onEdit'>): ReactElement | null {
+  if (projection['importedReviews'] === undefined) return null;
+  const entries = r.list(projection['importedReviews'], '$.importedReviews');
+  return (
+    <section aria-label="Подтверждённые импортированные персонажи">
+      <h3>Импортированные персонажи с подтверждённым владельцем</h3>
+      <ul>
+        {entries.map((value) => {
+          const binding = importedBinding(value),
+            name = r.text((value as JsonObject)['name'], '$.name');
+          return (
+            <li key={binding.admissionBatchId}>
+              <button
+                type="button"
+                data-action-key="NET-017::CTA::001"
+                onClick={() =>
+                  onEdit({
+                    kind: 'IMPORTED',
+                    binding,
+                    values: { kind: 'OPEN', actionKey: 'NET-017::CTA::001' },
+                  })
+                }
+              >
+                Проверить лист — {name}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
 export function AdmissionGmFields({ formId, projection, onEdit }: Props): ReactElement {
   const p = admissionGmProjectionValue(formId, projection),
+    imported = p['admissionOrigin'] === 'MASTER_IMPORT',
     items = labels(p['itemLabels']),
     groups = admissionGroupLabelsValue(p['groupLabels']);
   const [inputs, setInputs] = useState<AdmissionReviewInputs | null>(() =>
@@ -536,13 +650,20 @@ export function AdmissionGmFields({ formId, projection, onEdit }: Props): ReactE
       : structuredClone(admissionReviewInputsValue(p['reviewDraft'])),
   );
   const [viewValues, setViewValues] = useState(() =>
-    structuredClone(admissionGmViewValuesValue(p['viewValues'])),
+    structuredClone(
+      imported ? importedViewValues(p['viewValues']) : admissionGmViewValuesValue(p['viewValues']),
+    ),
   );
   const [localError, setLocalError] = useState<string | null>(null);
   const dirty = inputs !== null && !admissionJsonEqual(inputs, p['reviewDraft']);
   const edit = (next: AdmissionBrowserEdit) => {
     setLocalError(null);
-    if (dirty && (next.kind === 'VIEW' || next.intent.kind !== 'EDIT')) {
+    if (
+      dirty &&
+      (next.kind === 'IMPORTED'
+        ? next.values.kind !== 'EDIT'
+        : next.kind === 'VIEW' || next.intent.kind !== 'EDIT')
+    ) {
       setLocalError('Сначала сохраните введённые правки копии.');
       return;
     }
@@ -552,10 +673,13 @@ export function AdmissionGmFields({ formId, projection, onEdit }: Props): ReactE
       setLocalError('Проверьте введённые значения.');
     }
   };
+  const importEdit = (values: ImportedEdit) =>
+    edit({ kind: 'IMPORTED', binding: importedBinding(p), values });
   const saveInputs = () => {
     if (inputs !== null) {
       try {
         admissionReviewInputsValue(inputs);
+        if (p.selectedReviewCopyId === null) return importEdit({ kind: 'EDIT', inputs });
         edit({
           kind: 'REVIEW',
           intent: { kind: 'EDIT', reviewCopyId: p.selectedReviewCopyId, inputs },
@@ -580,29 +704,36 @@ export function AdmissionGmFields({ formId, projection, onEdit }: Props): ReactE
     | undefined;
   return (
     <section aria-label="Допуск персонажей">
-      <label>
-        Персонаж набора
-        <select
-          disabled={dirty}
-          value={p.selectedReviewCopyId}
-          onChange={(event) =>
-            edit({
-              kind: 'VIEW',
-              values: {
-                ...viewValues,
-                selectedReviewCopyId: event.target.value,
-                weaponDraftOrNull: null,
-              },
-            })
-          }
-        >
-          {copies.map((copy) => (
-            <option key={copy.reviewCopyId} value={copy.reviewCopyId}>
-              {copy.name}
-            </option>
-          ))}
-        </select>
-      </label>
+      {p.selectedReviewCopyId === null ? (
+        <p>
+          Импортированный персонаж с подтверждённым владельцем. Предложение №{' '}
+          {Number(p['proposalRevision'])}.
+        </p>
+      ) : (
+        <label>
+          Персонаж набора
+          <select
+            disabled={dirty}
+            value={p.selectedReviewCopyId}
+            onChange={(event) =>
+              edit({
+                kind: 'VIEW',
+                values: {
+                  ...viewValues,
+                  selectedReviewCopyId: event.target.value,
+                  weaponDraftOrNull: null,
+                },
+              })
+            }
+          >
+            {copies.map((copy) => (
+              <option key={copy.reviewCopyId} value={copy.reviewCopyId}>
+                {copy.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <p>
         {p.editable
           ? 'Правки относятся только к кампанийной копии. Локальный источник неизменяем.'
@@ -775,10 +906,12 @@ export function AdmissionGmFields({ formId, projection, onEdit }: Props): ReactE
                 projection={p}
                 onChange={setInputs}
                 onAllocate={() =>
-                  edit({
-                    kind: 'REVIEW',
-                    intent: { kind: 'ALLOCATE_ITEM', reviewCopyId: p.selectedReviewCopyId },
-                  })
+                  p.selectedReviewCopyId === null
+                    ? importEdit({ kind: 'ALLOCATE_ITEM' })
+                    : edit({
+                        kind: 'REVIEW',
+                        intent: { kind: 'ALLOCATE_ITEM', reviewCopyId: p.selectedReviewCopyId },
+                      })
                 }
               />
             </>
@@ -832,7 +965,11 @@ export function AdmissionGmFields({ formId, projection, onEdit }: Props): ReactE
               inputs={inputs}
               projection={p}
               onChange={setInputs}
-              onAllocate={() => edit({ kind: 'REVIEW', intent: { kind: 'ALLOCATE_GROUP' } })}
+              onAllocate={() =>
+                imported
+                  ? importEdit({ kind: 'ALLOCATE_GROUP' })
+                  : edit({ kind: 'REVIEW', intent: { kind: 'ALLOCATE_GROUP' } })
+              }
             />
           ) : null}
           <button type="button" onClick={saveInputs}>
@@ -848,7 +985,14 @@ export function AdmissionGmFields({ formId, projection, onEdit }: Props): ReactE
             value={viewValues.rejectionReason}
             onChange={(e) => setViewValues({ ...viewValues, rejectionReason: e.target.value })}
           />
-          <button type="button" onClick={() => edit({ kind: 'VIEW', values: viewValues })}>
+          <button
+            type="button"
+            onClick={() =>
+              viewValues.selectedReviewCopyId === null
+                ? importEdit({ kind: 'REASON', reason: viewValues.rejectionReason })
+                : edit({ kind: 'VIEW', values: viewValues })
+            }
+          >
             Сохранить причину
           </button>
         </fieldset>
@@ -858,7 +1002,9 @@ export function AdmissionGmFields({ formId, projection, onEdit }: Props): ReactE
           projection={p}
           items={items}
           onChange={(input) =>
-            edit({ kind: 'VIEW', values: { ...viewValues, weaponDraftOrNull: input } })
+            viewValues.selectedReviewCopyId === null
+              ? importEdit({ kind: 'WEAPON_DRAFT', input })
+              : edit({ kind: 'VIEW', values: { ...viewValues, weaponDraftOrNull: input } })
           }
         />
       ) : null}
@@ -869,24 +1015,27 @@ export function AdmissionGmFields({ formId, projection, onEdit }: Props): ReactE
               ? 'Полный набор готов к решению мастера.'
               : 'Обязательные поля ещё не заполнены. Принятие недоступно.'}
           </p>
-          {(p['fullCampaignCopyDiffs'] as unknown as readonly AdmissionFullCopyDiff[]).map(
-            (diff) => (
-              <AdmissionDiff
-                key={diff.reviewCopyIdOrNull}
-                diff={diff}
-                items={items}
-                groups={groups}
-              />
-            ),
-          )}
+          {(
+            p['fullCampaignCopyDiffs'] as unknown as readonly (
+              AdmissionFullCopyDiff | ImportedFullCopyDiff
+            )[]
+          ).map((diff) => (
+            <AdmissionDiff
+              key={diff.reviewCopyIdOrNull ?? diff.campaignCharacterIdOrNull}
+              diff={diff}
+              items={items}
+              groups={groups}
+            />
+          ))}
           {(
             p['incompleteReviews'] as unknown as readonly {
-              reviewCopyId: string;
+              reviewCopyId: string | null;
+              campaignCharacterId?: string;
               beforeSheet: AdmissionMechanicalSheetV1;
               afterCore: AdmissionMechanicalCore;
             }[]
           ).map((copy) => (
-            <section key={copy.reviewCopyId}>
+            <section key={copy.reviewCopyId ?? copy.campaignCharacterId}>
               <h3>{copy.beforeSheet.identity.name}</h3>
               <details>
                 <summary>Исходный лист</summary>
@@ -1801,6 +1950,89 @@ function CampaignArtwork({
   );
 }
 
+function DeviceLobbyRoster({
+  lobby: v,
+  scoped = false,
+}: {
+  lobby: CampaignLobbyOwnerObservation;
+  scoped?: boolean;
+}): ReactElement {
+  // A local profile can see fewer summaries than there are ACTIVE copies on its device.
+  // Only the signed device set determines the scope of Ready.
+  const included = v.includedCampaignCharacterIds;
+  const active = v.ownCopies.filter((copy) => included.includes(copy.campaignCharacterId));
+  const blocked = v.ownCopies.filter((copy) => copy.lifecycleState === 'PROPOSED');
+  const time = v.initialCampaignTimeOrNull;
+  return (
+    <>
+      <p>
+        {v.campaignStarted
+          ? 'Мастер начал сцену. Герои с препятствиями остаются в лобби.'
+          : 'Кампанию запускает мастер после подтверждения готовности всех участвующих устройств.'}
+      </p>
+      <p>
+        {included.length === 0
+          ? 'На устройстве нет активных героев. Подтвердить готовность пока нельзя.'
+          : v.ready
+            ? 'Ваше устройство готово.'
+            : 'Ваше устройство не готово.'}
+      </p>
+      <h3>{scoped ? 'Герои вашей заявки' : 'Герои этого устройства'}</h3>
+      {included.length > 0 ? (
+        <>
+          <h4>Активных героев на устройстве — {included.length}</h4>
+          <ul aria-label="Включены в подтверждение готовности">
+            {active.map((copy) => (
+              <li key={copy.campaignCharacterId}>
+                <strong>{copy.name}</strong> — включён в подтверждение готовности
+              </li>
+            ))}
+            {included.length > active.length ? (
+              <li>Активных героев других профилей — {included.length - active.length}</li>
+            ) : null}
+          </ul>
+        </>
+      ) : null}
+      {blocked.length > 0 ? (
+        <>
+          <h4>Остаются в лобби</h4>
+          <ul aria-label="Не включены в подтверждение готовности">
+            {blocked.map((copy) => (
+              <li key={copy.campaignCharacterId}>
+                <strong>{copy.name}</strong> — не готов и не войдёт в сцену
+                <ul>
+                  {copy.blockers.map((blocker, i) => (
+                    <li key={i}>{blocker.message}</li>
+                  ))}
+                </ul>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+      {!v.campaignStarted && included.length > 0 ? (
+        <p>
+          «Готов» подтверждает готовность всех активных героев этого устройства. Изменение состава,
+          механики, назначений или начального времени отменяет прежнее подтверждение.
+        </p>
+      ) : null}
+      {time === null ? (
+        <p>
+          Начальное время ещё не подтверждено мастером.
+          {included.length > 0
+            ? ' После его ввода готовность потребуется подтвердить заново.'
+            : null}
+        </p>
+      ) : (
+        <p>
+          Начало: день {time.dayNumber}, {String(time.hour).padStart(2, '0')}:
+          {String(time.minute).padStart(2, '0')}. Часы после Start остановлены.
+        </p>
+      )}
+    </>
+  );
+}
+
 export function CampaignLobbyFields({
   formId,
   projection,
@@ -2054,55 +2286,7 @@ export function CampaignOwnerFields({
   return (
     <section aria-label="Готовность к началу кампании">
       <h2>Лобби игрока</h2>
-      <p>
-        {v.campaignStarted
-          ? 'Мастер начал сцену. Герои с препятствиями остаются в лобби.'
-          : 'Start выполняет мастер после подтверждения готовности включённых устройств.'}
-      </p>
-      <p>
-        {v.includedCampaignCharacterIds.length === 0
-          ? 'Нет активных героев для подтверждения Ready.'
-          : v.ready
-            ? 'Ваше устройство готово.'
-            : 'Ваше устройство не готово.'}
-      </p>
-      <h3>
-        {p.targetLocalOwnerId === undefined ? 'Герои этого устройства' : 'Герои вашей заявки'}
-      </h3>
-      <ul>
-        {v.ownCopies.map((copy) => (
-          <li key={copy.campaignCharacterId}>
-            <strong>{copy.name}</strong>:{' '}
-            {copy.lifecycleState === 'ACTIVE'
-              ? 'включён в подтверждение готовности'
-              : 'не готов и не войдёт в сцену'}
-            {copy.blockers.length === 0 ? null : (
-              <ul>
-                {copy.blockers.map((blocker, i) => (
-                  <li key={i}>{blocker.message}</li>
-                ))}
-              </ul>
-            )}
-          </li>
-        ))}
-      </ul>
-      <p>
-        «Готов» подтверждает готовность всех активных героев этого устройства. Изменение состава,
-        механики, назначений или начального времени отменяет прежнее подтверждение.
-      </p>
-      {v.initialCampaignTimeOrNull === null ? (
-        <p>
-          Начальное время ещё не подтверждено мастером. После его ввода готовность потребуется
-          подтвердить заново.
-        </p>
-      ) : (
-        <p>
-          Начало: день {v.initialCampaignTimeOrNull.dayNumber},{' '}
-          {String(v.initialCampaignTimeOrNull.hour).padStart(2, '0')}:
-          {String(v.initialCampaignTimeOrNull.minute).padStart(2, '0')}. Часы после Start
-          остановлены.
-        </p>
-      )}
+      <DeviceLobbyRoster lobby={v} scoped={p.targetLocalOwnerId !== undefined} />
       {p.pendingCommandIdOrNull === null ? null : (
         <p role="status">Ожидается подтверждение команды готовности от мастера.</p>
       )}

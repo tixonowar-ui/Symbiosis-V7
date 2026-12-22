@@ -592,6 +592,9 @@ export function projectLocalPostSave(
             ...(capabilities.has(POST_SAVE_COMMAND_IDS.EXPORT)
               ? ['APP-010::CTA::005' as const]
               : []),
+            ...(capabilities.has('UI-CMD-IMPORT-SOURCE-PROVE')
+              ? ['APP-010::CTA::006' as const]
+              : []),
             envelope.returnFormId === 'CHR-040' ? 'APP-010::CTA::002' : 'APP-010::CTA::001',
           ];
   }

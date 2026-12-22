@@ -219,23 +219,50 @@ export const NETWORK_DIAGNOSTICS: Readonly<Record<NetworkPublicErrorCode, string
     'Результат отправленной команды пока не подтверждён. Дождитесь восстановления связи.',
 };
 
+import type { ImportedReview } from '../../persistence/campaign-admission-import.js';
+type ImportScreen = Pick<
+  GmAdmissionView,
+  | 'campaignId'
+  | 'gmLocalContextId'
+  | 'stateRevision'
+  | 'projectionRevision'
+  | 'actorVisibilityRevision'
+  | 'formId'
+  | 'admissionBatchId'
+> & {
+  values: {
+    selectedReviewCopyId: null;
+    rejectionReason: string;
+    weaponDraftOrNull: ImportedReview['weaponDraftOrNull'];
+  };
+};
 /** GM-only allowlist. A partial review is presented as inputs/core, never as a publishable sheet. */
-export function projectGmAdmission(i: {
-  readonly view: GmAdmissionView;
-  readonly current: AdmissionDecisionRead;
-  readonly history: AdmissionHistory;
-  readonly service: ReturnType<typeof createCampaignAdmissionRules>;
-  readonly campaign: PeerCampaignHeader;
-  readonly supported: readonly WorkflowCommandCapabilityId[];
-}) {
+export function projectGmAdmission(
+  i: {
+    readonly history: AdmissionHistory;
+    readonly service: ReturnType<typeof createCampaignAdmissionRules>;
+    readonly campaign: PeerCampaignHeader;
+    readonly supported: readonly WorkflowCommandCapabilityId[];
+  } & (
+    | { view: GmAdmissionView; current: AdmissionDecisionRead }
+    | { view: ImportScreen; current: null; imported: ImportedReview }
+  ),
+) {
   const { view, current, service, history, campaign } = i;
+  const master = i.current === null ? i.imported : null;
   if (
-    !view.active ||
-    view.admissionBatchId !== current.review.current.admissionBatchId ||
+    (current !== null &&
+      (!view.active ||
+        view.admissionBatchId !== current.review.current.admissionBatchId ||
+        view.campaignId !== current.review.source.scope.campaignId ||
+        view.ownerDeviceId !== current.review.source.scope.ownerDeviceId ||
+        view.gmLocalContextId !== current.review.source.scope.gmLocalContextId)) ||
+    (master !== null &&
+      (master.claim.campaignId !== view.campaignId ||
+        master.claim.admissionBatchId !== view.admissionBatchId ||
+        history.imported?.batches.get(view.admissionBatchId) !== master ||
+        history.imported.active?.formId !== view.formId)) ||
     view.campaignId !== campaign.campaignId ||
-    view.campaignId !== current.review.source.scope.campaignId ||
-    view.ownerDeviceId !== current.review.source.scope.ownerDeviceId ||
-    view.gmLocalContextId !== current.review.source.scope.gmLocalContextId ||
     history.checkpoint.campaignId !== view.campaignId ||
     !isDeepStrictEqual(campaign.revisions, {
       stateRevision: history.checkpoint.stateRevision,
@@ -245,10 +272,19 @@ export function projectGmAdmission(i: {
     [...history.groups.values()].some((group) => group.campaignId !== view.campaignId)
   )
     throw new Error('GM admission projection source mismatch');
-  const review = service.reviewPresentation(current.review),
+  const importedCopy = master ? service.importedPresentation(master) : null;
+  const review = current
+      ? service.reviewPresentation(current.review)
+      : {
+          copies: [importedCopy!],
+          proposalOrNull:
+            master!.proposalOrNull ??
+            (importedCopy!.missing.length ? null : service.rules.imported!.proposal(master!)),
+        },
     selected = review.copies.find((copy) => copy.reviewCopyId === view.values.selectedReviewCopyId);
   if (selected === undefined) throw new Error('GM admission selected copy is missing');
-  const proposal = current.gmDecisionOrNull?.proposalOrNull ?? review.proposalOrNull;
+  const decision = current ? current.gmDecisionOrNull : master!.gmDecision;
+  const proposal = current?.gmDecisionOrNull?.proposalOrNull ?? review.proposalOrNull;
   const blockers = proposal?.blockers ?? review.copies.flatMap((copy) => copy.blockers);
   const missing = review.copies.flatMap((copy) => {
     const group = copy.inputs.groupAssignmentOrNull;
@@ -258,9 +294,13 @@ export function projectGmAdmission(i: {
       history.groups.get(group.groupId)?.campaignId !== view.campaignId
         ? ['GROUP_UNAVAILABLE']
         : []),
-    ].map((code) => ({ reviewCopyId: copy.reviewCopyId, code }));
+    ].map((code) =>
+      master
+        ? { campaignCharacterId: master.claim.campaignCharacterId, code }
+        : { reviewCopyId: copy.reviewCopyId, code },
+    );
   });
-  const editable = current.review.editable && current.gmDecisionOrNull === null,
+  const editable = (current?.review.editable ?? true) && decision === null,
     fullDiffs = proposal?.fullCampaignCopyDiffs ?? [],
     selectedDiff =
       fullDiffs.find((copy) => copy.reviewCopyIdOrNull === selected.reviewCopyId) ?? null,
@@ -269,29 +309,54 @@ export function projectGmAdmission(i: {
       campaign,
       review.copies.length,
       history.occupiedCampaignPlaceCount,
+      master ? 'MASTER_IMPORT' : 'DEVICE_REQUEST',
     ),
-    ownerProvenance = {
-      kind: 'DEVICE_REQUEST',
-      requestId: current.review.current.requestId,
-      requestOwnerDeviceId: current.review.open.receipt.requestOwnerDeviceId,
-    },
-    ordinaryScope = {
-      kind: 'ORDINARY_DRAFT',
-      admissionBatchId: view.admissionBatchId,
-      requestId: current.review.current.requestId,
-      reviewCopyId: selected.reviewCopyId,
-      reviewRevision: current.review.current.reviewRevision,
-    };
-  const publishedCopy = current.gmDecisionOrNull?.copies.find(
+    ownerProvenance = current
+      ? {
+          kind: 'DEVICE_REQUEST',
+          requestId: current.review.current.requestId,
+          requestOwnerDeviceId: current.review.open.receipt.requestOwnerDeviceId,
+        }
+      : master!.ownerProvenance,
+    ordinaryScope = current
+      ? {
+          kind: 'ORDINARY_DRAFT',
+          admissionBatchId: view.admissionBatchId,
+          requestId: current.review.current.requestId,
+          reviewCopyId: selected.reviewCopyId,
+          reviewRevision: current.review.current.reviewRevision,
+        }
+      : null;
+  const publishedCopy = current?.gmDecisionOrNull?.copies.find(
     (copy) => copy.reviewCopyId === selected.reviewCopyId,
   );
   if (
-    current.gmDecisionOrNull?.request.decision === 'ACCEPT' &&
+    current?.gmDecisionOrNull?.request.decision === 'ACCEPT' &&
     (publishedCopy === undefined || proposal === null)
   )
     throw new Error('GM admission published copy identity is missing');
-  const reviewScope =
-    publishedCopy === undefined
+  const binding = master
+    ? {
+        admissionBatchId: view.admissionBatchId,
+        candidateId: master.claim.candidateId,
+        ownerClaimReceiptId: master.claim.ownerClaimReceiptId,
+        campaignCharacterId: master.claim.campaignCharacterId,
+        proposalRevision: master.proposalRevision,
+      }
+    : null;
+  const reviewScope = master
+    ? master.proposalOrNull
+      ? {
+          kind: 'PUBLISHED_COPY',
+          admissionBatchId: view.admissionBatchId,
+          campaignCharacterId: master.claim.campaignCharacterId,
+          proposalRevision: master.proposalRevision,
+          origin: 'MASTER_IMPORT',
+          requestIdOrNull: null,
+          reviewCopyIdOrNull: null,
+        }
+      : { ...binding, kind: 'IMPORTED_REVIEW' }
+    : publishedCopy === undefined || !current
       ? ordinaryScope
       : {
           kind: 'PUBLISHED_COPY',
@@ -306,9 +371,16 @@ export function projectGmAdmission(i: {
     contextId: view.gmLocalContextId,
     campaignId: view.campaignId,
     admissionBatchId: view.admissionBatchId,
-    requestIdOrNull: current.review.current.requestId,
-    deviceRequestId: current.review.current.requestId,
-    reviewRevisionOrNull: current.review.current.reviewRevision,
+    requestIdOrNull: current?.review.current.requestId ?? null,
+    ...(current
+      ? { deviceRequestId: current.review.current.requestId }
+      : {
+          ...binding,
+          admissionOrigin: 'MASTER_IMPORT',
+          ownerProvenance,
+          reviewCopyIdOrNull: null,
+        }),
+    reviewRevisionOrNull: current?.review.current.reviewRevision ?? null,
     stateRevision: view.stateRevision,
     projectionRevision: view.projectionRevision,
     actorVisibilityRevision: view.actorVisibilityRevision,
@@ -319,6 +391,7 @@ export function projectGmAdmission(i: {
     itemLabels: service.catalogs.items,
     groupLabels: admissionSelectedGroupLabels(fullDiffs, [...history.groups.values()]),
     batchReviewCopies: review.copies.map((copy) => ({
+      ...(master ? { campaignCharacterId: master.claim.campaignCharacterId } : {}),
       reviewCopyId: copy.reviewCopyId,
       sourceUuid: copy.sourceUuid,
       name: copy.beforeSheet.identity.name,
@@ -327,10 +400,12 @@ export function projectGmAdmission(i: {
   };
   const capable = (id: string) => i.supported.some((value) => value === id);
   const committedPlaces =
-    current.playerDecisionOrNull?.request.decision === 'ACCEPT'
+    current?.playerDecisionOrNull?.request.decision === 'ACCEPT'
       ? current.playerDecisionOrNull.receipt.copies.filter((copy) => copy.occupiesCampaignPlace)
           .length
-      : 0;
+      : master?.playerDecisionOrNull?.decision === 'ACCEPT'
+        ? 1
+        : 0;
   const capacity = {
     evaluatedCampaignRevision: rawCapacity.campaignRevision,
     activePlayerCapacity: rawCapacity.activePlayerCapacity,
@@ -348,12 +423,14 @@ export function projectGmAdmission(i: {
     originalSelectedSkills,
     selected.inputs.startingSkills.entries,
   );
-  const skillDecisionRecorded = current.review.events.some(
-    (event) =>
-      event.mutation.kind === 'EDIT' &&
-      event.mutation.reviewCopyId === selected.reviewCopyId &&
-      isDeepStrictEqual(event.mutation.inputs.startingSkills, selected.inputs.startingSkills),
-  );
+  const skillDecisionRecorded =
+    master !== null ||
+    current!.review.events.some(
+      (event) =>
+        event.mutation.kind === 'EDIT' &&
+        event.mutation.reviewCopyId === selected.reviewCopyId &&
+        isDeepStrictEqual(event.mutation.inputs.startingSkills, selected.inputs.startingSkills),
+    );
   const form = (
     id: AdmissionGmViewFormId,
     enabled: boolean,
@@ -371,7 +448,8 @@ export function projectGmAdmission(i: {
           naturalRolls: selected.naturalRolls,
         },
       };
-      for (const suffix of ['001', '002', '003', '004']) add(suffix);
+      for (const suffix of ['001', '002', '003', '004'])
+        add(suffix, !master || editable || suffix === '001' || suffix === '004');
     } else if (id === 'NET-019') {
       fields = {
         localSourceSnapshot: selected.beforeSheet,
@@ -417,7 +495,7 @@ export function projectGmAdmission(i: {
         diff: selectedDiff,
         blockers,
         missingRequiredFields: missing,
-        groupDraftIds: current.review.current.groupDraftIds,
+        groupDraftIds: current?.review.current.groupDraftIds ?? master!.groupDraftIds,
         existingGroups: [...history.groups.values()].map((group) => ({
           groupId: group.groupId,
           name: group.origin === 'START' ? 'Стартовая группа' : group.nameOrNull,
@@ -440,6 +518,7 @@ export function projectGmAdmission(i: {
         incompleteReviews:
           proposal === null
             ? review.copies.map((copy) => ({
+                ...(master ? { campaignCharacterId: master.claim.campaignCharacterId } : {}),
                 reviewCopyId: copy.reviewCopyId,
                 beforeSheet: copy.beforeSheet,
                 afterCore: copy.afterCore,
@@ -448,9 +527,9 @@ export function projectGmAdmission(i: {
             : [],
         capacityPreview: capacity,
         commandId: null,
-        admissionOrigin: 'DEVICE_REQUEST',
+        admissionOrigin: ownerProvenance.kind,
         ownerProvenance,
-        published: current.gmDecisionOrNull !== null,
+        published: decision !== null,
       };
       add('001');
       add('002', editable);
@@ -462,11 +541,11 @@ export function projectGmAdmission(i: {
         capacityPreview: capacity,
         reason: view.values.rejectionReason,
         commandId: null,
-        admissionOrigin: 'DEVICE_REQUEST',
+        admissionOrigin: ownerProvenance.kind,
         ownerProvenance,
       };
       add('001');
-      add('002', current.gmDecisionOrNull === null);
+      add('002', decision === null || master !== null);
       add(
         '003',
         editable &&
@@ -494,9 +573,14 @@ export function projectGmAdmission(i: {
           ? selected.weaponRequests.find((entry) => entry.requestId === requestedWeapon.requestId)
           : null;
       const preview =
-        input === null ? null : service.weaponPreview(current.review, selected.reviewCopyId, input);
+        input === null
+          ? null
+          : importedCopy
+            ? importedCopy.preview
+            : service.weaponPreview(current!.review, selected.reviewCopyId!, input);
       const terminal =
         input !== null &&
+        current !== null &&
         current.review.current.copies
           .find((copy) => copy.reviewCopyId === selected.reviewCopyId)!
           .weaponDecisions.some((decision) => {
@@ -510,9 +594,11 @@ export function projectGmAdmission(i: {
           });
       fields = {
         mode: 'REQUEST_REVIEW',
-        weaponOwnerScope: { ...ordinaryScope, kind: 'ADMISSION_REVIEW' },
+        weaponOwnerScope: master ? reviewScope : { ...ordinaryScope, kind: 'ADMISSION_REVIEW' },
         weaponInstanceIdOrNull: null,
-        requestIdOrNull: request?.requestId ?? null,
+        ...(master
+          ? { weaponRequestIdOrNull: request?.requestId ?? null }
+          : { requestIdOrNull: request?.requestId ?? null }),
         validationReceiptIdOrNull: request?.validationReceiptId ?? null,
         weaponTypeId:
           input?.weaponReviewInput.kind === 'ADMISSION_GRANT'
@@ -632,6 +718,7 @@ export function networkCapacity(
   campaign: PeerCampaignHeader,
   selected: number,
   occupied: number | null,
+  origin: 'DEVICE_REQUEST' | 'MASTER_IMPORT' = 'DEVICE_REQUEST',
 ): CapacityForecast {
   if (
     !Number.isInteger(selected) ||
@@ -640,7 +727,8 @@ export function networkCapacity(
     occupied === null ||
     !Number.isSafeInteger(occupied) ||
     occupied < campaign.activePcCount ||
-    occupied > campaign.activePlayerCapacity
+    campaign.activePcCount > campaign.activePlayerCapacity ||
+    occupied > (origin === 'MASTER_IMPORT' ? 5 : campaign.activePlayerCapacity)
   )
     throw new Error('network selection unavailable');
   return {

@@ -20,7 +20,7 @@ import { reconnectFingerprint } from './reconnect-fingerprint.js';
 /** Closed NET-019 blocker shape. Invalid mechanics never become lobby blockers. */
 export interface AdmissionBlocker {
   readonly kind: 'MASS_PENDING' | 'STARTING_PROPERTY_PENDING';
-  readonly reviewCopyIdOrNull: string;
+  readonly reviewCopyIdOrNull: string | null;
   readonly campaignCharacterIdOrNull: string | null;
   readonly sourceEntryIdOrNull: string | null;
   readonly message: string;
@@ -260,7 +260,7 @@ export function admissionGmDecisionRequestValue(
 /** UI messages describe explicit review statuses, never a successful approval. */
 export function admissionLobbyBlockers(
   sheet: AdmissionMechanicalSheetV1,
-  reviewCopyId: string,
+  reviewCopyId: string | null,
   campaignCharacterIdOrNull: string | null,
 ): readonly AdmissionBlocker[] {
   admissionMechanicalSheetValue(sheet);
@@ -269,17 +269,19 @@ export function admissionLobbyBlockers(
 /** Incomplete assignment/weapon work does not hide the independent mass/property lobby statuses. */
 export function admissionPendingReviewBlockers(
   inputs: AdmissionReviewInputs,
-  reviewCopyId: string,
+  reviewCopyId: string | null,
+  campaignCharacterIdOrNull: string | null = null,
 ): readonly AdmissionBlocker[] {
   admissionReviewInputsValue(inputs);
-  return pendingReviewBlockers(inputs, reviewCopyId, null);
+  return pendingReviewBlockers(inputs, reviewCopyId, campaignCharacterIdOrNull);
 }
 function pendingReviewBlockers(
   sheet: Pick<AdmissionReviewInputs, 'massReview' | 'inventoryReview' | 'moneyReview'>,
-  reviewCopyId: string,
+  reviewCopyId: string | null,
   campaignCharacterIdOrNull: string | null,
 ): readonly AdmissionBlocker[] {
-  uuid(reviewCopyId, '$.reviewCopyId');
+  if (reviewCopyId === null) uuid(campaignCharacterIdOrNull, '$.campaignCharacterIdOrNull');
+  else uuid(reviewCopyId, '$.reviewCopyId');
   nullable(campaignCharacterIdOrNull, '$.campaignCharacterIdOrNull', uuid);
   const result: AdmissionBlocker[] = [];
   const add = (
@@ -331,7 +333,24 @@ function blockersValue(value: unknown, expected: readonly AdmissionBlocker[], pa
   }
 }
 
+export type ImportedFullCopyDiff = Omit<
+  AdmissionFullCopyDiff,
+  'reviewCopyIdOrNull' | 'campaignCharacterIdOrNull'
+> & {
+  readonly reviewCopyIdOrNull: null;
+  readonly campaignCharacterIdOrNull: string;
+};
 export function admissionFullCopyDiffValue(value: unknown, path = '$.diff'): AdmissionFullCopyDiff {
+  return readFullCopyDiff(value, path, false) as AdmissionFullCopyDiff;
+}
+export function importedFullCopyDiffValue(value: unknown, path = '$.diff'): ImportedFullCopyDiff {
+  return readFullCopyDiff(value, path, true) as ImportedFullCopyDiff;
+}
+function readFullCopyDiff(
+  value: unknown,
+  path: string,
+  imported: boolean,
+): AdmissionFullCopyDiff | ImportedFullCopyDiff {
   const row = exact(
     value,
     'sourceUuid sourceSnapshotChecksum reviewCopyIdOrNull campaignCharacterIdOrNull characterName beforeSheet afterSheet changes blockers',
@@ -339,8 +358,12 @@ export function admissionFullCopyDiffValue(value: unknown, path = '$.diff'): Adm
   );
   text(row['sourceUuid'], `${path}.sourceUuid`);
   checksum(row['sourceSnapshotChecksum'], `${path}.sourceSnapshotChecksum`);
-  const reviewId = uuid(row['reviewCopyIdOrNull'], `${path}.reviewCopyIdOrNull`),
-    copyId = nullable(row['campaignCharacterIdOrNull'], `${path}.campaignCharacterIdOrNull`, uuid),
+  if (imported && row['reviewCopyIdOrNull'] !== null)
+    invalid(path, 'no ordinary review identity', null);
+  const reviewId = imported ? null : uuid(row['reviewCopyIdOrNull'], `${path}.reviewCopyIdOrNull`),
+    copyId = imported
+      ? uuid(row['campaignCharacterIdOrNull'], `${path}.campaignCharacterIdOrNull`)
+      : nullable(row['campaignCharacterIdOrNull'], `${path}.campaignCharacterIdOrNull`, uuid),
     before = admissionMechanicalSheetValue(row['beforeSheet'], `${path}.beforeSheet`),
     after = admissionMechanicalSheetValue(row['afterSheet'], `${path}.afterSheet`);
   if (
@@ -456,7 +479,7 @@ export interface AdmissionGroupLabel {
   readonly name: string;
 }
 export function admissionExistingGroupIds(
-  diffs: readonly AdmissionFullCopyDiff[],
+  diffs: readonly (AdmissionFullCopyDiff | ImportedFullCopyDiff)[],
 ): readonly string[] {
   return [
     ...new Set(

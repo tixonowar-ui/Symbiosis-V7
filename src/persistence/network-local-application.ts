@@ -1,3 +1,6 @@
+import { IMPORT_OWNER_IDENTITIES } from './migrations/0028-import-owner-link.js';
+import { MASTER_IMPORT_IDENTITIES } from './migrations/0029-master-import-admission.js';
+import { IMPORT_RECIPIENT_IDENTITIES } from './migrations/0030-import-recipient.js';
 import { NPC_TABLES } from './migrations/0015-persistent-npc.js';
 import { GM_IMPORT_IDENTITIES } from './migrations/0027-gm-character-import.js';
 import { LOCAL_SEAT_HANDOFF_IDENTITIES } from './migrations/0026-local-seat-handoff.js';
@@ -10,7 +13,9 @@ import {
   CAMPAIGN_LOBBY_IDENTITIES,
   CAMPAIGN_LOBBY_TABLES,
 } from './migrations/0013-campaign-lobby.js';
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey, verify } from 'node:crypto';
+import { readDeviceInstallationIdentity } from './network-installation-identity.js';
+import { sourceSignedInput } from './import-source.js';
 import { hasStoredIdentity } from './identity-existence.js';
 import { types } from 'node:util';
 import type Database from 'better-sqlite3';
@@ -935,7 +940,10 @@ function schema(db: Database.Database): void {
     row['version'] !== 24 &&
     row['version'] !== 25 &&
     row['version'] !== 26 &&
-    row['version'] !== 27
+    row['version'] !== 27 &&
+    row['version'] !== 28 &&
+    row['version'] !== 29 &&
+    row['version'] !== 30
   )
     return fail();
   if (
@@ -953,7 +961,10 @@ function schema(db: Database.Database): void {
     row['version'] === 24 ||
     row['version'] === 25 ||
     row['version'] === 26 ||
-    row['version'] === 27
+    row['version'] === 27 ||
+    row['version'] === 28 ||
+    row['version'] === 29 ||
+    row['version'] === 30
   )
     probeSchemaTables(db, CAMPAIGN_LOBBY_TABLES);
   if (db.prepare('SELECT 1 FROM schema_migration WHERE version=14').get() !== undefined)
@@ -971,7 +982,10 @@ function schema(db: Database.Database): void {
     row['version'] === 24 ||
     row['version'] === 25 ||
     row['version'] === 26 ||
-    row['version'] === 27
+    row['version'] === 27 ||
+    row['version'] === 28 ||
+    row['version'] === 29 ||
+    row['version'] === 30
   )
     probeSchemaTables(db, NPC_TABLES);
   probeSchemaTables(db, NETWORK_APPLICATION_TABLES);
@@ -992,7 +1006,10 @@ function schema(db: Database.Database): void {
     row['version'] === 24 ||
     row['version'] === 25 ||
     row['version'] === 26 ||
-    row['version'] === 27
+    row['version'] === 27 ||
+    row['version'] === 28 ||
+    row['version'] === 29 ||
+    row['version'] === 30
   )
     probeSchemaTables(db, DEVICE_REQUEST_REVIEW_TABLES);
   if (
@@ -1011,7 +1028,10 @@ function schema(db: Database.Database): void {
     row['version'] === 24 ||
     row['version'] === 25 ||
     row['version'] === 26 ||
-    row['version'] === 27
+    row['version'] === 27 ||
+    row['version'] === 28 ||
+    row['version'] === 29 ||
+    row['version'] === 30
   )
     probeSchemaTables(db, CAMPAIGN_ADMISSION_TABLES);
 }
@@ -1037,7 +1057,10 @@ function hasRequestReviewSchema(db: Database.Database): boolean {
     version !== 24 &&
     version !== 25 &&
     version !== 26 &&
-    version !== 27
+    version !== 27 &&
+    version !== 28 &&
+    version !== 29 &&
+    version !== 30
   )
     return fail();
   return (
@@ -1057,7 +1080,10 @@ function hasRequestReviewSchema(db: Database.Database): boolean {
     version === 24 ||
     version === 25 ||
     version === 26 ||
-    version === 27
+    version === 27 ||
+    version === 28 ||
+    version === 29 ||
+    version === 30
   );
 }
 function owner(db: Database.Database, id: string): void {
@@ -2522,7 +2548,10 @@ function readHistory(
     version === 24 ||
     version === 25 ||
     version === 26 ||
-    version === 27
+    version === 27 ||
+    version === 28 ||
+    version === 29 ||
+    version === 30
   ) {
     for (const [table, records, key] of [
       ['local_network_lane_binding', review.lanes, 'request_id'],
@@ -2944,6 +2973,16 @@ function assertUnused(db: Database.Database, id: string): void {
 }
 /** Existing non-NPC namespace checks, shared with immutable NPC child recovery. */
 function assertUnusedOutsideNpc(db: Database.Database, id: string): void {
+  for (const [version, identities] of [
+    ['30', IMPORT_RECIPIENT_IDENTITIES],
+    ['29', MASTER_IMPORT_IDENTITIES],
+    ['28', IMPORT_OWNER_IDENTITIES],
+  ] as const) {
+    if (!hasStoredIdentity(db, 'schema_migration', 'version', version)) continue;
+    for (const [table, columns] of identities)
+      for (const column of columns)
+        if (hasStoredIdentity(db, table, column, id)) return fail('IDEMPOTENCY_CONFLICT');
+  }
   if (hasStoredIdentity(db, 'schema_migration', 'version', '27'))
     for (const [table, columns] of GM_IMPORT_IDENTITIES)
       for (const column of columns)
@@ -3495,6 +3534,59 @@ export function readLocalNetworkHostPinAnchor(
 ): LocalNetworkHostPin | null {
   return read(db, ownerDeviceId, () => pinRecord(db, ownerDeviceId, uuid(campaignId), false));
 }
+/** Both APP-010 and a network tab may establish the first trusted key. Never let a first
+ * connection in the other workflow replace that key or bind it to a second device. */
+export function assertCompatibleHostPins(
+  db: Database.Database,
+  device: string,
+  campaignId: string,
+  host: NetworkPublicIdentity,
+) {
+  const check = (id: string, prior: NetworkPublicIdentity) => {
+    if (
+      (id === campaignId ||
+        prior.ownerDeviceId === host.ownerDeviceId ||
+        prior.keyFingerprintSha256 === host.keyFingerprintSha256) &&
+      !same(prior, host)
+    )
+      return fail('KEY_CONFLICT');
+  };
+  const others = db
+    .prepare('SELECT campaign_id FROM local_network_host_pin WHERE owner_device_id=?')
+    .all(device) as Row[];
+  for (const other of others) {
+    const p = pinRecord(db, device, text(other['campaign_id'])) ?? fail();
+    check(p.campaignId, p.identity);
+  }
+  if (!hasStoredIdentity(db, 'schema_migration', 'version', '28')) return;
+  const records = db
+    .prepare('SELECT campaign_id,record_json FROM import_source_pin WHERE device_id=?')
+    .all(device) as Row[];
+  if (!records.length) return;
+  const local = readDeviceInstallationIdentity(db, device) ?? fail();
+  const key = createPublicKey({
+    key: Buffer.from(local.publicKeySpkiBase64, 'base64'),
+    type: 'spki',
+    format: 'der',
+  });
+  if (key.asymmetricKeyType !== 'ed25519') return fail();
+  for (const record of records) {
+    const json = text(record['record_json']);
+    const row = object(JSON.parse(json), ['device', 'campaignId', 'host', 'signature']);
+    const body = { device, campaignId: uuid(record['campaign_id']), host: identity(row['host']) };
+    const signature = text(row['signature']);
+    const bytes = Buffer.from(signature, 'base64');
+    if (
+      json !== canonical({ ...body, signature }) ||
+      bytes.length !== 64 ||
+      bytes.toString('base64') !== signature ||
+      !verify(null, Buffer.from(sourceSignedInput('PIN', canonical(body))), key, bytes)
+    )
+      return fail();
+    check(body.campaignId, body.host);
+  }
+}
+
 export function commitLocalNetworkHostPin(
   db: Database.Database,
   scope: LocalNetworkScope,
@@ -3533,22 +3625,11 @@ export function commitLocalNetworkHostPin(
           return fail('INVALID_INPUT');
         const current = readLocalNetworkApplication(db, scope),
           known = pinRecord(db, pin.ownerDeviceId, pin.campaignId);
+        assertCompatibleHostPins(db, pin.ownerDeviceId, pin.campaignId, pin.identity);
         if (known !== null) {
           if (!same(known.identity, pin.identity)) return fail('KEY_CONFLICT');
           guarded(db, guard, current, 'REPLAY');
           return known;
-        }
-        const others = db
-          .prepare('SELECT campaign_id FROM local_network_host_pin WHERE owner_device_id=?')
-          .all(pin.ownerDeviceId) as Row[];
-        for (const other of others) {
-          const p = pinRecord(db, pin.ownerDeviceId, text(other['campaign_id'])) ?? fail();
-          if (
-            (p.identity.ownerDeviceId === pin.identity.ownerDeviceId ||
-              p.identity.keyFingerprintSha256 === pin.identity.keyFingerprintSha256) &&
-            !same(p.identity, pin.identity)
-          )
-            return fail('KEY_CONFLICT');
         }
         guarded(db, guard, current, 'APPLY');
         const before = changes(db);

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { GmImportProjection } from '@shared/gm-import.js';
+import type { GmImportProjection, GmCandidateLink, LinkAction } from '@shared/gm-import.js';
 import { GM_IMPORT_CHECK_KEYS } from '@shared/gm-import-report.js';
 import { implementedFormActions } from '../index.js';
 
@@ -113,14 +113,178 @@ function FilePicker({
   );
 }
 
+type ManageCandidate = (key: LinkAction | 'GM-002::CTA::007', selection: unknown) => void;
+function CandidateControls({
+  link,
+  candidateId,
+  manage,
+  blocked,
+}: {
+  link: GmCandidateLink;
+  candidateId: string;
+  manage: ManageCandidate;
+  blocked: boolean;
+}) {
+  const [id, setId] = useState(link.source?.ownerDeviceId ?? '');
+  const [fingerprint, setFingerprint] = useState(link.source?.keyFingerprintSha256 ?? '');
+  const [selected, setSelected] = useState('');
+  const [confirmed, confirm] = useState(false);
+  const [close, setClose] = useState(false);
+  const selection = link.recipients.find((r) => JSON.stringify(r) === selected);
+  function action(key: LinkAction, value: unknown, enabled = true) {
+    const label = implementedFormActions('CHR-045').find((a) => a.actionKey === key)?.label;
+    if (!label) throw new Error('Unrecognized candidate control');
+    return (
+      <button
+        type="button"
+        disabled={!enabled}
+        data-atlas-action-key={key}
+        data-atlas-action={label}
+        onClick={() => manage(key, value)}
+      >
+        {label}
+      </button>
+    );
+  }
+  if (link.status === 'CLOSED')
+    return <p role="status">Ожидание завершено. Исходный файл можно импортировать снова.</p>;
+  if (link.status === 'DECLINE')
+    return <p role="status">Игрок отказался от персонажа. Копия не создана, резерв снят.</p>;
+  if (link.status === 'CLAIM')
+    return (
+      <p role="status">Игрок подтвердил владение. Откройте входящие запросы для проверки копии.</p>
+    );
+  const offer = link.offer;
+  return (
+    <fieldset disabled={blocked}>
+      <legend>Привязка владельца</legend>
+      <label>
+        Идентификатор кандидата
+        <input readOnly value={candidateId} />
+      </label>
+      {link.sourceKind === 'LOCAL_FINAL' && (
+        <>
+          <label>
+            Идентификатор хоста
+            <input readOnly value={link.host.ownerDeviceId} />
+          </label>
+          <label>
+            Отпечаток хоста
+            <input readOnly value={link.host.keyFingerprintSha256} />
+          </label>
+        </>
+      )}
+      {link.verified ? (
+        <p role="status">История создания подтверждена исходной установкой.</p>
+      ) : (
+        <>
+          {link.sourceKind === 'LOCAL_FINAL' ? (
+            <>
+              <p>
+                Сверьте с автором идентификаторы и отпечатки обеих установок. Автор подтверждает эту
+                версию в окне экспорта.
+              </p>
+              {link.challengeId && (
+                <p role="status">
+                  Ожидается подтверждение автора. Новый запрос отменит предыдущий.
+                </p>
+              )}
+              <label>
+                Идентификатор источника
+                <input
+                  value={id}
+                  onChange={(e) => {
+                    setId(e.target.value.trim());
+                    confirm(false);
+                  }}
+                />
+              </label>
+              <label>
+                Отпечаток источника
+                <input
+                  value={fingerprint}
+                  onChange={(e) => {
+                    setFingerprint(e.target.value.trim().toLowerCase());
+                    confirm(false);
+                  }}
+                />
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={confirmed}
+                  onChange={(e) => confirm(e.target.checked)}
+                />
+                Я сверил обе установки и отпечатки ключей
+              </label>
+              {action(
+                'CHR-045::CTA::008',
+                { ownerDeviceId: id, keyFingerprintSha256: fingerprint },
+                confirmed && !!id && !!fingerprint,
+              )}
+            </>
+          ) : (
+            <p>
+              Для архивной копии требуется подтверждение завершённой кампании. Проверка архива пока
+              недоступна.
+            </p>
+          )}
+          <label>
+            <input type="checkbox" checked={close} onChange={(e) => setClose(e.target.checked)} />
+            Завершить ожидание без копии и освободить исходный UUID для нового импорта
+          </label>
+          {action('CHR-045::CTA::007', true, close)}
+        </>
+      )}
+      {offer ? (
+        <>
+          <p>
+            Предложение ожидает ответа. Получатель — {offer.address.label}, игрок{' '}
+            {offer.address.claimingPlayerId}, устройство {offer.address.controllingDeviceId}, место{' '}
+            {offer.address.controllerSeat}.
+          </p>
+          {action('CHR-045::CTA::006', offer.offerId)}
+        </>
+      ) : link.verified ? (
+        link.recipients.length ? (
+          <>
+            <label>
+              Получатель
+              <select
+                value={selection ? selected : ''}
+                onChange={(e) => setSelected(e.currentTarget.value)}
+              >
+                <option value="">Выберите игрока после сверки метки</option>
+                {link.recipients.map((r) => (
+                  <option key={r.claimingPlayerId} value={JSON.stringify(r)}>
+                    {r.label} · игрок {r.claimingPlayerId} · устройство {r.controllingDeviceId} ·
+                    место {r.controllerSeat}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {action('CHR-045::CTA::005', selection, !!selection)}
+          </>
+        ) : (
+          <p>Попросите игрока предложить свободное место ввода на экране подключения.</p>
+        )
+      ) : null}
+    </fieldset>
+  );
+}
+
 export function GmImportFields({
   projection: p,
+  manage,
+  blocked = false,
   uploadEnabled,
   fileRefused = false,
   upload,
   cancel,
 }: {
   projection: GmImportProjection;
+  manage?: ManageCandidate;
+  blocked?: boolean;
   uploadEnabled: boolean;
   fileRefused?: boolean;
   upload: (selection: FileInput) => void;
@@ -194,7 +358,23 @@ export function GmImportFields({
             <h2>Ожидают привязки владельца</h2>
             <ul>
               {p.pendingCandidates.map((candidate) => (
-                <li key={candidate.candidateId}>{candidate.name}</li>
+                <li key={candidate.candidateId}>
+                  {candidate.name}
+                  {manage && p.candidateRevision !== undefined && (
+                    <>
+                      <span> · {candidate.sourceUuid}</span>{' '}
+                      <button
+                        type="button"
+                        disabled={blocked || !p.safeBoundary}
+                        data-atlas-action-key="GM-002::CTA::007"
+                        data-atlas-action="Выбрать получателя"
+                        onClick={() => manage('GM-002::CTA::007', candidate.candidateId)}
+                      >
+                        Выбрать получателя
+                      </button>
+                    </>
+                  )}
+                </li>
               ))}
             </ul>
           </section>
@@ -215,7 +395,21 @@ export function GmImportFields({
   return (
     <section aria-label="Отчёт совместимости">
       {p.committedReceiptOrNull ? (
-        <p>Кандидат сохранён и ожидает привязки владельца.</p>
+        <>
+          {(!p.ownerLink ||
+            p.ownerLink.status === 'WAITING' ||
+            p.ownerLink.status === 'OFFERED') && (
+            <p>Кандидат сохранён и ожидает привязки владельца.</p>
+          )}
+          {p.ownerLink && manage && (
+            <CandidateControls
+              link={p.ownerLink}
+              candidateId={p.committedReceiptOrNull.candidateId}
+              blocked={blocked || !p.safeBoundary}
+              manage={manage}
+            />
+          )}
+        </>
       ) : (
         <p>{report.validationStatus === 'COMPATIBLE' ? 'Файл совместим.' : 'Файл несовместим.'}</p>
       )}

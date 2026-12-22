@@ -288,7 +288,7 @@ export function campaignLobbyGmProjectionValue(value: unknown): CampaignLobbyGmP
         ['MASS_PENDING', 'STARTING_PROPERTY_PENDING'] as const,
         '$.blocker.kind',
       );
-      r.uuid(blocker['reviewCopyIdOrNull'], '$.blocker.reviewCopyIdOrNull');
+      r.nullable(blocker['reviewCopyIdOrNull'], '$.blocker.reviewCopyIdOrNull', r.uuid);
       equal(blocker['campaignCharacterIdOrNull'], id, '$.blocker.campaignCharacterIdOrNull');
       if (blocker['sourceEntryIdOrNull'] !== null)
         r.text(blocker['sourceEntryIdOrNull'], '$.blocker.sourceEntryIdOrNull');
@@ -742,7 +742,7 @@ function ownerBlockers(value: unknown, id: string): readonly AdmissionBlocker[] 
       '$.blocker',
     );
     r.oneOf(b['kind'], ['MASS_PENDING', 'STARTING_PROPERTY_PENDING'] as const, '$.blocker.kind');
-    r.uuid(b['reviewCopyIdOrNull'], '$.reviewCopyIdOrNull');
+    r.nullable(b['reviewCopyIdOrNull'], '$.reviewCopyIdOrNull', r.uuid);
     equal(b['campaignCharacterIdOrNull'], id, '$.blocker.campaignCharacterIdOrNull');
     if (b['sourceEntryIdOrNull'] !== null)
       r.text(b['sourceEntryIdOrNull'], '$.sourceEntryIdOrNull');
