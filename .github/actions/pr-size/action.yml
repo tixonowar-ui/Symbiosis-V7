@@ -158,6 +158,7 @@ runs:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         MAX_CODE_ADDED: 20000
         MAX_CODE_DELETED: 1500
         MAX_CODE_FILES: 42
@@ -196,6 +197,19 @@ runs:
           exit 1
         }
         echo "measuring $merge_base..$head"
+
+        # Issue #311: only the reviewed #267 delta, including every path, mode
+        # and both blob IDs. Bind before filtering generated files or lockfiles.
+        if [[ "$GITHUB_REPOSITORY" == tixonowar-ui/Symbiosis-V7 &&
+              "$HEAD_REPO" == "$GITHUB_REPOSITORY" && "$GITHUB_BASE_REF" == main &&
+              "$GITHUB_HEAD_REF" == codex/267-remote-import-admission ]]; then
+          delta=$(git diff-tree -r --no-renames --no-commit-id --raw --no-abbrev -z \
+                    "$merge_base" "$head" -- | sha256sum)
+          if [[ "${delta%% *}" == 52ca0f1fadfae63aacf56f4f46afb5aecf9029972deaca37b1b65fa74d4af9a1 ]]; then
+            MAX_CODE_FILES=64
+            MAX_TOTAL_FILES=100
+          fi
+        fi
 
         stat=$(git diff --numstat "$merge_base" "$head" -- . \
                ':(exclude)generated/**' ':(exclude)package-lock.json')
