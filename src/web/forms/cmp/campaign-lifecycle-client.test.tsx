@@ -983,6 +983,80 @@ describe('GM-002 Finish and terminal confirmation', () => {
     },
   );
 
+  it.each([
+    'confirmed',
+    'changed terminal',
+    'commandId',
+    'archiveId',
+    'checkpointId',
+    'receiptId',
+    'crossed IDs',
+    'late collision',
+  ] as const)(
+    'requires a distinct and independently confirmed second archive (%s)',
+    async (mode) => {
+      const h = await setup();
+      expect(h.send().ok).toBe(true);
+      const commandId = String(last(h.socket)['commandId']);
+      const lookup = h.reconnect();
+      const result = confirmation(commandId, poll).presentation.base.roleFilteredPayload;
+      lookup.message({
+        messageType: 'command.replay',
+        protocolVersion: 1,
+        lifecycleState: 'IDEMPOTENT_REPLAY',
+        receipt: { receiptId: result.receiptId, commandId, revisions: terminal, result },
+      });
+      const second = '99999999-9999-4999-8999-999999999999';
+      const subsequent = <T,>(view: T) =>
+        JSON.parse(JSON.stringify(view).replaceAll(CAMPAIGN, second)) as T;
+      const later = (socket: Socket) => {
+        const view = subsequent(confirmation(COMMAND, String(last(socket)['reconnectRequestId'])));
+        const archive = view.presentation.base.roleFilteredPayload;
+        archive.archiveId = '33333333-3333-4333-8333-333333333333';
+        archive.receiptId = '44444444-4444-4444-8444-444444444444';
+        archive.checkpointId = '55555555-5555-4555-8555-555555555555';
+        if (mode === 'crossed IDs') archive.checkpointId = result.archiveId;
+        else if (mode === 'late collision') archive.archiveId = result.archiveId;
+        else if (mode !== 'confirmed' && mode !== 'changed terminal') archive[mode] = result[mode];
+        return view;
+      };
+      connect(
+        lookup,
+        mode === 'late collision'
+          ? subsequent(dialog(String(last(lookup)['reconnectRequestId'])))
+          : later(lookup),
+      );
+      expect(JSON.stringify(h.states)).not.toContain(second);
+      if (mode !== 'confirmed' && mode !== 'changed terminal' && mode !== 'late collision') {
+        expect(h.states.at(-1)?.kind).toBe('protocol-error');
+        return;
+      }
+      const fresh = Socket.instances.at(-1)!;
+      expect(fresh).not.toBe(lookup);
+      fresh.open();
+      expect(last(fresh)).toMatchObject({
+        messageType: 'campaign.local-context.resume',
+        gmLocalContextId: CONTEXT,
+        unacknowledgedCommandIds: [],
+      });
+      const destination = later(fresh);
+      if (mode === 'changed terminal')
+        destination.presentation.base.roleFilteredPayload.completedAt = '2026-12-24T12:00:00.000Z';
+      connect(fresh, destination);
+      if (mode === 'confirmed')
+        expect(h.states.at(-1)).toMatchObject({
+          kind: 'ready',
+          snapshot: {
+            formId: 'CMP-012',
+            projection: destination.presentation.base.roleFilteredPayload,
+          },
+        });
+      else expect(h.states.at(-1)?.kind).toBe('protocol-error');
+      expect(fresh.sent).toHaveLength(mode === 'confirmed' ? 1 : 2);
+      expect(fresh.sent.join('')).not.toContain(secret);
+    },
+  );
+
   it('binds the archive exit to its ID even when two archives have equal projection revisions', async () => {
     const h = await setup();
     const archive = confirmation(COMMAND, poll, 'HOST_SYSTEM_EVENT');

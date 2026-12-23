@@ -7031,6 +7031,35 @@ function archiveMenuProof(source: ConfirmedProjectionSnapshot, allowDraft = fals
       : !holder && !next.hostSeat);
 }
 
+/** A second archive may already be visible when the first reply is recovered.
+ * The old receipt must never authorize its screen, even for the same GM. */
+function laterCampaignProof(observed: ConfirmedProjectionSnapshot, receipt: CommandReceipt) {
+  const target = gmQueueScope(observed);
+  const original = campaignArchiveConfirmationValue(receipt.result);
+  const ids = ['campaignId', 'archiveId', 'commandId', 'receiptId', 'checkpointId'] as const;
+  const previous = new Set(ids.map((key) => original[key]));
+  const authority = original.masterAuthorityRevision;
+  const terminal = observed.formId === 'CMP-012' ? archiveConfirmationProof(observed) : null;
+  return (next: ConfirmedProjectionSnapshot) => {
+    const scope = gmQueueScope(next);
+    if (
+      !scope ||
+      !target ||
+      next.hostSeat ||
+      scope.contextId !== target.contextId ||
+      scope.campaignId !== target.campaignId ||
+      previous.has(scope.campaignId) ||
+      (next.projection['masterAuthorityRevision'] !== undefined &&
+        next.projection['masterAuthorityRevision'] !== authority) ||
+      (terminal && !terminal(next))
+    )
+      return false;
+    if (next.formId !== 'CMP-012') return true;
+    const saved = campaignArchiveConfirmationValue(next.projection);
+    return ids.every((key) => !previous.has(saved[key]));
+  };
+}
+
 function matchesArchiveExit(source: ConfirmedProjectionSnapshot, id: string) {
   if (source.formId !== 'CMP-012') return false;
   const prefix = archiveMenuPrefix(campaignArchiveConfirmationValue(source.projection).archiveId);
@@ -16138,30 +16167,21 @@ export function connectProjection(
           }
           if (
             snapshot.ok &&
-            snapshot.value.formId !== 'CMP-012' &&
-            pendingGmCommand?.request.workflowCommandId === CAMPAIGN_FINISH
+            pendingGmCommand?.request.workflowCommandId === CAMPAIGN_FINISH &&
+            (snapshot.value.formId !== 'CMP-012' ||
+              snapshot.value.projection['campaignId'] !==
+                pendingGmCommand.source.projection['campaignId'])
           ) {
             // A sibling may have already left this archive. Only the addressed
             // replay proves that this tab's command committed before the exit.
             const source = pendingGmCommand.source;
-            if (!finishLookupProven || !pendingGmCommand.replay)
+            if (!finishLookupProven || !pendingGmCommand.replay || !pendingGmCommand.receipt)
               snapshot = unrecognized('$.campaignFinish.lookup', null);
             else if (!archiveMenuProof(source, true)(snapshot.value)) {
               // A new campaign requires its own ordinary GM resume. Never publish
               // this paired frame or carry an old seat grant into another game.
               const target = gmQueueScope(snapshot.value);
-              const authority = source.projection['masterAuthorityRevision'];
-              const sameVisit = (next: ConfirmedProjectionSnapshot) => {
-                const scope = gmQueueScope(next);
-                return (
-                  !next.hostSeat &&
-                  !!scope &&
-                  scope.contextId === target?.contextId &&
-                  scope.campaignId === target.campaignId &&
-                  (next.projection['masterAuthorityRevision'] === undefined ||
-                    next.projection['masterAuthorityRevision'] === authority)
-                );
-              };
+              const sameVisit = laterCampaignProof(snapshot.value, pendingGmCommand.receipt);
               if (
                 !deviceId ||
                 hostDelivery ||
