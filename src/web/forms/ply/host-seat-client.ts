@@ -9,6 +9,7 @@ import {
 } from '@shared/host-seat.js';
 import type { HostOwnerBindPayload, HostSeatAckPayload, HostSeatView } from '@shared/host-seat.js';
 import { reconnectFingerprint } from '@shared/reconnect-fingerprint.js';
+import { localImportWitnessValue, type LocalImportWitness } from '../net/local-import-client.js';
 import type {
   CommandReceipt,
   RevisionVector,
@@ -24,12 +25,16 @@ export type HostSeatInput =
   | { readonly kind: 'SELECT_BIND_FINALS'; readonly ids: readonly string[] }
   | { readonly kind: 'SELECT_SEAT'; readonly id: string }
   | { readonly kind: 'SELECT_APPLICANT'; readonly id: string }
+  | { readonly kind: 'SELECT_IMPORT'; readonly id: string }
   | { readonly kind: 'SELECT_FINALS'; readonly ids: readonly string[] };
 
 export const HOST_DELIVERY_STORAGE = 'symbiosis.host-seat.delivery.v1';
 type HostAck = WorkflowCommandRequestMessage<typeof HOST_SEAT_ACK, HostSeatAckPayload>;
 type ActiveGrant = {
   readonly kind: 'ACTIVE';
+  readonly pendingImport?: LocalImportWitness;
+  readonly importFingerprint?: string;
+  readonly playerHandoffFingerprint?: string;
   readonly key: string;
   readonly receiptId: string;
   readonly targetFingerprint: string;
@@ -38,6 +43,7 @@ type ActiveGrant = {
 };
 type SetupGrant = {
   readonly kind: 'SETUP';
+  readonly pendingImport?: LocalImportWitness;
   readonly key: string;
   readonly gmFingerprint: string;
   readonly returnReceiptId?: string;
@@ -50,6 +56,8 @@ export type HostDelivery =
   | { readonly kind: 'NEUTRAL' }
   | {
       readonly kind: 'ACK';
+      readonly importPhase?: 'CLAIM' | 'ADMISSION';
+      readonly playerHandoff?: true;
       readonly key: string;
       readonly request: HostAck;
       readonly targetFingerprint: string;
@@ -70,6 +78,11 @@ export function hostAckDelivery(
   const key = newHostDeliveryKey();
   return {
     kind: 'ACK',
+    ...(view.importPhase === 'CLAIM' || view.importPhase === 'ADMISSION'
+      ? { importPhase: view.importPhase }
+      : view.target.kind === 'PLAYER'
+        ? { playerHandoff: true }
+        : {}),
     key,
     targetFingerprint: reconnectFingerprint(view.target),
     request: {
@@ -103,6 +116,40 @@ function parseHostDelivery(value: unknown, allowSetupSource: boolean): HostDeliv
   if (value.kind === 'NEUTRAL' && Object.keys(value).length === 1) return { kind: 'NEUTRAL' };
   if (!('key' in value) || typeof value.key !== 'string' || !/^[0-9a-f]{64}$/u.test(value.key))
     throw new Error('Invalid host handoff key');
+  if ('pendingImport' in value) {
+    if (!allowSetupSource || 'pendingBinding' in value || 'previous' in value)
+      throw new Error('Conflicting pending handoff commands');
+    const { pendingImport, ...source } = value;
+    const grant = parseHostDelivery(source, false);
+    if (grant.kind !== 'ACTIVE' && grant.kind !== 'SETUP')
+      throw new Error('Missing local import issuer');
+    return { ...grant, pendingImport: localImportWitnessValue(pendingImport) };
+  }
+  if ('playerHandoffFingerprint' in value) {
+    const { playerHandoffFingerprint, ...saved } = value;
+    if (
+      typeof playerHandoffFingerprint !== 'string' ||
+      !/^[0-9a-f]{64}$/u.test(playerHandoffFingerprint) ||
+      'pendingBinding' in value ||
+      'importFingerprint' in value
+    )
+      throw new Error('Invalid player handoff reference');
+    const grant = parseHostDelivery(saved, false);
+    if (grant.kind !== 'ACTIVE') throw new Error('Inactive player handoff reference');
+    return { ...grant, playerHandoffFingerprint };
+  }
+  if ('importFingerprint' in value) {
+    const { importFingerprint, ...saved } = value;
+    if (
+      typeof importFingerprint !== 'string' ||
+      !/^[0-9a-f]{64}$/u.test(importFingerprint) ||
+      'pendingBinding' in value
+    )
+      throw new Error('Invalid import handoff reference');
+    const grant = parseHostDelivery(saved, false);
+    if (grant.kind !== 'ACTIVE') throw new Error('Inactive import handoff reference');
+    return { ...grant, importFingerprint };
+  }
   if (
     value.kind === 'SETUP' &&
     'gmFingerprint' in value &&
@@ -239,7 +286,16 @@ function parseHostDelivery(value: unknown, allowSetupSource: boolean): HostDeliv
       ...(pendingBinding ? { pendingBinding } : {}),
     };
   }
-  if (value.kind === 'ACK' && 'request' in value && Object.keys(value).length === 4) {
+  const phase = 'importPhase' in value ? value.importPhase : undefined;
+  if (
+    value.kind === 'ACK' &&
+    'request' in value &&
+    ('importPhase' in value
+      ? (phase === 'CLAIM' || phase === 'ADMISSION') && Object.keys(value).length === 5
+      : 'playerHandoff' in value
+        ? value.playerHandoff === true && Object.keys(value).length === 5
+        : Object.keys(value).length === 4)
+  ) {
     const r = value.request as Partial<HostAck> | null;
     if (
       r &&
@@ -260,10 +316,14 @@ function parseHostDelivery(value: unknown, allowSetupSource: boolean): HostDeliv
       ].every(
         (n) => Number.isSafeInteger(n) && n === r.expectedRevisions!.projectionRevision && n >= 0,
       ) &&
-      hostSeatAckPayloadValue(r.payload).deliveryKey === value.key
+      hostSeatAckPayloadValue(r.payload).deliveryKey === value.key &&
+      (!('importPhase' in value || 'playerHandoff' in value) ||
+        (r.role === 'player' && r.payload?.decision === 'ACTIVATE_TARGET'))
     )
       return {
         kind: 'ACK',
+        ...(phase === 'CLAIM' || phase === 'ADMISSION' ? { importPhase: phase } : {}),
+        ...('playerHandoff' in value ? { playerHandoff: true } : {}),
         key: value.key,
         targetFingerprint: value.targetFingerprint,
         request: r as HostAck,
@@ -298,6 +358,10 @@ export function hostAckReceipt(
     kind: 'ACTIVE',
     key: delivery.key,
     receiptId: receipt.receiptId,
+    ...(delivery.importPhase ? { importFingerprint: reconnectFingerprint(p.handoffId) } : {}),
+    ...(delivery.playerHandoff
+      ? { playerHandoffFingerprint: reconnectFingerprint(p.handoffId) }
+      : {}),
     targetFingerprint: delivery.targetFingerprint,
     revision: receipt.revisions.projectionRevision,
   };
@@ -310,11 +374,33 @@ export function matchesHostRecipient(
   return (
     !!delivery &&
     (delivery.kind === 'ACTIVE' || delivery.kind === 'ACK') &&
+    matchesHandoff(delivery, active) &&
     (delivery.kind === 'ACTIVE'
       ? delivery.receiptId === active.receiptId && active.revision >= delivery.revision
       : active.revision === delivery.request.expectedRevisions.projectionRevision + 1) &&
     reconnectFingerprint(active.target) === delivery.targetFingerprint
   );
+}
+
+/** A subsequent transfer to an admitted player has no claim/admission phase.
+ * The ordinary curtain still commits to the precise handoff that must own the sheet. */
+function matchesHandoff(
+  delivery: Extract<HostDelivery, { kind: 'ACTIVE' | 'ACK' }>,
+  active: ActiveHostSeat,
+) {
+  const handoffId = active.importHandoffId;
+  if (delivery.kind === 'ACK') {
+    if (delivery.playerHandoff && active.target.kind !== 'PLAYER') return false;
+    return handoffId === undefined
+      ? delivery.importPhase === undefined
+      : !!(delivery.importPhase || delivery.playerHandoff) &&
+          delivery.request.payload.handoffId === handoffId;
+  }
+  if (delivery.playerHandoffFingerprint && active.target.kind !== 'PLAYER') return false;
+  return handoffId === undefined
+    ? delivery.importFingerprint === undefined
+    : (delivery.importFingerprint ?? delivery.playerHandoffFingerprint) ===
+        reconnectFingerprint(handoffId);
 }
 
 type BindingView = Extract<HostSeatView, { hostSeatView: 'BIND_SELECTOR' | 'BIND_CONFIRM' }>;
@@ -480,6 +566,20 @@ export function checkedHostView(
       break;
     case 'CURTAIN':
       if (formId !== 'PLY-030') throw new Error('Invalid host curtain');
+      if (view.importPhase !== undefined) {
+        allowed =
+          view.importPhase === 'CLAIM'
+            ? ['PLY-030::CTA::001', 'PLY-030::CTA::008']
+            : view.importPhase === 'ADMISSION'
+              ? ['PLY-030::CTA::001']
+              : ['PLY-030::CTA::002'];
+        if (
+          actions.length !== allowed.length ||
+          allowed.some((key) => !actions.some((a) => a === key))
+        )
+          throw new Error('Incomplete import curtain');
+        break;
+      }
       if (view.bindingPhase !== undefined) {
         allowed =
           view.bindingPhase === 'SELECTOR'

@@ -1,13 +1,23 @@
 import type Database from 'better-sqlite3';
 import type { AdmissionFullCopyDiff } from '@shared/campaign-admission-proposal.js';
-import { localAdmissionTabStorage, readOwnedLocalNetworkTabAnchor } from './network-local-tab.js';
+import {
+  localAdmissionTabStorage,
+  MAX_LOCAL_PLAYER_TABS,
+  readOwnedLocalNetworkTabAnchor,
+} from './network-local-tab.js';
 import {
   localLobbyState,
   readLocalAdmissionPresentation,
   type LocalAdmissionRead,
 } from './local-campaign-admission.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
-import { readHostLocalCharacterOwner, readHostLocalScopeOwner } from './host-local-seat.js';
+import {
+  readHostImportAdmissionSeat,
+  readHostLocalCharacterOwner,
+  readHostLocalScopeOwner,
+  type HostSeatImport,
+} from './host-local-seat.js';
+import { readLocalImportRoster } from './campaign-admission-import.js';
 
 export interface OrdinarySeatBinding {
   readonly localControllerSeatId: string;
@@ -113,18 +123,62 @@ export function admittedOrdinarySeats(
   return result;
 }
 
-/** The original SUBMIT tab supplies the profile for all of its admitted child tabs. */
+interface HostLocalRosterEntry {
+  readonly binding: OrdinarySeatBinding;
+  readonly diff: Pick<AdmissionFullCopyDiff, 'sourceUuid' | 'characterName' | 'afterSheet'>;
+  readonly profileOwnerId: string;
+  readonly imported?: HostSeatImport;
+}
+
+/** An imported seat proves its controller with ACCEPT and its local delivery with the seat
+ * journal. There is no SUBMIT tab for an import, or local FINAL to look up by source UUID. */
 export function readHostLocalRoster(db: Database.Database, owner: string, campaignId: string) {
-  return s.read(db, owner, () =>
-    admittedOrdinarySeats(db, owner, undefined, true)
+  return s.read(db, owner, () => {
+    const roster: HostLocalRosterEntry[] = admittedOrdinarySeats(db, owner, undefined, true)
       .filter(({ binding }) => binding.campaignId === campaignId)
       .map(({ binding, diff }) => ({
         binding,
         diff,
         profileOwnerId:
           readHostLocalCharacterOwner(db, owner, diff.sourceUuid) ?? s.fail('FOREIGN_OWNER'),
-      })),
-  );
+      }));
+    for (const row of readLocalImportRoster(db, owner, campaignId)) {
+      const imported = readHostImportAdmissionSeat(
+        db,
+        owner,
+        row.ownerClaimReceiptId,
+        row.admissionHandoffId,
+      );
+      if (
+        !imported ||
+        imported.destinationFormId !== 'NET-027' ||
+        imported.candidateId !== row.candidateId ||
+        imported.offerId !== row.offerId ||
+        imported.offerRevision !== row.offerRevision ||
+        imported.handoffIdOrNull !== row.handoffIdOrNull ||
+        !s.same(imported.address, row.address) ||
+        imported.address.controllingDeviceId !== owner ||
+        imported.address.campaignId !== campaignId ||
+        imported.address.claimingPlayerId !== row.profileOwnerId ||
+        imported.address.controllerSeat !== row.binding.localControllerSeatId ||
+        roster.some(
+          ({ binding }) =>
+            binding.localControllerSeatId === row.binding.localControllerSeatId ||
+            binding.campaignCharacterId === row.binding.campaignCharacterId ||
+            binding.networkScopeId === imported.deliveryId,
+        )
+      )
+        return s.fail('FOREIGN_OWNER');
+      roster.push({
+        imported,
+        binding: { ...row.binding, networkScopeId: imported.deliveryId },
+        profileOwnerId: row.profileOwnerId,
+        diff: row.diff,
+      });
+    }
+    if (roster.length > MAX_LOCAL_PLAYER_TABS) return s.fail('UNAVAILABLE');
+    return roster;
+  });
 }
 
 export function readOrdinarySceneRoster(

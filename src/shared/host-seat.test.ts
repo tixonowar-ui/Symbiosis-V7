@@ -6,6 +6,111 @@ const profile = { targetLocalOwnerId: owner, targetProfileLabel: 'Same name' };
 const seats = [{ ...profile, localControllerSeatId: seat, ordinal: 1 }];
 const key = 'e'.repeat(64);
 describe('host-local seat wire boundaries', () => {
+  it('keeps the import handoff neutral and reserves queue identities for NET-017', () => {
+    const curtain = {
+      hostSeatView: 'CURTAIN',
+      revision: 3,
+      target: { kind: 'CANDIDATE', ...profile },
+      handoffId: seat,
+      signedReturnContext: 'signed',
+      decision: 'ACTIVATE_TARGET',
+      importPhase: 'CLAIM',
+    };
+    const returning = {
+      ...curtain,
+      target: { kind: 'GM' },
+      decision: 'RETURN_INITIATOR',
+      importPhase: 'GM_RETURN',
+    };
+    for (const view of [curtain, { ...curtain, importPhase: 'ADMISSION' }, returning]) {
+      expect(hostSeatViewValue(view)).toEqual(view);
+      for (const change of [
+        { bindingPhase: 'TARGET' },
+        { candidateId: seat },
+        { ownerClaimReceiptId: seat },
+        { deliveryId: seat },
+        { importPhase: 'CLAIMED' },
+      ])
+        expect(() => hostSeatViewValue({ ...view, ...change })).toThrow();
+    }
+    expect(() => hostSeatViewValue({ ...curtain, target: returning.target })).toThrow();
+    expect(() => hostSeatViewValue({ ...returning, decision: curtain.decision })).toThrow();
+    const item = { ...profile, candidateId: owner, ownerClaimReceiptId: seat };
+    const gm = {
+      hostSeatView: 'ACTIVE',
+      revision: 6,
+      target: returning.target,
+      receiptId: seat,
+      contextId: owner,
+      networkScopeIdOrNull: null,
+      applicants: [],
+      imports: [item],
+    };
+    expect(hostSeatViewValue(gm)).toEqual(gm);
+    for (const change of [
+      { target: curtain.target },
+      { seats },
+      { imports: [{ ...item, sourceUuid: seat }] },
+      { imports: [item, { ...item, candidateId: seat }] },
+      { imports: [item, { ...item, ownerClaimReceiptId: owner }] },
+    ])
+      expect(() => hostSeatViewValue({ ...gm, ...change })).toThrow();
+    const select = {
+      protocolVersion: 3,
+      messageType: 'host.seat.control',
+      operation: 'SELECT_IMPORT',
+      requestId: 'selection',
+      expectedProjectionRevision: 6,
+      ownerClaimReceiptId: seat,
+    };
+    expect(hostSeatControlValue(select)).toEqual(select);
+    expect(() => hostSeatControlValue({ ...select, candidateId: owner })).toThrow();
+    expect(() => hostSeatControlValue({ ...select, ownerClaimReceiptId: '' })).toThrow();
+  });
+  it('correlates a single unresolved import with its issuing key and typed request digest', () => {
+    const resume = {
+      protocolVersion: 3,
+      messageType: 'host.seat.control',
+      operation: 'RESUME',
+      requestId: 'receipt',
+      supportedWorkflowCommandIds: ['UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK'],
+      deliveryKeyOrNull: key,
+      unacknowledgedCommandIds: [owner],
+      pendingImport: { commandId: owner, requestSha256: key },
+    };
+    expect(hostSeatControlValue(resume)).toEqual(resume);
+    for (const change of [
+      { deliveryKeyOrNull: null },
+      { unacknowledgedCommandIds: [] },
+      { unacknowledgedCommandIds: [seat] },
+      { unacknowledgedCommandIds: [owner, seat] },
+      { pendingImport: { commandId: owner, requestSha256: 'bad' } },
+      { pendingImport: { ...resume.pendingImport, decision: 'CLAIM' } },
+    ])
+      expect(() => hostSeatControlValue({ ...resume, ...change })).toThrow();
+  });
+  it('requires the imported delivery for a PLAYER badge without an ordinary network tab', () => {
+    const active = {
+      hostSeatView: 'ACTIVE',
+      revision: 9,
+      target: { kind: 'PLAYER', ...profile, localControllerSeatId: seat },
+      contextId: owner,
+      receiptId: seat,
+      networkScopeIdOrNull: null,
+    };
+    expect(() => hostSeatViewValue(active)).toThrow();
+    const delivery = { ...active, importHandoffId: owner };
+    expect(hostSeatViewValue(delivery)).toEqual(delivery);
+    const candidate = { ...delivery, target: { kind: 'CANDIDATE', ...profile } };
+    expect(hostSeatViewValue(candidate)).toEqual(candidate);
+    for (const change of [
+      { target: { kind: 'GM' } },
+      { networkScopeIdOrNull: seat },
+      { importHandoffId: 'stale' },
+      { selectedSourceUuids: [] },
+    ])
+      expect(() => hostSeatViewValue({ ...candidate, ...change })).toThrow();
+  });
   it('keeps the neutral curtain free of authority and private data', () => {
     const v = {
       hostSeatView: 'CURTAIN',

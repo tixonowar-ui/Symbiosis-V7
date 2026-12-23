@@ -32,6 +32,15 @@ import {
   seatHandoffJournalPresent,
 } from './local-seat-handoff.js';
 import { readHostLocalRoster } from './local-seat-roster.js';
+import { readLocalImportRecipient } from './gm-character-import.js';
+import { readLocalImportResult } from './campaign-admission-import.js';
+import {
+  importOwnerReceiptValue,
+  localImportAddressValue,
+  type ImportOwnerReceipt,
+  type LocalImportAddress,
+} from '@shared/import-recipient.js';
+import type { HostSeatImportPhase } from '@shared/host-seat.js';
 import { hostLocalCampaignOperationsSettled } from './host-local-campaign-operations.js';
 import { FORM_IDS, type FormId } from '@generated/types/atlas.js';
 import { appendSeatEvent, readSeatEvents, type SeatEventReceipt } from './seat-event-journal.js';
@@ -54,6 +63,31 @@ export interface HostSeatProfile {
   readonly targetLocalOwnerId: string;
   readonly targetProfileLabel: string;
 }
+export interface HostSeatImport {
+  readonly address: LocalImportAddress;
+  readonly candidateId: string;
+  readonly offerId: string;
+  readonly offerRevision: number;
+  /** The original signed offer stays bound to its first curtain, even on a later delivery. */
+  readonly handoffIdOrNull: string;
+  readonly deliveryId: string;
+  readonly destinationFormId: 'NET-028' | 'NET-027' | 'NET-007';
+  readonly ownerClaimReceiptIdOrNull: string | null;
+}
+interface ImportReturnProof {
+  readonly imported: HostSeatImport;
+  readonly receiptOrNull: ImportOwnerReceipt | null;
+  readonly admissionReceiptId?: string;
+}
+interface ImportIssuer {
+  readonly origin: HostSeatOrigin;
+  readonly imported: HostSeatImport;
+  readonly role: 'GM' | 'CANDIDATE' | 'PLAYER';
+  readonly revision: number;
+  readonly contextId: string;
+  readonly handoffId: string | null;
+  readonly receiptId: string | null;
+}
 export interface HostSeatRequest {
   readonly technicalSessionId: string;
   readonly requestId: string;
@@ -74,7 +108,8 @@ export type HostLocalSeatTarget =
     }
   | {
       readonly kind: 'CANDIDATE';
-      readonly basis?: 'EXISTING_OWNER_LIBRARY';
+      readonly basis?: 'EXISTING_OWNER_LIBRARY' | 'IMPORTED_OWNER_CLAIM';
+      readonly imported?: HostSeatImport;
       readonly origin: HostSeatOrigin;
       readonly profile: HostSeatProfile;
       readonly networkScopeIdOrNull: string | null;
@@ -82,6 +117,7 @@ export type HostLocalSeatTarget =
     }
   | {
       readonly kind: 'PLAYER';
+      readonly imported?: HostSeatImport;
       readonly origin: HostSeatOrigin;
       readonly profile: HostSeatProfile;
       readonly networkScopeId: string;
@@ -97,9 +133,12 @@ export interface HostLocalSeatPending {
   readonly source: HostLocalSeatTarget;
   readonly pendingContinuationId?: string;
   readonly bindingPhase?: 'GM_RETURN';
+  readonly importPhase?: HostSeatImportPhase;
+  readonly importReturn?: ImportReturnProof;
 }
 export interface HostLocalSeatHandoff {
   readonly revision: number;
+  readonly importDelivered?: boolean;
   readonly active: HostLocalSeatTarget | null;
   readonly activeProof: string | null;
   readonly activeReceiptIdOrNull: string | null;
@@ -167,6 +206,11 @@ type Ack = {
   readonly recipientProof: string;
 };
 type Attach = Mutator & { readonly networkScopeId: string; readonly candidateAckReceiptId: string };
+type BeginImport = Mutator & { readonly imported: HostSeatImport };
+type ReturnImport = Mutator & {
+  readonly receipt: ImportOwnerReceipt;
+  readonly admissionReceiptId?: string;
+};
 type Birth = Mutator & {
   readonly localCharacterId: string;
   readonly checkpointId: string;
@@ -205,6 +249,10 @@ type Command =
   | (Setup & { operation: 'SETUP' })
   | (Create & { operation: 'PROFILE' })
   | (Begin & { operation: 'BEGIN' })
+  | (BeginImport & { operation: 'BEGIN_IMPORT' })
+  | (ReturnImport & { operation: 'RETURN_IMPORT' })
+  | (Mutator & { operation: 'RESTORE_IMPORT' })
+  | (Mutator & { operation: 'SHOW_IMPORT' })
   | (Ack & { operation: 'ACK' })
   | (Attach & { operation: 'SCOPE' })
   | (Birth & { operation: 'BIRTH' })
@@ -237,6 +285,12 @@ interface Scope {
 }
 interface History {
   state: HostLocalSeatHandoff;
+  profileSeats: Map<string, string>;
+  importOffers: Set<string>;
+  importClaims: Map<string, { origin: HostSeatOrigin; imported: HostSeatImport }>;
+  importAdmissions: Map<string, { imported: HostSeatImport; handoffId: string }>;
+  importIssuers: Map<string, { proof: string; issuer: ImportIssuer }>;
+  importAck: SeatEventReceipt | null;
   scopes: Scope[];
   returnedProfiles: Map<string, HostSeatOrigin>;
   bindingOrigins: Map<string, HostSeatOrigin>;
@@ -286,6 +340,162 @@ function checkProfile(profile: HostSeatProfile) {
   s.text(profile.targetProfileLabel);
   if (!profile.targetProfileLabel.trim()) return s.fail('INVALID_INPUT');
 }
+function importProfile(address: LocalImportAddress): HostSeatProfile {
+  return { targetLocalOwnerId: address.claimingPlayerId, targetProfileLabel: address.label };
+}
+function checkImport(imported: HostSeatImport, origin: HostSeatOrigin, profile: HostSeatProfile) {
+  s.object(imported, [
+    'address',
+    'candidateId',
+    'offerId',
+    'offerRevision',
+    'handoffIdOrNull',
+    'deliveryId',
+    'destinationFormId',
+    'ownerClaimReceiptIdOrNull',
+  ]);
+  const address = localImportAddressValue(imported.address);
+  const ids = [
+    address.controllingDeviceId,
+    address.claimingPlayerId,
+    address.controllerSeat,
+    address.campaignId,
+    s.uuid(imported.candidateId),
+    s.uuid(imported.offerId),
+    s.uuid(imported.handoffIdOrNull),
+    s.uuid(imported.deliveryId),
+  ];
+  if (imported.ownerClaimReceiptIdOrNull !== null)
+    ids.push(s.uuid(imported.ownerClaimReceiptIdOrNull));
+  if (
+    new Set(ids).size !== ids.length ||
+    !Number.isSafeInteger(imported.offerRevision) ||
+    imported.offerRevision < 1 ||
+    !['NET-028', 'NET-027', 'NET-007'].includes(imported.destinationFormId) ||
+    (imported.ownerClaimReceiptIdOrNull === null) !== (imported.destinationFormId === 'NET-028')
+  )
+    return s.fail('INVALID_INPUT');
+  if (!s.same(importProfile(address), profile) || origin.campaignId !== address.campaignId)
+    return s.fail('FOREIGN_OWNER');
+}
+function sameOffer(
+  imported: HostSeatImport,
+  other: Pick<HostSeatImport, 'candidateId' | 'offerId' | 'offerRevision'>,
+) {
+  return (
+    imported.candidateId === other.candidateId &&
+    imported.offerId === other.offerId &&
+    imported.offerRevision === other.offerRevision
+  );
+}
+function rememberIssuer(h: History, c: Mutator, imported: HostSeatImport) {
+  const st = h.state;
+  const active = st.active;
+  if (!st.activeProof || !active || active.kind === 'SELECTOR') return s.fail('FOREIGN_OWNER');
+  // The issuer's old proof can recover its own receipt. It cannot authorize a fresh projection.
+  h.importIssuers.set(c.commandId, {
+    proof: st.activeProof,
+    issuer: {
+      role: active.kind,
+      revision: st.revision,
+      origin: active.origin,
+      contextId:
+        active.kind === 'GM' ? active.origin.gmContextId : s.uuid(st.candidateContextIdOrNull),
+      handoffId: st.activeHandoffIdOrNull,
+      receiptId: st.activeReceiptIdOrNull,
+      imported,
+    },
+  });
+}
+function importCurtain(
+  st: HostLocalSeatHandoff,
+  receipt: SeatEventReceipt,
+  signature: string,
+  source: HostLocalSeatTarget,
+  target: HostLocalSeatTarget,
+  importPhase: HostSeatImportPhase,
+  importReturn?: ImportReturnProof,
+): HostLocalSeatHandoff {
+  return {
+    ...st,
+    revision: receipt.revision,
+    active: null,
+    activeProof: null,
+    activeReceiptIdOrNull: null,
+    activeHandoffIdOrNull: null,
+    gmDestinationConfirmed: false,
+    candidateAckReceiptIdOrNull: null,
+    candidateSelectionOrNull: null,
+    importDelivered: false,
+    pending: {
+      source,
+      target,
+      handoffId: receipt.handoffId,
+      signedReturnContext: signature,
+      importPhase,
+      ...(importReturn ? { importReturn } : {}),
+    },
+  };
+}
+function beginImport(
+  h: History,
+  c: BeginImport,
+  r: SeatEventReceipt,
+  signature: string,
+): HostLocalSeatHandoff {
+  const { imported } = c;
+  const st = h.state;
+  const source = st.active;
+  if (source?.kind !== 'GM' || !c.activeProof || st.setupOrNull) return s.fail('FOREIGN_OWNER');
+  const profile = importProfile(imported.address);
+  const id = profile.targetLocalOwnerId;
+  checkImport(imported, source.origin, profile);
+  verifiedProfile(st, profile);
+  if (
+    h.profileSeats.get(id) !== imported.address.controllerSeat ||
+    pendingBinding(h, id, source.origin.campaignId) ||
+    h.scopes.some(
+      (row) => row.campaignId === source.origin.campaignId && row.ownerId === id && !row.released,
+    )
+  )
+    return s.fail('FOREIGN_OWNER');
+  const claim = imported.ownerClaimReceiptIdOrNull;
+  if (claim === null) {
+    if (r.handoffId !== imported.handoffIdOrNull || h.importOffers.has(imported.offerId))
+      return s.fail('FOREIGN_OWNER');
+    h.importOffers.add(imported.offerId);
+  } else {
+    const first = h.importClaims.get(claim);
+    if (
+      !first ||
+      h.importAdmissions.has(claim) ||
+      !s.same(first.origin, source.origin) ||
+      !sameOffer(first.imported, imported) ||
+      !s.same(first.imported.address, imported.address) ||
+      first.imported.handoffIdOrNull !== imported.handoffIdOrNull ||
+      first.imported.deliveryId === imported.deliveryId ||
+      r.handoffId === imported.handoffIdOrNull
+    )
+      return s.fail('FOREIGN_OWNER');
+  }
+  rememberIssuer(h, c, imported);
+  return importCurtain(
+    st,
+    r,
+    signature,
+    source,
+    {
+      kind: 'CANDIDATE',
+      basis: 'IMPORTED_OWNER_CLAIM',
+      profile,
+      origin: source.origin,
+      networkScopeIdOrNull: imported.deliveryId,
+      requestOrNull: null,
+      imported,
+    },
+    claim === null ? 'CLAIM' : 'ADMISSION',
+  );
+}
 function checkTarget(target: HostLocalSeatTarget) {
   checkOrigin(target.origin);
   if (target.kind === 'GM') {
@@ -308,10 +518,20 @@ function checkTarget(target: HostLocalSeatTarget) {
       'admissionReceiptId',
       'destinationFormId',
       'sceneIdOrNull',
+      ...('imported' in target ? ['imported'] : []),
     ]);
     s.uuid(target.networkScopeId);
     s.uuid(target.localControllerSeatId);
     s.text(target.admissionReceiptId);
+    if ('imported' in target) {
+      checkImport(target.imported, target.origin, target.profile);
+      if (
+        target.imported.destinationFormId !== 'NET-027' ||
+        target.imported.deliveryId !== target.networkScopeId ||
+        target.imported.address.controllerSeat !== target.localControllerSeatId
+      )
+        return s.fail('FOREIGN_OWNER');
+    }
     if (target.destinationFormId === 'PLY-001') s.uuid(target.sceneIdOrNull);
     else if (target.destinationFormId !== 'NET-006' || target.sceneIdOrNull !== null)
       return s.fail('INVALID_INPUT');
@@ -325,7 +545,18 @@ function checkTarget(target: HostLocalSeatTarget) {
     'networkScopeIdOrNull',
     'requestOrNull',
     ...('basis' in target ? ['basis'] : []),
+    ...(target.basis === 'IMPORTED_OWNER_CLAIM' ? ['imported'] : []),
   ]);
+  if (target.basis === 'IMPORTED_OWNER_CLAIM') {
+    if (
+      !target.imported ||
+      target.requestOrNull !== null ||
+      target.networkScopeIdOrNull !== target.imported.deliveryId
+    )
+      return s.fail('INVALID_INPUT');
+    checkImport(target.imported, target.origin, target.profile);
+    return;
+  }
   if ('basis' in target && target.basis !== 'EXISTING_OWNER_LIBRARY')
     return s.fail('INVALID_INPUT');
   if (target.networkScopeIdOrNull !== null) s.uuid(target.networkScopeIdOrNull);
@@ -531,6 +762,16 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
     (st.pending !== null || st.activeProof !== c.activeProof)
   )
     return s.fail('FOREIGN_OWNER');
+  // An import ACK must never become an APP-004 grant, a local FINAL birth or an ordinary SUBMIT.
+  if (
+    st.active?.kind === 'CANDIDATE' &&
+    st.active.imported &&
+    c.operation !== 'RETURN_IMPORT' &&
+    c.operation !== 'RESTORE_IMPORT' &&
+    c.operation !== 'SHOW_IMPORT' &&
+    c.operation !== 'PROMOTE'
+  )
+    return s.fail('FOREIGN_OWNER');
   let next: HostLocalSeatHandoff = { ...st, revision: r.revision };
   switch (c.operation) {
     case 'SETUP':
@@ -620,6 +861,9 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
         st.profiles.some((p) => p.targetLocalOwnerId === c.profile.targetLocalOwnerId)
       )
         return s.fail('FOREIGN_OWNER');
+      // The signed PROFILE event already has a distinct durable UUID on every installation.
+      // Using it to address the input lane creates neither a tab nor a controller binding.
+      h.profileSeats.set(c.profile.targetLocalOwnerId, s.uuid(r.receiptId));
       next = {
         ...next,
         profiles: [...st.profiles, c.profile],
@@ -653,8 +897,80 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
       next = { ...next, setupOrNull: { ...st.setupOrNull, selectedProfileOrNull: profile } };
       break;
     }
+    case 'BEGIN_IMPORT':
+      next = beginImport(h, c, r, signature);
+      break;
+    case 'SHOW_IMPORT':
+    case 'RESTORE_IMPORT':
+    case 'RETURN_IMPORT': {
+      const source = st.active;
+      if (
+        source?.kind !== 'CANDIDATE' ||
+        !source.imported ||
+        !c.activeProof ||
+        !st.activeHandoffIdOrNull ||
+        !st.activeReceiptIdOrNull
+      )
+        return s.fail('FOREIGN_OWNER');
+      const imported = source.imported;
+      const first = imported.destinationFormId === 'NET-028';
+      if (c.operation === 'SHOW_IMPORT') {
+        if (
+          !first ||
+          st.importDelivered ||
+          c.commandId !== 'host-import-shown:' + st.activeReceiptIdOrNull
+        )
+          return s.fail('FOREIGN_OWNER');
+        next = { ...next, importDelivered: true };
+        break;
+      }
+      if (c.operation === 'RESTORE_IMPORT') {
+        if (!first) return s.fail('FOREIGN_OWNER');
+        next = importCurtain(
+          st,
+          r,
+          signature,
+          { kind: 'GM', origin: source.origin, destinationFormId: 'GM-002' },
+          source,
+          'CLAIM',
+        );
+        break;
+      }
+      const receipt = importOwnerReceiptValue(c.receipt);
+      if (
+        !sameOffer(imported, receipt) ||
+        (first
+          ? !st.importDelivered || 'admissionReceiptId' in c
+          : receipt.decision !== 'CLAIM' ||
+            receipt.ownerClaimReceiptId !== imported.ownerClaimReceiptIdOrNull ||
+            !c.admissionReceiptId)
+      )
+        return s.fail('FOREIGN_OWNER');
+      if (first && receipt.decision === 'CLAIM')
+        h.importClaims.set(receipt.ownerClaimReceiptId, { origin: source.origin, imported });
+      rememberIssuer(h, c, imported);
+      next = importCurtain(
+        st,
+        r,
+        signature,
+        source,
+        {
+          kind: 'GM',
+          origin: source.origin,
+          destinationFormId: receipt.decision === 'CLAIM' ? 'NET-017' : 'GM-002',
+        },
+        'GM_RETURN',
+        {
+          imported,
+          receiptOrNull: receipt,
+          ...(first ? {} : { admissionReceiptId: s.uuid(c.admissionReceiptId) }),
+        },
+      );
+      break;
+    }
     case 'BEGIN': {
       checkTarget(c.target);
+      if (c.target.kind === 'CANDIDATE' && c.target.imported) return s.fail('FOREIGN_OWNER');
       const origin = st.setupOrNull?.origin ?? st.active?.origin;
       if (!origin || !s.same(origin, c.target.origin)) return s.fail('FOREIGN_OWNER');
       if (
@@ -775,6 +1091,28 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
     case 'DEFER_BINDING':
     case 'CANCEL_CURTAIN': {
       const p = st.pending;
+      if (p?.importPhase) {
+        if (
+          c.operation !== 'CANCEL_CURTAIN' ||
+          p.importPhase !== 'CLAIM' ||
+          p.source.kind !== 'GM' ||
+          p.target.kind !== 'CANDIDATE' ||
+          p.target.imported?.destinationFormId !== 'NET-028' ||
+          p.handoffId !== c.handoffId ||
+          p.signedReturnContext !== c.signedReturnContext
+        )
+          return s.fail('FOREIGN_OWNER');
+        next = importCurtain(
+          st,
+          r,
+          signature,
+          p.source,
+          { kind: 'GM', origin: p.source.origin, destinationFormId: 'GM-002' },
+          'GM_RETURN',
+          { imported: p.target.imported, receiptOrNull: null },
+        );
+        break;
+      }
       if (
         !p ||
         p.handoffId !== c.handoffId ||
@@ -834,6 +1172,17 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
       if (c.decision !== 'ACTIVATE_TARGET' && c.decision !== 'RETURN_INITIATOR')
         return s.fail('INVALID_INPUT');
       const active = pending.target;
+      h.importAck = pending.importPhase ? r : null;
+      if (pending.importPhase === 'ADMISSION') {
+        if (active.kind !== 'CANDIDATE' || !active.imported) return s.fail('FOREIGN_OWNER');
+        const { imported } = active;
+        // A GM rejection is a terminal delivery too. It must not reappear in NET-017.
+        h.importAdmissions.set(s.uuid(imported.ownerClaimReceiptIdOrNull), {
+          imported,
+          handoffId: c.handoffId,
+        });
+        next = { ...next, importDelivered: true };
+      }
       if (pending.pendingContinuationId !== undefined) {
         const continuation = st.bindingContinuations.find(
           (row) => row.pendingContinuationId === pending.pendingContinuationId,
@@ -869,8 +1218,8 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
       h.usedProofs.add(c.recipientProof);
       const gmReturn =
         active.kind === 'GM' &&
-        active.destinationFormId === 'CMP-009' &&
-        active.origin.returnFormId === 'CMP-009';
+        (pending.importPhase === 'GM_RETURN' ||
+          (active.destinationFormId === 'CMP-009' && active.origin.returnFormId === 'CMP-009'));
       if ((c.decision === 'RETURN_INITIATOR') !== gmReturn) return s.fail('FOREIGN_OWNER');
       h.cancelledLibraryReturnId = null;
       if (
@@ -883,7 +1232,7 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
           pending.source.profile.targetLocalOwnerId + '/' + active.origin.campaignId,
           active.origin,
         );
-      if (active.kind === 'CANDIDATE')
+      if (active.kind === 'CANDIDATE' && !active.imported)
         h.returnedProfiles.delete(
           active.profile.targetLocalOwnerId + '/' + active.origin.campaignId,
         );
@@ -894,14 +1243,15 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
       const candidateAck =
         active.kind === 'CANDIDATE' ? (linked?.candidateAckReceiptId ?? r.receiptId) : null;
       const selection =
-        active.kind === 'CANDIDATE'
+        active.kind === 'CANDIDATE' && !active.imported
           ? {
               formId:
                 active.networkScopeIdOrNull === null ? ('APP-004' as const) : ('NET-003' as const),
               selectedSourceUuids: [],
             }
           : null;
-      if (active.kind === 'CANDIDATE') h.cursors.delete(active.profile.targetLocalOwnerId);
+      if (active.kind === 'CANDIDATE' && !active.imported)
+        h.cursors.delete(active.profile.targetLocalOwnerId);
       next = {
         ...next,
         pending: null,
@@ -1042,9 +1392,14 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
         !c.activeProof ||
         !s.same(st.active.profile, c.target.profile) ||
         !s.same(st.active.origin, c.target.origin) ||
+        !s.same(st.active.imported ?? null, c.target.imported ?? null) ||
         !st.active.networkScopeIdOrNull
       )
         return s.fail('FOREIGN_OWNER');
+      if (st.active.imported) {
+        if (c.target.destinationFormId !== 'NET-006') return s.fail('FOREIGN_OWNER');
+        rememberIssuer(h, c, st.active.imported);
+      }
       next = {
         ...next,
         active: c.target,
@@ -1124,6 +1479,12 @@ function history(db: Db, device: string, commandId?: string): History {
   let installationId: string | undefined;
   const h: History = {
     state: empty(),
+    profileSeats: new Map(),
+    importOffers: new Set(),
+    importClaims: new Map(),
+    importAdmissions: new Map(),
+    importIssuers: new Map(),
+    importAck: null,
     scopes: [],
     returnedProfiles: new Map(),
     bindingOrigins: new Map(),
@@ -1141,6 +1502,12 @@ function history(db: Db, device: string, commandId?: string): History {
     if ('hostLocal' in event.body) {
       const body = event.body as HostBody;
       if (body.hostLocal !== 1) return s.fail();
+      if (
+        body.command.operation === 'BEGIN_IMPORT' &&
+        (body.command.imported.address.controllingDeviceId !== device ||
+          body.command.imported.deliveryId !== body.receipt.receiptId)
+      )
+        return s.fail('FOREIGN_OWNER');
       const libraryEntry =
         body.command.operation === 'BEGIN' &&
         body.command.target.kind === 'CANDIDATE' &&
@@ -1258,6 +1625,10 @@ export function hostLocalSeatPresentAtStartup(db: Db): boolean {
 type OwnershipIndex = Pick<
   History,
   | 'state'
+  | 'profileSeats'
+  | 'importAdmissions'
+  | 'importIssuers'
+  | 'importAck'
   | 'scopes'
   | 'characters'
   | 'returnedProfiles'
@@ -1298,6 +1669,10 @@ function withOwnershipIndex<T>(
     const index = seatHandoffJournalPresent(db)
       ? s.read(db, device, () => {
           const {
+            profileSeats,
+            importAdmissions,
+            importIssuers,
+            importAck,
             scopes,
             characters,
             returnedProfiles,
@@ -1307,6 +1682,10 @@ function withOwnershipIndex<T>(
             bindingReceipts,
           } = history(db, device);
           return {
+            profileSeats,
+            importAdmissions,
+            importIssuers,
+            importAck,
             scopes,
             characters,
             returnedProfiles,
@@ -1326,6 +1705,65 @@ function withOwnershipIndex<T>(
 }
 function ownershipIndex(db: Db, device: string) {
   return withOwnershipIndex(db, device, (index) => index);
+}
+/** A PROFILE is local to this installation. The offer layer checks availability in this campaign. */
+export function readHostImportRecipients(
+  db: Db,
+  campaignId: string,
+): readonly (HostSeatProfile & { localControllerSeatId: string })[] {
+  s.uuid(campaignId);
+  if (!seatHandoffJournalPresent(db)) return [];
+  const device = loadDeviceId(db);
+  return withOwnershipIndex(db, device, (index) => {
+    if (!index) return [];
+    const seats = new Set<string>();
+    return index.state.profiles.map((profile) => {
+      const localControllerSeatId =
+        index.profileSeats.get(profile.targetLocalOwnerId) ?? s.fail('FOREIGN_OWNER');
+      if (seats.has(localControllerSeatId)) return s.fail('FOREIGN_OWNER');
+      seats.add(localControllerSeatId);
+      return { ...profile, localControllerSeatId };
+    });
+  });
+}
+export function readHostImportIssuer(
+  db: Db,
+  device: string,
+  activeProof: string,
+  commandId: string,
+) {
+  const saved = ownershipIndex(db, device)?.importIssuers.get('host-import:' + commandId);
+  return saved && saved.proof === activeProof ? structuredClone(saved.issuer) : null;
+}
+export function readHostImportAck(
+  db: Db,
+  device: string,
+  recipientProof: string,
+  commandId: string,
+) {
+  const index = ownershipIndex(db, device);
+  if (!index?.importAck) return null;
+  const { state, importAck } = index;
+  return state.activeProof === recipientProof &&
+    state.activeHandoffIdOrNull === importAck.handoffId &&
+    state.activeReceiptIdOrNull === importAck.receiptId &&
+    importAck.commandId === commandId
+    ? structuredClone(importAck)
+    : null;
+}
+export function hasHostImportAdmissionSeat(db: Db, device: string, ownerClaimReceiptId: string) {
+  return ownershipIndex(db, device)?.importAdmissions.has(ownerClaimReceiptId) === true;
+}
+export function readHostImportAdmissionSeat(
+  db: Db,
+  device: string,
+  ownerClaimReceiptId: string,
+  admissionHandoffId: string,
+) {
+  const ack = ownershipIndex(db, device)?.importAdmissions.get(ownerClaimReceiptId);
+  return ack?.handoffId === admissionHandoffId && ack.imported.destinationFormId === 'NET-027'
+    ? structuredClone(ack.imported)
+    : null;
 }
 /** A lost reply can be read by its issuing selector without granting that selector a current delivery. */
 export function readHostBindingReceiptForSelector(
@@ -1423,11 +1861,17 @@ function verifyCampaignCreator(db: Db, device: string, origin: HostSeatOrigin) {
     if (owner.ownerDeviceId !== device) s.fail('FOREIGN_OWNER');
   });
 }
-function verifyCurrentCampaign(db: Db, device: string, origin: HostSeatOrigin) {
+function verifyCurrentCampaign(db: Db, device: string, origin: HostSeatOrigin, advancing = false) {
   const cursor = readCampaignCreationCursor(db, origin.gmContextId);
-  const checkpoint = loadCampaignCheckpoint(db, origin.campaignId);
-  const snapshot = s.object(JSON.parse(checkpoint.snapshotJson) as unknown);
-  const lifecycle = s.object(snapshot['campaign'])['lifecycleState'];
+  // During the CLAIM/ACCEPT writer the old checkpoint has already been checked, and the next
+  // one will be sealed by commitCampaignCheckpoint after this callback. Read the actual root.
+  const lifecycle = advancing
+    ? s.at(db, 'campaign', 'campaign_id', origin.campaignId)?.['lifecycle_state']
+    : s.object(
+        s.object(JSON.parse(loadCampaignCheckpoint(db, origin.campaignId).snapshotJson) as unknown)[
+          'campaign'
+        ],
+      )['lifecycleState'];
   if (
     (lifecycle !== 'PAUSED' && lifecycle !== 'HOSTING') ||
     readActiveLocalGmContext(db, device)?.gmLocalContextId !== origin.gmContextId ||
@@ -1615,7 +2059,84 @@ export function readHostLocalCharacterCursor(
     ? structuredClone(h.cursors.get(ownerId) ?? null)
     : null;
 }
+/** Only APPLY consults the current import links. An old ACK cannot require today's status:
+ * the very next event may have settled or revoked the offer. */
+function verifyImportMutation(
+  db: Db,
+  device: string,
+  st: HostLocalSeatHandoff,
+  c: Command,
+  nested: boolean,
+) {
+  const pending = st.pending;
+  const active = st.active;
+  const returning =
+    c.operation === 'RETURN_IMPORT'
+      ? { receiptOrNull: c.receipt, admissionReceiptId: c.admissionReceiptId }
+      : c.operation === 'ACK'
+        ? pending?.importReturn
+        : undefined;
+  const imported =
+    c.operation === 'BEGIN_IMPORT'
+      ? c.imported
+      : pending?.importPhase
+        ? pending.target.kind === 'CANDIDATE'
+          ? pending.target.imported
+          : pending.importReturn?.imported
+        : active?.kind === 'CANDIDATE'
+          ? active.imported
+          : undefined;
+  if (!imported) return;
+  const origin = active?.origin ?? pending?.source.origin;
+  const address = imported.address;
+  if (!origin || address.controllingDeviceId !== device || address.campaignId !== origin.campaignId)
+    return s.fail('FOREIGN_OWNER');
+  const advancing =
+    nested &&
+    (c.operation === 'PROMOTE' ||
+      (c.operation === 'RETURN_IMPORT' &&
+        c.receipt.decision === 'CLAIM' &&
+        imported.destinationFormId === 'NET-028'));
+  verifyCurrentCampaign(db, device, origin, advancing);
+  if (!hostLocalCampaignBoundarySafe(db, device, origin.campaignId)) return s.fail('UNAVAILABLE');
+  const current = readLocalImportRecipient(db, address, imported.handoffIdOrNull);
+  if (
+    !current ||
+    !sameOffer(imported, current) ||
+    current.handoffIdOrNull !== imported.handoffIdOrNull ||
+    (returning && !s.same(returning.receiptOrNull, current.receiptOrNull))
+  )
+    return s.fail('FOREIGN_OWNER');
+  const claimId = imported.ownerClaimReceiptIdOrNull;
+  if (claimId === null) {
+    if (!returning && current.receiptOrNull !== null) return s.fail('FOREIGN_OWNER');
+  } else {
+    const result = readLocalImportResult(db, origin.campaignId, claimId);
+    if (
+      current.receiptOrNull?.decision !== 'CLAIM' ||
+      current.receiptOrNull.ownerClaimReceiptId !== claimId ||
+      !result ||
+      (returning
+        ? result.formId !== 'NET-007' || returning.admissionReceiptId !== result.decisionReceiptId
+        : c.operation === 'PROMOTE'
+          ? result.formId !== 'NET-006' || c.target.admissionReceiptId !== result.decisionReceiptId
+          : result.formId !== imported.destinationFormId)
+    )
+      return s.fail('FOREIGN_OWNER');
+  }
+  if (
+    c.operation !== 'PROMOTE' &&
+    !returning &&
+    readHostLocalRoster(db, device, origin.campaignId).some(
+      ({ binding, profileOwnerId }) =>
+        binding.localControllerSeatId === address.controllerSeat ||
+        profileOwnerId === address.claimingPlayerId,
+    )
+  )
+    return s.fail('FOREIGN_OWNER');
+}
 function commit(db: Db, device: string, c: Command, guard: Guard) {
+  const nested = db.inTransaction;
   return s.safe(() =>
     db
       .transaction(() => {
@@ -1633,7 +2154,9 @@ function commit(db: Db, device: string, c: Command, guard: Guard) {
           if (!prior || !s.same(prior, c.releaseFrom)) return s.fail('FOREIGN_OWNER');
           verifyCurrentCampaign(db, device, c.origin);
         }
-        const receiptId = randomUUID();
+        // The BEGIN receipt identifies this delivery in the existing unique journal namespace.
+        const receiptId =
+          c.operation === 'BEGIN_IMPORT' ? s.uuid(c.imported.deliveryId) : randomUUID();
         let r: SeatEventReceipt = {
           commandId: c.commandId,
           receiptId,
@@ -1641,6 +2164,9 @@ function commit(db: Db, device: string, c: Command, guard: Guard) {
             c.operation === 'ACK'
               ? 'ACK'
               : c.operation === 'BEGIN' ||
+                  c.operation === 'BEGIN_IMPORT' ||
+                  c.operation === 'RETURN_IMPORT' ||
+                  c.operation === 'RESTORE_IMPORT' ||
                   c.operation === 'CANCEL_CURTAIN' ||
                   c.operation === 'DEFER_BINDING' ||
                   c.operation === 'RESUME_BINDING' ||
@@ -1653,7 +2179,9 @@ function commit(db: Db, device: string, c: Command, guard: Guard) {
               ? c.handoffId
               : c.operation === 'PROFILE'
                 ? c.profile.targetLocalOwnerId
-                : randomUUID(),
+                : c.operation === 'BEGIN_IMPORT' && c.imported.destinationFormId === 'NET-028'
+                  ? s.uuid(c.imported.handoffIdOrNull)
+                  : randomUUID(),
           ...(c.operation === 'ACK' && h.state.pending?.target.kind === 'CANDIDATE'
             ? { candidateContextId: randomUUID() }
             : {}),
@@ -1696,6 +2224,7 @@ function commit(db: Db, device: string, c: Command, guard: Guard) {
               return s.fail('FOREIGN_OWNER');
         }
         s.guarded(db, guard, h.state, 'APPLY');
+        verifyImportMutation(db, device, h.state, c, nested);
         const submitted = bindingSubmitReturn(h, c);
         if (submitted) {
           const delivery = s.deliveryHistory(
@@ -1948,10 +2477,11 @@ function commit(db: Db, device: string, c: Command, guard: Guard) {
         if (
           target?.kind === 'PLAYER' &&
           !readHostLocalRoster(db, device, target.origin.campaignId).some(
-            ({ binding, profileOwnerId }) =>
+            ({ binding, profileOwnerId, imported }) =>
               binding.localControllerSeatId === target.localControllerSeatId &&
               binding.networkScopeId === target.networkScopeId &&
               binding.admissionReceiptId === target.admissionReceiptId &&
+              s.same(imported ?? null, target.imported ?? null) &&
               profileOwnerId === target.profile.targetLocalOwnerId,
           )
         )
@@ -2016,6 +2546,14 @@ export const saveHostLocalCharacterCursor = (db: Db, device: string, c: Cursor, 
   commit(db, device, { ...c, operation: 'CURSOR' }, guard);
 export const beginHostLocalSeatHandoff = (db: Db, device: string, c: Begin, guard: Guard) =>
   commit(db, device, { ...c, operation: 'BEGIN' }, guard);
+export const beginHostImportHandoff = (db: Db, device: string, c: BeginImport, guard: Guard) =>
+  commit(db, device, { ...c, operation: 'BEGIN_IMPORT' }, guard);
+export const returnHostImportHandoff = (db: Db, device: string, c: ReturnImport, guard: Guard) =>
+  commit(db, device, { ...c, operation: 'RETURN_IMPORT' }, guard);
+export const restoreHostImportCurtain = (db: Db, device: string, c: Mutator, guard: Guard) =>
+  commit(db, device, { ...c, operation: 'RESTORE_IMPORT' }, guard);
+export const markHostImportDelivered = (db: Db, device: string, c: Mutator, guard: Guard) =>
+  commit(db, device, { ...c, operation: 'SHOW_IMPORT' }, guard);
 export const ackHostLocalSeatHandoff = (db: Db, device: string, c: Ack, guard: Guard) =>
   commit(db, device, { ...c, operation: 'ACK' }, guard);
 export const attachHostLocalScope = (db: Db, device: string, c: Attach, guard: Guard) =>

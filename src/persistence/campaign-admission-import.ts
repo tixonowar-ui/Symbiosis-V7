@@ -7,6 +7,7 @@ import type {
   AdmissionWeaponResolutionInput,
 } from '@shared/campaign-admission.js';
 import { admissionReviewInputsValue } from '@shared/campaign-admission-codec.js';
+import { admissionMechanicalSheetValue } from '@shared/campaign-admission-sheet.js';
 import {
   admissionWeaponResolutionInputValue,
   type AdmissionReviewCopyState,
@@ -20,13 +21,22 @@ import {
   importedAdmissionDecisionValue,
   importedPlayerDecisionReceiptValue,
   importedOwnerAdmissionValue,
+  localImportedOwnerAdmissionValue,
   type ImportedOwnerAdmission,
   type ImportedOwnerProvenance,
   type ImportedPlayerDecisionReceipt,
   type ImportedProposal,
   type ImportedAdmissionDecision,
 } from '@shared/campaign-admission-import.js';
-import type { ImportOwnerReceipt, ImportRecipientAddress } from '@shared/import-recipient.js';
+import {
+  CLAIM_IMPORT,
+  DECIDE_IMPORT,
+  importOfferAddressValue,
+  isLocalImportAddress,
+  type ImportOfferAddress,
+  type ImportOwnerReceipt,
+  type LocalImportAddress,
+} from '@shared/import-recipient.js';
 import type { RevisionVector } from '@shared/wire-protocol.js';
 import type { ValidatedFinalAdmissionReviewSource } from '../host/device-admission-candidate.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
@@ -45,11 +55,17 @@ import {
 import {
   readImportedClaims,
   readImportOwnerReceipt,
+  readLocalImportClaims,
+  readLocalImportDecisions,
+  readLocalImportOwnerReceipt,
   assertImportedClaimReservation,
   sealImport,
   checkImportSeal,
   type ImportedClaim,
 } from './gm-character-import.js';
+import { readHostLocalSeatHandoff } from './host-local-seat.js';
+import { loadDeviceId } from './device-identity.js';
+import { MAX_LOCAL_PLAYER_TABS, roomForLocalImport } from './network-local-tab.js';
 import {
   appendGmAdmissionSourceInTransaction,
   readCampaignCreationCursor,
@@ -111,7 +127,12 @@ type Operation =
       proposalRevision: number;
       revisions: RevisionVector;
     }
-  | { kind: 'PLAYER'; decision: ImportedAdmissionDecision; requestSha256: string };
+  | {
+      kind: 'PLAYER';
+      decision: ImportedAdmissionDecision;
+      requestSha256: string;
+      localHandoffId?: string;
+    };
 interface Event {
   readonly scope: GmRequestReviewScope;
   readonly sequence: number;
@@ -128,6 +149,7 @@ interface Event {
   readonly checkpointRevisionOrNull: number | null;
   readonly allocated: readonly string[];
   readonly stateSha256: string;
+  readonly localRosterSha256?: string;
 }
 export interface ImportedAdmissionHistory {
   readonly batches: Map<string, ImportedReview>;
@@ -156,14 +178,26 @@ function bindingFor(state: ImportedReview): AdmissionControllerBinding {
     inputLaneId: owner.controllerSeat,
   };
 }
-function placementReview(h: AdmissionHistory, state: ImportedReview) {
+function hostSeatAvailable(db: Db, h: AdmissionHistory, state: ImportedReview) {
+  if (state.claim.returnMode !== 'LOCAL_HANDOFF') return true;
+  const device = state.ownerProvenance.controllingDeviceId;
+  const total = [...h.controllers.values()].filter((b) => b.deviceId === device).length;
+  if (total >= MAX_LOCAL_PLAYER_TABS) return false;
+  const imported = [...(h.imported?.activeControllers.values() ?? [])].filter(
+    ({ binding }) => binding.deviceId === device,
+  ).length;
+  return roomForLocalImport(db, device, imported);
+}
+function placementReview(db: Db, h: AdmissionHistory, state: ImportedReview) {
   const binding = bindingFor(state);
-  const valid = ![...h.controllers.values()].some(
-    (old) =>
-      old.deviceId === binding.deviceId &&
-      (old.localControllerSeatId === binding.localControllerSeatId ||
-        old.inputLaneId === binding.inputLaneId),
-  );
+  const valid =
+    hostSeatAvailable(db, h, state) &&
+    ![...h.controllers.values()].some(
+      (old) =>
+        old.deviceId === binding.deviceId &&
+        (old.localControllerSeatId === binding.localControllerSeatId ||
+          old.inputLaneId === binding.inputLaneId),
+    );
   const activePlayerCapacity = maxPlaces(h),
     evaluatedCampaignRevision = h.checkpoint.stateRevision;
   const fitsCurrentCapacity = h.occupiedCampaignPlaceCount < activePlayerCapacity;
@@ -194,6 +228,9 @@ function playerDecision(
   allocate: () => string,
   sequence: number,
 ) {
+  if (state.claim.returnMode === 'LOCAL_HANDOFF') {
+    if (s.uuid(op.localHandoffId) === state.claim.handoffIdOrNull) return s.fail('FOREIGN_OWNER');
+  } else if ('localHandoffId' in op) return s.fail('FOREIGN_OWNER');
   const request = importedAdmissionDecisionValue(op.decision),
     proposal = state.proposalOrNull ?? s.fail('UNAVAILABLE');
   if (
@@ -214,6 +251,7 @@ function playerDecision(
     [{ sheet: diff.afterSheet }],
     binding ? [binding] : null,
     allocate,
+    state.claim.returnMode === 'LOCAL_HANDOFF' ? state.claim.address.controllingDeviceId : null,
   );
   const receipt = importedPlayerDecisionReceiptValue({
     ...request,
@@ -248,6 +286,18 @@ function playerDecision(
   if (binding) master.activeControllers.set(binding.campaignCharacterId, { binding, sequence });
   return { ...state, playerDecisionOrNull: receipt };
 }
+function reviewNavigationTarget(
+  form: string,
+  action: keyof typeof ADMISSION_GM_NAV_TARGETS,
+  decided: boolean,
+) {
+  if (!action.startsWith(form + '::CTA::') || !Object.hasOwn(ADMISSION_GM_NAV_TARGETS, action))
+    return s.fail('UNAVAILABLE');
+  const target = ADMISSION_GM_NAV_TARGETS[action];
+  if (decided && target !== 'NET-017' && target !== 'NET-021' && target !== 'NET-018')
+    return s.fail('UNAVAILABLE');
+  return target;
+}
 function gmReview(
   master: ImportedAdmissionHistory,
   h: AdmissionHistory,
@@ -273,14 +323,7 @@ function gmReview(
     return s.fail('STALE_REVISION');
   const form = master.active.formId;
   if (op.kind === 'NAV') {
-    if (
-      !op.actionKey.startsWith(form + '::CTA::') ||
-      !Object.hasOwn(ADMISSION_GM_NAV_TARGETS, op.actionKey)
-    )
-      return s.fail('UNAVAILABLE');
-    const target = ADMISSION_GM_NAV_TARGETS[op.actionKey];
-    if (state.gmDecision && target !== 'NET-017' && target !== 'NET-021' && target !== 'NET-018')
-      return s.fail('UNAVAILABLE');
+    const target = reviewNavigationTarget(form, op.actionKey, state.gmDecision !== null);
     master.active = target === 'NET-017' ? null : { admissionBatchId, formId: target };
     return state;
   }
@@ -510,6 +553,16 @@ function evaluate(
     observedRevision: before.stateRevision,
     checkpointRevisionOrNull: change ? s.increment(before.stateRevision) : null,
     allocated,
+    // The local seat transition observes the exact admitted sheet before
+    // commitCampaignCheckpoint writes its next checkpoint. Seal that input.
+    ...(claim.returnMode === 'LOCAL_HANDOFF' && state.playerDecisionOrNull?.decision === 'ACCEPT'
+      ? {
+          localRosterSha256: digest({
+            sheet: state.proposalOrNull!.fullCampaignCopyDiffs[0].afterSheet,
+            lifecycleState: state.playerDecisionOrNull.copies[0].lifecycleState,
+          }),
+        }
+      : {}),
     stateSha256: digest({
       active: master.active,
       copy: state.copy,
@@ -693,7 +746,11 @@ export function importedCampaignStream(
   }
   return { state, changes, replay, replayPending, finish };
 }
-function verifyIndexes(db: Db, campaignId: string, master: ImportedAdmissionHistory) {
+function verifyIndexes(
+  db: Db,
+  campaignId: string,
+  master: Pick<ImportedAdmissionHistory, 'events' | 'sha256' | 'activeControllers'>,
+) {
   const head = s.at(db, 'master_admission_head', 'campaign_id', campaignId);
   if (
     master.events.size === 0
@@ -731,6 +788,233 @@ function verifyIndexes(db: Db, campaignId: string, master: ImportedAdmissionHist
       return s.fail();
   }
 }
+/** A seat transition can run inside commitCampaignCheckpoint, after admission
+ * writes but before the new checkpoint exists. Only signed decisions and their
+ * indexes are needed here. Full replay remains mandatory for publication. */
+function seatDecisions(db: Db, campaignId: string) {
+  const owner = loadDeviceId(db);
+  const claims = readImportedClaims(db, campaignId);
+  const byClaim = new Map(claims.map((claim) => [claim.ownerClaimReceiptId, claim]));
+  const events = new Map<string, Event>();
+  const approvals = new Map<string, Event>();
+  const results = new Map<string, Event>();
+  const started = new Set<string>();
+  const activeControllers: ImportedAdmissionHistory['activeControllers'] = new Map();
+  let sha256: string | null = null;
+  const rows = db
+    .prepare<[string], Row>(
+      'SELECT * FROM master_admission_event WHERE campaign_id=? ORDER BY sequence',
+    )
+    .all(campaignId);
+  for (const row of rows) {
+    const event = s.checked(row) as Event;
+    checkImportSeal(db, owner, purpose, event, s.text(row['signature']));
+    const { ownerClaimReceiptId: id, operation: op, commandId, sequence } = event;
+    const claim = byClaim.get(id) ?? s.fail();
+    if (
+      event.scope.campaignId !== campaignId ||
+      event.scope.ownerDeviceId !== owner ||
+      event.previousSha256 !== sha256 ||
+      events.has(commandId) ||
+      sequence !== events.size + 1 ||
+      row['sequence'] !== sequence ||
+      row['command_id'] !== commandId ||
+      row['receipt_id'] !== event.receiptId ||
+      row['checkpoint_revision'] !== event.checkpointRevisionOrNull ||
+      row['candidate_id'] !== event.candidateId ||
+      row['admission_batch_id'] !== event.admissionBatchId ||
+      event.candidateId !== claim.candidateId ||
+      event.admissionBatchId !== claim.admissionBatchId ||
+      event.campaignCharacterId !== claim.campaignCharacterId
+    )
+      return s.fail();
+    events.set(commandId, event);
+    sha256 = s.hash(row['record_sha256']);
+    if (op.kind === 'CLAIM') {
+      if (started.has(id) || event.receiptId !== id || commandId !== claim.commandId)
+        return s.fail();
+      started.add(id);
+      continue;
+    }
+    if (!started.has(id)) return s.fail();
+    // Returning to NET-017 after a decision advances the signed journal only.
+    if (op.kind === 'GM' && op.operation.kind === 'NAV') {
+      reviewNavigationTarget(
+        op.sourceFormId,
+        op.operation.actionKey,
+        approvals.has(id) || results.has(id),
+      );
+      continue;
+    }
+    if (results.has(id)) return s.fail();
+    if (op.kind === 'GM') {
+      if (approvals.has(id)) return s.fail();
+      if (op.operation.kind === 'ACCEPT') approvals.set(id, event);
+      else if (op.operation.kind === 'REJECT') results.set(id, event);
+      continue;
+    }
+    if (op.kind !== 'PLAYER' || !approvals.has(id)) return s.fail();
+    const decision = importedAdmissionDecisionValue(op.decision);
+    if (
+      decision.ownerClaimReceiptId !== id ||
+      decision.admissionBatchId !== event.admissionBatchId ||
+      decision.commandId !== commandId ||
+      decision.campaignId !== campaignId ||
+      (claim.returnMode === 'LOCAL_HANDOFF'
+        ? s.uuid(op.localHandoffId) === claim.handoffIdOrNull
+        : 'localHandoffId' in op)
+    )
+      return s.fail();
+    if (decision.decision === 'ACCEPT') {
+      activeControllers.set(claim.campaignCharacterId, {
+        sequence,
+        binding: {
+          campaignCharacterId: claim.campaignCharacterId,
+          deviceId: claim.address.controllingDeviceId,
+          localControllerSeatId: claim.address.controllerSeat,
+          inputLaneId: claim.address.controllerSeat,
+        },
+      });
+    }
+    results.set(id, event);
+  }
+  if (started.size !== claims.length) return s.fail();
+  verifyIndexes(db, campaignId, { events, sha256, activeControllers });
+  return { claims, approvals, results };
+}
+
+export function readLocalImportResult(db: Db, campaignId: string, ownerClaimReceiptId: string) {
+  return s.read(db, loadDeviceId(db), () => {
+    const { claims, approvals, results } = seatDecisions(db, campaignId);
+    const claim = claims.find((c) => c.ownerClaimReceiptId === ownerClaimReceiptId);
+    if (claim?.returnMode !== 'LOCAL_HANDOFF') return s.fail('FOREIGN_OWNER');
+    const final = results.get(ownerClaimReceiptId);
+    const decision = final ?? approvals.get(ownerClaimReceiptId);
+    if (!decision) return null;
+    const formId: ImportedOwnerAdmission['formId'] = !final
+      ? 'NET-027'
+      : final.operation.kind === 'PLAYER' && final.operation.decision.decision === 'ACCEPT'
+        ? 'NET-006'
+        : 'NET-007';
+    return { formId, decisionReceiptId: decision.receiptId };
+  });
+}
+
+export function readLocalImportRoster(db: Db, owner: string, campaignId: string) {
+  return s.read(db, owner, () => {
+    if (!db.prepare('SELECT 1 FROM schema_migration WHERE version=29').get()) return [];
+    if (
+      !db
+        .prepare(
+          `SELECT 1 FROM gm_import_link_event WHERE campaign_id=?
+        UNION ALL SELECT 1 FROM master_admission_event WHERE campaign_id=?
+        UNION ALL SELECT 1 FROM master_admission_controller WHERE campaign_id=? LIMIT 1`,
+        )
+        .get(campaignId, campaignId, campaignId)
+    )
+      return [];
+    const { claims, results } = seatDecisions(db, campaignId);
+    return claims.flatMap((claim) => {
+      const { address, ownerClaimReceiptId, candidateId, campaignCharacterId } = claim;
+      const accepted = results.get(ownerClaimReceiptId);
+      if (
+        !isLocalImportAddress(address) ||
+        accepted?.operation.kind !== 'PLAYER' ||
+        accepted.operation.decision.decision !== 'ACCEPT'
+      )
+        return [];
+      if (address.controllingDeviceId !== owner) return s.fail('FOREIGN_OWNER');
+      const row = s.at(db, 'campaign_character_copy', 'campaign_character_id', campaignCharacterId);
+      if (
+        row?.['campaign_id'] !== campaignId ||
+        row['source_uuid'] !== claim.sourceUuid ||
+        (row['lifecycle_state'] !== 'ACTIVE' && row['lifecycle_state'] !== 'PROPOSED')
+      )
+        return s.fail('SOURCE_CHANGED');
+      const payload = s.parseCanonicalObject(s.text(row['payload_json']));
+      const afterSheet = admissionMechanicalSheetValue(payload['sheet']);
+      if (
+        payload['campaignCharacterId'] !== campaignCharacterId ||
+        payload['admissionBatchId'] !== claim.admissionBatchId ||
+        payload['sourceUuid'] !== claim.sourceUuid ||
+        accepted.localRosterSha256 !==
+          digest({ sheet: afterSheet, lifecycleState: row['lifecycle_state'] })
+      )
+        return s.fail('SOURCE_CHANGED');
+      return [
+        {
+          binding: {
+            networkScopeId: claim.admissionBatchId,
+            localControllerSeatId: address.controllerSeat,
+            campaignId,
+            campaignCharacterId,
+            admissionReceiptId: accepted.receiptId,
+          },
+          profileOwnerId: address.claimingPlayerId,
+          diff: {
+            sourceUuid: claim.sourceUuid,
+            characterName: afterSheet.identity.name,
+            afterSheet,
+          },
+          ownerClaimReceiptId,
+          candidateId,
+          address,
+          offerId: claim.offerId,
+          offerRevision: claim.offerRevision,
+          handoffIdOrNull: claim.handoffIdOrNull ?? s.fail(),
+          admissionHandoffId: s.uuid(accepted.operation.localHandoffId),
+        },
+      ];
+    });
+  });
+}
+
+interface LocalDecisionRecord {
+  readonly workflowCommandId: typeof CLAIM_IMPORT | typeof DECIDE_IMPORT;
+  readonly commandId: string;
+  readonly receiptId: string;
+  readonly ownerClaimReceiptId: string;
+  readonly candidateId: string;
+  readonly address: LocalImportAddress;
+  readonly handoffId: string;
+}
+
+export function readLocalImportDecisionReceipt(
+  db: Db,
+  campaignId: string,
+  commandId: string,
+  requestSha256: string,
+): LocalDecisionRecord | null {
+  return s.read(db, loadDeviceId(db), () => {
+    s.uuid(commandId);
+    s.hash(requestSha256);
+    const { results } = seatDecisions(db, campaignId);
+    for (const { address, receipt, offer } of readLocalImportDecisions(db, campaignId)) {
+      const { ownerClaimReceiptId, candidateId } = receipt;
+      const common = { address, commandId, ownerClaimReceiptId, candidateId };
+      if (receipt.commandId === commandId) {
+        if (receipt.requestSha256 !== requestSha256) return s.fail('IDEMPOTENCY_CONFLICT');
+        return {
+          ...common,
+          workflowCommandId: CLAIM_IMPORT,
+          receiptId: ownerClaimReceiptId,
+          handoffId: offer.handoffIdOrNull,
+        };
+      }
+      const event = results.get(ownerClaimReceiptId);
+      if (event?.operation.kind !== 'PLAYER' || event.commandId !== commandId) continue;
+      if (event.operation.requestSha256 !== requestSha256) return s.fail('IDEMPOTENCY_CONFLICT');
+      return {
+        ...common,
+        workflowCommandId: DECIDE_IMPORT,
+        receiptId: event.receiptId,
+        handoffId: s.uuid(event.operation.localHandoffId),
+      };
+    }
+    return null;
+  });
+}
+
 function writeEvent(
   db: Db,
   scope: GmRequestReviewScope,
@@ -890,10 +1174,7 @@ export function prepareImportedAdmission(
       s.changes(db) !== before + 2 ||
       claim.campaignId !== scope.campaignId ||
       claim.ownerClaimReceiptId !== expected.ownerClaimReceiptId ||
-      !s.same(
-        readImportOwnerReceipt(db, claim.address, expected.commandId, expected.requestSha256),
-        expected,
-      )
+      !s.same(claimReceipt(db, claim, expected), expected)
     )
       return s.fail('SOURCE_CHANGED');
     consumed = true;
@@ -913,16 +1194,32 @@ export function prepareImportedAdmission(
     );
   };
 }
+function claimReceipt(db: Db, claim: ImportedClaim, receipt: ImportOwnerReceipt) {
+  const { address } = claim;
+  return isLocalImportAddress(address)
+    ? readLocalImportOwnerReceipt(
+        db,
+        address,
+        claim.handoffIdOrNull ?? s.fail(),
+        receipt.commandId,
+        receipt.requestSha256,
+      )
+    : readImportOwnerReceipt(db, address, receipt.commandId, receipt.requestSha256);
+}
+
 function publication(
+  db: Db,
   h: AdmissionHistory,
   state: ImportedReview,
   rules: ImportedAdmissionRules,
+  handoffId: string | null,
 ): ImportedOwnerAdmission | null {
   const gm = state.gmDecision;
   if (!gm) return null;
   const { campaignId, campaignCharacterId, admissionBatchId } = state.claim;
   const player = state.playerDecisionOrNull,
     owner = state.ownerProvenance;
+  const local = state.claim.returnMode === 'LOCAL_HANDOFF';
   const formId =
     gm.decision === 'REJECT' || player?.decision === 'DECLINE'
       ? 'NET-007'
@@ -969,7 +1266,9 @@ function publication(
       readinessRevision: source.readinessRevision,
       initialCampaignTimeOrNull: source.initialCampaignTimeOrNull,
       campaignStarted: scene !== null,
-      ownCopies: own.map((copy) => ({
+      // ADR 0096: Ready covers the device's exact ACTIVE IDs. Only the
+      // acknowledged profile's own summary and blockers can leave the host.
+      ownCopies: (local ? [selected] : own).map((copy) => ({
         campaignCharacterId: copy.campaignCharacterId,
         name: copy.name,
         lifecycleState: copy.lifecycleState,
@@ -990,7 +1289,9 @@ function publication(
           : null,
     };
   };
-  return importedOwnerAdmissionValue({
+  if (local !== (handoffId !== null)) return s.fail('FOREIGN_OWNER');
+  const validate = local ? localImportedOwnerAdmissionValue : importedOwnerAdmissionValue;
+  return validate({
     formId,
     campaignId,
     campaignCharacterId,
@@ -1007,11 +1308,9 @@ function publication(
     lobbyOrNull: formId === 'NET-006' ? lobby() : null,
     groupLabels,
     itemLabels: state.proposalOrNull ? rules.items : [],
-    signedReturnContextOrNull: {
-      returnMode: 'REMOTE_PLAYER',
-      returnFormId: 'APP-002',
-      handoffIdOrNull: null,
-    },
+    signedReturnContextOrNull: local
+      ? { returnMode: 'LOCAL_HANDOFF', returnFormId: 'PLY-030', handoffIdOrNull: handoffId }
+      : { returnMode: 'REMOTE_PLAYER', returnFormId: 'APP-002', handoffIdOrNull: null },
     result:
       gm.decision === 'REJECT'
         ? 'GM_REJECTED'
@@ -1023,16 +1322,44 @@ function publication(
     decisionReceiptId: player?.receiptId ?? gm.receiptId,
     gmReasonOrNull: gm.reasonOrNull,
     ...(formId === 'NET-027'
-      ? placementReview(h, state)
+      ? placementReview(db, h, state)
       : { capacityRecheck: null, controllerDeviceRecheck: null, canAccept: false }),
   });
 }
+/** Internal NET-017 selection. A subsequent address-confirmed delivery must
+ * replace the original curtain ID before publishing anything to a player. */
+export function readLocalImportAdmissions(
+  db: Db,
+  scope: GmRequestReviewScope,
+  validate: CampaignPrivateOwnerValidator,
+  rules: AdmissionPublicationRules,
+) {
+  return s.read(db, scope.ownerDeviceId, () => {
+    const claims = readLocalImportClaims(db, scope.campaignId);
+    if (!claims.length) return [];
+    const h = admissionDecisionStorage.readHistory(db, scope, validate, rules);
+    return claims.map((record) => {
+      const { receipt, address, offer } = record;
+      const state = h.imported?.batches.get(receipt.admissionBatchId ?? s.fail()) ?? s.fail();
+      if (
+        !s.same(state.claim.address, address) ||
+        state.claim.ownerClaimReceiptId !== receipt.ownerClaimReceiptId
+      )
+        return s.fail('FOREIGN_OWNER');
+      return {
+        ...record,
+        current: publication(db, h, state, rules.imported ?? s.fail(), offer.handoffIdOrNull),
+      };
+    });
+  });
+}
+
 export function processImportedAdmission(
   db: Db,
   scope: GmRequestReviewScope,
   validate: CampaignPrivateOwnerValidator,
   rules: AdmissionPublicationRules,
-  address: ImportRecipientAddress,
+  address: ImportOfferAddress,
   receipt: ImportOwnerReceipt,
   intentOrNull: {
     decision: ImportedAdmissionDecision;
@@ -1040,17 +1367,18 @@ export function processImportedAdmission(
     recovery: boolean;
   } | null,
   recheckController: () => void,
+  handoffId: string | null = null,
+  onLocalCommit?: (receipt: ImportedPlayerDecisionReceipt) => void,
 ): { current: ImportedOwnerAdmission | null; receiptOrNull: ImportedPlayerDecisionReceipt | null } {
   const imported = rules.imported ?? s.fail();
+  importOfferAddressValue(address);
+  if (isLocalImportAddress(address) !== (handoffId !== null)) return s.fail('FOREIGN_OWNER');
+  const handoff = handoffId === null ? {} : { localHandoffId: s.uuid(handoffId) };
   const load = () => {
     if (
       receipt.decision !== 'CLAIM' ||
       !receipt.admissionBatchId ||
-      scope.campaignId !== address.campaignId ||
-      !s.same(
-        receipt,
-        readImportOwnerReceipt(db, address, receipt.commandId, receipt.requestSha256),
-      )
+      scope.campaignId !== address.campaignId
     )
       return s.fail('FOREIGN_OWNER');
     const h = admissionDecisionStorage.readHistory(db, scope, validate, rules);
@@ -1063,7 +1391,9 @@ export function processImportedAdmission(
       claim.campaignCharacterId !== receipt.campaignCharacterId ||
       claim.offerId !== receipt.offerId ||
       claim.offerRevision !== receipt.offerRevision ||
-      !s.same(address, claim.address)
+      !s.same(address, claim.address) ||
+      (handoffId !== null && handoffId === claim.handoffIdOrNull) ||
+      !s.same(receipt, claimReceipt(db, claim, receipt))
     )
       return s.fail('FOREIGN_OWNER');
     return { h, state, claim };
@@ -1087,6 +1417,7 @@ export function processImportedAdmission(
             kind: 'PLAYER',
             decision,
             requestSha256: intentOrNull.requestSha256,
+            ...handoff,
           })
         )
           return s.fail('IDEMPOTENCY_CONFLICT');
@@ -1099,14 +1430,33 @@ export function processImportedAdmission(
         return null;
       }
     }
-    return { current: publication(h, state, imported), receiptOrNull };
+    return { current: publication(db, h, state, imported, handoffId), receiptOrNull };
   };
   const old = s.read(db, scope.ownerDeviceId, read);
   if (old) return old;
   const intent = intentOrNull ?? s.fail();
   commitCampaignCheckpoint(db, scope.campaignId, () => {
-    const { h, claim } = load();
+    const { h, claim, state } = load();
+    if (isLocalImportAddress(address)) {
+      const seat = readHostLocalSeatHandoff(db, address.controllingDeviceId);
+      const target = seat.active;
+      if (
+        target?.kind !== 'CANDIDATE' ||
+        target.basis !== 'IMPORTED_OWNER_CLAIM' ||
+        !seat.importDelivered ||
+        seat.activeHandoffIdOrNull !== handoffId ||
+        target.imported?.destinationFormId !== 'NET-027' ||
+        target.imported.ownerClaimReceiptIdOrNull !== claim.ownerClaimReceiptId ||
+        target.imported.candidateId !== claim.candidateId ||
+        target.imported.offerId !== claim.offerId ||
+        target.imported.offerRevision !== claim.offerRevision ||
+        target.imported.handoffIdOrNull !== claim.handoffIdOrNull ||
+        !s.same(target.imported.address, address)
+      )
+        return s.fail('FOREIGN_OWNER');
+    }
     if (intent.decision.decision === 'ACCEPT') {
+      if (!hostSeatAvailable(db, h, state)) return s.fail('CAPACITY_EXCEEDED');
       const before = s.changes(db),
         checked: unknown = recheckController();
       if (checked !== undefined || s.changes(db) !== before || !db.inTransaction)
@@ -1126,10 +1476,25 @@ export function processImportedAdmission(
           kind: 'PLAYER',
           decision: intent.decision,
           requestSha256: intent.requestSha256,
+          ...handoff,
         },
       },
       randomUUID,
     );
+    if (isLocalImportAddress(address)) {
+      const receipt =
+        h.imported?.batches.get(claim.admissionBatchId)?.playerDecisionOrNull ?? s.fail();
+      const result: unknown = (onLocalCommit ?? s.fail('UNAVAILABLE'))(structuredClone(receipt));
+      if (result !== undefined || !db.inTransaction) return s.fail('SOURCE_CHANGED');
+      const seat = readHostLocalSeatHandoff(db, address.controllingDeviceId);
+      if (
+        receipt.decision === 'ACCEPT' &&
+        (seat.active?.kind !== 'PLAYER' ||
+          seat.active.localControllerSeatId !== address.controllerSeat ||
+          seat.active.admissionReceiptId !== receipt.receiptId)
+      )
+        return s.fail('FOREIGN_OWNER');
+    }
   });
   return s.read(db, scope.ownerDeviceId, read) ?? s.fail();
 }

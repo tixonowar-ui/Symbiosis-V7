@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { GmImportProjection, GmCandidateLink, LinkAction } from '@shared/gm-import.js';
 import { GM_IMPORT_CHECK_KEYS } from '@shared/gm-import-report.js';
+import { isLocalImportAddress } from '@shared/import-recipient.js';
 import { implementedFormActions } from '../index.js';
 
 type FileInput = { name: string; bytesBase64: string; importId: string };
@@ -256,13 +257,21 @@ function CandidateControls({
               >
                 <option value="">Выберите игрока после сверки метки</option>
                 {link.recipients.map((r) => (
-                  <option key={r.claimingPlayerId} value={JSON.stringify(r)}>
+                  <option key={JSON.stringify(r)} value={JSON.stringify(r)}>
+                    {isLocalImportAddress(r) ? 'На этом компьютере · ' : ''}
                     {r.label} · игрок {r.claimingPlayerId} · устройство {r.controllingDeviceId} ·
                     место {r.controllerSeat}
                   </option>
                 ))}
               </select>
             </label>
+            {selection && isLocalImportAddress(selection) ? (
+              <p>
+                После отправки экран мастера закроется. Передайте устройство выбранному игроку.
+                Чтобы отменить передачу до подтверждения, вернитесь к мастеру через экран
+                приватности и отзовите предложение.
+              </p>
+            ) : null}
             {action('CHR-045::CTA::005', selection, !!selection)}
           </>
         ) : (

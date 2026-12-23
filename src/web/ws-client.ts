@@ -2,8 +2,16 @@ import {
   REGISTER_IMPORT,
   CLAIM_IMPORT,
   importBrowserCommand,
+  localImportBrowserCommand,
   type ImportBrowserCommand,
 } from '@shared/import-recipient.js';
+import {
+  confirmLocalImport,
+  decodeLocalImportPresentation,
+  localImportDestination,
+  localImportState,
+  localImportWitness,
+} from './forms/net/local-import-client.js';
 import {
   decodeRecipientPresentation,
   importNavigation,
@@ -4824,6 +4832,8 @@ function decodeConfirmedSnapshot(
       throw new Error('Invalid management entry');
     const active = view?.hostSeatView === 'ACTIVE' ? view : undefined;
     const p = base.roleFilteredPayload;
+    if ((active?.importHandoffId !== undefined) !== Object.hasOwn(p, 'localImport'))
+      throw new Error('Unbound local import handoff');
     if (active?.terminalResultReadOnly) {
       const result = p['result'];
       if (
@@ -4859,6 +4869,12 @@ function decodeConfirmedSnapshot(
         !active.applicants.length)
     )
       throw new Error('Unexpected local applicant selection');
+    if (
+      !!active?.imports !== base.availableActionKeys.includes('NET-017::CTA::012') ||
+      (active?.imports !== undefined &&
+        (active.target.kind !== 'GM' || base.formId !== 'NET-017' || !active.imports.length))
+    )
+      throw new Error('Unexpected local import selection');
     if (
       base.availableActionKeys.includes('NET-016::CTA::006') &&
       (!active?.seats?.length ||
@@ -4904,6 +4920,7 @@ function decodeConfirmedSnapshot(
             'NET-017::CTA::006',
             'NET-016::CTA::006',
             'NET-017::CTA::011',
+            'NET-017::CTA::012',
             'GM-001::CTA::012',
           ]
         : active
@@ -4924,7 +4941,9 @@ function decodeConfirmedSnapshot(
           ...message.presentation,
           base: {
             ...base,
-            availableActionKeys: base.availableActionKeys.filter((a) => !extras.includes(a)),
+            availableActionKeys: Object.hasOwn(p, 'localImport')
+              ? base.availableActionKeys
+              : base.availableActionKeys.filter((a) => !extras.includes(a)),
           },
           layers: layers.filter((l) => l !== layer),
         },
@@ -5242,6 +5261,15 @@ function decodeNativeSnapshot(
       projection = { ok: true, value: p as unknown as JsonObject };
     } catch {
       return unrecognized('$.presentation', null);
+    }
+  } else if (Object.hasOwn(base.roleFilteredPayload, 'localImport')) {
+    try {
+      projection = {
+        ok: true,
+        value: decodeLocalImportPresentation(message, executableWorkflowCommandIds, activeHost),
+      };
+    } catch {
+      return unrecognized('$.localImport', null);
     }
   } else if (isCampaignOwnerProjection(base.roleFilteredPayload)) {
     try {
@@ -6804,6 +6832,12 @@ function archivedHostSeat(snapshot: ConfirmedProjectionSnapshot): ActiveHostSeat
 }
 
 function idleHostOwnerWitness(snapshot: ConfirmedProjectionSnapshot, grant: ActiveHostSeat) {
+  if (snapshot.projection['localImport'])
+    return {
+      kind: 'IMPORT' as const,
+      holder: localImportState(snapshot),
+      contextId: grant.contextId,
+    };
   if (grant.terminalResultReadOnly)
     return {
       kind: 'ARCHIVE' as const,
@@ -6828,6 +6862,12 @@ function acceptsIdleHostOwner(
   next: ConfirmedProjectionSnapshot,
   grant: ActiveHostSeat,
 ): boolean {
+  if (witness.kind === 'IMPORT')
+    return (
+      !!next.projection['localImport'] &&
+      witness.holder === localImportState(next) &&
+      grant.contextId === witness.contextId
+    );
   if (witness.kind === 'ARCHIVE')
     return (
       grant.terminalResultReadOnly === true &&
@@ -10990,6 +11030,8 @@ export function connectProjection(
     id: string;
     destination: string;
     targetFingerprint?: string;
+    importPhase?: 'ADMISSION' | 'GM_RETURN';
+    localImportState?: string;
     bindingPhase?: 'TARGET' | 'SELECTOR' | 'GM_RETURN' | null;
     bindingSelectionFingerprint?: string;
     profileId?: string;
@@ -11005,6 +11047,10 @@ export function connectProjection(
     writeHostDelivery(d);
     hostDelivery = d;
   };
+  const pendingImport = () =>
+    hostDelivery?.kind === 'ACTIVE' || hostDelivery?.kind === 'SETUP'
+      ? hostDelivery.pendingImport
+      : undefined;
   const clearPendingBinding = () => {
     if (hostDelivery?.kind !== 'ACTIVE') return;
     const { pendingBinding, ...grant } = hostDelivery;
@@ -11284,6 +11330,7 @@ export function connectProjection(
 
   const otherCommandPending = (ignoreLocalNpcInput = false) =>
     hostIntent !== null ||
+    pendingImport() !== undefined ||
     profileCommand !== null ||
     bindingCommand !== null ||
     hostAckSent ||
@@ -11542,6 +11589,7 @@ export function connectProjection(
     onNetworkDraft(
       lastSnapshot !== null &&
         !lastSnapshot.projection['importedRecipient'] &&
+        !lastSnapshot.projection['localImport'] &&
         isNetworkEditableForm(lastSnapshot.formId)
         ? {
             values:
@@ -11878,6 +11926,28 @@ export function connectProjection(
     }
     if (!erase) notifyReady();
   };
+  const sendLocalImport = (
+    source: ConfirmedProjectionSnapshot,
+    request: WorkflowCommandRequestMessage,
+  ) => {
+    if (
+      (hostDelivery?.kind !== 'ACTIVE' && hostDelivery?.kind !== 'SETUP') ||
+      !source.executableWorkflowCommandIds.includes(request.workflowCommandId) ||
+      socket?.readyState !== WebSocket.OPEN
+    )
+      throw new Error('No acknowledged local import issuer');
+    const encoded = encodeClientMessage(request, WEB_PROTOCOL_VOCABULARY);
+    if (!encoded.ok) throw new Error('Invalid local import command');
+    setHostDelivery({ ...hostDelivery, pendingImport: localImportWitness(source, request) });
+    // A response can withdraw the sender's entire context. Keep only the proof
+    // needed for its read-only lookup before accepting another projection.
+    purgeHostScreen();
+    try {
+      socket.send(encoded.text);
+    } catch {
+      resetHostSocket(true);
+    }
+  };
   const submitHostSeatInput = (input: HostSeatInput): FormActionRequestResult => {
     if (
       disposed ||
@@ -12006,6 +12076,29 @@ export function connectProjection(
           { ...common, operation: 'SELECT_PROFILE', targetLocalOwnerId: input.id },
           { id, destination: 'SETUP', profileId: input.id },
           false,
+        );
+      } else if (
+        input.kind === 'SELECT_IMPORT' &&
+        view.hostSeatView === 'ACTIVE' &&
+        view.target.kind === 'GM' &&
+        form.formId === 'NET-017' &&
+        allowed('NET-017::CTA::012')
+      ) {
+        const row = view.imports?.find((a) => a.ownerClaimReceiptId === input.id);
+        if (!row) throw new Error();
+        sendHostControl(
+          { ...common, operation: 'SELECT_IMPORT', ownerClaimReceiptId: row.ownerClaimReceiptId },
+          {
+            id,
+            destination: 'CURTAIN',
+            importPhase: 'ADMISSION',
+            targetFingerprint: reconnectFingerprint({
+              kind: 'CANDIDATE',
+              targetLocalOwnerId: row.targetLocalOwnerId,
+              targetProfileLabel: row.targetProfileLabel,
+            }),
+          },
+          true,
         );
       } else if (
         input.kind === 'SELECT_APPLICANT' &&
@@ -12594,6 +12687,7 @@ export function connectProjection(
     if (
       pendingNetworkDraft === null &&
       (next.projection['importedRecipient'] ||
+        next.projection['localImport'] ||
         previous?.formId !== next.formId ||
         previous?.projection['networkScopeId'] !== next.projection['networkScopeId'] ||
         (networkEdit !== null &&
@@ -12908,6 +13002,8 @@ export function connectProjection(
     // A reply belongs to this resume only. Losing its paired cursor requires a fresh lookup.
     let importLookupReply: RevisionVector | 'REPLAY' | null = null;
     const bindingProbe = hostDelivery?.kind === 'ACTIVE' ? hostDelivery.pendingBinding : undefined;
+    let importProbe = pendingImport();
+    let importProbeReply: 'REPLAY' | 'ABSENT' | null = null;
     let recoveredBinding = false;
     const hostResumeRevision =
       hostDelivery === null
@@ -12982,6 +13078,40 @@ export function connectProjection(
           return;
         }
         const message = decoded.value;
+        const witness = pendingImport();
+        if (
+          witness &&
+          (message.messageType === 'command.result' ||
+            message.messageType === 'command.replay' ||
+            message.messageType === 'command.refusal')
+        ) {
+          try {
+            if (
+              (hostDelivery?.kind !== 'ACTIVE' && hostDelivery?.kind !== 'SETUP') ||
+              !!importProbe !== expectingCapabilities ||
+              importProbeReply !== null
+            )
+              throw new Error();
+            if (message.messageType === 'command.refusal') {
+              if (
+                witness.receipt !== null ||
+                message.refusal.code !== 'GUARD_REJECTED' ||
+                message.commandId !== witness.commandId
+              )
+                throw new Error();
+              if (importProbe) importProbeReply = 'ABSENT';
+            } else {
+              if (importProbe && message.messageType !== 'command.replay') throw new Error();
+              const confirmed = confirmLocalImport(witness, message);
+              setHostDelivery({ ...hostDelivery, pendingImport: confirmed });
+              if (importProbe) importProbeReply = 'REPLAY';
+            }
+            if (!importProbe) resetHostSocket(true);
+          } catch {
+            failUnexpected('$.hostSeat.import', null, 'Invalid local import acknowledgement.');
+          }
+          return;
+        }
         if (message.messageType === 'command.result' || message.messageType === 'command.replay') {
           if (hostTransitionOrChooser()) return;
           if (pendingSource && pendingSource.id === message.receipt.commandId) {
@@ -13049,9 +13179,12 @@ export function connectProjection(
             return;
           }
           if (
-            hostAckSent &&
             hostDelivery?.kind === 'ACK' &&
-            message.receipt.commandId === hostDelivery.request.commandId
+            message.receipt.commandId === hostDelivery.request.commandId &&
+            (hostAckSent ||
+              (expectingCapabilities &&
+                hostDelivery.importPhase === 'CLAIM' &&
+                message.messageType === 'command.replay'))
           ) {
             try {
               if (
@@ -14330,6 +14463,10 @@ export function connectProjection(
         return;
       }
       if (message.messageType === 'session.reconnect.capabilities') {
+        if (importProbe && importProbeReply === null) {
+          failUnexpected('$.hostSeat.import', null, 'Missing local import lookup.');
+          return;
+        }
         if (!expectingCapabilities || stagedCapabilities !== null) {
           failUnexpected(
             '$.messageType',
@@ -14353,6 +14490,9 @@ export function connectProjection(
       }
       if (message.messageType === 'projection.snapshot') {
         const { base, layers, assignment } = message.presentation;
+        // A system withdrawal can race the addressed result. It cannot consume
+        // an outstanding command or replace its authenticated RESUME lookup.
+        if (pendingImport() && !importProbe) return;
         const tagged =
           Object.hasOwn(base.roleFilteredPayload, 'hostSeatView') ||
           layers.some((l) => Object.hasOwn(l.roleFilteredPayload, 'hostSeatView'));
@@ -14394,6 +14534,18 @@ export function connectProjection(
           }
           const next = decodedHost.value,
             v = next.hostSeat;
+          if (importProbe) {
+            if (
+              !pair ||
+              (hostDelivery?.kind !== 'ACTIVE' && hostDelivery?.kind !== 'SETUP') ||
+              !hostDelivery.pendingImport ||
+              hostDelivery.pendingImport.commandId !== importProbe.commandId ||
+              !localImportDestination(hostDelivery.pendingImport, next, v)
+            ) {
+              failUnexpected('$.hostSeat.import', null, 'Inconsistent local import recovery.');
+              return;
+            }
+          }
           if (deliveryBeforeGmResume !== null) {
             if (
               pair &&
@@ -14480,6 +14632,7 @@ export function connectProjection(
                     'CMP-008::CTA::001',
                     'NET-017::CTA::006',
                     'NET-017::CTA::011',
+                    'NET-017::CTA::012',
                     'NET-003::CTA::004',
                     'NET-003::CTA::005',
                     'NET-005::CTA::004',
@@ -14557,6 +14710,12 @@ export function connectProjection(
             (hostIntent.bindingPhase === undefined ||
               (v?.hostSeatView === 'CURTAIN' &&
                 (v.bindingPhase ?? null) === hostIntent.bindingPhase)) &&
+            (hostIntent.importPhase === undefined ||
+              (v?.hostSeatView === 'CURTAIN' && v.importPhase === hostIntent.importPhase)) &&
+            (hostIntent.localImportState === undefined ||
+              (v?.hostSeatView === 'ACTIVE' &&
+                !!next.projection['localImport'] &&
+                hostIntent.localImportState === localImportState(next))) &&
             (hostIntent.bindingSelectionFingerprint === undefined ||
               (v?.hostSeatView === 'BIND_CONFIRM' &&
                 reconnectFingerprint(v.rows) === hostIntent.bindingSelectionFingerprint)) &&
@@ -14708,6 +14867,7 @@ export function connectProjection(
           }
           const nativeRecovery =
             resumed &&
+            !importProbe &&
             commandPending() &&
             (nativeSetupGm ||
               (v?.hostSeatView === 'ACTIVE' &&
@@ -14770,6 +14930,16 @@ export function connectProjection(
             ) {
               failUnexpected('$.hostSeat', null, 'Host seat recipient, scope or revision changed.');
               return;
+            }
+            const importRefused = importProbeReply === 'ABSENT';
+            if (
+              importProbe &&
+              (hostDelivery?.kind === 'ACTIVE' || hostDelivery?.kind === 'SETUP')
+            ) {
+              const { pendingImport: resolved, ...grant } = hostDelivery;
+              if (resolved) setHostDelivery(grant);
+              importProbe = undefined;
+              importProbeReply = null;
             }
             if (deliveryBeforeGmResume !== null) {
               setHostDelivery(null);
@@ -14888,6 +15058,12 @@ export function connectProjection(
               hostReplayReceiptId = deliveredReceipt;
             } else {
               adoptSnapshot(nativeSetupGm ? { ...next, hostSetupGm: true } : next, resumed);
+              if (importRefused && !neutral)
+                onState({
+                  kind: 'command-refusal',
+                  refusal: { code: 'GUARD_REJECTED' },
+                  snapshot: next,
+                });
               if (refusedBindingSelector !== null) {
                 if (
                   resumed &&
@@ -16296,6 +16472,7 @@ export function connectProjection(
             supportedWorkflowCommandIds: NETWORK_LOCAL_SUPPORTED_WORKFLOW_IDS,
             unacknowledgedCommandIds: reconnect.unacknowledgedCommandIds,
           };
+    const lookup = pendingImport();
     const encoded =
       hostDelivery !== null
         ? encodeClientMessageV3(
@@ -16305,16 +16482,27 @@ export function connectProjection(
               operation: 'RESUME',
               requestId,
               deliveryKeyOrNull: hostDelivery.kind === 'NEUTRAL' ? null : hostDelivery.key,
+              ...(lookup
+                ? {
+                    pendingImport: {
+                      commandId: lookup.commandId,
+                      requestSha256: lookup.requestSha256,
+                    },
+                  }
+                : {}),
               supportedWorkflowCommandIds: [
                 ...new Set<WorkflowCommandId>([
                   ...reconnect.supportedWorkflowCommandIds,
                   ...gmSupported,
                 ]),
               ],
-              unacknowledgedCommandIds:
-                hostDelivery.kind === 'ACTIVE' && hostDelivery.pendingBinding
-                  ? [hostDelivery.pendingBinding.id]
-                  : reconnect.unacknowledgedCommandIds,
+              unacknowledgedCommandIds: lookup
+                ? [lookup.commandId]
+                : hostDelivery.kind === 'ACK' && hostDelivery.importPhase === 'CLAIM'
+                  ? [hostDelivery.request.commandId]
+                  : hostDelivery.kind === 'ACTIVE' && hostDelivery.pendingBinding
+                    ? [hostDelivery.pendingBinding.id]
+                    : reconnect.unacknowledgedCommandIds,
             },
             WEB_PROTOCOL_VOCABULARY,
           )
@@ -16373,6 +16561,7 @@ export function connectProjection(
         UUID_PATTERN.test(ticket) &&
         networkContextTicket() === null &&
         hostDelivery.kind !== 'ACK' &&
+        !pendingImport() &&
         !(hostDelivery.kind === 'SETUP' && hostDelivery.previous) &&
         !(hostDelivery.kind === 'ACTIVE' && hostDelivery.pendingBinding)
       ) {
@@ -18738,6 +18927,28 @@ export function connectProjection(
         } as const;
         hostCapabilities = lastSnapshot.executableWorkflowCommandIds;
         try {
+          if (actionKey === 'NET-017::CTA::012')
+            return { ok: false, detail: 'Выберите профиль и кандидата для передачи.' };
+          if (
+            lastSnapshot.projection['localImport'] &&
+            (actionKey === 'NET-028::CTA::001' ||
+              actionKey === 'NET-028::CTA::002' ||
+              actionKey === 'NET-027::CTA::003' ||
+              actionKey === 'NET-027::CTA::004' ||
+              actionKey === 'NET-006::CTA::003' ||
+              actionKey === 'NET-006::CTA::004')
+          ) {
+            sendLocalImport(
+              lastSnapshot,
+              localImportBrowserCommand(
+                actionKey,
+                id,
+                lastSnapshot.revisions,
+                lastSnapshot.projection,
+              ),
+            );
+            return { ok: true };
+          }
           if (
             (actionKey === 'CMP-009::CTA::002' || actionKey === 'CMP-009::CTA::005') &&
             managedView?.hostSeatView === 'MANAGE'
@@ -18858,6 +19069,14 @@ export function connectProjection(
             'PLY-028::CTA::001': 'SWITCH',
             'PLY-028::CTA::002': 'CURTAIN',
           };
+          const localImport = !!lastSnapshot.projection['localImport'];
+          if (localImport) {
+            destinations['NET-007::CTA::004'] = 'CURTAIN';
+            destinations['NET-006::CTA::001'] = 'NET-027';
+            destinations['NET-007::CTA::001'] = 'NET-027';
+            destinations['NET-027::CTA::001'] = 'NET-006';
+            destinations['NET-027::CTA::002'] = 'NET-007';
+          }
           const destination = destinations[actionKey];
           if (actionKey === 'NET-016::CTA::006')
             return { ok: false, detail: 'Выберите допущенное место для передачи.' };
@@ -18892,6 +19111,16 @@ export function connectProjection(
               destination,
               ...(actionKey === 'APP-003::CTA::007' ? { bindingPhase: 'SELECTOR' as const } : {}),
               ...(actionKey === 'APP-003::CTA::015' ? { bindingPhase: null } : {}),
+              ...(actionKey === 'NET-007::CTA::004' ||
+              (actionKey === 'PLY-030::CTA::008' &&
+                managedView?.hostSeatView === 'CURTAIN' &&
+                managedView.importPhase === 'CLAIM')
+                ? { importPhase: 'GM_RETURN' as const }
+                : {}),
+              ...(localImport &&
+              (destination === 'NET-027' || destination === 'NET-006' || destination === 'NET-007')
+                ? { localImportState: localImportState(lastSnapshot) }
+                : {}),
               ...(target ? { targetFingerprint: reconnectFingerprint(target) } : {}),
             };
             if (destination === 'CURTAIN' || destination === 'ROSTER' || destination === 'SWITCH') {
@@ -18943,6 +19172,15 @@ export function connectProjection(
             lifecycleInputs['selection'],
             commandId,
           );
+          const recipient = request.payload['selection'];
+          if (
+            request.workflowCommandId === 'UI-CMD-IMPORT-OWNER-OFFER' &&
+            isJsonObject(recipient) &&
+            recipient['returnMode'] === 'LOCAL_HANDOFF'
+          ) {
+            sendLocalImport(lastSnapshot, request);
+            return { ok: true };
+          }
           const encoded = encodeClientMessage(request, WEB_PROTOCOL_VOCABULARY);
           if (!encoded.ok) return { ok: false, detail: 'Хост не поддерживает это действие.' };
           pendingGmCommand = { request, receipt: null, source: lastSnapshot, replay: false };

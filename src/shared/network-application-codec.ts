@@ -666,7 +666,7 @@ export function networkGmRequestProjectionValue(value: unknown): Net017Projectio
           '$.importedReview',
         );
         literal(copy['kind'], 'IMPORTED_REVIEW', '$.kind');
-        literal(copy['returnMode'], 'REMOTE_PLAYER', '$.returnMode');
+        oneOf(copy['returnMode'], ['REMOTE_PLAYER', 'LOCAL_HANDOFF'], '$.returnMode');
         for (const field of ['requestIdOrNull', 'reviewCopyIdOrNull', 'reviewRevisionOrNull'])
           literal(copy[field], null, '$.' + field);
         for (const field of ['candidateId', 'ownerClaimReceiptId', 'campaignCharacterId'])

@@ -47,7 +47,7 @@ import {
   AdmissionOwnerFields,
   ImportedOwnerFields,
 } from './forms/net/admission-fields.js';
-import { importPeerCurrentValue } from '@shared/import-recipient.js';
+import { importPeerCurrentValue, localImportDeliveryValue } from '@shared/import-recipient.js';
 import {
   isAdmissionGmForm,
   isAdmissionOwnerForm,
@@ -294,6 +294,7 @@ function displayValue(key: string, value: unknown): string {
 
 function HostProjection({ snapshot }: { readonly snapshot: ConfirmedProjectionSnapshot }) {
   if (
+    snapshot.projection['localImport'] ||
     isGmImportForm(snapshot.formId) ||
     snapshot.formId === 'APP-004' ||
     (snapshot.formId === 'CHR-001' &&
@@ -2745,6 +2746,7 @@ export function App(): ReactElement {
   }, []);
   const selectedHostFinals = useRef<{ scope: string; ids: readonly string[] } | null>(null);
   const targetHostSeat = useRef<{ scope: string; id: string } | null>(null);
+  const importTarget = useRef<{ scope: string; id: string } | null>(null);
   const connectionRef = useRef<ProjectionConnection | null>(null);
   const recipientLabel = useRef<HTMLInputElement | null>(null);
   const fetchNativeArtwork = useCallback(
@@ -2770,6 +2772,7 @@ export function App(): ReactElement {
             lifecycleEditorRef.current = null;
             lobbyTimeRef.current = null;
             targetHostSeat.current = null;
+            importTarget.current = null;
             selectedHostFinals.current = null;
             setCampaignDraft(null);
             setNetworkDraft(null);
@@ -2850,7 +2853,12 @@ export function App(): ReactElement {
   const recipient = snapshot?.projection['importedRecipient']
     ? importPeerCurrentValue(snapshot.projection['importedRecipient'])
     : null;
-  const recipientOffer = recipient?.offerOrNull;
+  const localImport = snapshot?.projection['localImport']
+    ? localImportDeliveryValue(snapshot.projection['localImport'])
+    : null;
+  const recipientAddress = localImport?.address ?? recipient?.registration.address;
+  const recipientOffer = localImport?.offer ?? recipient?.offerOrNull;
+  const admission = localImport?.admissionOrNull ?? recipient?.admissionOrNull;
   const intelligenceFloorRollScope =
     snapshot?.formId === 'CHR-041' &&
     'compositionDraftRevision' in snapshot.projection &&
@@ -2918,6 +2926,16 @@ export function App(): ReactElement {
     applicantActive && snapshot && applicantActive.applicants?.length
       ? 'request:' + applicantActive.receiptId + ':' + snapshot.revisions.projectionRevision
       : null;
+  const imports =
+    snapshot?.formId === 'NET-017' &&
+    snapshot.hostSeat?.hostSeatView === 'ACTIVE' &&
+    snapshot.availableActionKeys.includes('NET-017::CTA::012')
+      ? snapshot.hostSeat.imports
+      : undefined;
+  const importScope =
+    imports && snapshot
+      ? JSON.stringify([snapshot.revisions, imports.map((entry) => entry.ownerClaimReceiptId)])
+      : null;
   const libraryScope =
     snapshot?.formId === 'APP-004' && snapshot.hostSeat?.hostSeatView === 'ACTIVE'
       ? snapshot.hostSeat.receiptId + ':' + snapshot.revisions.projectionRevision
@@ -2930,7 +2948,8 @@ export function App(): ReactElement {
     if (targetHostSeat.current?.scope !== (lobbyScope ?? applicantScope))
       targetHostSeat.current = null;
     if (selectedHostFinals.current?.scope !== libraryScope) selectedHostFinals.current = null;
-  }, [lobbyScope, applicantScope, libraryScope]);
+    if (importTarget.current?.scope !== importScope) importTarget.current = null;
+  }, [lobbyScope, applicantScope, libraryScope, importScope]);
   if (
     snapshot?.hostSeat &&
     (snapshot.formId === 'APP-003' ||
@@ -3056,6 +3075,24 @@ export function App(): ReactElement {
                   {applicantActive.applicants.map((a) => (
                     <option key={a.requestId} value={a.requestId}>
                       {a.targetProfileLabel} ({a.targetLocalOwnerId}) · {a.requestId}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            {importScope !== null && imports ? (
+              <label key={importScope}>
+                Получатель импорта на этом компьютере
+                <select
+                  defaultValue=""
+                  onChange={(e) => {
+                    importTarget.current = { scope: importScope, id: e.target.value };
+                  }}
+                >
+                  <option value="">Выберите профиль и кандидата</option>
+                  {imports.map((entry) => (
+                    <option key={entry.ownerClaimReceiptId} value={entry.ownerClaimReceiptId}>
+                      {entry.targetProfileLabel} ({entry.targetLocalOwnerId}) · {entry.candidateId}
                     </option>
                   ))}
                 </select>
@@ -3229,24 +3266,29 @@ export function App(): ReactElement {
                 </p>
               </section>
             ) : null}
-            {recipient ? (
+            {recipientAddress ? (
               <section aria-label="Импорт персонажа мастером">
                 <h2>{recipientOffer ? 'Ваш персонаж от мастера' : 'Место предложено мастеру'}</h2>
                 <dl>
                   <dt>Метка места</dt>
-                  <dd>{recipient.registration.address.label}</dd>
+                  <dd>{recipientAddress.label}</dd>
                   <dt>Игрок</dt>
-                  <dd>{recipient.registration.address.claimingPlayerId}</dd>
+                  <dd>{recipientAddress.claimingPlayerId}</dd>
                   <dt>Устройство</dt>
-                  <dd>{recipient.registration.address.controllingDeviceId}</dd>
+                  <dd>{recipientAddress.controllingDeviceId}</dd>
                   <dt>Место ввода</dt>
-                  <dd>{recipient.registration.address.controllerSeat}</dd>
-                  <dt>Ревизия регистрации</dt>
-                  <dd>{recipient.registration.address.registrationRevision}</dd>
+                  <dd>{recipientAddress.controllerSeat}</dd>
+                  {recipient ? (
+                    <>
+                      <dt>Ревизия регистрации</dt>
+                      <dd>{recipient.registration.address.registrationRevision}</dd>
+                    </>
+                  ) : null}
                 </dl>
-                {recipient.admissionOrNull ? (
+                {admission ? (
                   <ImportedOwnerFields
-                    current={recipient.admissionOrNull}
+                    current={admission}
+                    local={!!localImport}
                     showReview={snapshot.formId === 'NET-027'}
                   />
                 ) : recipientOffer ? (
@@ -3274,7 +3316,10 @@ export function App(): ReactElement {
                       <p>
                         При подтверждении мастер получит одну копию для проверки. Перед допуском вы
                         сможете сравнить обе версии и принять решение. При отказе предложение
-                        завершится без копии, и вы вернётесь в меню игрока.
+                        завершится без копии.{' '}
+                        {localImport
+                          ? 'После любого ответа передайте устройство мастеру через экран приватности.'
+                          : 'Вы вернётесь в меню игрока.'}
                       </p>
                     )}
                   </>
@@ -3326,7 +3371,8 @@ export function App(): ReactElement {
                 />
               </>
             ) : null}
-            {recipient ? null : (snapshot.formId === 'NET-003' || snapshot.formId === 'NET-004') &&
+            {recipientAddress ? null : (snapshot.formId === 'NET-003' ||
+                snapshot.formId === 'NET-004') &&
               snapshot.projection['campaignStatus'] === 'HOSTING' ? (
               <p role="status">
                 Кампания уже началась. Новые заявки на персонажей сейчас недоступны.
@@ -3840,6 +3886,7 @@ export function App(): ReactElement {
                 ) : null
               }
               playerContentOnly={
+                !!localImport ||
                 isGmImportForm(snapshot.formId) ||
                 correction ||
                 snapshot.formId === 'CHR-032' ||
@@ -3952,6 +3999,17 @@ export function App(): ReactElement {
                   return;
                 }
                 const finals = selectedHostFinals.current;
+                if (selection.actionKey === 'NET-017::CTA::012' && importScope !== null) {
+                  const id =
+                    importTarget.current?.scope === importScope ? importTarget.current.id : '';
+                  if (!id) {
+                    setActionNotice('Выберите профиль и кандидата для передачи.');
+                    return;
+                  }
+                  const result = connection.submitHostSeatInput({ kind: 'SELECT_IMPORT', id });
+                  setActionNotice(result.ok ? null : result.detail);
+                  return;
+                }
                 if (
                   selection.actionKey === 'NET-017::CTA::011' &&
                   applicantScope !== null &&

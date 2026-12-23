@@ -12,10 +12,32 @@ import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type Database from 'better-sqlite3';
 import { initializeNetworkInstallation } from '../host/network-installation.js';
+import { canonicalPostSaveJson, postSaveSha256 } from '../host/local-character-export.js';
+import { reconnectFingerprint } from '@shared/reconnect-fingerprint.js';
+import { localImportBrowserCommand, type LocalImportAddress } from '@shared/import-recipient.js';
+import { createLocalImportHandoff, importCapabilities } from '../host/local-import-handoff.js';
+import type { ImportSourceChallenge } from './import-source.js';
+import {
+  ackHostLocalSeatHandoff,
+  beginHostImportHandoff,
+  createHostSeatProfile,
+  markHostImportDelivered,
+  openHostLocalSeatSetup,
+  readHostLocalSeatHandoff,
+  returnHostImportHandoff,
+  returnHostSeatSetup,
+} from './host-local-seat.js';
+import { readLocalImportDecisionReceipt } from './campaign-admission-import.js';
 import { readLocalGmProfile, type GmRequestReviewScope } from './campaign-creation.js';
 import { openPersistenceDatabase } from './database.js';
 import {
   createGmImportStore,
+  acceptImportProof,
+  decideLocalImportOwner,
+  readImportRecipient,
+  readLocalImportAddresses,
+  readLocalImportOfferReceipt,
+  readLocalImportRecipient,
   campaignSourcesInUse,
   GmImportReplayConflict,
   type GmImportAuthority,
@@ -460,6 +482,275 @@ it('upgrades a populated schema 27 without rewriting any signed import, file or 
     { candidate_id: receipt.candidateId, reserved_source_uuid: sourceUuid },
   ]);
   expect(db.prepare('SELECT * FROM gm_import_link_event').all()).toEqual([]);
+});
+
+it('binds a local offer to a seat, rolls back a failed return and replays only the original NET-028 answer', () => {
+  const { ownerDeviceId: device, gmLocalContextId: gmContextId, campaignId } = authority;
+  const origin = { gmContextId, campaignId, returnFormId: 'CMP-009', gmDeliveryProof: s.sha('gm') };
+  const allow = () => undefined;
+  const state = () => readHostLocalSeatHandoff(db, device);
+  const mutation = () => ({
+    commandId: randomUUID(),
+    expectedRevision: state().revision,
+    activeProof: state().activeProof,
+  });
+  openHostLocalSeatSetup(db, device, { ...mutation(), origin, setupProof: s.sha('setup') }, allow);
+  for (const id of [randomUUID(), randomUUID()])
+    createHostSeatProfile(
+      db,
+      device,
+      {
+        ...mutation(),
+        origin,
+        profile: { targetLocalOwnerId: id, targetProfileLabel: 'Одна метка' },
+      },
+      allow,
+    );
+  returnHostSeatSetup(db, device, { ...mutation(), formId: 'CMP-009' }, allow);
+  const [first, second] = readLocalImportAddresses(db, campaignId);
+  const address = first!;
+  expect(second!.label).toBe(address.label);
+  expect(second!.controllerSeat).not.toBe(address.controllerSeat);
+  const { owner, picker, request } = openImport();
+  const text = JSON.stringify({ metadata: { name: 'Ива' } });
+  const { candidateId } = owner.commit(
+    { ...request, documentText: text },
+    verified,
+    picker.revision,
+  );
+  const command = (revision: number) => ({
+    commandId: randomUUID(),
+    requestSha256: s.sha(randomUUID()),
+    expectedRevisions: revisions,
+    revision,
+    candidateId,
+  });
+  // The host owns the proof validator. This fixture isolates the signed
+  // candidate, seat and decision journals behind that callback.
+  const source = { ownerDeviceId: randomUUID(), keyFingerprintSha256: s.sha('source') };
+  const challenge: ImportSourceChallenge = {
+    schemaVersion: 1,
+    challengeId: randomUUID(),
+    campaignId,
+    candidateId,
+    host: { ownerDeviceId: device, keyFingerprintSha256: s.sha('host') },
+    source,
+    sourceKind: 'LOCAL_FINAL',
+    descriptor: {
+      sourceUuid,
+      sourceSnapshotId: randomUUID(),
+      finalSnapshotVersion: 1,
+      metadataRevision: 1,
+      sourceChecksum: s.sha('source'),
+      exportChecksum: documentChecksum,
+      exportBytesSha256: s.sha(text),
+      baselineVersion: s.sha('fixture'),
+    },
+    signatureBase64: 'fixture',
+  };
+  owner.manage(command(0), () => ({ kind: 'CHALLENGE', challenge }), allow);
+  acceptImportProof(
+    db,
+    campaignId,
+    candidateId,
+    challenge,
+    {
+      challengeId: challenge.challengeId,
+      commandId: randomUUID(),
+      exportCommandId: randomUUID(),
+      exportReceiptId: randomUUID(),
+      sourceIdentity: {
+        ...source,
+        schemaVersion: 1,
+        algorithm: 'ED25519',
+        publicKeySpkiBase64: 'fixture',
+      },
+      canonicalWitnessText: 'private history',
+      signatureBase64: 'fixture',
+    },
+    allow,
+  );
+  const handoffId = randomUUID();
+  const offer = (selected: LocalImportAddress) => {
+    const message = { campaignId, selection: selected, candidateId, expectedRevisions: revisions };
+    const requestSha256 = postSaveSha256(canonicalPostSaveJson(message));
+    expect(requestSha256).toBe(reconnectFingerprint(message));
+    return store().manage(
+      { ...command(2), requestSha256 },
+      () => ({ kind: 'OFFER', address: selected, handoffId }),
+      allow,
+    );
+  };
+  expect(() => offer({ ...address, controllerSeat: second!.controllerSeat })).toThrow();
+  const saved = offer(address);
+  const read = () => readLocalImportRecipient(db, address, handoffId)!;
+  const { offerId, offerRevision, authorityRevision, signature } = read();
+  expect(readLocalImportAddresses(db, campaignId)).toEqual([second]);
+  expect(() =>
+    readImportRecipient(db, {
+      ...address,
+      technicalSessionId: randomUUID(),
+      registrationRevision: 1,
+    }),
+  ).toThrow();
+  expect(readLocalImportRecipient(db, second!, handoffId)).toBeNull();
+  expect(readLocalImportRecipient(db, address, randomUUID())).toBeNull();
+  const wrongDigest = s.sha('different-envelope');
+  expect(() => readLocalImportOfferReceipt(db, campaignId, saved.commandId, wrongDigest)).toThrow();
+  expect(JSON.stringify(read())).not.toContain('private history');
+  const decision = {
+    candidateId,
+    offerId,
+    offerRevision,
+    authorityRevision,
+    signature,
+    commandId: randomUUID(),
+    requestSha256: s.sha('decline'),
+    decision: 'DECLINE' as const,
+  };
+  const noCopy = () => {
+    throw Error('DECLINE cannot create a copy');
+  };
+  const decline = () =>
+    decideLocalImportOwner(db, address, handoffId, decision, noCopy, (receipt) => {
+      returnHostImportHandoff(
+        db,
+        device,
+        {
+          ...mutation(),
+          commandId: 'host-import:' + decision.commandId,
+          receipt,
+        },
+        allow,
+      );
+    });
+  expect(decline).toThrow();
+  beginHostImportHandoff(
+    db,
+    device,
+    {
+      ...mutation(),
+      commandId: 'host-import:' + saved.commandId,
+      imported: {
+        address,
+        candidateId,
+        offerId,
+        offerRevision,
+        handoffIdOrNull: handoffId,
+        deliveryId: randomUUID(),
+        ownerClaimReceiptIdOrNull: null,
+        destinationFormId: 'NET-028',
+      },
+    },
+    allow,
+  );
+  expect(decline).toThrow();
+  const curtain = state().pending!;
+  const acknowledged = ackHostLocalSeatHandoff(
+    db,
+    device,
+    {
+      commandId: randomUUID(),
+      expectedRevision: state().revision,
+      role: 'player',
+      handoffId,
+      signedReturnContext: curtain.signedReturnContext,
+      decision: 'ACTIVATE_TARGET',
+      recipientProof: s.sha('owner ack'),
+    },
+    allow,
+  );
+  markHostImportDelivered(
+    db,
+    device,
+    {
+      ...mutation(),
+      commandId: 'host-import-shown:' + acknowledged.receipt.receiptId,
+    },
+    allow,
+  );
+  const unexpected = (): never => {
+    throw Error('A foreign handoff reached admission');
+  };
+  const handoff = () => createLocalImportHandoff(db, { rules: unexpected, offer: unexpected });
+  const shown = state();
+  const view = handoff().projection(shown, randomUUID(), 'RECONNECT');
+  expect(importCapabilities(view)).toEqual([
+    'UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK',
+    'UI-CMD-IMPORTED-OWNER-CLAIM',
+  ]);
+  expect(view.presentation.layers.map((layer) => layer.formId)).toEqual(['PLY-029']);
+  const projection = JSON.stringify(view);
+  for (const secret of [
+    'private history',
+    gmContextId,
+    second!.claimingPlayerId,
+    second!.controllerSeat,
+  ])
+    expect(projection).not.toContain(secret);
+  const fresh = localImportBrowserCommand(
+    'NET-028::CTA::002',
+    decision.commandId,
+    view.revisions,
+    view.presentation.base.roleFilteredPayload,
+  );
+  decision.requestSha256 = reconnectFingerprint(fresh);
+  const pristine = db.serialize();
+  for (const key of ['handoffId', 'deliveryId', 'handoffReceiptId', 'candidateId']) {
+    const changed = { ...fresh, payload: { ...fresh.payload, [key]: randomUUID() } };
+    expect(() => handoff().apply(shown, changed, unexpected, allow)).toThrow(
+      'Invalid local import handoff or delivery',
+    );
+  }
+  expect(db.serialize().equals(pristine)).toBe(true);
+  const before = domainRows();
+  db.exec(
+    "CREATE TRIGGER reject_return BEFORE INSERT ON local_seat_handoff_event BEGIN SELECT RAISE(ABORT,'FAILED_RETURN'); END",
+  );
+  expect(decline).toThrow();
+  db.exec('DROP TRIGGER reject_return');
+  expect(read().receiptOrNull).toBeNull();
+  expect(store().hasSourceCollision(sourceUuid)).toBe(true);
+  const receipt = decline();
+  expect(receipt.campaignCharacterId).toBeNull();
+  expect(state().pending?.importPhase).toBe('GM_RETURN');
+  reopen();
+  const snapshot = db.serialize();
+  expect(read().receiptOrNull).toEqual(receipt);
+  expect(decline()).toEqual(receipt);
+  expect(
+    readLocalImportDecisionReceipt(db, campaignId, decision.commandId, decision.requestSha256),
+  ).toMatchObject({ receiptId: receipt.ownerClaimReceiptId, handoffId, address });
+  const pending = { commandId: decision.commandId, requestSha256: decision.requestSha256 };
+  expect(handoff().recovered(state(), shown.activeProof!, pending)).toEqual({
+    commandId: decision.commandId,
+    receiptId: receipt.ownerClaimReceiptId,
+    revisions: view.revisions,
+    result: { requestSha256: decision.requestSha256 },
+  });
+  expect(handoff().recovered(state(), s.sha('another owner'), pending)).toBeNull();
+  expect(() =>
+    handoff().recovered(state(), shown.activeProof!, { ...pending, requestSha256: wrongDigest }),
+  ).toThrow();
+  expect(
+    readLocalImportOfferReceipt(db, campaignId, saved.commandId, saved.requestSha256),
+  ).toMatchObject({ receiptId: saved.receiptId, address, offerId });
+  expect(() =>
+    decideLocalImportOwner(
+      db,
+      address,
+      handoffId,
+      { ...decision, decision: 'CLAIM' },
+      noCopy,
+      allow,
+    ),
+  ).toThrow();
+  expect(() =>
+    readLocalImportDecisionReceipt(db, campaignId, decision.commandId, wrongDigest),
+  ).toThrow();
+  expect(db.serialize().equals(snapshot)).toBe(true);
+  expect(domainRows()).toEqual(before);
+  expect(store().hasSourceCollision(sourceUuid)).toBe(false);
 });
 
 it('closes only the selected pre-copy reservation and preserves both import receipts over physical reopen', () => {

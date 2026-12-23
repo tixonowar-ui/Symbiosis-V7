@@ -1,8 +1,8 @@
 import type { ActionKey } from '@generated/types/atlas.js';
 import {
-  importRecipientAddressValue,
+  importOfferAddressValue,
   recipientHash,
-  type ImportRecipientAddress,
+  type ImportOfferAddress,
 } from './import-recipient.js';
 import { admissionCodecReaders as r } from './campaign-admission-codec.js';
 import type { PeaceCondition } from './campaign-lobby-presentation.js';
@@ -57,9 +57,9 @@ export interface GmCandidateLink {
   readonly offer: {
     readonly offerId: string;
     readonly offerRevision: number;
-    readonly address: ImportRecipientAddress;
+    readonly address: ImportOfferAddress;
   } | null;
-  readonly recipients: readonly ImportRecipientAddress[];
+  readonly recipients: readonly ImportOfferAddress[];
 }
 
 export function linkSourceValue(value: unknown): LinkSource {
@@ -74,7 +74,7 @@ export function linkInput(workflow: LinkWorkflow, value: unknown, campaignId: st
     case 'UI-CMD-IMPORT-SOURCE-REQUEST':
       return { kind: 'CHALLENGE' as const, source: linkSourceValue(value) };
     case 'UI-CMD-IMPORT-OWNER-OFFER': {
-      const address = importRecipientAddressValue(value);
+      const address = importOfferAddressValue(value);
       if (address.campaignId !== campaignId) r.invalid('$.recipient', 'same campaign', null);
       return { kind: 'OFFER' as const, address };
     }
@@ -108,12 +108,12 @@ function requireLink(value: unknown, campaignId: string) {
   if (row['challengeId'] !== null) r.uuid(row['challengeId'], 'challengeId');
   const verified = row['verified'],
     offer = row['offer'];
-  const recipients = r.list(row['recipients'], 'recipients').map(importRecipientAddressValue);
+  const recipients = r.list(row['recipients'], 'recipients').map(importOfferAddressValue);
   if (offer !== null) {
     const active = r.exact(offer, 'offerId offerRevision address', 'offer');
     r.uuid(active['offerId'], 'offerId');
     if (
-      importRecipientAddressValue(active['address']).campaignId !== campaignId ||
+      importOfferAddressValue(active['address']).campaignId !== campaignId ||
       r.integer(active['offerRevision'], 'offerRevision', 1) !==
         revision - Number(status !== 'OFFERED')
     )

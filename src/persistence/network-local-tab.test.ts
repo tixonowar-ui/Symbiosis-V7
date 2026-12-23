@@ -25,6 +25,7 @@ import {
   readCampaignCreationCursor,
 } from './campaign-creation.js';
 import { LOCAL_NETWORK_TAB_TABLES } from './migrations/0009-device-admission.js';
+import { planPlacement, type AdmissionHistory } from './campaign-admission-player.js';
 import {
   commitLocalNetworkTabEntry,
   commitLocalNetworkTabClose,
@@ -33,6 +34,7 @@ import {
   readLocalNetworkTabEntryByCommandId,
   readLocalNetworkTabCloseByCommandId,
   readLocalNetworkTabClosure,
+  roomForLocalImport,
   LocalNetworkTabStoreError,
   type LocalNetworkTab,
   type LocalNetworkTabEntryInput,
@@ -130,6 +132,70 @@ afterEach(() => {
 });
 
 describe('durable local network tab entry', () => {
+  it('counts UNBOUND tabs alongside host imports and releases room only after a committed closure', () => {
+    const { db, device, input } = setup();
+    commitLocalNetworkTabEntry(db, input, allow);
+    const second = commitLocalNetworkTabEntry(db, request(device), allow);
+    expect(roomForLocalImport(db, device, 0)).toBe(true);
+    expect(roomForLocalImport(db, device, 1)).toBe(false);
+    commitLocalNetworkTabClose(db, closeInput(second), allow);
+    expect(roomForLocalImport(db, device, 1)).toBe(true);
+    expect(roomForLocalImport(db, device, 2)).toBe(false);
+  });
+
+  it('rejects a fourth host controller in either admission order even with campaign capacity', () => {
+    const campaignId = randomUUID(),
+      host = randomUUID(),
+      remote = randomUUID();
+    const controller = (deviceId: string) => {
+      const localControllerSeatId = randomUUID();
+      return {
+        deviceId,
+        campaignCharacterId: randomUUID(),
+        localControllerSeatId,
+        inputLaneId: localControllerSeatId,
+      };
+    };
+    const history: AdmissionHistory = {
+      checkpoint: {
+        ...zero,
+        campaignId,
+        snapshotJson: JSON.stringify({
+          campaign: {
+            campaignId,
+            lifecycleState: 'PAUSED',
+            payloadJson: JSON.stringify({ host: { activePlayerCapacity: 5 } }),
+          },
+          campaignCharacterCopies: [],
+        }),
+      },
+      lobbyOrNull: null,
+      decisions: new Map(),
+      groups: new Map(),
+      controllers: new Map(),
+      activePcCount: 0,
+      occupiedCampaignPlaceCount: 0,
+    };
+    const plan = (device: string, count: number) =>
+      planPlacement(
+        history,
+        { campaignId, admissionBatchId: randomUUID() },
+        Array.from({ length: count }, () => ({
+          sheet: { groupAssignmentOrNull: { kind: 'START' as const } },
+        })),
+        Array.from({ length: count }, () => controller(device)),
+        randomUUID,
+        host,
+      );
+    for (let occupied = 1; occupied <= 3; occupied++) {
+      const prior = controller(host);
+      history.controllers.set(prior.campaignCharacterId, prior);
+      history.occupiedCampaignPlaceCount++;
+      expect(() => plan(host, 4 - occupied)).toThrow('CAPACITY_EXCEEDED');
+      expect(plan(remote, 1).capacity?.fitsCurrentCapacity).toBe(true);
+      if (occupied < 3) expect(plan(host, 3 - occupied).capacity?.fitsCurrentCapacity).toBe(true);
+    }
+  });
   it('binds the exact application entry and source FINAL before the first application event and preserves it after reopen', () => {
     const path = file(),
       { db, device, input } = setup(path);

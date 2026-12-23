@@ -1,10 +1,25 @@
 import type Database from 'better-sqlite3';
-import type {
-  ImportRecipientAddress,
-  ImportRecipientCurrent,
-  ImportOwnerDecision,
-  ImportOwnerReceipt,
+import {
+  importRecipientAddressValue,
+  importRecipientCurrentValue,
+  isLocalImportAddress,
+  localImportAddressValue,
+  localImportCurrentValue,
+  type ImportOfferAddress,
+  type ImportRecipientAddress,
+  type ImportRecipientCurrent,
+  type LocalImportAddress,
+  type LocalImportCurrent,
+  type ImportOwnerDecision,
+  type ImportOwnerReceipt,
 } from '../shared/import-recipient.js';
+import {
+  hostLocalProfileHasPendingBinding,
+  readHostImportRecipients,
+  readHostLocalProfileScope,
+  readHostLocalSeatHandoff,
+} from './host-local-seat.js';
+import { readLocalImportResult } from './campaign-admission-import.js';
 import type { ImportSourceChallenge, ImportSourceProof } from './import-source.js';
 import { loadDeviceId } from './device-identity.js';
 import { commitCampaignCheckpoint } from './store.js';
@@ -290,6 +305,14 @@ type LinkOperation =
       returnFormId: 'APP-002';
       handoffIdOrNull: null;
     }
+  | {
+      kind: 'OFFER';
+      offerId: string;
+      address: LocalImportAddress;
+      returnMode: 'LOCAL_HANDOFF';
+      returnFormId: 'PLY-030';
+      handoffIdOrNull: string;
+    }
   | { kind: 'REVOKE'; offerId: string }
   | { kind: 'CLOSE' }
   | { kind: 'DECIDE'; decision: ImportOwnerDecision; receipt: ImportOwnerReceipt };
@@ -399,15 +422,23 @@ function foldLink(link: OwnerLink, event: LinkEvent, signature: string) {
       link.status = 'CLOSED';
       break;
     case 'OFFER':
-      if (
-        link.offer ||
-        !link.proof ||
-        a.address.campaignId !== authority.campaignId ||
-        a.returnMode !== 'REMOTE_PLAYER' ||
-        a.returnFormId !== 'APP-002' ||
-        a.handoffIdOrNull !== null
-      )
-        unavailable();
+      if (link.offer || !link.proof || a.address.campaignId !== authority.campaignId) unavailable();
+      if (a.returnMode === 'LOCAL_HANDOFF') {
+        if (
+          localImportAddressValue(a.address).controllingDeviceId !== authority.ownerDeviceId ||
+          a.returnFormId !== 'PLY-030' ||
+          s.uuid(a.handoffIdOrNull) === a.offerId
+        )
+          unavailable();
+      } else {
+        importRecipientAddressValue(a.address);
+        if (
+          a.returnMode !== 'REMOTE_PLAYER' ||
+          a.returnFormId !== 'APP-002' ||
+          a.handoffIdOrNull !== null
+        )
+          unavailable();
+      }
       link.offer = { ...a, signature, offerRevision: event.revision };
       link.status = 'OFFERED';
       break;
@@ -690,10 +721,11 @@ export function isImportRecipientRetired(db: Database.Database, address: ImportR
 }
 
 function addressed(links: Map<string, OwnerLink>, address: ImportRecipientAddress) {
+  importRecipientAddressValue(address);
   const own = [...links.values()].filter(
     (l) =>
       (l.status === 'OFFERED' || l.status === 'CLAIM') &&
-      l.offer &&
+      l.offer?.returnMode === 'REMOTE_PLAYER' &&
       s.same(l.offer.address, address),
   );
   if (own.length > 1) unavailable();
@@ -706,6 +738,10 @@ export function readImportRecipient(
 ): ImportRecipientCurrent | null {
   const link = addressed(hostingLinks(db, address.campaignId), address);
   if (!link) return null;
+  return importRecipientCurrentValue(offerFor(db, link));
+}
+
+function offerFor(db: Database.Database, link: OwnerLink) {
   const offer = link.offer ?? unavailable();
   const document = JSON.parse(linkDocument(db, link)) as { metadata: { name: string } };
   return {
@@ -724,6 +760,142 @@ export function readImportRecipient(
   };
 }
 
+function localProfiles(db: Database.Database, campaignId: string) {
+  const controllingDeviceId = loadDeviceId(db);
+  return readHostImportRecipients(db, campaignId).map((profile) =>
+    localImportAddressValue({
+      returnMode: 'LOCAL_HANDOFF',
+      campaignId,
+      controllingDeviceId,
+      claimingPlayerId: profile.targetLocalOwnerId,
+      controllerSeat: profile.localControllerSeatId,
+      label: profile.targetProfileLabel,
+    }),
+  );
+}
+
+function availableSeat(db: Database.Database, address: LocalImportAddress) {
+  const { controllingDeviceId: device, controllerSeat: seat } = address;
+  if (
+    readHostLocalProfileScope(db, device, address.claimingPlayerId, address.campaignId) ||
+    hostLocalProfileHasPendingBinding(db, device, address.claimingPlayerId, address.campaignId)
+  )
+    return false;
+  return !db
+    .prepare(
+      `SELECT 1 FROM campaign_admission_controller WHERE owner_device_id=? AND
+      (local_controller_seat_id=? OR input_lane_id=?)
+    UNION ALL SELECT 1 FROM master_admission_controller WHERE owner_device_id=? AND
+      (local_controller_seat_id=? OR input_lane_id=?) LIMIT 1`,
+    )
+    .get(device, seat, seat, device, seat, seat);
+}
+
+/** Unlike a retired remote registration a profile survives DECLINE. A later
+ * offer has its own ID and cannot revive an earlier decision or delivery. */
+export function readLocalImportAddresses(db: Database.Database, campaignId: string) {
+  return s.read(db, loadDeviceId(db), () => {
+    const profiles = localProfiles(db, campaignId);
+    if (!profiles.length) return [];
+    const links = hostingLinks(db, campaignId);
+    const unavailableSeats = new Set<string>();
+    for (const link of links.values()) {
+      if (link.offer?.returnMode !== 'LOCAL_HANDOFF') continue;
+      if (
+        link.status === 'OFFERED' ||
+        (link.status === 'CLAIM' &&
+          readLocalImportResult(db, campaignId, link.decision!.receipt.ownerClaimReceiptId)
+            ?.formId !== 'NET-007')
+      )
+        unavailableSeats.add(link.offer.address.controllerSeat);
+    }
+    return profiles.filter(
+      (profile) => !unavailableSeats.has(profile.controllerSeat) && availableSeat(db, profile),
+    );
+  });
+}
+
+function locallyAddressed(db: Database.Database, address: LocalImportAddress, handoffId: string) {
+  localImportAddressValue(address);
+  const matches = [...hostingLinks(db, address.campaignId).values()].filter(
+    (l) =>
+      l.offer?.returnMode === 'LOCAL_HANDOFF' &&
+      l.offer.handoffIdOrNull === s.uuid(handoffId) &&
+      s.same(l.offer.address, address),
+  );
+  if (matches.length > 1) unavailable();
+  return matches[0] ?? null;
+}
+
+export function readLocalImportRecipient(
+  db: Database.Database,
+  address: LocalImportAddress,
+  handoffId: string,
+): LocalImportCurrent | null {
+  const link = locallyAddressed(db, address, handoffId);
+  if (link && !localProfiles(db, address.campaignId).some((p) => s.same(p, address))) unavailable();
+  return link ? localImportCurrentValue(offerFor(db, link)) : null;
+}
+
+export function readLocalImportDecisions(db: Database.Database, campaignId: string) {
+  return [...hostingLinks(db, campaignId, false).values()].flatMap((link) => {
+    if (!link.decision || link.offer?.returnMode !== 'LOCAL_HANDOFF') return [];
+    const offer = localImportCurrentValue(offerFor(db, link));
+    return [{ address: link.offer.address, offer, receipt: link.decision.receipt }];
+  });
+}
+export function readLocalImportClaims(db: Database.Database, campaignId: string) {
+  return readLocalImportDecisions(db, campaignId).filter((d) => d.receipt.decision === 'CLAIM');
+}
+
+/** Recovery for a proven issuer only. An earlier OFFER receipt does not imply
+ * the offer is current or give access to its address's private projection. */
+export function readLocalImportOfferReceipt(
+  db: Database.Database,
+  campaignId: string,
+  commandId: string,
+  requestSha256: string,
+) {
+  const command = s.uuid(commandId);
+  return s.read(db, loadDeviceId(db), () => {
+    for (const link of hostingLinks(db, campaignId, false).values()) {
+      const event = link.entries.find((entry) => entry.commandId === command);
+      if (!event) continue;
+      const action = event.action;
+      if (
+        action.kind !== 'OFFER' ||
+        action.returnMode !== 'LOCAL_HANDOFF' ||
+        event.requestSha256 !== s.hash(requestSha256) ||
+        !event.expectedRevisions
+      )
+        return s.fail('IDEMPOTENCY_CONFLICT');
+      linkDocument(db, link);
+      return {
+        receiptId: event.receiptId,
+        address: action.address,
+        offerId: action.offerId,
+        handoffId: action.handoffIdOrNull,
+        candidateId: event.candidateId,
+      };
+    }
+    return null;
+  });
+}
+
+export function readLocalImportOwnerReceipt(
+  db: Database.Database,
+  address: LocalImportAddress,
+  handoffId: string,
+  commandId: string,
+  requestSha256: string,
+) {
+  const current = readLocalImportRecipient(db, address, handoffId);
+  const receipt = current?.receiptOrNull;
+  if (!receipt || receipt.commandId !== s.uuid(commandId)) return null;
+  if (receipt.requestSha256 !== s.hash(requestSha256)) unavailable();
+  return receipt;
+}
+
 export function readImportOwnerReceipt(
   db: Database.Database,
   address: ImportRecipientAddress,
@@ -731,6 +903,7 @@ export function readImportOwnerReceipt(
   requestSha256: string,
   recovery = false,
 ) {
+  importRecipientAddressValue(address);
   // After the previous session is fenced, RECOVER only proves whether this address
   // has a receipt. A different player's command must not keep this intent pending.
   const event = [...hostingLinks(db, address.campaignId).values()].find(
@@ -740,7 +913,7 @@ export function readImportOwnerReceipt(
   );
   if (!event) return null;
   if (
-    !event.offer ||
+    event.offer?.returnMode !== 'REMOTE_PLAYER' ||
     !event.decision ||
     !s.same(event.offer.address, address) ||
     event.decision.decision.requestSha256 !== s.hash(requestSha256)
@@ -761,8 +934,9 @@ export interface ImportedClaim {
   readonly documentText: string;
   readonly challenge: ImportSourceChallenge;
   readonly proof: ImportSourceProof;
-  readonly address: ImportRecipientAddress;
-  readonly returnMode: 'REMOTE_PLAYER';
+  readonly address: ImportOfferAddress;
+  readonly returnMode: 'REMOTE_PLAYER' | 'LOCAL_HANDOFF';
+  readonly handoffIdOrNull: string | null;
   readonly admissionBatchId: string;
   readonly campaignCharacterId: string;
   readonly ownerClaimReceiptId: string;
@@ -791,6 +965,7 @@ function asClaim(db: Database.Database, link: OwnerLink): ImportedClaim {
     proof: link.proof,
     address: offer.address,
     returnMode: offer.returnMode,
+    handoffIdOrNull: offer.handoffIdOrNull,
     ownerClaimReceiptId: receipt.ownerClaimReceiptId,
     admissionBatchId: receipt.admissionBatchId,
     campaignCharacterId: receipt.campaignCharacterId,
@@ -859,8 +1034,49 @@ export function decideImportOwner(
   decision: ImportOwnerDecision,
   prepareCreateProposed: (receipt: ImportOwnerReceipt) => (claim: ImportedClaim) => void,
 ): ImportOwnerReceipt {
+  importRecipientAddressValue(address);
+  return decideOwner(db, address, null, decision, prepareCreateProposed);
+}
+
+export function decideLocalImportOwner(
+  db: Database.Database,
+  address: LocalImportAddress,
+  handoffId: string,
+  decision: ImportOwnerDecision,
+  prepareCreateProposed: (receipt: ImportOwnerReceipt) => (claim: ImportedClaim) => void,
+  onLocalCommit: (receipt: ImportOwnerReceipt) => void,
+): ImportOwnerReceipt {
+  localImportAddressValue(address);
+  return decideOwner(
+    db,
+    address,
+    s.uuid(handoffId),
+    decision,
+    prepareCreateProposed,
+    onLocalCommit,
+  );
+}
+
+function decideOwner(
+  db: Database.Database,
+  address: ImportOfferAddress,
+  handoffId: string | null,
+  decision: ImportOwnerDecision,
+  prepareCreateProposed: (receipt: ImportOwnerReceipt) => (claim: ImportedClaim) => void,
+  onLocalCommit?: (receipt: ImportOwnerReceipt) => void,
+): ImportOwnerReceipt {
   const { commandId, requestSha256, candidateId, offerId, offerRevision } = decision;
-  const old = readImportOwnerReceipt(db, address, commandId, requestSha256);
+  const read = () =>
+    isLocalImportAddress(address)
+      ? readLocalImportOwnerReceipt(
+          db,
+          address,
+          handoffId ?? unavailable(),
+          commandId,
+          requestSha256,
+        )
+      : readImportOwnerReceipt(db, address, commandId, requestSha256);
+  const old = read();
   if (old) {
     const link = hostingLinks(db, address.campaignId).get(candidateId) ?? unavailable();
     equal(link.decision?.decision ?? null, decision);
@@ -868,7 +1084,27 @@ export function decideImportOwner(
   }
   const claim = decision.decision === 'CLAIM';
   const write = () => {
-    const link = addressed(hostingLinks(db, address.campaignId), address) ?? unavailable();
+    const link =
+      (isLocalImportAddress(address)
+        ? locallyAddressed(db, address, handoffId ?? unavailable())
+        : addressed(hostingLinks(db, address.campaignId), address)) ?? unavailable();
+    if (isLocalImportAddress(address)) {
+      const state = readHostLocalSeatHandoff(db, address.controllingDeviceId);
+      const target = state.active;
+      if (
+        target?.kind !== 'CANDIDATE' ||
+        target.basis !== 'IMPORTED_OWNER_CLAIM' ||
+        !state.importDelivered ||
+        target.imported?.destinationFormId !== 'NET-028' ||
+        target.imported.candidateId !== candidateId ||
+        target.imported.offerId !== offerId ||
+        target.imported.offerRevision !== offerRevision ||
+        target.imported.handoffIdOrNull !== handoffId ||
+        !s.same(target.imported.address, address) ||
+        !availableSeat(db, address)
+      )
+        unavailable();
+    }
     if (
       link.status !== 'OFFERED' ||
       !link.proof ||
@@ -929,7 +1165,20 @@ export function decideImportOwner(
       )
         unavailable();
     }
-    equal(readImportOwnerReceipt(db, address, commandId, requestSha256), receipt);
+    equal(read(), receipt);
+    if (isLocalImportAddress(address)) {
+      // The signed GM return must commit with the answer, even on a lost reply.
+      const result: unknown = (onLocalCommit ?? unavailable())({ ...receipt });
+      if (result !== undefined || !db.inTransaction) unavailable();
+      const state = readHostLocalSeatHandoff(db, address.controllingDeviceId);
+      if (
+        state.pending?.importPhase !== 'GM_RETURN' ||
+        state.pending.target.kind !== 'GM' ||
+        !s.same(state.pending.importReturn?.receiptOrNull, receipt)
+      )
+        unavailable();
+      equal(read(), receipt);
+    }
     return receipt;
   };
   return claim
@@ -1255,6 +1504,7 @@ export function createGmImportStore(
       ) =>
         | { kind: 'CHALLENGE'; challenge: ImportSourceChallenge }
         | { kind: 'OFFER'; address: ImportRecipientAddress }
+        | { kind: 'OFFER'; address: LocalImportAddress; handoffId: string }
         | { kind: 'REVOKE'; offerId: string }
         | { kind: 'CLOSE' },
       verifyHistory: (
@@ -1283,9 +1533,25 @@ export function createGmImportStore(
             if (
               !link.proof ||
               !link.challenge ||
-              addressed(state.links, option.address) ||
-              isImportRecipientRetired(db, option.address) ||
               copyOrCandidateExists(db, a.campaignId, [link.receipt.sourceUuid], new Set())
+            )
+              unavailable();
+            if ('handoffId' in option) {
+              const handoffId = s.uuid(option.handoffId);
+              if (
+                !readLocalImportAddresses(db, a.campaignId).some((v) =>
+                  s.same(v, option.address),
+                ) ||
+                [...state.links.values()].some((l) =>
+                  l.entries.some(
+                    (e) => e.action.kind === 'OFFER' && e.action.handoffIdOrNull === handoffId,
+                  ),
+                )
+              )
+                unavailable();
+            } else if (
+              addressed(state.links, option.address) ||
+              isImportRecipientRetired(db, option.address)
             )
               unavailable();
             const result: unknown = verifyHistory(text, link.challenge, link.proof);
@@ -1295,13 +1561,22 @@ export function createGmImportStore(
           if (s.changes(db) !== before) unavailable();
           const action: LinkOperation =
             option.kind === 'OFFER'
-              ? {
-                  ...option,
-                  offerId: freshId(request.commandId),
-                  returnMode: 'REMOTE_PLAYER',
-                  returnFormId: 'APP-002',
-                  handoffIdOrNull: null,
-                }
+              ? 'handoffId' in option
+                ? {
+                    kind: 'OFFER',
+                    address: option.address,
+                    offerId: freshId(request.commandId, option.handoffId),
+                    returnMode: 'LOCAL_HANDOFF',
+                    returnFormId: 'PLY-030',
+                    handoffIdOrNull: option.handoffId,
+                  }
+                : {
+                    ...option,
+                    offerId: freshId(request.commandId),
+                    returnMode: 'REMOTE_PLAYER',
+                    returnFormId: 'APP-002',
+                    handoffIdOrNull: null,
+                  }
               : option;
           return appendLink(
             db,

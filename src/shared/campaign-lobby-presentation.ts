@@ -753,6 +753,11 @@ function ownerBlockers(value: unknown, id: string): readonly AdmissionBlocker[] 
 export function campaignLobbyOwnerObservationValue(value: unknown): CampaignLobbyOwnerObservation {
   return ownerObservation(value, false);
 }
+export function campaignLobbyProfileObservationValue(
+  value: unknown,
+): CampaignLobbyOwnerObservation {
+  return ownerObservation(value, true);
+}
 function ownerObservation(
   value: unknown,
   profileSummaries: boolean,

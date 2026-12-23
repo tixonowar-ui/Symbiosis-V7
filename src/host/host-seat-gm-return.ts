@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { FormActionIntentV2Message, ProjectionSnapshotV2Message } from '../shared/index.js';
 import type { CommandReceipt } from '../shared/wire-protocol.js';
 import { CampaignCreationStoreError } from '../persistence/campaign-creation.js';
@@ -32,6 +33,7 @@ export function readHostSeatGmReceipt(
 // presentation transitions as a GM and preserve their durable revisions.
 const routes = {
   ...CAMPAIGN_LOBBY_GM_NAV_TARGETS,
+  'GM-002::CTA::005': 'GM-001',
   'CMP-007::CTA::003': CAMPAIGN_LIFECYCLE_NAV_TARGETS['CMP-007::CTA::003'],
   'CMP-008::CTA::009': CAMPAIGN_LIFECYCLE_NAV_TARGETS['CMP-008::CTA::009'],
   'CMP-006::CTA::002': 'NET-017',
@@ -83,7 +85,9 @@ export async function restoreHostSeatGmForm(
       !form.availableActionKeys.includes(action)
     )
       throw new Error('GM hand-back source no longer permits the saved destination');
-    const navigationRequestId = correlationId + '/' + action;
+    // The durable import panel records its own UUID, distinct from the reconnect request.
+    const navigationRequestId =
+      action === 'GM-002::CTA::005' ? randomUUID() : correlationId + '/' + action;
     view = await navigate({
       messageType: 'navigation.form-action',
       protocolVersion: 2,
