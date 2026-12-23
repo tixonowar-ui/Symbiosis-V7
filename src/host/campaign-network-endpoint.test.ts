@@ -165,9 +165,9 @@ async function setup(
       errors.push(error);
       return observer?.(error);
     },
-    accept: (peer, request, ids) => {
+    accept: (peer, request, ids, select) => {
       accepted.push({ request, ids });
-      if (accept !== undefined) return accept(peer, request, ids);
+      if (accept !== undefined) return accept(peer, request, ids, select);
       peer.on('message', (data) => peer.send(String(body(data).length)));
     },
   });
@@ -472,6 +472,32 @@ describe('actual private campaign endpoints', () => {
     await connect(p.port);
     expect(p.accepted[1]!.ids).toEqual(['other-campaign']);
     expect(p.shell.listening).toBe(true);
+  });
+
+  it('refuses a late handshake after retirement and forbids switching an authenticated peer', async () => {
+    const confirmations: ((id: string) => void)[] = [];
+    const p = await setup('BORROWED_SHELL', (_peer, _request, _ids, select) => {
+      confirmations.push(select);
+    });
+    p.endpoint.publishCampaign('campaign');
+    const pending = await connect(p.port);
+    await p.bind.prepare('draft-two', p.config);
+    p.bind.retainForCampaign('draft-two', 'other');
+    p.endpoint.publishCampaign('other');
+    // A later publication is outside the allowlist captured at upgrade.
+    expect(() => confirmations[0]!('other')).toThrow('ENDPOINT_UNAVAILABLE');
+    const selected = await connect(p.port);
+    confirmations[1]!('other');
+    expect(() => confirmations[1]!('campaign')).toThrow('ENDPOINT_UNAVAILABLE');
+    const ended = closed(pending);
+    p.endpoint.unpublishCampaign('campaign');
+    p.endpoint.publishCampaign('campaign');
+    expect(() => confirmations[0]!('campaign')).toThrow('ENDPOINT_UNAVAILABLE');
+    await ended;
+    expect(selected.readyState).toBe(WebSocket.OPEN);
+    const selectedEnded = closed(selected);
+    p.endpoint.unpublishCampaign('other');
+    await selectedEnded;
   });
 
   it('refuses unregistered/expired endpoints and publication after idempotent shutdown without closing shell/bind', async () => {

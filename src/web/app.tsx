@@ -31,6 +31,8 @@ import { CampaignPeerConnection } from './forms/net/campaign-peer-connection.js'
 import type { CampaignPeerStateV3Message } from '@shared/campaign-lifecycle.js';
 import { isCampaignLifecycleForm } from '@shared/campaign-lifecycle.js';
 import {
+  CampaignArchiveConfirmationFields,
+  CampaignFinishFields,
   CampaignLifecycleFields,
   type CampaignLifecycleEditor,
 } from './forms/cmp/campaign-lifecycle-fields.js';
@@ -295,6 +297,7 @@ function displayValue(key: string, value: unknown): string {
 function HostProjection({ snapshot }: { readonly snapshot: ConfirmedProjectionSnapshot }) {
   if (
     snapshot.projection['localImport'] ||
+    snapshot.formId === 'CMP-012' ||
     isGmImportForm(snapshot.formId) ||
     snapshot.formId === 'APP-004' ||
     (snapshot.formId === 'CHR-001' &&
@@ -3865,7 +3868,7 @@ export function App(): ReactElement {
                         result?.ok ? null : (result?.detail ?? 'Нет соединения с мастером.'),
                       );
                     }}
-                    blocked={peerBlocked}
+                    blocked={peerBlocked || layers.length !== 0}
                     fileRefused={snapshot.gmImportFileRefused === true}
                     uploadEnabled={
                       !peerBlocked && snapshot.availableActionKeys.includes('CHR-043::CTA::001')
@@ -3883,10 +3886,13 @@ export function App(): ReactElement {
                       );
                     }}
                   />
+                ) : snapshot.formId === 'CMP-012' ? (
+                  <CampaignArchiveConfirmationFields projection={snapshot.projection} />
                 ) : null
               }
               playerContentOnly={
                 !!localImport ||
+                snapshot.formId === 'CMP-012' ||
                 isGmImportForm(snapshot.formId) ||
                 correction ||
                 snapshot.formId === 'CHR-032' ||
@@ -4086,12 +4092,21 @@ export function App(): ReactElement {
                 <legend>AtlasForm {layer.formId}</legend>
                 <AtlasForm
                   playerContentOnly={
-                    isAdmissionGmForm(layer.formId) || isCampaignLifecycleForm(layer.formId)
+                    isAdmissionGmForm(layer.formId) ||
+                    isCampaignLifecycleForm(layer.formId) ||
+                    layer.formId === 'CMP-013'
                   }
                   availableActionKeys={layer.availableActionKeys}
                   formId={layer.formId}
                   projectionContent={
-                    isCampaignLifecycleForm(layer.formId) ? (
+                    layer.formId === 'CMP-013' ? (
+                      <CampaignFinishFields
+                        key={snapshot.revisions.projectionRevision}
+                        projection={layer.projection}
+                        refused={snapshot.finishRefused === true}
+                        onEditor={setLifecycleEditor}
+                      />
+                    ) : isCampaignLifecycleForm(layer.formId) ? (
                       <CampaignLifecycleFields
                         key={
                           layer.formId +
@@ -4134,7 +4149,9 @@ export function App(): ReactElement {
                       selection.actionKey,
                       undefined,
                       null,
-                      isCampaignLifecycleForm(layer.formId) ? takeLifecycleInputs() : undefined,
+                      isCampaignLifecycleForm(layer.formId) || layer.formId === 'CMP-013'
+                        ? takeLifecycleInputs()
+                        : undefined,
                     );
                     setActionNotice(result.ok ? null : `Переход не отправлен: ${result.detail}.`);
                   }}

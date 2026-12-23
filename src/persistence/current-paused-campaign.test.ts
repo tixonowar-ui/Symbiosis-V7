@@ -193,12 +193,13 @@ function copy(db: Database.Database, id: string, lifecycle = 'ACTIVE') {
 }
 function change(db: Database.Database, write: () => void, projectionChanged = true) {
   return commitCampaignCheckpoint(db, 'campaign', () => {
-    write();
+    // The test may close the campaign. Its revision must be final at that point.
     advanceRevisions(
       db,
       { entity: 'campaign', entityId: 'campaign' },
       { stateChanged: true, projectionChanged, actorVisibilityChanged: false },
     );
+    write();
   }).checkpoint;
 }
 const read = (db: Database.Database) => readHostedCurrentPausedCampaign(db, 'campaign', validate);

@@ -2,7 +2,7 @@ import { IncomingMessage, Server, ServerResponse, createServer } from 'node:http
 import { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { types } from 'node:util';
-import { WebSocketServer, type WebSocket } from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import type {
   CampaignBindManager,
   CampaignNetworkEndpoint,
@@ -34,6 +34,7 @@ export interface CampaignNetworkEndpointOptions {
     socket: WebSocket,
     request: IncomingMessage,
     campaignIds: readonly string[],
+    selectAuthenticatedCampaign: (campaignId: string) => void,
   ) => void | Promise<void>;
   readonly onError: (error: CampaignNetworkEndpointError) => void;
   /** Public locator source only; grants no peer, GM or campaign authority. */
@@ -237,7 +238,19 @@ export function createCampaignNetworkEndpoint(options: CampaignNetworkEndpointOp
           diagnostic('ACCEPT_FAILED');
         };
         try {
-          const result: unknown = options.accept(peer, request, ids);
+          // Until authentication an upgrade belongs to the whole allowlist. Once the peer
+          // proves its target, retiring a neighbour on the same shell must leave it alone.
+          const result: unknown = options.accept(peer, request, ids, (id) => {
+            if (
+              closed ||
+              peer.readyState !== WebSocket.OPEN ||
+              peers.get(peer) !== ids ||
+              !ids.includes(id) ||
+              !liveIds(endpoint).includes(id)
+            )
+              return fail('ENDPOINT_UNAVAILABLE');
+            peers.set(peer, [id]);
+          });
           if (result !== undefined && !consumePromise(result, rejected)) rejected();
         } catch (error: unknown) {
           consumePromise(error, () => {});

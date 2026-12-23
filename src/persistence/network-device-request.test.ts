@@ -1,3 +1,18 @@
+import { initializeNetworkInstallation } from '../host/network-installation.js';
+import {
+  createGmImportStore,
+  readImportRecipient,
+  readImportedClaims,
+} from './gm-character-import.js';
+import { advanceRevisions, commitCampaignCheckpoint, loadCampaignCheckpoint } from './store.js';
+import {
+  commitCampaignFinish,
+  readCampaignFinish,
+  readReleasedFinishReceipt,
+  hasFinishedGmVisit,
+  readCampaignFinishPreview,
+  readLaterFinishedVisit,
+} from './campaign-finish.js';
 import { knownMigration } from './migrations/index.js';
 import { migration0026 } from './migrations/0026-local-seat-handoff.js';
 import { migration0025 } from './migrations/0025-enemy-art-upload.js';
@@ -44,6 +59,9 @@ import {
   navigateCampaignDraft,
   commitCampaignCreation,
   readCampaignCreationCursor,
+  readCampaignCreationLibraryState,
+  returnFinishedCampaignToMenu,
+  appendGmRequestReviewEventInTransaction,
   readLocalGmContext,
   readGmRequestReviewViewStateInTransaction,
   readGmAdmissionViewStateInTransaction,
@@ -123,7 +141,7 @@ function withBatchHash(value: Omit<NetworkPreparedBatch, 'batchSha256'>): Networ
 }
 const open = (
   filename = ':memory:',
-  legacy: boolean | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 = false,
+  legacy: boolean | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 = false,
 ) => {
   const db = legacy ? new Database(filename) : openPersistenceDatabase(filename);
   if (legacy) {
@@ -169,26 +187,26 @@ const open = (
 };
 function setup(
   filename = ':memory:',
-  legacy: boolean | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 = false,
+  legacy: boolean | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 = false,
   existing?: { db: Database.Database; draftId: string },
+  { gmLocalContextId, masterProfileId } = {
+    gmLocalContextId: 'context',
+    masterProfileId: 'profile',
+  },
 ) {
   const db = existing?.db ?? open(filename, legacy),
     owner = bootstrapDeviceIdentity(db),
     campaignId = randomUUID(),
     draftId = existing?.draftId ?? 'draft';
-  ensureLocalGmProfile(db, { ownerDeviceId: owner, masterProfileId: 'profile' }, allow);
+  ensureLocalGmProfile(db, { ownerDeviceId: owner, masterProfileId }, allow);
   if (existing === undefined)
-    createLocalGmContext(
-      db,
-      { ownerDeviceId: owner, masterProfileId: 'profile', gmLocalContextId: 'context' },
-      allow,
-    );
+    createLocalGmContext(db, { ownerDeviceId: owner, masterProfileId, gmLocalContextId }, allow);
   createCampaignDraft(
     db,
     {
-      gmLocalContextId: 'context',
+      gmLocalContextId,
       campaignDraftId: draftId,
-      expectedRevisions: vector(readLocalGmContext(db, 'context')),
+      expectedRevisions: vector(readLocalGmContext(db, gmLocalContextId)),
     },
     allow,
   );
@@ -211,12 +229,12 @@ function setup(
     { form: 'CMP-003', variant: 'SECRET', values: { secretProvided: true } },
     { form: 'CMP-004', variant: 'MODE', values: { defaultFutureRollMode: 'AUTO' } },
   ] as const) {
-    let d = readCampaignDraft(db, 'context', draftId);
+    let d = readCampaignDraft(db, gmLocalContextId, draftId);
     if (d.formId !== stage.form) {
       navigateCampaignDraft(
         db,
         {
-          gmLocalContextId: 'context',
+          gmLocalContextId,
           campaignDraftId: draftId,
           expectedDraftRevision: d.draftRevision,
           expectedRevisions: vector(d),
@@ -225,14 +243,14 @@ function setup(
         },
         allow,
       );
-      d = readCampaignDraft(db, 'context', draftId);
+      d = readCampaignDraft(db, gmLocalContextId, draftId);
     }
     const request = {
       messageType: 'campaign.draft.replace',
       protocolVersion: 3,
       draftUpdateId:
         existing === undefined ? `update-${stage.variant}` : `${draftId}-update-${stage.variant}`,
-      scope: { gmLocalContextId: 'context', campaignDraftId: draftId, sourceFormId: d.formId },
+      scope: { gmLocalContextId, campaignDraftId: draftId, sourceFormId: d.formId },
       expectedDraftRevision: d.draftRevision,
       expectedRevisions: vector(d),
       variant: stage.variant,
@@ -254,11 +272,11 @@ function setup(
       allow,
     );
   }
-  let d = readCampaignDraft(db, 'context', draftId);
+  let d = readCampaignDraft(db, gmLocalContextId, draftId);
   navigateCampaignDraft(
     db,
     {
-      gmLocalContextId: 'context',
+      gmLocalContextId,
       campaignDraftId: draftId,
       expectedDraftRevision: d.draftRevision,
       expectedRevisions: vector(d),
@@ -267,7 +285,7 @@ function setup(
     },
     allow,
   );
-  d = readCampaignDraft(db, 'context', draftId);
+  d = readCampaignDraft(db, gmLocalContextId, draftId);
   commitCampaignCreation(
     db,
     {
@@ -287,7 +305,7 @@ function setup(
         payload: {
           stage: 'CAMPAIGN_CREATE',
           sourceFormId: 'CMP-005',
-          gmLocalContextId: 'context',
+          gmLocalContextId,
           campaignDraftId: draftId,
           draftRevision: d.draftRevision,
           preflightLeaseId: 'lease',
@@ -395,7 +413,8 @@ function submission(
     schemaVersion === 27 ||
     schemaVersion === 28 ||
     schemaVersion === 29 ||
-    schemaVersion === 30
+    schemaVersion === 30 ||
+    schemaVersion === 31
       ? { schemaVersion: 2 as const, localControllerSeatId: randomUUID() }
       : {}),
     requestId,
@@ -593,6 +612,377 @@ function reviewStoreSetup(filename = ':memory:') {
   });
   return { p, submitted, input, seed };
 }
+
+describe('CMP-013 terminal checkpoint and immutable archive', () => {
+  const completedAt = '2026-11-02T03:04:05.000Z';
+  const unexpected = (): never => {
+    throw new Error('Empty campaign has no proposals');
+  };
+  const rules = { verifyInitial: unexpected, reduce: unexpected, buildProposal: unexpected };
+  const allocate = () => ({
+    completedAt,
+    archiveId: randomUUID(),
+    checkpointId: randomUUID(),
+    receiptId: randomUUID(),
+  });
+  function prepare(file = ':memory:') {
+    const gmLocalContextId = randomUUID(),
+      masterProfileId = randomUUID();
+    const p = setup(file, false, undefined, { gmLocalContextId, masterProfileId });
+    const { db } = p;
+    const scope = { ...gmScope(p), gmLocalContextId };
+    initializeNetworkInstallation(db);
+    const oldConnection = connect(p);
+    const command = randomUUID();
+    const navigation = commitGmRequestReviewNavigation(
+      db,
+      scope,
+      {
+        messageType: 'navigation.form-action',
+        protocolVersion: 2,
+        navigationRequestId: randomUUID(),
+        sourceFormId: 'CMP-006',
+        actionKey: 'CMP-006::CTA::001',
+        expectedProjectionRevision: 0,
+      },
+      allow,
+      allow,
+    );
+    const parent = commitGmRequestReviewNavigation(
+      db,
+      scope,
+      {
+        messageType: 'navigation.form-action',
+        protocolVersion: 2,
+        navigationRequestId: command,
+        sourceFormId: 'CMP-007',
+        actionKey: 'CMP-007::CTA::004',
+        expectedProjectionRevision: navigation.current.projectionRevision,
+      },
+      allow,
+      allow,
+    );
+    const revisions = vector(parent.current);
+    const child = createGmImportStore(
+      db,
+      () => ({
+        ...scope,
+        revisions,
+        masterProfileId,
+        masterAuthorityRevision: 0,
+        parentEntryIdOrNull: command,
+      }),
+      () => completedAt,
+    );
+    const panel = child.openPanel(randomUUID())!;
+    const dialog = child.openFinish(randomUUID(), panel.revision)!;
+    expect(dialog.dialog).toBe('CMP-013');
+    const before = loadCampaignCheckpoint(db, scope.campaignId);
+    const preview = readCampaignFinishPreview(db, scope, allow, rules);
+    expect(preview).toMatchObject({
+      activeCopyCount: 0,
+      totalCopyCount: 0,
+      campaignRevision: before.stateRevision,
+      effectiveVerifier: { privateVerifier: 'not-network-data' },
+      masterProfileId,
+      masterAuthorityRevision: 0,
+    });
+    const expectedRevisions = {
+      ...revisions,
+      projectionRevision: revisions.projectionRevision + dialog.revision,
+    };
+    const request = {
+      campaignId: scope.campaignId,
+      commandId: randomUUID(),
+      expectedRevisions,
+      expectedCampaignRevision: preview.campaignRevision,
+      finalCheckpointHash: preview.finalCheckpointHash,
+    };
+    const ids = allocate();
+    const commit = (guard: () => void = allow, afterCheckpoint?: () => void) =>
+      commitCampaignFinish(db, scope, request, ids, allow, rules, guard, afterCheckpoint);
+    return { p, db, scope, ids, before, request, oldConnection, commit };
+  }
+  it('reopens after the last write but before shutdown, fences earlier channels and replays one receipt without a new allocation', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'symbiosis-finish-'));
+    directories.push(directory);
+    const file = join(directory, 'campaign.sqlite');
+    const { db, scope, ids, request, before, p, oldConnection, commit } = prepare(file);
+    const receipt = {
+      ...ids,
+      commandId: request.commandId,
+      campaignId: scope.campaignId,
+      campaignRevision: before.stateRevision + 1,
+      finalCheckpointHash: request.finalCheckpointHash,
+    };
+    expect(commit()).toEqual({ receipt, replayed: false });
+    expect(() => readGmRequestReviewSource(db, scope, allow)).toThrow();
+    expect(() => connect(p)).toThrow();
+    expect(() =>
+      commitHostedNetworkCommand(db, p.principal, submission(p, oldConnection), allow, allow),
+    ).toThrow();
+    expect(() => commitCampaignCheckpoint(db, scope.campaignId, allow)).toThrow(/archived/);
+    const saved = loadCampaignCheckpoint(db, scope.campaignId);
+    expect(saved).toEqual({
+      ...before,
+      stateRevision: before.stateRevision + 1,
+      projectionRevision: before.projectionRevision + 1,
+      actorVisibilityRevision: before.actorVisibilityRevision + 1,
+      snapshotJson: before.snapshotJson.replace(
+        '"lifecycleState":"PAUSED"',
+        '"lifecycleState":"IMMUTABLE_ARCHIVE"',
+      ),
+    });
+    expect(sha(saved.snapshotJson)).toBe(receipt.finalCheckpointHash);
+    const bytes = db.prepare('SELECT * FROM campaign_finish').all();
+    expect(bytes).toHaveLength(1);
+    expect(JSON.stringify(bytes)).not.toContain('not-network-data');
+    db.close();
+    const reopened = open(file);
+    const after = reopened.serialize();
+    expect(readHostedPausedCampaignIds(reopened, allow)).toEqual([]);
+    expect(readCampaignFinish(reopened, scope)).toMatchObject({ receipt, request });
+    const guard = vi.fn(allow);
+    const release = vi.fn(allow);
+    expect(
+      commitCampaignFinish(reopened, scope, request, allocate(), allow, rules, guard, release),
+    ).toEqual({ receipt, replayed: true });
+    expect(guard).toHaveBeenCalledWith(
+      expect.objectContaining({ effectiveVerifier: { privateVerifier: 'not-network-data' } }),
+      'REPLAY',
+    );
+    expect(release).not.toHaveBeenCalled();
+    for (const changed of [
+      { commandId: randomUUID() },
+      { expectedCampaignRevision: 1 },
+      { expectedRevisions: zero },
+      { finalCheckpointHash: sha('unrelated checkpoint') },
+    ]) {
+      expect(() =>
+        commitCampaignFinish(reopened, scope, { ...request, ...changed }, ids, allow, rules, allow),
+      ).toThrow();
+    }
+    expect(() => readCampaignFinish(reopened, { ...scope, ownerDeviceId: randomUUID() })).toThrow();
+    expect(loadCampaignCheckpoint(reopened, scope.campaignId)).toEqual(saved);
+    expect(reopened.serialize().equals(after)).toBe(true);
+    expect(() => returnFinishedCampaignToMenu(reopened, scope, randomUUID(), allow)).toThrow();
+    expect(reopened.serialize().equals(after)).toBe(true);
+    const lookup = (id: string) =>
+      readReleasedFinishReceipt(reopened, scope.ownerDeviceId, scope.gmLocalContextId, id);
+    const hasVisit = (contextId: string) =>
+      hasFinishedGmVisit(reopened, scope.ownerDeviceId, contextId);
+    expect(lookup(request.commandId)).toBeNull();
+    expect(hasVisit(scope.gmLocalContextId)).toBe(false);
+    const menu = returnFinishedCampaignToMenu(reopened, scope, receipt.archiveId, allow);
+    expect(lookup(request.commandId)).toMatchObject({ scope, receipt, request });
+    expect(lookup(randomUUID())).toBeNull();
+    expect(hasVisit(scope.gmLocalContextId)).toBe(true);
+    expect(hasVisit(randomUUID())).toBe(false);
+    expect(readLaterFinishedVisit(reopened, scope)).toBeNull();
+    expect(readCampaignCreationCursor(reopened, scope.gmLocalContextId)).toMatchObject({
+      kind: 'MENU',
+      formId: 'APP-011',
+      revisions: vector(menu),
+    });
+    expect(readCampaignCreationLibraryState(reopened, scope.gmLocalContextId)).toEqual({
+      draftCount: 0,
+      pausedCampaignCount: 0,
+    });
+    expect(() => returnFinishedCampaignToMenu(reopened, scope, receipt.archiveId, allow)).toThrow();
+    expect(reopened.prepare('SELECT * FROM campaign_finish').all()).toEqual(bytes);
+    expect(loadCampaignCheckpoint(reopened, scope.campaignId)).toEqual(saved);
+  });
+  it('rejects stale inputs, duplicate IDs and a changed authority without writing a checkpoint or a release', () => {
+    const { db, scope, ids, request, commit, before } = prepare();
+    const original = db.serialize(),
+      release = vi.fn(allow);
+    for (const changed of [
+      { expectedCampaignRevision: 1 },
+      { finalCheckpointHash: sha('wrong') },
+      { campaignId: randomUUID() },
+    ]) {
+      expect(() =>
+        commitCampaignFinish(
+          db,
+          scope,
+          { ...request, ...changed },
+          ids,
+          allow,
+          rules,
+          allow,
+          release,
+        ),
+      ).toThrow();
+    }
+    for (const collision of [scope.campaignId, request.commandId, ids.checkpointId]) {
+      expect(() =>
+        commitCampaignFinish(
+          db,
+          scope,
+          request,
+          { ...ids, receiptId: collision },
+          allow,
+          rules,
+          allow,
+          release,
+        ),
+      ).toThrow();
+    }
+    expect(() => commit(unexpected, release)).toThrow();
+    expect(() =>
+      commit(() => {
+        db.exec('DELETE FROM local_gm_active_context');
+      }, release),
+    ).toThrow();
+    expect(release).not.toHaveBeenCalled();
+    expect(() =>
+      commit(allow, () => {
+        throw new Error('lost seat release');
+      }),
+    ).toThrow();
+    expect(() =>
+      commit(allow, () => {
+        db.exec("UPDATE campaign_finish SET completed_at='altered'");
+      }),
+    ).toThrow();
+    expect(() =>
+      commit(allow, () => {
+        db.exec('DELETE FROM gm_import_head');
+      }),
+    ).toThrow();
+    expect(db.serialize().equals(original)).toBe(true);
+    expect(loadCampaignCheckpoint(db, scope.campaignId)).toEqual(before);
+    expect(readCampaignFinish(db, scope)).toBeNull();
+    expect(readHostedPausedCampaignIds(db, allow)).toEqual([scope.campaignId]);
+  });
+  it('rolls back failures, silent dropped writes and AFTER-trigger damage at each write boundary', () => {
+    const { db, scope, commit, before } = prepare();
+    for (const edge of [
+      'UPDATE OF lifecycle_state ON campaign',
+      'UPDATE OF stateRevision ON campaign',
+      'INSERT ON campaign_finish',
+      'UPDATE ON campaign_checkpoint',
+    ]) {
+      for (const [timing, effect] of [
+        ['BEFORE', "SELECT RAISE(ABORT,'write refused')"],
+        ['BEFORE', 'SELECT RAISE(IGNORE)'],
+        ['AFTER', 'DELETE FROM gm_import_head'],
+      ] as const) {
+        db.exec(`CREATE TRIGGER reject_finish ${timing} ${edge} BEGIN ${effect}; END`);
+        const original = db.serialize();
+        expect(() => commit()).toThrow();
+        expect(db.inTransaction).toBe(false);
+        expect(db.serialize().equals(original)).toBe(true);
+        db.exec('DROP TRIGGER reject_finish');
+        expect(loadCampaignCheckpoint(db, scope.campaignId)).toEqual(before);
+        expect(readCampaignFinish(db, scope)).toBeNull();
+      }
+    }
+    expect(commit().replayed).toBe(false);
+  });
+  it('rejects direct revision changes and queue appends before they can alter the archive', () => {
+    const { db, scope, commit } = prepare();
+    const address = {
+      campaignId: scope.campaignId,
+      technicalSessionId: randomUUID(),
+      controllingDeviceId: randomUUID(),
+      claimingPlayerId: randomUUID(),
+      controllerSeat: randomUUID(),
+      registrationRevision: 1,
+      label: 'Ива',
+    };
+    expect(readImportRecipient(db, address)).toBeNull();
+    const { receipt } = commit();
+    const revisionScope = { entity: 'campaign', entityId: scope.campaignId } as const;
+    const original = db.serialize();
+    expect(() => readImportRecipient(db, address)).toThrow(/GM character import is unavailable/);
+    expect(readImportedClaims(db, scope.campaignId)).toEqual([]);
+    for (const impact of [
+      { stateChanged: true, projectionChanged: false, actorVisibilityChanged: false },
+      { stateChanged: false, projectionChanged: true, actorVisibilityChanged: true },
+      { stateChanged: false, projectionChanged: false, actorVisibilityChanged: false },
+    ]) {
+      expect(() => advanceRevisions(db, revisionScope, impact)).toThrow(/archived/);
+      expect(db.serialize().equals(original)).toBe(true);
+    }
+    db.transaction(() => {
+      expect(() =>
+        appendGmRequestReviewEventInTransaction(db, scope, {
+          eventId: randomUUID(),
+          mutation: { kind: 'CONNECTION_REFRESH', connectionFactsSha256: '0'.repeat(64) },
+        }),
+      ).toThrow(/DRAFT_UNAVAILABLE/);
+    }).immediate();
+    expect(db.serialize().equals(original)).toBe(true);
+    expect(readCampaignFinish(db, scope)).toMatchObject({ receipt });
+    db.prepare('DELETE FROM campaign_finish WHERE campaign_id=?').run(scope.campaignId);
+    const damaged = db.serialize();
+    expect(() => readImportRecipient(db, address)).toThrow(/GM character import is unavailable/);
+    expect(() =>
+      advanceRevisions(db, revisionScope, {
+        stateChanged: true,
+        projectionChanged: true,
+        actorVisibilityChanged: true,
+      }),
+    ).toThrow(/archived/);
+    expect(db.serialize().equals(damaged)).toBe(true);
+  });
+  it('excludes the same peer pinned by a different host from campaign history', () => {
+    const { p, db, scope, commit } = prepare();
+    const { receipt } = commit();
+    const hostOwnerDeviceId = randomUUID();
+    const identity = p.principal.peerIdentity;
+    const document = canonical({ hostOwnerDeviceId, identity });
+    const unrelated = db
+      .prepare('INSERT INTO hosted_network_peer VALUES (?,?,?,?,?)')
+      .run(
+        hostOwnerDeviceId,
+        identity.ownerDeviceId,
+        identity.keyFingerprintSha256,
+        document,
+        sha(document),
+      );
+    expect(unrelated.changes).toBe(1);
+    expect(readCampaignFinish(db, scope)).toMatchObject({ receipt });
+    expect(readHostedPausedCampaignIds(db, allow)).toEqual([]);
+  });
+  it('refuses altered archive evidence and an older coherent PAUSED snapshot without regaining authority', () => {
+    const { db, scope, commit, before } = prepare();
+    commit();
+    const original = db.serialize();
+    for (const mutate of [
+      "UPDATE campaign_finish SET record_json=json_set(record_json,'$.receipt.completedAt','2025-01-01T00:00:00.000Z')",
+      "UPDATE campaign_finish SET signature=replace(printf('%088d',0),'0','A')",
+      'DELETE FROM campaign_finish',
+      'DELETE FROM gm_import_head',
+      'DELETE FROM hosted_network_command',
+      "UPDATE hosted_network_peer SET key_fingerprint=printf('%064d',0)",
+      'DELETE FROM hosted_network_peer',
+      'UPDATE campaign_checkpoint SET stateRevision=stateRevision+1',
+    ]) {
+      expect(() =>
+        db.transaction(() => {
+          db.exec(mutate);
+          expect(() => readCampaignFinish(db, scope)).toThrow();
+          expect(() => readHostedPausedCampaignIds(db, allow)).toThrow();
+          throw new Error('restore archive');
+        })(),
+      ).toThrow('restore archive');
+      expect(db.serialize().equals(original)).toBe(true);
+    }
+    db.prepare(
+      "UPDATE campaign SET lifecycle_state='PAUSED',stateRevision=0,projectionRevision=0,actorVisibilityRevision=0",
+    ).run();
+    db.prepare(
+      'UPDATE campaign_checkpoint SET snapshot_json=?,stateRevision=0,projectionRevision=0,actorVisibilityRevision=0',
+    ).run(before.snapshotJson);
+    expect(loadCampaignCheckpoint(db, scope.campaignId)).toEqual(before);
+    expect(() => readCampaignFinish(db, scope)).toThrow();
+    expect(() => readHostedPausedCampaignIds(db, allow)).toThrow();
+    expect(() => readGmRequestReviewSource(db, scope, allow)).toThrow();
+    expect(() => commitCampaignCheckpoint(db, scope.campaignId, allow)).toThrow();
+  });
+});
 
 describe('synchronous GM source composition', () => {
   it('matches fresh structural readers through two RETURN cycles and preserves exact old receipts', () => {
@@ -2322,10 +2712,10 @@ describe('hosted network session and addressed request journal', () => {
       ),
     ).toThrow('STALE_REVISION');
   });
-  it.each([22, 23, 24, 25, 26, 27, 28, 29, 30] as const)(
+  it.each([22, 23, 24, 25, 26, 27, 28, 29, 30, 31] as const)(
     'rejects a v1 batch on schema %s without writes',
     (version) => {
-      const p = setup(':memory:', version === 30 ? false : version),
+      const p = setup(':memory:', version === 31 ? false : version),
         opening = connect(p),
         request = submission(p, opening);
       expect(p.db.prepare('SELECT MAX(version) AS version FROM schema_migration').get()).toEqual({

@@ -76,7 +76,8 @@ function schema(db: Database.Database): boolean {
     version !== 27 &&
     version !== 28 &&
     version !== 29 &&
-    version !== 30
+    version !== 30 &&
+    version !== 31
   )
     return s.fail();
   const row = db

@@ -23,7 +23,7 @@ import {
 import { readLocalImportResult } from './campaign-admission-import.js';
 import type { ImportSourceChallenge, ImportSourceProof } from './import-source.js';
 import { loadDeviceId } from './device-identity.js';
-import { commitCampaignCheckpoint } from './store.js';
+import { commitCampaignCheckpoint, isCampaignFinished } from './store.js';
 import { createPrivateKey, createPublicKey, randomUUID, sign, verify } from 'node:crypto';
 import type { RevisionVector } from '../shared/wire-protocol.js';
 import {
@@ -75,6 +75,7 @@ export interface GmImportCommit {
 
 export interface GmImportCursor {
   readonly formId: 'GM-002' | 'CHR-043' | 'CHR-045';
+  readonly dialog?: 'CMP-013';
   readonly selectedCampaignCharacterIdOrNull: string | null;
   readonly origin: GmImportOrigin | null;
   readonly receipt: GmImportReceipt | null;
@@ -82,7 +83,7 @@ export interface GmImportCursor {
 }
 
 type ImportOperation =
-  | { kind: 'OPEN' | 'CLOSE' | 'BEGIN' }
+  | { kind: 'OPEN' | 'CLOSE' | 'BEGIN' | 'OPEN_FINISH' | 'CANCEL_FINISH' }
   | { kind: 'RETURN'; importId: string }
   | { kind: 'RESTORE'; candidateId: string }
   | {
@@ -626,6 +627,8 @@ function linkDocument(db: Database.Database, link: OwnerLink) {
 }
 
 function hostingLinks(db: Database.Database, campaignId: string, active = true) {
+  // Proof and owner decisions can enter directly, without opening a GM picker.
+  if (active && isCampaignFinished(db, campaignId)) unavailable();
   const ownerDeviceId = loadDeviceId(db);
   const gmLocalContextId =
     db
@@ -1262,6 +1265,7 @@ export function createGmImportStore(
     )
       unavailable();
     const owner = readCampaignOwnerBinding(db, current.gmLocalContextId, current.campaignId);
+    if (isCampaignFinished(db, current.campaignId)) unavailable();
     if (
       owner.ownerDeviceId !== current.ownerDeviceId ||
       owner.masterProfileId !== current.masterProfileId ||
@@ -1348,6 +1352,8 @@ export function createGmImportStore(
         s.uuid(requestId);
         s.assertUnused(db, requestId);
         if (a.parentEntryIdOrNull === null || (state.cursor?.revision ?? null) !== expectedRevision)
+          unavailable();
+        if ((state.cursor?.dialog === 'CMP-013') !== (operation.kind === 'CANCEL_FINISH'))
           unavailable();
         const revision = s.increment(state.events.length);
         const cursor = change(a, state.cursor, revision);
@@ -1607,6 +1613,16 @@ export function createGmImportStore(
         )
           unavailable();
         return panel(selected, revision);
+      }),
+    openFinish: (requestId: string, expectedRevision: number) =>
+      navigate(requestId, expectedRevision, { kind: 'OPEN_FINISH' }, (_a, cursor, revision) => {
+        if (cursor?.formId !== 'GM-002') unavailable();
+        return { ...cursor, revision, dialog: 'CMP-013' };
+      }),
+    cancelFinish: (requestId: string, expectedRevision: number) =>
+      navigate(requestId, expectedRevision, { kind: 'CANCEL_FINISH' }, (_a, cursor) => {
+        if (cursor?.formId !== 'GM-002' || cursor.dialog !== 'CMP-013') unavailable();
+        return null;
       }),
     closePanel: (requestId: string, expectedRevision: number) =>
       navigate(requestId, expectedRevision, { kind: 'CLOSE' }, (_a, cursor) => {

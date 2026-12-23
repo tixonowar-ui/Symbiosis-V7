@@ -5,8 +5,9 @@ import { readAppliedMigrationVersion } from '../../src/persistence/migrations/in
 /** Recreate the actual schema before GM import. Deleting only registry rows leaves
  * later tables and the new candidate index behind in historical guard tests. */
 export function removeEmptyImportSchema(db: Database.Database) {
-  expect(readAppliedMigrationVersion(db)).toBe(30);
+  expect(readAppliedMigrationVersion(db)).toBe(31);
   const versions = [
+    [31, ['campaign_finish']],
     [
       30,
       ['local_import_recipient_head', 'local_import_recipient_event', 'hosted_import_recipient'],

@@ -48,6 +48,7 @@ interface ChannelRecord {
   revoked: boolean;
 }
 interface ScopeRecord {
+  readonly campaignId: string;
   generation: number;
   current: LeaseRecord | null;
   readonly retired: WeakSet<ChannelRecord>;
@@ -135,6 +136,7 @@ export function createCampaignNetworkExecutor(options: CampaignNetworkExecutorOp
   const channels = new WeakMap<CampaignNetworkExecutionChannel, ChannelRecord>();
   const nativeChannels = new WeakMap<CampaignPeerServerChannel, ChannelRecord>();
   const registered = new Set<ChannelRecord>();
+  const retiredCampaigns = new Set<string>();
   const leases = new WeakMap<CampaignNetworkExecutionLease, LeaseRecord>();
   const scopes = new Map<string, ScopeRecord>();
   const queues = new Map<string, Promise<void>>();
@@ -148,7 +150,8 @@ export function createCampaignNetworkExecutor(options: CampaignNetworkExecutorOp
   const live = (owner: ChannelRecord): void => {
     if (closed) return fail('CLOSED');
     try {
-      if (owner.revoked || owner.channel.closed) return fail('INVALID_CHANNEL');
+      if (owner.revoked || retiredCampaigns.has(owner.value.campaignId) || owner.channel.closed)
+        return fail('INVALID_CHANNEL');
     } catch {
       return fail('INVALID_CHANNEL');
     }
@@ -212,6 +215,7 @@ export function createCampaignNetworkExecutor(options: CampaignNetworkExecutorOp
       const peer = validateCampaignPeerPublicIdentity(channel.deviceIdentity);
       validateCampaignPeerPublicIdentity(channel.hostIdentity);
       const campaign = validatePeerCampaignHeader(channel.campaign);
+      if (retiredCampaigns.has(campaign.campaignId)) return fail('INVALID_CHANNEL');
       const value = Object.freeze({
         campaignId: campaign.campaignId,
         peerDeviceId: peer.ownerDeviceId,
@@ -253,6 +257,7 @@ export function createCampaignNetworkExecutor(options: CampaignNetworkExecutorOp
       if (scopes.size >= limits.maxScopes || bytes > limits.maxScopeBytes - scopeBytes)
         return fail('SCOPE_LIMIT');
       state = {
+        campaignId: value.campaignId,
         generation: 0,
         current: null,
         retired: new WeakSet(),
@@ -350,6 +355,29 @@ export function createCampaignNetworkExecutor(options: CampaignNetworkExecutorOp
     if (registered.size === 0) {
       scopes.clear();
       scopeBytes = 0;
+    }
+    if (failed) return fail('REVOCATION_FAILED');
+  }
+  function retireCampaign(campaignId: string): void {
+    if (closed) return fail('CLOSED');
+    // Retire the entire campaign before the first revoke callback. A delayed handshake
+    // must not register another channel after its recovery barriers have been removed.
+    retiredCampaigns.add(campaignId);
+    let failed = false;
+    for (const owner of [...registered]) {
+      if (owner.value.campaignId !== campaignId) continue;
+      try {
+        closeChannel(owner.value);
+      } catch {
+        failed = true;
+      }
+    }
+    // A neighbouring campaign can keep this executor alive indefinitely. Release only
+    // the terminal scopes, including those from transports which already disconnected.
+    for (const [key, state] of scopes) {
+      if (state.campaignId !== campaignId) continue;
+      scopes.delete(key);
+      scopeBytes -= Buffer.byteLength(key, 'utf8');
     }
     if (failed) return fail('REVOCATION_FAILED');
   }
@@ -475,6 +503,7 @@ export function createCampaignNetworkExecutor(options: CampaignNetworkExecutorOp
     assertCurrent,
     trackTransfer,
     closeChannel,
+    retireCampaign,
     close,
   });
 }

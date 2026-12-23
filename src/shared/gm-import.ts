@@ -17,6 +17,8 @@ export const isGmImportForm = (form: string): form is GmImportFormId =>
 
 export const GM_IMPORT_NAV_TARGETS = {
   'GM-001::CTA::001': 'GM-002',
+  'GM-002::CTA::004': 'CMP-013',
+  'CMP-013::CTA::003': 'GM-001',
   'GM-002::CTA::005': 'GM-001',
   'GM-002::CTA::006': 'CHR-043',
   'GM-002::CTA::007': 'CHR-045',
@@ -246,6 +248,7 @@ type GmCharacterSelection =
 export type GmImportCharacterPanel = GmImportContext &
   GmCharacterSelection & {
     readonly formId: 'GM-002';
+    readonly finishAvailable?: boolean;
     readonly campaignStatus: 'PAUSED' | 'HOSTING';
     readonly characters: readonly { readonly campaignCharacterId: string; readonly name: string }[];
     readonly pendingCandidates: readonly (GmImportReceipt & { readonly name: string })[];
@@ -341,6 +344,7 @@ export function gmImportProjectionValue(value: unknown): GmImportProjection {
     contextKeys +
       (formId === 'GM-002'
         ? ' campaignStatus characterPanelVariant selectedCampaignCharacterIdOrNull selectedCharacterOrNull characters pendingCandidates' +
+          (Object.hasOwn(raw, 'finishAvailable') ? ' finishAvailable' : '') +
           (Object.hasOwn(raw, 'candidateRevision') ? ' candidateRevision completedCandidates' : '')
         : ' importId ownerContext originFormId returnFormId selectedCampaignCharacterIdOrNull pickerProjectionRevision activeLocalOwnerIdOrNull selectedFileOrNull reportOrNull committedReceiptOrNull' +
           (Object.hasOwn(raw, 'ownerLink') ? ' ownerLink' : '')),
@@ -359,6 +363,8 @@ export function gmImportProjectionValue(value: unknown): GmImportProjection {
   if (journal > (row['projectionRevision'] as number))
     r.invalid('$.importJournalRevision', 'position within the current projection', null);
   if (formId === 'GM-002') {
+    if (Object.hasOwn(row, 'finishAvailable') && typeof row['finishAvailable'] !== 'boolean')
+      r.invalid('$.finishAvailable', 'boolean', null);
     r.oneOf(row['campaignStatus'], ['PAUSED', 'HOSTING'], '$.campaignStatus');
     const characters = r.list(row['characters'], '$.characters').map((entry) => {
       const character = r.exact(entry, 'campaignCharacterId name', '$.characters[]');
@@ -469,6 +475,7 @@ export function gmImportActions(p: GmImportProjection): readonly ActionKey[] {
   switch (p.formId) {
     case 'GM-002':
       return [
+        ...(p.finishAvailable ? ['GM-002::CTA::004' as const] : []),
         'GM-002::CTA::005',
         'GM-002::CTA::006',
         ...(p.candidateRevision !== undefined && p.pendingCandidates.length

@@ -265,6 +265,19 @@ export const readRevisions = (
   return revisionTriple(row, `${scope.entity} ${JSON.stringify(scope.entityId)}`);
 };
 
+const hasCampaignFinishSchema = (database: Database.Database): boolean =>
+  database.prepare('SELECT 1 FROM schema_migration WHERE version=31').get() !== undefined;
+
+export const isCampaignFinished = (database: Database.Database, campaignId: string): boolean =>
+  hasCampaignFinishSchema(database) &&
+  database
+    .prepare(
+      `SELECT 1 FROM campaign_finish WHERE campaign_id=?
+     UNION ALL SELECT 1 FROM campaign WHERE campaign_id=? AND lifecycle_state='IMMUTABLE_ARCHIVE'
+     LIMIT 1`,
+    )
+    .get(campaignId, campaignId) !== undefined;
+
 export const advanceRevisions = (
   database: Database.Database,
   scope: RevisionScope,
@@ -281,10 +294,18 @@ export const advanceRevisions = (
     throw new Error('actorVisibilityRevision cannot advance without projectionRevision');
   }
   if (!impact.stateChanged && !impact.projectionChanged) {
+    if (scope.entity === 'campaign' && isCampaignFinished(database, scope.entityId)) {
+      throw new Error('an archived campaign cannot advance its revisions');
+    }
     return readRevisions(database, scope);
   }
 
   const { table, idColumn } = REVISION_SCOPES[scope.entity];
+  // Direct callers can run outside a checkpoint transaction. Fence the UPDATE itself.
+  const writable =
+    scope.entity === 'campaign' && hasCampaignFinishSchema(database)
+      ? " AND lifecycle_state<>'IMMUTABLE_ARCHIVE' AND NOT EXISTS (SELECT 1 FROM campaign_finish WHERE campaign_id=@entityId)"
+      : '';
   const row = database
     .prepare<
       {
@@ -299,7 +320,7 @@ export const advanceRevisions = (
        SET stateRevision = stateRevision + @stateDelta,
            projectionRevision = projectionRevision + @projectionDelta,
            actorVisibilityRevision = actorVisibilityRevision + @actorVisibilityDelta
-       WHERE ${idColumn} = @entityId
+       WHERE ${idColumn} = @entityId${writable}
        RETURNING stateRevision, projectionRevision, actorVisibilityRevision`,
     )
     .get({
@@ -309,6 +330,9 @@ export const advanceRevisions = (
       actorVisibilityDelta: impact.actorVisibilityChanged ? 1 : 0,
     });
   if (row === undefined) {
+    if (scope.entity === 'campaign' && isCampaignFinished(database, scope.entityId)) {
+      throw new Error('an archived campaign cannot advance its revisions');
+    }
     throw new Error(
       `${scope.entity} ${JSON.stringify(scope.entityId)} not found while advancing revisions`,
     );
@@ -995,15 +1019,21 @@ export const commitCampaignCheckpoint = <T>(
   database: Database.Database,
   campaignId: string,
   write: () => T & (T extends PromiseLike<unknown> ? never : unknown),
+  validate?: (result: T, checkpoint: CampaignCheckpoint) => void,
 ): { result: T; checkpoint: CampaignCheckpoint } => {
   if (database.inTransaction) {
     throw new Error('campaign checkpoint requires a top-level transaction');
   }
-  if (Object.prototype.toString.call(write) === '[object AsyncFunction]') {
+  if (
+    Object.prototype.toString.call(write) === '[object AsyncFunction]' ||
+    Object.prototype.toString.call(validate) === '[object AsyncFunction]'
+  ) {
     throw new TypeError('campaign checkpoint callback must be synchronous');
   }
   return database
     .transaction(() => {
+      if (isCampaignFinished(database, campaignId))
+        throw new Error('an archived campaign cannot advance its checkpoint');
       const previousRow = readCheckpointRow(database, campaignId);
       const before = currentCampaignCheckpoint(database, campaignId);
       if (previousRow !== undefined && !checkpointsMatch(checkpointFromRow(previousRow), before)) {
@@ -1038,6 +1068,15 @@ export const commitCampaignCheckpoint = <T>(
              actorVisibilityRevision = excluded.actorVisibilityRevision`,
         )
         .run(checkpoint);
+      if (validate !== undefined) {
+        if (isPromiseLike(validate(result, { ...checkpoint })))
+          throw new TypeError('campaign checkpoint callbacks must be synchronous');
+        if (
+          !database.inTransaction ||
+          !checkpointsMatch(checkpoint, loadCampaignCheckpoint(database, campaignId))
+        )
+          throw new Error('campaign checkpoint validation changed the saved state');
+      }
       return { result, checkpoint };
     })
     .immediate();

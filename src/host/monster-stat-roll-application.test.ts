@@ -438,7 +438,7 @@ for (const mode of ['MANUAL', 'AUTO'] as const)
           W: null,
           C: null,
         });
-        expect(readAppliedMigrationVersion(f.db)).toBe(30);
+        expect(readAppliedMigrationVersion(f.db)).toBe(31);
         const initial = h.view().enemyAuthoring?.attemptOrNull;
         expect(initial?.kind === 'CUSTOM_MONSTER' && initial.statsOrNull).toBeNull();
         vi.mocked(randomInt).mockClear();

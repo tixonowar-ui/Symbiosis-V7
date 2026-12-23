@@ -466,7 +466,7 @@ it('upgrades a populated schema 27 without rewriting any signed import, file or 
   const original = eventRow(request.commandId);
   expect(owner.readCommittedDocument(receipt.importId)).toBe(documentText);
   reopen();
-  expect(readAppliedMigrationVersion(db)).toBe(30);
+  expect(readAppliedMigrationVersion(db)).toBe(31);
   expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   const after = store();
   expect(domainRows()).toEqual(before);

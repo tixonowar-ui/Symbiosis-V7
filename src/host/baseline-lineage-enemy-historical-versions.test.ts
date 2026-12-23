@@ -19,6 +19,7 @@ import { migration0027 } from '../persistence/migrations/0027-gm-character-impor
 import { migration0028 } from '../persistence/migrations/0028-import-owner-link.js';
 import { migration0029 } from '../persistence/migrations/0029-master-import-admission.js';
 import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
+import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
 import type { GmRequestReviewScope } from '../persistence/campaign-creation.js';
 import { readGmRequestReviewSourceWith } from '../persistence/network-device-request.js';
 import { loadLocalCharacterExportBaseline } from './local-character-export.js';
@@ -127,6 +128,7 @@ it.each([
                   migration0028,
                   migration0029,
                   migration0030,
+                  migration0031,
                 ]
                   .filter((migration) => migration.version > fixture.schema)
                   .map((migration) => ({
@@ -155,6 +157,7 @@ it.each([
         { name: 'hosted_import_recipient', rows: [] },
         { name: 'local_import_recipient_event', rows: [] },
         { name: 'local_import_recipient_head', rows: [] },
+        { name: 'campaign_finish', rows: [] },
       );
       expected.sort((left, right) =>
         Buffer.compare(Buffer.from(left.name), Buffer.from(right.name)),

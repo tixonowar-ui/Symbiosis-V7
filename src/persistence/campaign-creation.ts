@@ -1,5 +1,7 @@
+import { verifiedCampaignFinish } from './campaign-finish.js';
 import { IMPORT_OWNER_IDENTITIES } from './migrations/0028-import-owner-link.js';
 import { MASTER_IMPORT_IDENTITIES } from './migrations/0029-master-import-admission.js';
+import { CAMPAIGN_FINISH_IDENTITIES } from './migrations/0031-campaign-finish.js';
 import { IMPORT_RECIPIENT_IDENTITIES } from './migrations/0030-import-recipient.js';
 import { GM_IMPORT_IDENTITIES } from './migrations/0027-gm-character-import.js';
 import { LOCAL_SEAT_HANDOFF_IDENTITIES } from './migrations/0026-local-seat-handoff.js';
@@ -684,7 +686,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 27 ||
     version === 28 ||
     version === 29 ||
-    version === 30
+    version === 30 ||
+    version === 31
       ? ([
           ['local_network_application_event', ['event_id', 'receipt_id']],
           ['hosted_network_command', ['command_id', 'receipt_id']],
@@ -715,7 +718,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 27 ||
     version === 28 ||
     version === 29 ||
-    version === 30
+    version === 30 ||
+    version === 31
       ? ([
           ['hosted_device_request_decision', ['command_id', 'receipt_id']],
           ['hosted_device_request_lane_binding', ['command_id', 'receipt_id']],
@@ -742,18 +746,27 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 27 ||
     version === 28 ||
     version === 29 ||
-    version === 30
+    version === 30 ||
+    version === 31
       ? [
           ...CAMPAIGN_ADMISSION_IDENTITIES,
-          ...(version === 26 || version === 27 || version === 28 || version === 29 || version === 30
+          ...(version === 26 ||
+          version === 27 ||
+          version === 28 ||
+          version === 29 ||
+          version === 30 ||
+          version === 31
             ? LOCAL_SEAT_HANDOFF_IDENTITIES
             : []),
-          ...(version === 27 || version === 28 || version === 29 || version === 30
+          ...(version === 27 || version === 28 || version === 29 || version === 30 || version === 31
             ? GM_IMPORT_IDENTITIES
             : []),
-          ...(version === 28 || version === 29 || version === 30 ? IMPORT_OWNER_IDENTITIES : []),
-          ...(version === 29 || version === 30 ? MASTER_IMPORT_IDENTITIES : []),
-          ...(version === 30 ? IMPORT_RECIPIENT_IDENTITIES : []),
+          ...(version === 28 || version === 29 || version === 30 || version === 31
+            ? IMPORT_OWNER_IDENTITIES
+            : []),
+          ...(version === 29 || version === 30 || version === 31 ? MASTER_IMPORT_IDENTITIES : []),
+          ...(version === 30 || version === 31 ? IMPORT_RECIPIENT_IDENTITIES : []),
+          ...(version === 31 ? CAMPAIGN_FINISH_IDENTITIES : []),
         ]
       : [];
   if (
@@ -774,7 +787,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 27 ||
     version === 28 ||
     version === 29 ||
-    version === 30
+    version === 30 ||
+    version === 31
   )
     for (const [table, columns] of [
       ...CAMPAIGN_LOBBY_IDENTITIES,
@@ -1817,7 +1831,7 @@ export function readCampaignCreationLibraryState(
   db: Database.Database,
   gmLocalContextId: string,
 ): { draftCount: number; pausedCampaignCount: number } {
-  readLocalGmContext(db, gmLocalContextId);
+  const context = readLocalGmContext(db, gmLocalContextId);
   const drafts = db
     .prepare('SELECT draft_id FROM campaign_draft WHERE context_id=? ORDER BY draft_id')
     .all(gmLocalContextId) as Row[];
@@ -1829,8 +1843,59 @@ export function readCampaignCreationLibraryState(
   const draftCount = drafts.filter(
     (row) => readCampaignDraft(db, gmLocalContextId, text(row['draft_id'])).status === 'DRAFT',
   ).length;
-  for (const row of campaigns) readPausedCampaign(db, gmLocalContextId, text(row['campaign_id']));
-  return { draftCount, pausedCampaignCount: campaigns.length };
+  let pausedCampaignCount = 0;
+  for (const row of campaigns) {
+    const campaignId = text(row['campaign_id']);
+    if (
+      verifiedCampaignFinish(db, {
+        ownerDeviceId: context.ownerDeviceId,
+        gmLocalContextId,
+        campaignId,
+      }) !== null
+    )
+      continue;
+    readPausedCampaign(db, gmLocalContextId, campaignId);
+    pausedCampaignCount++;
+  }
+  return { draftCount, pausedCampaignCount };
+}
+/** CMP-012::CTA::002 leaves the immutable receipt and the final campaign queue intact. */
+export function returnFinishedCampaignToMenu(
+  db: Database.Database,
+  scope: GmRequestReviewScope,
+  archiveId: string,
+  guard: CampaignTrustedValidator,
+): LocalGmContext {
+  return transaction(db, () => {
+    const finished = verifiedCampaignFinish(db, scope);
+    const context = readLocalGmContext(db, scope.gmLocalContextId);
+    const cursor = readCampaignCreationCursor(db, scope.gmLocalContextId);
+    if (
+      finished === null ||
+      finished.receipt.archiveId !== archiveId ||
+      finished.contextProjectionRevision !== context.projectionRevision ||
+      cursor.kind !== 'QUEUE' ||
+      cursor.targetId !== scope.campaignId ||
+      cursor.formId !== 'GM-001' ||
+      !same(cursor, finished.cursor) ||
+      !same(readActiveLocalGmContext(db, scope.ownerDeviceId), context)
+    )
+      return fail('DRAFT_UNAVAILABLE');
+    validate(db, guard);
+    const menu = { ...context, projectionRevision: next(context.projectionRevision) };
+    const before = db.prepare<[], { n: number }>('SELECT total_changes() AS n').get() ?? fail();
+    writeContext(db, menu);
+    writeCursor(db, menuCursor(menu));
+    if (
+      !db.inTransaction ||
+      db.prepare<[], { n: number }>('SELECT total_changes() AS n').get()?.n !== before.n + 2 ||
+      !same(readActiveLocalGmContext(db, scope.ownerDeviceId), menu) ||
+      !same(readCampaignCreationCursor(db, scope.gmLocalContextId), menuCursor(menu)) ||
+      !same(verifiedCampaignFinish(db, scope), finished)
+    )
+      return fail('SOURCE_CHANGED');
+    return menu;
+  });
 }
 function createResult(
   request: CampaignCreateRequest,
@@ -3202,7 +3267,8 @@ function queueSchema(db: Database.Database): void {
     row['version'] !== 27 &&
     row['version'] !== 28 &&
     row['version'] !== 29 &&
-    row['version'] !== 30
+    row['version'] !== 30 &&
+    row['version'] !== 31
   )
     return fail();
   for (const table of DEVICE_REQUEST_REVIEW_TABLES)
@@ -3226,7 +3292,8 @@ function queueSchema(db: Database.Database): void {
     row['version'] === 27 ||
     row['version'] === 28 ||
     row['version'] === 29 ||
-    row['version'] === 30
+    row['version'] === 30 ||
+    row['version'] === 31
   )
     for (const table of CAMPAIGN_ADMISSION_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -3566,6 +3633,7 @@ export function appendGmRequestReviewEventInTransaction(
   queueSchema(db);
   queueObject(input, ['eventId', 'mutation']);
   const scope = queueScope(value);
+  if (verifiedCampaignFinish(db, scope) !== null) return fail('DRAFT_UNAVAILABLE');
   const eventId = text(input.eventId);
   const mutation = queueMutation(input.mutation);
   if (

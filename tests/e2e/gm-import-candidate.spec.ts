@@ -8,6 +8,7 @@ import { connectOrdinaryPlayer } from '../fixtures/local-seat-browser.js';
 import {
   atlasControl,
   createNetworkCampaign,
+  createNetworkCampaignFromMenu,
   networkForm,
 } from '../fixtures/network-admission-browser.js';
 import {
@@ -1040,6 +1041,81 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
     expect(author.inspectOwnerBinding().originalsSha256).toBe(original);
     expect(host.inspectGmImport().candidates).toEqual([record]);
     expect(host.inspect().requests).toEqual([]);
+    if (outcome === 'accept') {
+      // The master is still the acknowledged recipient of the shared installation.
+      // Neither the final scene nor the next campaign belongs to the old player.
+      const beforeFinish = wire.frames.length;
+      const secret = 'Network-test-master-secret';
+      await click(master, 'GM-001::CTA::001');
+      await click(master, 'GM-002::CTA::004');
+      await field(master, 'Пароль мастера').fill(secret);
+      await click(master, 'CMP-013::CTA::002');
+      await screen(master, 'CMP-012');
+      expect(host.inspect().copies).toMatchObject([{ lifecycle_state: 'ARCHIVED' }]);
+      await owner.reload();
+      await screen(owner, 'APP-003');
+      await expect(networkForm(owner, 'PLY-001')).toHaveCount(0);
+      await master.reload();
+      await screen(master, 'CMP-012');
+      await click(master, 'CMP-012::CTA::002');
+      await screen(master, 'APP-011');
+      await host.restart();
+      await master.reload();
+      await screen(master, 'APP-011');
+      await click(master, 'APP-011::CTA::001');
+      await screen(master, 'APP-001');
+      await expect(atlasControl(master, 'APP-001::CTA::001')).toHaveCount(0);
+      await click(master, 'APP-001::CTA::002');
+      await click(master, 'APP-011::CTA::006');
+      await screen(master, 'CMP-001');
+      await master.reload();
+      await screen(master, 'CMP-001');
+      await click(master, 'CMP-001::CTA::002');
+      await screen(master, 'APP-011');
+      const newSecret = 'Separate-campaign-secret';
+      await createNetworkCampaignFromMenu(master, host.baseURL, newSecret);
+      await master.reload();
+      await screen(master, 'CMP-006');
+      await expect(networkForm(master, 'PLY-029')).toHaveCount(0);
+      expect(host.inspectOwnerBinding()).toEqual(ownerBaseline);
+      // This campaign has never taken over the shared seat. Its native GM can
+      // still finish, recover the confirmation without a listener and return.
+      for (const action of [
+        'CMP-006::CTA::001',
+        'CMP-007::CTA::004',
+        'GM-001::CTA::001',
+        'GM-002::CTA::004',
+      ])
+        await click(master, action);
+      await field(master, 'Пароль мастера').fill(newSecret);
+      await click(master, 'CMP-013::CTA::002');
+      await screen(master, 'CMP-012');
+      await host.restart();
+      await master.reload();
+      await screen(master, 'CMP-012');
+      await click(master, 'CMP-012::CTA::002');
+      await screen(master, 'APP-011');
+      await master.reload();
+      await screen(master, 'APP-011');
+      await click(master, 'APP-011::CTA::001');
+      await screen(master, 'APP-001');
+      await expect(atlasControl(master, 'APP-001::CTA::001')).toHaveCount(0);
+      await click(master, 'APP-001::CTA::002');
+      await screen(master, 'APP-011');
+      await owner.reload();
+      await screen(owner, 'APP-003');
+      await assertPlayerPrivacy(owner, wire.frames.slice(beforeFinish), [
+        ...forbidden,
+        ...privateSheet,
+        newSecret,
+        'CMP-013',
+        'CMP-012',
+        'APP-011',
+        'CMP-006',
+      ]);
+      expect(masterFrames.join('')).not.toContain(secret);
+      expect(masterFrames.join('')).not.toContain(newSecret);
+    }
     expect([...gmErrors, ...ownerErrors, ...wire.failures]).toEqual([]);
   } catch (error) {
     failure = error;

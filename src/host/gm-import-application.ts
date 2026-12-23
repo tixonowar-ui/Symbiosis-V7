@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { campaignFinishActions, type CampaignFinishProjection } from '../shared/campaign-finish.js';
 import { assertImportRecipient, listImportRecipients } from './import-peer.js';
 import { isLocalImportAddress } from '../shared/import-recipient.js';
 import {
@@ -32,7 +33,11 @@ import {
   gmImportProjectionValue,
 } from '../shared/gm-import.js';
 import type { GmImportFileRequest } from '../shared/gm-import.js';
-import type { FormActionIntentV2Message, PresentedBaseForm } from '../shared/wire-v2-protocol.js';
+import type {
+  FormActionIntentV2Message,
+  PresentedBaseForm,
+  PresentedLayerForm,
+} from '../shared/wire-v2-protocol.js';
 import type {
   CommandReceipt,
   JsonObject,
@@ -107,6 +112,10 @@ export function createGmImportApplication(d: {
   localOffers?: boolean;
   maxWitnessBytes?: number;
   available: () => boolean;
+  finish?: {
+    available(): boolean;
+    preview(revisions: RevisionVector): CampaignFinishProjection;
+  };
   panel: (selected: string | null) => JsonObject;
 }) {
   const storeFor = (authority: () => GmImportAuthority) =>
@@ -187,7 +196,7 @@ export function createGmImportApplication(d: {
       campaignId: authority.campaignId,
       masterAuthorityRevision: authority.masterAuthorityRevision,
       importJournalRevision: cursor.revision,
-      safeBoundary: d.available(),
+      safeBoundary: !cursor.dialog && d.available(),
       ...revisions,
     };
     let fields;
@@ -196,6 +205,7 @@ export function createGmImportApplication(d: {
       binding = authority.campaignId;
       fields = {
         ...d.panel(cursor.selectedCampaignCharacterIdOrNull),
+        ...(d.finish ? { finishAvailable: !cursor.dialog && d.finish.available() } : {}),
         ...(d.management
           ? {
               candidateRevision: changes,
@@ -280,10 +290,23 @@ export function createGmImportApplication(d: {
       availableActionKeys: gmImportActions(payload),
       roleFilteredPayload: payload as unknown as JsonObject,
     };
+    if (cursor.dialog) {
+      if (formId !== 'GM-002' || !d.finish) unavailable();
+      const dialog = d.finish.preview(revisions);
+      const layer: PresentedLayerForm = {
+        formId: 'CMP-013',
+        formType: 'dialog',
+        routeTemplate: '@dialog/cmp-013',
+        routeBindings: [],
+        availableActionKeys: campaignFinishActions(dialog),
+        roleFilteredPayload: dialog as unknown as JsonObject,
+      };
+      return { base, revisions, layers: [layer] };
+    }
     return { base, revisions };
   }
   function checked(cursor: GmImportCursor | null, form?: string) {
-    if (!cursor || !d.available()) return unavailable();
+    if (!cursor || cursor.dialog || !d.available()) return unavailable();
     const view = project(cursor);
     if (form && view.base.formId !== form) return unavailable();
     return { cursor, view };
@@ -318,6 +341,18 @@ export function createGmImportApplication(d: {
   }
   function navigation(m: FormActionIntentV2Message) {
     const cursor = store.readPanel();
+    if (m.actionKey === 'CMP-013::CTA::003') {
+      if (
+        !d.finish ||
+        cursor?.dialog !== 'CMP-013' ||
+        m.sourceFormId !== 'CMP-013' ||
+        m.expectedProjectionRevision !==
+          position(cursor, d.authority()).revisions.projectionRevision
+      )
+        unavailable();
+      store.cancelFinish(m.navigationRequestId, cursor.revision);
+      return;
+    }
     if (m.actionKey === 'GM-001::CTA::001') {
       if (
         cursor ||
@@ -338,6 +373,10 @@ export function createGmImportApplication(d: {
       unavailable();
     const id = m.navigationRequestId;
     switch (m.actionKey) {
+      case 'GM-002::CTA::004':
+        if (!d.finish?.available()) unavailable();
+        store.openFinish(id, current.revision);
+        break;
       case 'GM-002::CTA::007': {
         const candidateId = id.split('/')[1] ?? unavailable();
         const prefix = reopenPrefix(candidateId);
@@ -570,6 +609,13 @@ export function createGmImportApplication(d: {
       };
     },
     open: () => store.readPanel() !== null,
+    confirmFinish(revisions: RevisionVector) {
+      readSnapshot((authority, reader) => {
+        const cursor = reader.readPanel() ?? unavailable();
+        if (!d.finish || cursor.formId !== 'GM-002' || cursor.dialog !== 'CMP-013') unavailable();
+        same(position(cursor, authority, reader).revisions, revisions);
+      });
+    },
     currentRevisions(childVisible: boolean) {
       const cursor = store.readPanel();
       const authority = d.authority();

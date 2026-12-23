@@ -2070,10 +2070,10 @@ describe('configured Fastify and ws host shell', () => {
         payload: {},
         protocolVersion: WIRE_PROTOCOL_VERSION,
         role: 'player',
-        workflowCommandId: 'UI-CMD-CAMPAIGN-FINISH',
+        workflowCommandId: 'UI-CMD-AUDIO-VOLUME-SET',
       } as const satisfies ClientToHostMessage,
       path: '$.workflowCommandId',
-      value: 'UI-CMD-CAMPAIGN-FINISH',
+      value: 'UI-CMD-AUDIO-VOLUME-SET',
     },
     {
       message: {
@@ -2115,6 +2115,61 @@ describe('configured Fastify and ws host shell', () => {
     socket.terminate();
   });
 
+  it('refuses Finish outside a GM visit without exposing a revision or recording the password', async () => {
+    const socket = await openLocalHostWebSocket(app);
+    const before = database.serialize();
+    const writes = revisionWrites.length;
+    const commandId = 'c0d0aacc-6073-4392-a454-01a0a0000001';
+    const payload = {
+      contextId: 'c0d0aacc-6073-4392-a454-01a0a0000002',
+      campaignId: 'c0d0aacc-6073-4392-a454-01a0a0000003',
+      masterAuthorityRevision: 1,
+      expectedCampaignRevision: 1,
+      finalCheckpointHash: 'a'.repeat(64),
+      gmTransferPassword: 'private-finish-input',
+    };
+    try {
+      // A repeated or modified request on an unbound socket cannot use the GM journal.
+      for (const role of ['player', 'gm'] as const) {
+        for (const input of [
+          payload,
+          payload,
+          { ...payload, gmTransferPassword: 'changed-finish-input' },
+        ]) {
+          const response = receiveFrames(socket, 1);
+          socket.send(
+            clientText(
+              {
+                commandId,
+                commandKind: 'workflow-command',
+                expectedRevisions: CLIENT_REVISIONS,
+                messageType: 'command.request',
+                payload: input,
+                protocolVersion: WIRE_PROTOCOL_VERSION,
+                role,
+                workflowCommandId: 'UI-CMD-CAMPAIGN-FINISH',
+              },
+              vocabulary,
+            ),
+          );
+          const [text] = await response;
+          if (text === undefined) throw new Error('missing unbound Finish refusal');
+          expect(hostMessage(text, vocabulary)).toEqual({
+            messageType: 'protocol.refusal',
+            protocolVersion: WIRE_PROTOCOL_VERSION,
+            relatedCommandId: commandId,
+            refusal: { code: 'UNRECOGNIZED', path: '$.gmImportSource', value: null },
+          });
+          expect(text).not.toContain(input.gmTransferPassword);
+        }
+      }
+      expect(database.serialize().equals(before)).toBe(true);
+      expect(revisionWrites).toHaveLength(writes);
+    } finally {
+      socket.terminate();
+    }
+  });
+
   it('replays a terminal command refusal and detects command ID conflicts', async () => {
     const message = {
       commandId: 'idempotent-refusal-1',
@@ -2124,7 +2179,7 @@ describe('configured Fastify and ws host shell', () => {
       payload: {},
       protocolVersion: WIRE_PROTOCOL_VERSION,
       role: 'player',
-      workflowCommandId: 'UI-CMD-CAMPAIGN-FINISH',
+      workflowCommandId: 'UI-CMD-AUDIO-VOLUME-SET',
     } as const satisfies ClientToHostMessage;
     const socket = await openLocalHostWebSocket(app);
 

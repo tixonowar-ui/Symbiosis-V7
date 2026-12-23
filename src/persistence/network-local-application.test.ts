@@ -98,6 +98,10 @@ it('reuses the complete set of identity queries across successive IDs on the cur
         'SELECT 1 FROM gm_import_link_event WHERE receipt_id=? LIMIT 1',
         'SELECT 1 FROM master_admission_identity WHERE identity_id=? LIMIT 1',
         'SELECT 1 FROM hosted_import_recipient WHERE player_id=? LIMIT 1',
+        'SELECT 1 FROM campaign_finish WHERE command_id=? LIMIT 1',
+        'SELECT 1 FROM campaign_finish WHERE archive_id=? LIMIT 1',
+        'SELECT 1 FROM campaign_finish WHERE receipt_id=? LIMIT 1',
+        'SELECT 1 FROM campaign_finish WHERE checkpoint_id=? LIMIT 1',
         'SELECT 1 FROM import_source_consent WHERE command_id=? LIMIT 1',
       ]),
     );
@@ -1703,7 +1707,7 @@ describe('local network application/outbox aggregate', () => {
     const before = p.db.serialize();
     // The current schema must retain the same unresolved-outbox close guard.
     expect(p.db.prepare('SELECT MAX(version) AS version FROM schema_migration').get()).toEqual({
-      version: 30,
+      version: 31,
     });
     expect(() => close(p, sent.current)).toThrow('CLOSE_UNAVAILABLE');
     expect(p.db.serialize().equals(before)).toBe(true);

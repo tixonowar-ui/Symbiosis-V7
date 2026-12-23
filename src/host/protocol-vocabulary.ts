@@ -65,6 +65,8 @@ const PRESENTED_FORM_IDS: ReadonlySet<string> = new Set([
   'NPC-017',
   'CMP-008',
   'CMP-009',
+  'CMP-012',
+  'CMP-013',
   'CMP-014',
   'CMP-015',
   'CMP-016',
@@ -345,6 +347,8 @@ export async function loadProtocolVocabulary(
         isEnemyLibraryForm(formId) ||
         isEnemyAuthoringForm(formId) ||
         isCampaignLifecycleForm(formId) ||
+        formId === 'CMP-012' ||
+        formId === 'CMP-013' ||
         formId === 'CMP-009' ||
         (NPC_CONTROL_FORM_IDS as readonly string[]).includes(formId) ||
         (CAMPAIGN_ADMISSION_FORM_IDS as readonly string[]).includes(formId)

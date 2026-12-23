@@ -96,6 +96,7 @@ export function createCampaignBindManager(options: CampaignBindOptions) {
   const allocateLeaseId = options.allocateLeaseId ?? randomUUID;
   const leases = new Map<string, Lease>();
   const flights = new Map<string, Flight>();
+  const retiredCampaigns = new Set<string>();
   let closed = false;
 
   function interfaces(): readonly CampaignNetworkInterface[] {
@@ -425,6 +426,12 @@ export function createCampaignBindManager(options: CampaignBindOptions) {
       return reserve(key, config, draftId, allocateLeaseId);
     },
     release: (draftId: string): Promise<void> => releaseKey(`draft:${idAt(draftId)}`),
+    /** Terminal only. A stale CREATE continuation must never reacquire this listener. */
+    releaseCampaign: (campaignId: string): Promise<void> => {
+      const key = `campaign:${idAt(campaignId)}`;
+      retiredCampaigns.add(key);
+      return releaseKey(key);
+    },
     releaseIf: async (
       leaseId: string,
       draftId: string,
@@ -443,6 +450,7 @@ export function createCampaignBindManager(options: CampaignBindOptions) {
     retainForCampaign: (draftId: string, campaignId: string): void => {
       const key = `draft:${idAt(draftId)}`,
         target = `campaign:${idAt(campaignId)}`;
+      if (retiredCampaigns.has(target)) throw new Error('Campaign listener has been retired');
       const prior = leases.get(target);
       if (prior !== undefined) {
         if (prior.sourceDraftId === draftId && !leases.has(key)) return;
@@ -459,6 +467,7 @@ export function createCampaignBindManager(options: CampaignBindOptions) {
       host: CampaignHostValues,
     ): Promise<CampaignBindRecovery> => {
       const key = `campaign:${idAt(campaignId)}`;
+      if (retiredCampaigns.has(key)) return { status: 'UNAVAILABLE', reasonCode: 'BIND_FAILED' };
       const config = configAt(host);
       const existing = leases.get(key);
       if (

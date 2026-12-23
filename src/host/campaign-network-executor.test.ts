@@ -199,6 +199,37 @@ describe('campaign application queue and RAM transport generations', () => {
     expect(ex.bindScope(next, { kind: 'ATTEMPT', id: 'another' }).generation).toBe(1);
   });
 
+  it('Finish frees terminal scopes without evicting the recovery barrier of another campaign', async () => {
+    const retired = await actualChannels(),
+      neighbour = await actualChannels(OTHER);
+    const bytes = Buffer.byteLength(
+      JSON.stringify([CAMPAIGN, DEVICE, device.keyFingerprintSha256, scope.kind, scope.id]),
+      'utf8',
+    );
+    const ex = executor({ maxScopes: 2, maxScopeBytes: 2 * bytes });
+    const owner = ex.registerChannel((await retired.connect()).server),
+      old = ex.registerChannel((await neighbour.connect()).server),
+      fresh = ex.registerChannel((await neighbour.connect()).server);
+    const terminal = ex.bindScope(owner, scope);
+    const revoke = vi.fn();
+    ex.trackTransfer(terminal, TRANSFER, revoke, 'PUBLICATION');
+    ex.bindScope(old, scope);
+    const live = ex.recoverScope(fresh, scope);
+    const next = { kind: 'ATTEMPT', id: OTHER } as const;
+    expect(() => ex.bindScope(fresh, next)).toThrow('SCOPE_LIMIT');
+    expect(ex.pendingTransferCount(CAMPAIGN)).toBe(0);
+    ex.retireCampaign(CAMPAIGN);
+    ex.retireCampaign(CAMPAIGN);
+    expect(revoke).toHaveBeenCalledTimes(1);
+    expect(() => ex.assertCurrent(terminal)).toThrow('INVALID_CHANNEL');
+    const late = await retired.connect();
+    expect(() => ex.registerChannel(late.server)).toThrow('INVALID_CHANNEL');
+    expect(() => ex.recoverScope(old, scope)).toThrow('STALE_GENERATION');
+    ex.assertCurrent(live);
+    expect(ex.bindScope(fresh, next).generation).toBe(1);
+    expect(() => ex.bindScope(fresh, { ...next, id: TRANSFER })).toThrow('SCOPE_LIMIT');
+  });
+
   it('counts exact UTF-8 key bytes and refuses a new scope before any partial allocation', async () => {
     const transport = await actualChannels(),
       a = await transport.connect(),

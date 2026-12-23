@@ -1,5 +1,9 @@
 import { admissionJsonEqual } from '@shared/campaign-admission-codec.js';
 import { campaignLifecycleGmAnchorMonotonic } from '@shared/campaign-lifecycle.js';
+import {
+  campaignArchiveConfirmationValue,
+  campaignFinishProjectionValue,
+} from '@shared/campaign-finish.js';
 import { reconnectFingerprint } from '@shared/reconnect-fingerprint.js';
 import {
   GM_IMPORT_NAV_TARGETS,
@@ -289,6 +293,11 @@ function importPosition(s: ConfirmedProjectionSnapshot) {
 function importScopeProof(source: ConfirmedProjectionSnapshot) {
   const floor = importPosition(source);
   const lifecycle = source.currentCampaignLifecycle;
+  const panel = source.formId === 'GM-002';
+  const preview =
+    panel && source.layers[0]?.formId === 'CMP-013'
+      ? reconnectFingerprint(source.layers[0].projection['finalCheckpointPreview'])
+      : null;
   const contextId = source.projection['contextId'],
     campaignId = source.projection['campaignId'],
     masterAuthorityRevision = source.projection['masterAuthorityRevision'],
@@ -304,6 +313,19 @@ function importScopeProof(source: ConfirmedProjectionSnapshot) {
     )
       return false;
     const position = importPosition(next);
+    if (panel && next.formId === 'GM-002') {
+      const dialog = next.layers[0];
+      // Entering or leaving the dialog requires a signed journal move. A change
+      // of connection status alone cannot replace the checkpoint being confirmed.
+      if ((preview === null) !== !dialog && position.journal <= floor.journal) return false;
+      if (
+        preview &&
+        dialog &&
+        lifecycle?.campaignRevision === next.currentCampaignLifecycle?.campaignRevision &&
+        preview !== reconnectFingerprint(dialog.projection['finalCheckpointPreview'])
+      )
+        return false;
+    }
     return (
       next.projection['contextId'] === contextId &&
       next.projection['campaignId'] === campaignId &&
@@ -554,7 +576,29 @@ export function gmImportNavigationMatches(
   action: FormActionIntentV2Message,
 ) {
   const key = action.actionKey;
+  if (key === 'GM-002::CTA::004' || key === 'CMP-013::CTA::003') {
+    const active = source.layers.at(-1) ?? source;
+    if (
+      source.formId !== 'GM-002' ||
+      active.formId !== action.sourceFormId ||
+      !active.availableActionKeys.includes(key) ||
+      action.expectedProjectionRevision !== source.revisions.projectionRevision ||
+      !gmImportScopeMatches(source, next)
+    )
+      return false;
+    if (key === 'CMP-013::CTA::003')
+      return active.formId === 'CMP-013' && next.formId === 'GM-001' && next.layers.length === 0;
+    return (
+      active.formId === 'GM-002' &&
+      next.formId === 'GM-002' &&
+      next.layers[0]?.formId === 'CMP-013' &&
+      importPosition(next).journal === importPosition(source).journal + 1 &&
+      next.revisions.projectionRevision > source.revisions.projectionRevision
+    );
+  }
   if (
+    source.layers.some((layer) => layer.formId === 'CMP-013') ||
+    next.layers.some((layer) => layer.formId === 'CMP-013') ||
     !Object.hasOwn(GM_IMPORT_NAV_TARGETS, key) ||
     action.sourceFormId !== source.formId ||
     action.expectedProjectionRevision !== source.revisions.projectionRevision ||
@@ -628,19 +672,71 @@ export function gmImportPickerRestored(
   );
 }
 
+/** A second tab can observe the terminal checkpoint without having issued Finish.
+ * Bind it to the last observed GM scope. A pending command must still prove its own receipt. */
+export function archiveConfirmationProof(source: ConfirmedProjectionSnapshot) {
+  const { formId, revisions, currentCampaignLifecycle: current } = source;
+  const contextId = source.projection['contextId'];
+  const campaignId = source.projection['campaignId'];
+  const authority = source.projection['masterAuthorityRevision'];
+  const dialog = source.layers[0];
+  const preview =
+    dialog?.formId === 'CMP-013'
+      ? campaignFinishProjectionValue(dialog.projection).finalCheckpointPreview.finalCheckpointHash
+      : null;
+  const terminal = formId === 'CMP-012' ? reconnectFingerprint(source.projection) : null;
+  const revision = current?.campaignRevision;
+  return (next: ConfirmedProjectionSnapshot): boolean => {
+    if (next.formId !== 'CMP-012') return false;
+    if (terminal !== null) return reconnectFingerprint(next.projection) === terminal;
+    if ((formId !== 'GM-002' && formId !== 'GM-001') || revision === undefined) return false;
+    try {
+      const archive = campaignArchiveConfirmationValue(next.projection);
+      return (
+        archive.contextId === contextId &&
+        archive.campaignId === campaignId &&
+        archive.masterAuthorityRevision === authority &&
+        archive.campaignRevision > revision &&
+        archive.stateRevision > revisions.stateRevision &&
+        archive.projectionRevision > revisions.projectionRevision &&
+        archive.actorVisibilityRevision > revisions.actorVisibilityRevision &&
+        (preview === null ||
+          archive.campaignRevision > revision + 1 ||
+          archive.finalCheckpointHash === preview)
+      );
+    } catch {
+      return false;
+    }
+  };
+}
+
+/** Live blockers may change on a poll without a write to the campaign or panel.
+ * The decoder has already checked exactly which actions those guards allow. */
+export function gmPanelCheckpoint(snapshot: ConfirmedProjectionSnapshot) {
+  const dialog = snapshot.layers[0];
+  if (!dialog) {
+    const { finishAvailable, ...panel } = snapshot.projection;
+    return reconnectFingerprint([panel, typeof finishAvailable === 'boolean']);
+  }
+  const { safeBoundary: _safe, pendingOperationCount: _pending, ...confirmed } = dialog.projection;
+  return reconnectFingerprint([snapshot.projection, dialog.formId, confirmed]);
+}
+
 /** Transport loss drops filenames, reports and candidate rows. Keep only the identity of the durable cursor. */
 export function gmImportResumeProof(source: ConfirmedProjectionSnapshot, idle = false) {
   const p = gmImportProjectionValue(source.projection);
   const inScope = importScopeProof(source);
+  const archive = idle && p.formId === 'GM-002' ? archiveConfirmationProof(source) : null;
   const peerNavigation = idle ? peerNavigationProof(source) : null;
   const journal = p.importJournalRevision;
   const importId = p.formId === 'GM-002' ? null : p.importId;
   const committed = p.formId === 'CHR-045' && p.committedReceiptOrNull !== null;
   const matchCommit = committed || idle ? committedProof(source) : null;
   const picker = p.formId === 'GM-002' ? null : p.pickerProjectionRevision;
-  const panel = p.formId === 'GM-002' ? reconnectFingerprint(p) : null;
+  const panel = p.formId === 'GM-002' ? gmPanelCheckpoint(source) : null;
   const floor = source.revisions;
   return (next: ConfirmedProjectionSnapshot) => {
+    if (next.formId === 'CMP-012') return archive?.(next) ?? false;
     if (matchCommit?.(next) || peerNavigation?.(next)) return true;
     if (committed || !isGmImportForm(next.formId) || !inScope(next)) return false;
     const restored = gmImportProjectionValue(next.projection);
@@ -649,7 +745,7 @@ export function gmImportResumeProof(source: ConfirmedProjectionSnapshot, idle = 
         importId === null &&
         restored.importJournalRevision >= journal &&
         next.revisions.projectionRevision >= floor.projectionRevision &&
-        (!admissionJsonEqual(next.revisions, floor) || reconnectFingerprint(restored) === panel)
+        (!admissionJsonEqual(next.revisions, floor) || gmPanelCheckpoint(next) === panel)
       );
     return (
       restored.importId === importId &&

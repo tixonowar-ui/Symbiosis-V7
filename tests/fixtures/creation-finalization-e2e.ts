@@ -30,7 +30,8 @@ import {
   postSaveSha256,
 } from '../../src/host/local-character-export.js';
 import type { ArchivedCharacterExportAuthority } from '../../src/host/local-character-archive-export.js';
-import { commitCampaignCheckpoint, loadCampaignCheckpoint } from '../../src/persistence/store.js';
+import { loadCampaignCheckpoint } from '../../src/persistence/store.js';
+import { seedLegacyArchive } from './legacy-archive.js';
 import { createHost, startHost } from '../../src/host/server.js';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -124,26 +125,13 @@ export async function createCreationFinalizationBrowserHost(options: {
         },
         await loadLocalCharacterExportBaseline(ROOT),
       );
-      database
-        .prepare(
-          "INSERT INTO campaign (campaign_id, lifecycle_state, payload_json) VALUES (?, 'IMMUTABLE_ARCHIVE', '{}')",
-        )
-        .run(ARCHIVE_CAMPAIGN_ID);
-      database
-        .prepare(
-          "INSERT INTO campaign_character_copy (campaign_character_id, campaign_id, source_uuid, lifecycle_state, payload_json) VALUES (?, ?, ?, 'ARCHIVED', ?)",
-        )
-        .run(
-          ARCHIVE_COPY_ID,
-          ARCHIVE_CAMPAIGN_ID,
-          CHARACTER_ID,
-          JSON.stringify({
-            kind: 'COMPLETED_CHARACTER_EXPORT_SNAPSHOT',
-            schemaVersion: 1,
-            exportDocument: JSON.parse(exported.contentText) as unknown,
-          }),
-        );
-      commitCampaignCheckpoint(database, ARCHIVE_CAMPAIGN_ID, () => undefined);
+      seedLegacyArchive(
+        database,
+        ARCHIVE_CAMPAIGN_ID,
+        ARCHIVE_COPY_ID,
+        CHARACTER_ID,
+        JSON.parse(exported.contentText) as unknown,
+      );
       archiveAuthority = {
         campaignId: ARCHIVE_CAMPAIGN_ID,
         campaignCharacterId: ARCHIVE_COPY_ID,

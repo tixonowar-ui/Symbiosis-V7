@@ -1,6 +1,10 @@
 import { useLayoutEffect, useRef } from 'react';
 import type { JsonObject } from '@shared/wire-protocol.js';
 import {
+  campaignArchiveConfirmationValue,
+  campaignFinishProjectionValue,
+} from '@shared/campaign-finish.js';
+import {
   campaignLifecycleGmProjectionValue,
   type CampaignLifecycleForm,
 } from '@shared/campaign-lifecycle.js';
@@ -8,6 +12,108 @@ import {
 export interface CampaignLifecycleEditor {
   readInputs(): Readonly<Record<string, unknown>>;
   clearSecrets(): void;
+}
+
+export function CampaignFinishFields({
+  projection,
+  refused,
+  onEditor,
+}: {
+  readonly projection: JsonObject;
+  readonly refused: boolean;
+  readonly onEditor: (editor: CampaignLifecycleEditor | null) => void;
+}) {
+  const p = campaignFinishProjectionValue(projection);
+  const { activeCopyCount, totalCopyCount, finalCheckpointHash } = p.finalCheckpointPreview;
+  const password = useRef<HTMLInputElement>(null);
+  const allowed = p.safeBoundary && p.pendingOperationCount === 0;
+  useLayoutEffect(() => {
+    const input = password.current;
+    if (!input || !allowed) return;
+    const clearSecrets = () => {
+      input.value = '';
+    };
+    // The back/forward cache can keep the DOM after the shell leaves the page.
+    window.addEventListener('pagehide', clearSecrets);
+    onEditor({ clearSecrets, readInputs: () => ({ gmTransferPassword: input.value }) });
+    return () => {
+      window.removeEventListener('pagehide', clearSecrets);
+      clearSecrets();
+      onEditor(null);
+    };
+  }, [allowed, onEditor, finalCheckpointHash, p.contextId, p.masterAuthorityRevision]);
+  return (
+    <section data-campaign-lifecycle="CMP-013" aria-label="Завершение кампании">
+      <p>
+        <strong>Кампанию нельзя будет продолжить.</strong> Игроки отключатся, управление персонажами
+        прекратится. Сохранённое состояние можно будет только читать.
+      </p>
+      <h3>Финальная контрольная точка</h3>
+      <dl>
+        <dt>Кампания</dt>
+        <dd>{p.campaignId}</dd>
+        <dt>Версия кампании</dt>
+        <dd>{p.campaignRevision}</dd>
+        <dt>Всего копий в снимке</dt>
+        <dd>{totalCopyCount}</dd>
+        <dt>Активных копий перейдёт в архив</dt>
+        <dd>{activeCopyCount}</dd>
+        <dt>SHA-256 снимка</dt>
+        <dd>
+          <code>{finalCheckpointHash}</code>
+        </dd>
+        <dt>Незавершённых операций</dt>
+        <dd>{p.pendingOperationCount}</dd>
+      </dl>
+      {refused && (
+        <p role="alert">
+          Кампания не завершена. Проверьте условия и введите пароль мастера заново.
+        </p>
+      )}
+      {allowed ? (
+        <label>
+          Пароль мастера
+          <input ref={password} type="password" autoComplete="off" name="gmTransferPassword" />
+        </label>
+      ) : (
+        <p role="status">
+          Завершение пока недоступно. Дождитесь окончания операций или отмените действие.
+        </p>
+      )}
+    </section>
+  );
+}
+
+export function CampaignArchiveConfirmationFields({
+  projection,
+}: {
+  readonly projection: JsonObject;
+}) {
+  const p = campaignArchiveConfirmationValue(projection);
+  return (
+    <section data-campaign-lifecycle="CMP-012" aria-label="Подтверждение завершения кампании">
+      <h3>Кампания завершена</h3>
+      <p>Финальная контрольная точка сохранена. Архив доступен только для чтения.</p>
+      <dl>
+        <dt>Кампания</dt>
+        <dd>{p.campaignId}</dd>
+        <dt>Архив</dt>
+        <dd>{p.archiveId}</dd>
+        <dt>Время завершения</dt>
+        <dd>
+          <time dateTime={p.completedAt}>{p.completedAt}</time>
+        </dd>
+        <dt>Контрольная точка</dt>
+        <dd>{p.checkpointId}</dd>
+        <dt>SHA-256 снимка</dt>
+        <dd>
+          <code>{p.finalCheckpointHash}</code>
+        </dd>
+        <dt>Квитанция</dt>
+        <dd>{p.receiptId}</dd>
+      </dl>
+    </section>
+  );
 }
 
 /** Values come from the confirmed host view. Passwords exist only in these uncontrolled inputs. */
