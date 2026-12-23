@@ -2,6 +2,7 @@ import type { CampaignLifecycleState } from './campaign-lifecycle-state.js';
 import { campaignCheckpointParts } from './campaign-lifecycle-state.js';
 import type { CampaignLobbyState } from './campaign-lobby-state.js';
 import type { ImportedAdmissionHistory } from './campaign-admission-import.js';
+import { MAX_LOCAL_PLAYER_TABS } from './network-local-tab.js';
 import type { AdmissionMechanicalSheetV1 } from '@shared/campaign-admission.js';
 import type Database from 'better-sqlite3';
 import {
@@ -103,6 +104,7 @@ function plan(
     gm.copies,
     preparation?.controllerBindings ?? null,
     allocateId,
+    gm.scope.ownerDeviceId,
   );
   const receipt: AdmissionPlayerDecisionReceipt = {
     receiptId,
@@ -147,13 +149,22 @@ function plan(
 export function planPlacement(
   history: AdmissionHistory,
   proposal: { campaignId: string; admissionBatchId: string },
-  copies: readonly { sheet: AdmissionMechanicalSheetV1 }[],
+  copies: readonly { sheet: Pick<AdmissionMechanicalSheetV1, 'groupAssignmentOrNull'> }[],
   preparation: readonly AdmissionControllerBinding[] | null,
   allocateId: () => string,
+  hostDeviceId: string | null = null,
 ) {
   let capacity: AdmissionCapacityProof | null = null;
   if (preparation !== null) {
     const bindings = [...history.controllers.values()];
+    // ADR 0010: both admission origins consume host tabs, including blocked
+    // PROPOSED copies. Compare the historical prefix, not today's tab table.
+    const added = preparation.filter((b) => b.deviceId === hostDeviceId).length;
+    if (
+      added &&
+      bindings.filter((b) => b.deviceId === hostDeviceId).length + added > MAX_LOCAL_PLAYER_TABS
+    )
+      return s.fail('CAPACITY_EXCEEDED');
     for (const binding of preparation)
       if (
         bindings.some(

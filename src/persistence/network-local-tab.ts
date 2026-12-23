@@ -17,6 +17,8 @@ import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 import type Database from 'better-sqlite3';
 import { loadDeviceId } from './device-identity.js';
+import { readHostLocalSeatHandoff } from './host-local-seat.js';
+import { readLocalImportRoster } from './campaign-admission-import.js';
 import { LOCAL_NETWORK_TAB_TABLES } from './migrations/0009-device-admission.js';
 import { NETWORK_APPLICATION_TABLES } from './migrations/0010-network-application.js';
 import { DEVICE_REQUEST_REVIEW_TABLES } from './migrations/0011-device-request-review.js';
@@ -145,7 +147,7 @@ const inputKeys = [
   'networkScopeId',
 ] as const;
 // ADR 0010/0027: a real local player tab counts from UNBOUND, before any campaign admission.
-const MAX_LOCAL_PLAYER_TABS = 3;
+export const MAX_LOCAL_PLAYER_TABS = 3;
 const zero = (): RevisionTriple => ({
   stateRevision: 0,
   projectionRevision: 0,
@@ -840,6 +842,35 @@ function ownedScopes(db: Database.Database, device: string): readonly string[] {
     .all(device, device, device)
     .map((row) => row.network_scope_id);
 }
+
+/** Imported seats have no local_network_tab. Only the current shared computer's
+ * campaign can contribute extra tabs, never a remote or historical admission. */
+function importedTabCount(db: Database.Database, device: string) {
+  if (
+    !db.prepare('SELECT 1 FROM schema_migration WHERE version=29').get() ||
+    !db.prepare('SELECT 1 FROM master_admission_event LIMIT 1').get()
+  )
+    return 0;
+  const seat = readHostLocalSeatHandoff(db, device);
+  const origin = seat.active?.origin ?? seat.pending?.source.origin ?? seat.setupOrNull?.origin;
+  if (!origin) return 0;
+  const campaign = at(db, 'campaign', 'campaign_id', origin.campaignId) ?? fail();
+  if (campaign['lifecycle_state'] !== 'PAUSED' && campaign['lifecycle_state'] !== 'HOSTING')
+    return 0;
+  return readLocalImportRoster(db, device, origin.campaignId).length;
+}
+
+/** The admission fold already proves its own controllers. Only check ordinary
+ * tab anchors here, without recursively opening the same application history. */
+export function roomForLocalImport(db: Database.Database, device: string, imported: number) {
+  return read(db, device, () => {
+    if (!Number.isSafeInteger(imported) || imported < 0) return fail('INVALID_INPUT');
+    const ordinary = ownedScopes(db, device).filter(
+      (id) => tabState(db, device, id, false).currentTab !== null,
+    );
+    return ordinary.length + imported < MAX_LOCAL_PLAYER_TABS;
+  });
+}
 function read<T>(db: Database.Database, device: string, body: () => T): T {
   return safe(() => {
     const run = () => {
@@ -1310,7 +1341,7 @@ function writeTabEntry(
         guarded(db, readonlyGuard, 'APPLY');
         owner(db, request.ownerDeviceId);
         const currentScopes = ownedScopes(db, request.ownerDeviceId);
-        let liveCount = 0;
+        let liveCount = importedTabCount(db, request.ownerDeviceId);
         for (const scope of currentScopes) {
           if (tabState(db, request.ownerDeviceId, scope).currentTab !== null) liveCount += 1;
         }
@@ -1651,7 +1682,8 @@ export const localAdmissionTabStorage = {
         return fail('SOURCE_CHANGED');
       return current !== null;
     });
-    if (live.length + additional > MAX_LOCAL_PLAYER_TABS) return fail('TAB_LIMIT');
+    if (live.length + additional + importedTabCount(db, device) > MAX_LOCAL_PLAYER_TABS)
+      return fail('TAB_LIMIT');
   },
   createInactive(db: Database.Database, value: LocalNetworkTabEntryInput): void {
     if (!db.inTransaction) return fail('INVALID_INPUT');

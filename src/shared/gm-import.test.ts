@@ -1,6 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import { GM_IMPORT_CHECKS } from './gm-import-report.js';
-import { gmImportActions, gmImportFileRequestValue, gmImportProjectionValue } from './gm-import.js';
+import {
+  gmImportActions,
+  gmImportFileRequestValue,
+  gmImportProjectionValue,
+  linkInput,
+} from './gm-import.js';
+import {
+  CLAIM_IMPORT,
+  importRecipientAddressValue,
+  importRecipientCurrentValue,
+  localImportBrowserCommand,
+  localImportCommandValue,
+  localImportDeliveryValue,
+  localImportReceiptValue,
+} from './import-recipient.js';
 
 const campaignId = 'c0000000-0000-4000-8000-000000000001';
 const contextId = 'c0000000-0000-4000-8000-000000000002';
@@ -8,6 +22,121 @@ const importId = 'c0000000-0000-4000-8000-000000000003';
 const operationId = 'c0000000-0000-4000-8000-000000000004';
 const campaignCharacterId = 'c0000000-0000-4000-8000-000000000005';
 const revisions = { projectionRevision: 7, actorVisibilityRevision: 2, stateRevision: 4 };
+
+describe('host import handoff isolation', () => {
+  const address = {
+    returnMode: 'LOCAL_HANDOFF',
+    campaignId,
+    claimingPlayerId: contextId,
+    controllingDeviceId: importId,
+    controllerSeat: operationId,
+    label: 'Второй профиль',
+  };
+  const signed = {
+    candidateId: 'c0000000-0000-4000-8000-000000000011',
+    offerId: 'c0000000-0000-4000-8000-000000000012',
+    offerRevision: 3,
+    authorityRevision: 1,
+    signature: 'A'.repeat(86) + '==',
+  };
+  const offer = {
+    ...signed,
+    name: 'Ива',
+    sourceUuid: 'opaque-source',
+    documentChecksum: 'e'.repeat(64),
+    returnMode: 'LOCAL_HANDOFF',
+    returnFormId: 'PLY-030',
+    handoffIdOrNull: 'c0000000-0000-4000-8000-000000000013',
+    receiptOrNull: null,
+  };
+  const delivery = {
+    handoffId: offer.handoffIdOrNull,
+    deliveryId: 'c0000000-0000-4000-8000-000000000014',
+    handoffReceiptId: 'c0000000-0000-4000-8000-000000000015',
+  };
+  const localImport = { ...delivery, address, offer, admissionOrNull: null };
+  const commandId = 'c0000000-0000-4000-8000-000000000016';
+  const receipt = {
+    commandId,
+    receiptId: 'c0000000-0000-4000-8000-000000000017',
+    revisions,
+    result: { requestSha256: '6'.repeat(64) },
+  };
+
+  it('requires an exact local profile on CHR-045 and keeps remote codecs closed', () => {
+    const select = (value: unknown) => linkInput('UI-CMD-IMPORT-OWNER-OFFER', value, campaignId);
+    expect(select(address)).toEqual({ kind: 'OFFER', address });
+    for (const invalid of [
+      { ...address, technicalSessionId: commandId },
+      { ...address, campaignId: commandId },
+      { ...address, controllerSeat: contextId },
+      { ...address, returnMode: 'REMOTE_PLAYER' },
+      { ...address, label: '  ' },
+    ])
+      expect(() => select(invalid)).toThrow();
+    expect(() => importRecipientAddressValue(address)).toThrow();
+    expect(() => importRecipientCurrentValue(offer)).toThrow();
+    expect(() => localImportDeliveryValue({ ...localImport, gmContext: contextId })).toThrow();
+    expect(() =>
+      localImportDeliveryValue({
+        ...localImport,
+        offer: { ...offer, returnFormId: 'APP-002' },
+      }),
+    ).toThrow();
+  });
+
+  it('binds NET-028 to a current curtain and omits address, source and GM data from decisions', () => {
+    for (const [action, decision] of [
+      ['NET-028::CTA::001', 'CLAIM'],
+      ['NET-028::CTA::002', 'DECLINE'],
+    ] as const) {
+      const command = localImportBrowserCommand(action, commandId, revisions, { localImport });
+      expect(command.workflowCommandId).toBe(CLAIM_IMPORT);
+      expect(command.payload).toEqual({ ...delivery, campaignId, ...signed, decision });
+      for (const tampered of [
+        { address },
+        { claimingPlayerId: contextId },
+        { handoffReceiptId: null },
+        { deliveryId: delivery.handoffId },
+        { decision: 'ACCEPT' },
+      ])
+        expect(() =>
+          localImportCommandValue({ ...command, payload: { ...command.payload, ...tampered } }),
+        ).toThrow();
+    }
+    const renewed = { ...localImport, handoffId: campaignCharacterId };
+    const retry = localImportBrowserCommand('NET-028::CTA::002', commandId, revisions, {
+      localImport: renewed,
+    });
+    expect(retry.payload.handoffId).toBe(campaignCharacterId);
+    expect(() =>
+      localImportBrowserCommand('NET-027::CTA::003', commandId, revisions, { localImport }),
+    ).toThrow();
+  });
+
+  it('accepts only a minimal matching receipt envelope even on replay', () => {
+    const answer = {
+      protocolVersion: 1,
+      messageType: 'command.result',
+      lifecycleState: 'COMMITTED',
+      receipt,
+    };
+    expect(localImportReceiptValue(answer)).toEqual(receipt);
+    const replay = {
+      ...answer,
+      messageType: 'command.replay',
+      lifecycleState: 'IDEMPOTENT_REPLAY',
+    };
+    expect(localImportReceiptValue(replay)).toEqual(receipt);
+    expect(() => localImportReceiptValue({ ...replay, messageType: 'command.result' })).toThrow();
+    expect(() =>
+      localImportReceiptValue({
+        ...answer,
+        receipt: { ...receipt, result: { ...receipt.result, offer } },
+      }),
+    ).toThrow();
+  });
+});
 const context = {
   campaignId,
   contextId,

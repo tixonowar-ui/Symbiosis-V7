@@ -3,12 +3,18 @@ import { admissionCodecReaders as r, admissionJsonEqual } from './campaign-admis
 import {
   importedAdmissionDecisionValue,
   importedOwnerAdmissionValue,
+  localImportedOwnerAdmissionValue,
   importedPlayerDecisionReceiptValue,
   type ImportedAdmissionDecision,
   type ImportedOwnerAdmission,
   type ImportedPlayerDecisionReceipt,
 } from './campaign-admission-import.js';
-import type { WorkflowCommandRequestMessage, RevisionVector, JsonObject } from './wire-protocol.js';
+import type {
+  CommandReceipt,
+  WorkflowCommandRequestMessage,
+  RevisionVector,
+  JsonObject,
+} from './wire-protocol.js';
 import {
   campaignLobbyCommandValue,
   campaignReadyReceiptValue,
@@ -33,6 +39,20 @@ export interface ImportRecipientAddress {
   readonly controllerSeat: string;
   readonly registrationRevision: number;
   readonly label: string;
+}
+
+/** B21: an existing seat profile, without a remote session or registration. */
+export interface LocalImportAddress {
+  readonly returnMode: 'LOCAL_HANDOFF';
+  readonly campaignId: string;
+  readonly claimingPlayerId: string;
+  readonly controllingDeviceId: string;
+  readonly controllerSeat: string;
+  readonly label: string;
+}
+export type ImportOfferAddress = ImportRecipientAddress | LocalImportAddress;
+export function isLocalImportAddress(address: ImportOfferAddress): address is LocalImportAddress {
+  return 'returnMode' in address && address.returnMode === 'LOCAL_HANDOFF';
 }
 
 interface Offer {
@@ -66,6 +86,14 @@ export interface ImportRecipientCurrent extends SignedOffer {
   readonly handoffIdOrNull: null;
   readonly receiptOrNull: ImportOwnerReceipt | null;
 }
+export interface LocalImportCurrent extends Omit<
+  ImportRecipientCurrent,
+  'returnMode' | 'returnFormId' | 'handoffIdOrNull'
+> {
+  readonly returnMode: 'LOCAL_HANDOFF';
+  readonly returnFormId: 'PLY-030';
+  readonly handoffIdOrNull: string;
+}
 export interface ImportRegistration extends Intent {
   readonly receiptId: string;
   readonly address: ImportRecipientAddress;
@@ -94,7 +122,7 @@ export interface ImportPeerCurrent {
 /** A valid transport frame must still contain the exact independently
  * addressable proposal that the player's command will acknowledge. */
 export function verifyImportedProposalDigest(
-  current: ImportPeerCurrent,
+  current: Pick<ImportPeerCurrent, 'admissionOrNull'>,
   digest: (value: unknown) => string,
 ) {
   const proposal = current.admissionOrNull?.proposalOrNull;
@@ -127,6 +155,23 @@ export function importRecipientAddressValue(value: unknown): ImportRecipientAddr
   importLabel(o['label']);
   return r.validated(o);
 }
+export function localImportAddressValue(value: unknown): LocalImportAddress {
+  const ids = 'campaignId claimingPlayerId controllingDeviceId controllerSeat';
+  const o = r.exact(value, ids + ' label returnMode', 'address');
+  identities(o, ids);
+  if (
+    o['returnMode'] !== 'LOCAL_HANDOFF' ||
+    new Set(ids.split(' ').map((k) => o[k])).size !== 4 ||
+    !r.text(o['label'], 'label').trim()
+  )
+    invalidRecipient();
+  return r.validated(o);
+}
+export function importOfferAddressValue(value: unknown): ImportOfferAddress {
+  return typeof value === 'object' && value !== null && 'returnMode' in value
+    ? localImportAddressValue(value)
+    : importRecipientAddressValue(value);
+}
 export function importRegistrationValue(value: unknown): ImportRegistration {
   const o = r.exact(value, 'commandId receiptId requestSha256 address', 'registration');
   identities(o, 'commandId receiptId');
@@ -156,6 +201,12 @@ export function importOwnerReceiptValue(value: unknown): ImportOwnerReceipt {
   return r.validated(o);
 }
 export function importRecipientCurrentValue(value: unknown): ImportRecipientCurrent {
+  return r.validated(offerValue(value, false));
+}
+export function localImportCurrentValue(value: unknown): LocalImportCurrent {
+  return r.validated(offerValue(value, true));
+}
+function offerValue(value: unknown, local: boolean) {
   const o = r.exact(
     value,
     signedFields +
@@ -168,7 +219,10 @@ export function importRecipientCurrentValue(value: unknown): ImportRecipientCurr
   r.text(o['sourceUuid'], 'sourceUuid');
   recipientHash(o['documentChecksum']);
   r.text(o['name'], 'name');
-  if (
+  if (local) {
+    if (o['returnMode'] !== 'LOCAL_HANDOFF' || o['returnFormId'] !== 'PLY-030') invalidRecipient();
+    r.uuid(o['handoffIdOrNull'], 'handoffIdOrNull');
+  } else if (
     o['returnMode'] !== 'REMOTE_PLAYER' ||
     o['returnFormId'] !== 'APP-002' ||
     o['handoffIdOrNull'] !== null
@@ -183,7 +237,7 @@ export function importRecipientCurrentValue(value: unknown): ImportRecipientCurr
     )
       invalidRecipient();
   }
-  return r.validated(o);
+  return o;
 }
 export function importPeerCurrentValue(value: unknown): ImportPeerCurrent {
   const o = r.exact(value, 'registration offerOrNull admissionOrNull', 'current');
@@ -191,26 +245,229 @@ export function importPeerCurrentValue(value: unknown): ImportPeerCurrent {
   const offer = o['offerOrNull'] === null ? null : importRecipientCurrentValue(o['offerOrNull']);
   if (o['admissionOrNull'] !== null) {
     const admission = importedOwnerAdmissionValue(o['admissionOrNull']);
-    const receipt = offer?.receiptOrNull;
-    if (
-      receipt?.decision !== 'CLAIM' ||
-      admission.campaignId !== address.campaignId ||
-      (admission.proposalOrNull &&
-        admission.proposalOrNull.fullCampaignCopyDiffs[0].sourceUuid !== offer?.sourceUuid) ||
-      admission.admissionBatchId !== receipt.admissionBatchId ||
-      admission.campaignCharacterId !== receipt.campaignCharacterId ||
-      !admissionJsonEqual(admission.ownerProvenance, {
-        kind: 'MASTER_IMPORT',
-        candidateId: receipt.candidateId,
-        ownerClaimReceiptId: receipt.ownerClaimReceiptId,
-        claimingPlayerId: address.claimingPlayerId,
-        controllingDeviceId: address.controllingDeviceId,
-        controllerSeat: address.controllerSeat,
-      })
-    )
-      invalidRecipient();
+    checkAdmission(address, offer, admission);
   }
   return r.validated(o);
+}
+function checkAdmission(
+  address: ImportOfferAddress,
+  offer: ImportRecipientCurrent | LocalImportCurrent | null,
+  admission: ImportedOwnerAdmission,
+) {
+  const receipt = offer?.receiptOrNull;
+  if (
+    receipt?.decision !== 'CLAIM' ||
+    admission.campaignId !== address.campaignId ||
+    (admission.proposalOrNull &&
+      admission.proposalOrNull.fullCampaignCopyDiffs[0].sourceUuid !== offer?.sourceUuid) ||
+    admission.admissionBatchId !== receipt.admissionBatchId ||
+    admission.campaignCharacterId !== receipt.campaignCharacterId ||
+    !admissionJsonEqual(admission.ownerProvenance, {
+      kind: 'MASTER_IMPORT',
+      candidateId: receipt.candidateId,
+      ownerClaimReceiptId: receipt.ownerClaimReceiptId,
+      claimingPlayerId: address.claimingPlayerId,
+      controllingDeviceId: address.controllingDeviceId,
+      controllerSeat: address.controllerSeat,
+    })
+  )
+    invalidRecipient();
+}
+
+type LocalDeliveryProof = {
+  readonly handoffId: string;
+  readonly deliveryId: string;
+  readonly handoffReceiptId: string;
+};
+export interface LocalImportDelivery extends LocalDeliveryProof {
+  readonly address: LocalImportAddress;
+  readonly offer: LocalImportCurrent;
+  readonly admissionOrNull: ImportedOwnerAdmission | null;
+}
+const deliveryFields = 'handoffId deliveryId handoffReceiptId';
+function checkDelivery(row: Record<string, unknown>) {
+  identities(row, deliveryFields);
+  if (new Set(deliveryFields.split(' ').map((k) => row[k])).size !== 3) invalidRecipient();
+}
+export function localImportDeliveryValue(value: unknown): LocalImportDelivery {
+  const row = r.exact(value, deliveryFields + ' address offer admissionOrNull', 'localImport');
+  checkDelivery(row);
+  const address = localImportAddressValue(row['address']);
+  const offer = localImportCurrentValue(row['offer']);
+  if (row['admissionOrNull'] === null) {
+    // Reopening an unanswered offer may require a new curtain. Both decisions
+    // erase NET-028, so a receipt belongs only to a subsequent delivery.
+    if (offer.receiptOrNull) invalidRecipient();
+  } else {
+    const admission = localImportedOwnerAdmissionValue(row['admissionOrNull']);
+    if (
+      offer.handoffIdOrNull === row['handoffId'] ||
+      admission.signedReturnContextOrNull.handoffIdOrNull !== row['handoffId']
+    )
+      invalidRecipient();
+    checkAdmission(address, offer, admission);
+  }
+  return r.validated(row);
+}
+
+type LocalScope = LocalDeliveryProof & { readonly campaignId: string };
+export type LocalImportCommand =
+  | WorkflowCommandRequestMessage<
+      typeof CLAIM_IMPORT,
+      LocalScope & Omit<ImportOwnerDecision, 'commandId' | 'requestSha256'>
+    >
+  | WorkflowCommandRequestMessage<
+      typeof DECIDE_IMPORT,
+      LocalScope & Omit<ImportedAdmissionDecision, 'commandId'>
+    >
+  | WorkflowCommandRequestMessage<
+      typeof READY_IMPORT,
+      LocalScope & { readonly ready: boolean; readonly expectedLobbySnapshotRevision: string }
+    >;
+
+const revisionFields = 'stateRevision projectionRevision actorVisibilityRevision';
+function checkRevisions(value: unknown) {
+  const row = r.exact(value, revisionFields, 'revisions');
+  for (const key of revisionFields.split(' ')) r.integer(row[key], key, 0);
+}
+export function localImportCommandValue(value: unknown): LocalImportCommand {
+  const o = r.exact(
+    value,
+    'protocolVersion messageType role commandId commandKind workflowCommandId expectedRevisions payload',
+    'command',
+  );
+  if (
+    o['protocolVersion'] !== 1 ||
+    o['messageType'] !== 'command.request' ||
+    o['role'] !== 'player' ||
+    o['commandKind'] !== 'workflow-command'
+  )
+    invalidRecipient();
+  checkRevisions(o['expectedRevisions']);
+  const commandId = r.uuid(o['commandId'], 'commandId');
+  const kind = o['workflowCommandId'];
+  const fields = deliveryFields + ' campaignId ';
+  if (kind === CLAIM_IMPORT) {
+    const p = r.exact(o['payload'], fields + signedFields + ' decision', 'claim');
+    checkDelivery(p);
+    r.uuid(p['campaignId'], 'campaignId');
+    signedOffer(p);
+    r.oneOf(p['decision'], ['CLAIM', 'DECLINE'], 'decision');
+  } else if (kind === DECIDE_IMPORT) {
+    const p = r.exact(
+      o['payload'],
+      fields +
+        'ownerClaimReceiptId admissionBatchId proposalRevision proposalChecksum expectedCampaignRevision decision',
+      'decision',
+    );
+    checkDelivery(p);
+    importedAdmissionDecisionValue({
+      commandId,
+      campaignId: p['campaignId'],
+      ownerClaimReceiptId: p['ownerClaimReceiptId'],
+      admissionBatchId: p['admissionBatchId'],
+      proposalRevision: p['proposalRevision'],
+      proposalChecksum: p['proposalChecksum'],
+      expectedCampaignRevision: p['expectedCampaignRevision'],
+      decision: p['decision'],
+    });
+  } else if (kind === READY_IMPORT) {
+    const p = r.exact(o['payload'], fields + 'expectedLobbySnapshotRevision ready', 'ready');
+    checkDelivery(p);
+    campaignReadyBrowserRequestValue({
+      ...o,
+      payload: {
+        campaignId: p['campaignId'],
+        expectedLobbySnapshotRevision: p['expectedLobbySnapshotRevision'],
+        ready: p['ready'],
+      },
+    });
+  } else invalidRecipient();
+  return r.validated(value);
+}
+
+export type LocalImportReceipt = CommandReceipt<{ readonly requestSha256: string }>;
+export function localImportReceiptValue(value: unknown): LocalImportReceipt {
+  const o = r.exact(value, 'protocolVersion messageType lifecycleState receipt', 'reply');
+  if (
+    o['protocolVersion'] !== 1 ||
+    !(
+      (o['messageType'] === 'command.result' && o['lifecycleState'] === 'COMMITTED') ||
+      (o['messageType'] === 'command.replay' && o['lifecycleState'] === 'IDEMPOTENT_REPLAY')
+    )
+  )
+    invalidRecipient();
+  const receipt = r.exact(o['receipt'], 'commandId receiptId result revisions', 'receipt');
+  identities(receipt, 'commandId receiptId');
+  checkRevisions(receipt['revisions']);
+  recipientHash(r.exact(receipt['result'], 'requestSha256', 'result')['requestSha256']);
+  return r.validated(receipt);
+}
+
+export function localImportBrowserCommand(
+  action: ActionKey,
+  id: string,
+  revision: RevisionVector,
+  p: JsonObject,
+): LocalImportCommand {
+  const delivery = localImportDeliveryValue(p['localImport']);
+  const {
+    address,
+    offer,
+    admissionOrNull: admission,
+    handoffId,
+    deliveryId,
+    handoffReceiptId,
+  } = delivery;
+  const scope = { handoffId, deliveryId, handoffReceiptId, campaignId: address.campaignId };
+  const command = (workflowCommandId: string, payload: JsonObject) =>
+    localImportCommandValue({
+      commandId: id,
+      commandKind: 'workflow-command',
+      messageType: 'command.request',
+      protocolVersion: 1,
+      role: 'player',
+      expectedRevisions: revision,
+      workflowCommandId,
+      payload: { ...scope, ...payload },
+    });
+  if (!admission && (action === 'NET-028::CTA::001' || action === 'NET-028::CTA::002')) {
+    return command(CLAIM_IMPORT, {
+      candidateId: offer.candidateId,
+      offerId: offer.offerId,
+      offerRevision: offer.offerRevision,
+      authorityRevision: offer.authorityRevision,
+      signature: offer.signature,
+      decision: action === 'NET-028::CTA::001' ? 'CLAIM' : 'DECLINE',
+    });
+  }
+  if (
+    admission?.formId === 'NET-027' &&
+    (action === 'NET-027::CTA::003' || action === 'NET-027::CTA::004')
+  ) {
+    const proposal = admission.proposalOrNull ?? invalidRecipient();
+    if (action === 'NET-027::CTA::003' && !admission.canAccept) invalidRecipient();
+    return command(DECIDE_IMPORT, {
+      ownerClaimReceiptId: admission.ownerProvenance.ownerClaimReceiptId,
+      admissionBatchId: admission.admissionBatchId,
+      proposalRevision: proposal.proposalRevision,
+      proposalChecksum: proposal.proposalChecksum,
+      expectedCampaignRevision: admission.campaignRevision,
+      decision: action === 'NET-027::CTA::003' ? 'ACCEPT' : 'DECLINE',
+    });
+  }
+  const lobby = admission?.lobbyOrNull;
+  if (
+    !lobby ||
+    lobby.campaignStarted ||
+    !lobby.includedCampaignCharacterIds.length ||
+    action !== (lobby.ready ? 'NET-006::CTA::004' : 'NET-006::CTA::003')
+  )
+    invalidRecipient();
+  return command(READY_IMPORT, {
+    expectedLobbySnapshotRevision: lobby.lobbySnapshotRevision,
+    ready: !lobby.ready,
+  });
 }
 export function importIntentValue(value: unknown): ImportIntent {
   const kind = (value as Record<string, unknown>)['kind'];

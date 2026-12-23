@@ -14,6 +14,7 @@ import {
 } from './campaign-admission-proposal.js';
 import {
   campaignLobbyOwnerObservationValue,
+  campaignLobbyProfileObservationValue,
   type CampaignLobbyOwnerObservation,
 } from './campaign-lobby-presentation.js';
 import { wireCodecPrimitives as w } from './wire-codec.js';
@@ -94,11 +95,9 @@ export interface ImportedOwnerAdmission {
   readonly lobbyOrNull: CampaignLobbyOwnerObservation | null;
   readonly groupLabels: readonly AdmissionGroupLabel[];
   readonly itemLabels: readonly { itemTypeId: string; name: string }[];
-  readonly signedReturnContextOrNull: {
-    returnMode: 'REMOTE_PLAYER';
-    returnFormId: 'APP-002';
-    handoffIdOrNull: null;
-  };
+  readonly signedReturnContextOrNull:
+    | { returnMode: 'REMOTE_PLAYER'; returnFormId: 'APP-002'; handoffIdOrNull: null }
+    | { returnMode: 'LOCAL_HANDOFF'; returnFormId: 'PLY-030'; handoffIdOrNull: string };
 }
 function same(value: unknown, expected: unknown, path: string) {
   if (!admissionJsonEqual(value, expected)) r.invalid(path, 'matching imported admission', null);
@@ -227,6 +226,12 @@ export function importedPlayerDecisionReceiptValue(value: unknown): ImportedPlay
   return r.validated(x);
 }
 export function importedOwnerAdmissionValue(value: unknown): ImportedOwnerAdmission {
+  return ownerAdmission(value, false);
+}
+export function localImportedOwnerAdmissionValue(value: unknown): ImportedOwnerAdmission {
+  return ownerAdmission(value, true);
+}
+function ownerAdmission(value: unknown, local: boolean): ImportedOwnerAdmission {
   const row = r.exact(
     value,
     'formId campaignId admissionBatchId campaignCharacterId requestIdOrNull reviewRevisionOrNull reviewCopyIdOrNull admissionOrigin ownerProvenance campaignRevision proposalOrNull gmDecision playerDecisionOrNull lobbyOrNull groupLabels itemLabels signedReturnContextOrNull canAccept result gmReasonOrNull decisionReceiptId capacityRecheck controllerDeviceRecheck',
@@ -241,11 +246,15 @@ export function importedOwnerAdmissionValue(value: unknown): ImportedOwnerAdmiss
     same(row[key], null, '$.' + key);
   r.integer(row['campaignRevision'], '$.campaignRevision', 1);
   same(row['admissionOrigin'], 'MASTER_IMPORT', '$.origin');
-  same(
+  const context = r.exact(
     row['signedReturnContextOrNull'],
-    { returnMode: 'REMOTE_PLAYER', returnFormId: 'APP-002', handoffIdOrNull: null },
+    'returnMode returnFormId handoffIdOrNull',
     '$.return',
   );
+  same(context['returnMode'], local ? 'LOCAL_HANDOFF' : 'REMOTE_PLAYER', '$.returnMode');
+  same(context['returnFormId'], local ? 'PLY-030' : 'APP-002', '$.returnFormId');
+  if (local) r.uuid(context['handoffIdOrNull'], '$.handoffIdOrNull');
+  else same(context['handoffIdOrNull'], null, '$.handoffIdOrNull');
   const gm = r.exact(row['gmDecision'], 'decision receiptId reasonOrNull', '$.gmDecision');
   r.uuid(gm['receiptId'], '$.receiptId');
   const groups = admissionGroupLabelsValue(row['groupLabels']);
@@ -366,7 +375,11 @@ export function importedOwnerAdmissionValue(value: unknown): ImportedOwnerAdmiss
           diff.blockers.length ? 'PROPOSED' : 'ACTIVE',
           '$.state',
         );
-        const lobby = campaignLobbyOwnerObservationValue(row['lobbyOrNull']);
+        const lobby = local
+          ? campaignLobbyProfileObservationValue(row['lobbyOrNull'])
+          : campaignLobbyOwnerObservationValue(row['lobbyOrNull']);
+        if (local && lobby.ownCopies.length !== 1)
+          r.invalid('$.lobby.ownCopies', 'only the acknowledged import', null);
         same(lobby.campaignId, row['campaignId'], '$.campaign');
         same(lobby.campaignRevision, row['campaignRevision'], '$.revision');
         same(

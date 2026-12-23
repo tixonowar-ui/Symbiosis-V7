@@ -41,6 +41,11 @@ export interface HostSeatEntry extends HostSeatProfile {
 export interface HostSeatApplicant extends HostSeatProfile {
   readonly requestId: string;
 }
+export interface HostSeatImportApplicant extends HostSeatProfile {
+  readonly candidateId: string;
+  readonly ownerClaimReceiptId: string;
+}
+export type HostSeatImportPhase = 'CLAIM' | 'ADMISSION' | 'GM_RETURN';
 export type HostSeatRecipient =
   | { readonly kind: 'GM' }
   | ({ readonly kind: 'SELECTOR' } & HostSeatProfile)
@@ -102,6 +107,7 @@ export type HostSeatView = JsonObject & { readonly revision: number } & (
         readonly target: HostSeatRecipient;
         readonly decision: HostSeatDecision;
         readonly bindingPhase?: 'SELECTOR' | 'TARGET' | 'GM_RETURN';
+        readonly importPhase?: HostSeatImportPhase;
       }
     | {
         readonly hostSeatView: 'ACTIVE';
@@ -109,8 +115,10 @@ export type HostSeatView = JsonObject & { readonly revision: number } & (
         readonly receiptId: string;
         readonly contextId: string;
         readonly networkScopeIdOrNull: string | null;
+        readonly importHandoffId?: string;
         readonly seats?: readonly HostSeatEntry[];
         readonly applicants?: readonly HostSeatApplicant[];
+        readonly imports?: readonly HostSeatImportApplicant[];
         readonly selectedSourceUuids?: readonly string[];
         readonly terminalResultReadOnly?: true;
       }
@@ -126,6 +134,7 @@ export type HostSeatControlV3Message = {
       readonly deliveryKeyOrNull: string | null;
       readonly supportedWorkflowCommandIds: readonly WorkflowCommandCapabilityId[];
       readonly unacknowledgedCommandIds: readonly string[];
+      readonly pendingImport?: { readonly commandId: string; readonly requestSha256: string };
     }
   | ({ readonly expectedProjectionRevision: number } & (
       | { readonly operation: 'ENTER_SETUP'; readonly deliveryKey: string }
@@ -140,6 +149,7 @@ export type HostSeatControlV3Message = {
       | { readonly operation: 'SELECT_SEAT'; readonly targetSeatId: string }
       | { readonly operation: 'SELECT_FINALS'; readonly selectedSourceUuids: readonly string[] }
       | { readonly operation: 'SELECT_APPLICANT'; readonly selectedRequestId: string }
+      | { readonly operation: 'SELECT_IMPORT'; readonly ownerClaimReceiptId: string }
     ))
 );
 export interface HostSeatAckPayload extends JsonObject {
@@ -227,11 +237,16 @@ export function hostSeatControlValue(value: unknown): HostSeatControlV3Message {
       'SELECT_SEAT',
       'SELECT_FINALS',
       'SELECT_APPLICANT',
+      'SELECT_IMPORT',
     ] as const,
     p + '.operation',
   );
+  const pendingImport =
+    operation === 'RESUME' && Object.hasOwn(wireCodecPrimitives.record(value, p), 'pendingImport');
   const fields = {
-    RESUME: 'deliveryKeyOrNull supportedWorkflowCommandIds unacknowledgedCommandIds',
+    RESUME:
+      'deliveryKeyOrNull supportedWorkflowCommandIds unacknowledgedCommandIds' +
+      (pendingImport ? ' pendingImport' : ''),
     ENTER_SETUP: 'deliveryKey',
     ENTER_BIND_SETUP: 'deliveryKey',
     RESUME_BINDING: 'pendingContinuationId',
@@ -241,6 +256,7 @@ export function hostSeatControlValue(value: unknown): HostSeatControlV3Message {
     SELECT_SEAT: 'targetSeatId',
     SELECT_FINALS: 'selectedSourceUuids',
     SELECT_APPLICANT: 'selectedRequestId',
+    SELECT_IMPORT: 'ownerClaimReceiptId',
   };
   const r = exact(
     value,
@@ -256,6 +272,15 @@ export function hostSeatControlValue(value: unknown): HostSeatControlV3Message {
     integer(r['expectedProjectionRevision'], p + '.expectedProjectionRevision', 0);
   if (operation === 'RESUME') {
     nullable(r['deliveryKeyOrNull'], p + '.deliveryKeyOrNull', digest);
+    if (pendingImport) {
+      const request = exact(r['pendingImport'], 'commandId requestSha256', p + '.pendingImport');
+      uuid(request['commandId'], p + '.pendingImport.commandId');
+      digest(request['requestSha256'], p + '.pendingImport.requestSha256');
+      if (r['deliveryKeyOrNull'] === null) invalid(p, 'import issuer delivery key', null);
+      const ids = list(r['unacknowledgedCommandIds'], p + '.unacknowledgedCommandIds');
+      if (ids.length !== 1 || ids[0] !== request['commandId'])
+        invalid(p, 'the pending import command only', null);
+    }
     for (const field of ['supportedWorkflowCommandIds', 'unacknowledgedCommandIds']) {
       const ids = list(r[field], p + '.' + field).map((id) => text(id, p + '.' + field + '[]'));
       if (
@@ -333,6 +358,9 @@ export function hostSeatViewValue(value: unknown): HostSeatView {
   const hasContinuations = kind === 'MANAGE' && Object.hasOwn(raw, 'continuations');
   const hasBindingSetup = kind === 'SETUP' && Object.hasOwn(raw, 'bindingExisting');
   const hasBindingPhase = kind === 'CURTAIN' && Object.hasOwn(raw, 'bindingPhase');
+  const hasImportPhase = kind === 'CURTAIN' && Object.hasOwn(raw, 'importPhase');
+  const hasImports = kind === 'ACTIVE' && Object.hasOwn(raw, 'imports');
+  const hasImportDelivery = kind === 'ACTIVE' && Object.hasOwn(raw, 'importHandoffId');
   const r = exact(
     value,
     'hostSeatView revision' +
@@ -343,6 +371,9 @@ export function hostSeatViewValue(value: unknown): HostSeatView {
       (hasContinuations ? ' continuations' : '') +
       (hasBindingSetup ? ' bindingExisting' : '') +
       (hasBindingPhase ? ' bindingPhase' : '') +
+      (hasImportPhase ? ' importPhase' : '') +
+      (hasImports ? ' imports' : '') +
+      (hasImportDelivery ? ' importHandoffId' : '') +
       (hasTerminal ? ' terminalResultReadOnly' : '') +
       (hasApplicants ? ' applicants' : ''),
     p,
@@ -431,7 +462,19 @@ export function hostSeatViewValue(value: unknown): HostSeatView {
     text(r['signedReturnContext'], p + '.signedReturnContext');
     const target = recipient(r['target'], p + '.target');
     const ack = decision(r['decision'], p + '.decision');
-    if (hasBindingPhase) {
+    if (hasImportPhase) {
+      const phase = oneOf(
+        r['importPhase'],
+        ['CLAIM', 'ADMISSION', 'GM_RETURN'] as const,
+        p + '.importPhase',
+      );
+      if (
+        hasBindingPhase ||
+        target !== (phase === 'GM_RETURN' ? 'GM' : 'CANDIDATE') ||
+        ack !== (phase === 'GM_RETURN' ? 'RETURN_INITIATOR' : 'ACTIVATE_TARGET')
+      )
+        invalid(p, 'matching imported curtain and recipient', null);
+    } else if (hasBindingPhase) {
       const phase = oneOf(
         r['bindingPhase'],
         ['SELECTOR', 'TARGET', 'GM_RETURN'] as const,
@@ -458,6 +501,30 @@ export function hostSeatViewValue(value: unknown): HostSeatView {
         hasApplicants)
     )
       invalid(p, 'addressed terminal candidate result', null);
+    if (hasImports) {
+      if (role !== 'GM' || hasSeats) invalid(p, 'GM-only local import selection', null);
+      const rows = list(r['imports'], p + '.imports').map((x) => {
+        const path = p + '.imports[]';
+        const item = exact(
+          x,
+          'targetLocalOwnerId targetProfileLabel candidateId ownerClaimReceiptId',
+          path,
+        );
+        profile(item, path);
+        return {
+          candidateId: uuid(item['candidateId'], path + '.candidateId'),
+          receiptId: uuid(item['ownerClaimReceiptId'], path + '.ownerClaimReceiptId'),
+        };
+      });
+      unique(
+        rows.map((x) => x.candidateId),
+        p + '.imports',
+      );
+      unique(
+        rows.map((x) => x.receiptId),
+        p + '.imports',
+      );
+    }
     if (hasApplicants) {
       if (role !== 'GM' || hasSeats) invalid(p, 'GM-only request selection', null);
       const ids = list(r['applicants'], p + '.applicants').map((x) => {
@@ -475,7 +542,11 @@ export function hostSeatViewValue(value: unknown): HostSeatView {
     uuid(r['receiptId'], p + '.receiptId');
     uuid(r['contextId'], p + '.contextId');
     const scope = nullable(r['networkScopeIdOrNull'], p + '.networkScopeIdOrNull', uuid);
-    if ((role === 'GM' && scope !== null) || (role === 'PLAYER' && scope === null))
+    if (hasImportDelivery) {
+      uuid(r['importHandoffId'], p + '.importHandoffId');
+      if (role === 'GM' || scope !== null || hasSelection || hasTerminal)
+        invalid(p, 'a local import recipient without an application scope', null);
+    } else if ((role === 'GM' && scope !== null) || (role === 'PLAYER' && scope === null))
       invalid(p, 'matching active scope', null);
   }
   return validated(r);

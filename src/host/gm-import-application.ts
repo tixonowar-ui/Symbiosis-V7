@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { assertImportRecipient, listImportRecipients } from './import-peer.js';
+import { isLocalImportAddress } from '../shared/import-recipient.js';
 import {
   createImportSourceChallenge,
   verifyImportProof,
@@ -10,6 +12,7 @@ import type Database from 'better-sqlite3';
 import { networkApplicationStorage } from '../persistence/network-local-application.js';
 import {
   createGmImportStore,
+  readLocalImportAddresses,
   GmImportReplayConflict,
   type GmImportAuthority,
   type GmImportCursor,
@@ -101,6 +104,7 @@ export function createGmImportApplication(d: {
   baseline: LocalCharacterExportBaseline;
   preview: GmImportPreview;
   management?: boolean;
+  localOffers?: boolean;
   maxWitnessBytes?: number;
   available: () => boolean;
   panel: (selected: string | null) => JsonObject;
@@ -229,15 +233,19 @@ export function createGmImportApplication(d: {
           const { receipt: _receipt, ...current } = link;
           const recipients =
             link.verified && link.status === 'WAITING'
-              ? listImportRecipients(d.db, authority.campaignId).filter(
-                  (address) =>
-                    !links.some(
-                      (l) =>
-                        l.offer &&
-                        l.status !== 'DECLINE' &&
-                        isDeepStrictEqual(l.offer.address, address),
-                    ),
-                )
+              ? [
+                  ...listImportRecipients(d.db, authority.campaignId).filter(
+                    (address) =>
+                      !links.some(
+                        (l) =>
+                          l.offer &&
+                          l.status !== 'DECLINE' &&
+                          isDeepStrictEqual(l.offer.address, address),
+                      ),
+                  ),
+                  // A rejected admission releases its local profile, while the claim stays in history.
+                  ...(d.localOffers ? readLocalImportAddresses(d.db, authority.campaignId) : []),
+                ]
               : [];
           ownerLink = {
             ...current,
@@ -393,7 +401,7 @@ export function createGmImportApplication(d: {
       },
     };
   }
-  function management(m: WorkflowCommandRequestMessage) {
+  function management(m: WorkflowCommandRequestMessage, localHandoffId?: string) {
     if (!d.management || !isLinkWorkflow(m.workflowCommandId) || m.role !== 'gm') unavailable();
     const a = d.authority();
     const digest = postSaveSha256(canonicalPostSaveJson(m));
@@ -455,7 +463,12 @@ export function createGmImportApplication(d: {
         if (input.kind === 'OFFER') {
           if (!link.recipients.some((recipient) => isDeepStrictEqual(recipient, input.address)))
             unavailable();
+          if (isLocalImportAddress(input.address)) {
+            if (!d.localOffers || !localHandoffId || !d.db.inTransaction) unavailable();
+            return { kind: 'OFFER', address: input.address, handoffId: localHandoffId };
+          }
           assertImportRecipient(d.db, input.address);
+          return { kind: 'OFFER', address: input.address };
         }
         return input;
       },
@@ -531,6 +544,31 @@ export function createGmImportApplication(d: {
     navigation,
     technical,
     command,
+    localOffer(m: WorkflowCommandRequestMessage, handoffId: string) {
+      if (!d.db.inTransaction || m.workflowCommandId !== 'UI-CMD-IMPORT-OWNER-OFFER') unavailable();
+      const { receipt, replayed } = management(m, handoffId);
+      if (replayed) unavailable();
+      const event = store.managementReceipt(m.commandId) ?? unavailable();
+      const offer = event.action;
+      if (
+        offer.kind !== 'OFFER' ||
+        offer.returnMode !== 'LOCAL_HANDOFF' ||
+        offer.handoffIdOrNull !== handoffId
+      )
+        unavailable();
+      // Park the GM cursor on its own panel before the handoff revokes access.
+      // Return to the review queue, when required, uses ordinary GM navigation.
+      const cursor = store.readPanel() ?? unavailable();
+      store.returnToPanel(randomUUID(), cursor.origin?.importId ?? unavailable(), cursor.revision);
+      return {
+        receiptId: receipt.receiptId,
+        candidateId: event.candidateId,
+        offerId: offer.offerId,
+        offerRevision: event.revision,
+        address: offer.address,
+        handoffIdOrNull: handoffId,
+      };
+    },
     open: () => store.readPanel() !== null,
     currentRevisions(childVisible: boolean) {
       const cursor = store.readPanel();

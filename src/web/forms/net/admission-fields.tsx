@@ -6,6 +6,7 @@ import {
   campaignLobbyPlayerProjectionValue,
   campaignPeaceProjectionValue,
   type CampaignLobbyOwnerObservation,
+  type CampaignPeaceProjection,
 } from '@shared/campaign-lobby-presentation.js';
 import { initialCampaignTimeValue, type InitialCampaignTimeInput } from '@shared/campaign-lobby.js';
 import { campaignLobbyGmProjectionValue } from '@shared/campaign-lobby-presentation.js';
@@ -56,6 +57,7 @@ import {
 import type { AdmissionBrowserEdit } from './admission-client.js';
 import {
   importedOwnerAdmissionValue,
+  localImportedOwnerAdmissionValue,
   type ImportedOwnerAdmission,
 } from '@shared/campaign-admission-import.js';
 
@@ -541,12 +543,16 @@ export function AdmissionOwnerFields({
 }
 export function ImportedOwnerFields({
   current,
+  local = false,
   showReview = false,
 }: {
   current: ImportedOwnerAdmission;
+  local?: boolean;
   showReview?: boolean;
 }): ReactElement {
-  const p = importedOwnerAdmissionValue(current),
+  const p = local
+      ? localImportedOwnerAdmissionValue(current)
+      : importedOwnerAdmissionValue(current),
     diff = p.proposalOrNull?.fullCampaignCopyDiffs[0],
     lobby = p.lobbyOrNull;
   if (p.gmDecision.decision === 'REJECT')
@@ -557,6 +563,18 @@ export function ImportedOwnerFields({
       </section>
     );
   if (!diff) throw new Error('Imported admission missing complete diff');
+  if (local && lobby?.peaceOrNull) {
+    const { selectedCopy, peaceOrNull, groupNameOrNull } = lobby;
+    return peaceFields({
+      campaignTimestamp: peaceOrNull.campaignTimestamp,
+      dayPhase: peaceOrNull.dayPhase,
+      groupNameOrNull,
+      location: selectedCopy.location,
+      mechanicalSheet: selectedCopy.sheet,
+      itemLabels: p.itemLabels,
+      groupLabels: p.groupLabels,
+    });
+  }
   return (
     <section aria-label="Допуск импортированной копии">
       {lobby && !showReview ? (
@@ -2211,6 +2229,49 @@ export function CampaignLobbyFields({
   );
 }
 
+function peaceFields(
+  p: Pick<
+    CampaignPeaceProjection,
+    | 'campaignTimestamp'
+    | 'dayPhase'
+    | 'groupNameOrNull'
+    | 'location'
+    | 'mechanicalSheet'
+    | 'itemLabels'
+    | 'groupLabels'
+  > &
+    Partial<Pick<CampaignPeaceProjection, 'technicalSessionAvailable' | 'pendingCommandIdOrNull'>>,
+) {
+  const day = Math.floor(p.campaignTimestamp / 1440) + 1,
+    minute = p.campaignTimestamp % 1440,
+    { currentHp, maxHp } = p.mechanicalSheet.runtime;
+  return (
+    <section aria-label="Мирная сцена персонажа">
+      <h2>Мирная сцена</h2>
+      <p>
+        HP: {currentHp} / {maxHp}. День {day}, {String(Math.floor(minute / 60)).padStart(2, '0')}:
+        {String(minute % 60).padStart(2, '0')} — {p.dayPhase === 'DAY' ? 'день' : 'ночь'}. Часы
+        остановлены.
+      </p>
+      <p>
+        Группа: {p.groupNameOrNull === null ? 'название отсутствует' : p.groupNameOrNull}.
+        Местоположение: {p.location.location}
+        {p.location.subLocationOrNull === null ? '' : ' / ' + p.location.subLocationOrNull}.
+      </p>
+      <p>Маркер на карте не задан. Боевой контекст отсутствует.</p>
+      {p.technicalSessionAvailable === false ? (
+        <p role="status">Связь с мастером потеряна. Показан последний подтверждённый снимок.</p>
+      ) : null}
+      {p.pendingCommandIdOrNull ? (
+        <p role="status">Восстанавливается результат отправленной команды готовности.</p>
+      ) : null}
+      <AdmissionSheet sheet={p.mechanicalSheet} items={p.itemLabels} groups={p.groupLabels} />
+      <h3>Временные эффекты</h3>
+      <p>Временных эффектов нет.</p>
+    </section>
+  );
+}
+
 export function CampaignOwnerFields({
   formId,
   projection,
@@ -2251,36 +2312,7 @@ export function CampaignOwnerFields({
       </section>
     );
   }
-  if (formId === 'PLY-001') {
-    const p = campaignPeaceProjectionValue(projection),
-      day = Math.floor(p.campaignTimestamp / 1440) + 1,
-      minute = p.campaignTimestamp % 1440;
-    return (
-      <section aria-label="Мирная сцена персонажа">
-        <h2>Мирная сцена</h2>
-        <p>
-          HP: {p.currentHP} / {p.maxHP}. День {day},{' '}
-          {String(Math.floor(minute / 60)).padStart(2, '0')}:{String(minute % 60).padStart(2, '0')}{' '}
-          — {p.dayPhase === 'DAY' ? 'день' : 'ночь'}. Часы остановлены.
-        </p>
-        <p>
-          Группа: {p.groupNameOrNull === null ? 'название отсутствует' : p.groupNameOrNull}.
-          Местоположение: {p.location.location}
-          {p.location.subLocationOrNull === null ? '' : ' / ' + p.location.subLocationOrNull}.
-        </p>
-        <p>Маркер на карте не задан. Боевой контекст отсутствует.</p>
-        {p.technicalSessionAvailable ? null : (
-          <p role="status">Связь с мастером потеряна. Показан последний подтверждённый снимок.</p>
-        )}
-        {p.pendingCommandIdOrNull === null ? null : (
-          <p role="status">Восстанавливается результат отправленной команды готовности.</p>
-        )}
-        <AdmissionSheet sheet={p.mechanicalSheet} items={p.itemLabels} groups={p.groupLabels} />
-        <h3>Временные эффекты</h3>
-        <p>Временных эффектов нет.</p>
-      </section>
-    );
-  }
+  if (formId === 'PLY-001') return peaceFields(campaignPeaceProjectionValue(projection));
   const p = campaignLobbyPlayerProjectionValue(projection),
     v = p.lobby;
   return (

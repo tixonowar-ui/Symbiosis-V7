@@ -62,7 +62,7 @@ function registration(p: ImportPeerCurrent) {
 function immutableOffer(p: ImportPeerCurrent) {
   return p.offerOrNull ? fingerprint({ ...p.offerOrNull, receiptOrNull: null }) : null;
 }
-function lobbyBasis(current: ImportPeerCurrent) {
+export function lobbyBasis(current: Pick<ImportPeerCurrent, 'admissionOrNull'>) {
   const lobby = current.admissionOrNull?.lobbyOrNull;
   return (
     lobby && {

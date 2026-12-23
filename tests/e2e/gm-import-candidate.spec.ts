@@ -11,6 +11,7 @@ import {
   networkForm,
 } from '../fixtures/network-admission-browser.js';
 import {
+  createHostLocalBrowserScenario,
   createNetworkBrowserProcess,
   createNetworkBrowserScenario,
   disposeNetworkResources,
@@ -69,6 +70,40 @@ async function downloadFromAuthor(
     metadata: { name },
   });
   return { file, bytes, sourceDeviceId: source.deviceId };
+}
+
+async function publishImportedAdmission(master: Page, reply: { timeout: number }) {
+  const action = (page: Page, key: string) => atlasControl(page, key).click();
+  const label = (page: Page, name: string) => page.getByLabel(name, { exact: true });
+  const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+  await button(master, 'Проверить лист — ' + name).click();
+  await action(master, 'NET-018::CTA::002');
+  await label(master, 'Масса одобрена').check();
+  await label(master, 'Деньги определены').check();
+  await label(master, 'Сумма стартовых денег').fill('42');
+  await label(master, 'Состав имущества подтверждён').check();
+  const unresolved = button(master, 'Исходные неопределённые позиции разобраны');
+  if (await unresolved.count()) await unresolved.click();
+  await button(master, 'Сохранить правки копии').click();
+  await expect(atlasControl(master, 'NET-019::CTA::002')).toBeEnabled(reply);
+  while (await atlasControl(master, 'NET-019::CTA::004').count()) {
+    await action(master, 'NET-019::CTA::004');
+    await master
+      .getByRole('combobox', { name: 'Исходная заявка', exact: true })
+      .selectOption({ index: 1 });
+    await button(master, 'Проверить и сохранить решение по оружию').click();
+    await action(master, 'GM-019::CTA::005');
+    await expect(networkForm(master, 'NET-019')).toBeVisible(reply);
+  }
+  await action(master, 'NET-019::CTA::002');
+  await action(master, 'NET-018::CTA::003');
+  await master.getByRole('combobox', { name: 'Группа', exact: true }).selectOption('START');
+  await label(master, 'Локация').fill('Лагерь');
+  await button(master, 'Сохранить правки копии').click();
+  await action(master, 'NET-020::CTA::002');
+  await action(master, 'NET-018::CTA::004');
+  await expect(networkForm(master, 'NET-021')).toBeVisible(reply);
+  await action(master, 'NET-021::CTA::005');
 }
 
 async function importAdmissionScenario(browser: Browser, accept: boolean) {
@@ -407,34 +442,7 @@ async function importAdmissionScenario(browser: Browser, accept: boolean) {
       await action(master, 'CMP-007::CTA::006');
       await action(master, 'CMP-006::CTA::002');
       await expect(networkForm(master, 'NET-017')).toBeVisible(reply);
-      await button(master, 'Проверить лист — ' + name).click();
-      await action(master, 'NET-018::CTA::002');
-      await label(master, 'Масса одобрена').check();
-      await label(master, 'Деньги определены').check();
-      await label(master, 'Сумма стартовых денег').fill('42');
-      await label(master, 'Состав имущества подтверждён').check();
-      const unresolved = button(master, 'Исходные неопределённые позиции разобраны');
-      if (await unresolved.count()) await unresolved.click();
-      await button(master, 'Сохранить правки копии').click();
-      await expect(atlasControl(master, 'NET-019::CTA::002')).toBeEnabled(reply);
-      while (await atlasControl(master, 'NET-019::CTA::004').count()) {
-        await action(master, 'NET-019::CTA::004');
-        await master
-          .getByRole('combobox', { name: 'Исходная заявка', exact: true })
-          .selectOption({ index: 1 });
-        await button(master, 'Проверить и сохранить решение по оружию').click();
-        await action(master, 'GM-019::CTA::005');
-        await expect(networkForm(master, 'NET-019')).toBeVisible(reply);
-      }
-      await action(master, 'NET-019::CTA::002');
-      await action(master, 'NET-018::CTA::003');
-      await master.getByRole('combobox', { name: 'Группа', exact: true }).selectOption('START');
-      await label(master, 'Локация').fill('Лагерь');
-      await button(master, 'Сохранить правки копии').click();
-      await action(master, 'NET-020::CTA::002');
-      await action(master, 'NET-018::CTA::004');
-      await expect(networkForm(master, 'NET-021')).toBeVisible(reply);
-      await action(master, 'NET-021::CTA::005');
+      await publishImportedAdmission(master, reply);
       await expect(networkForm(owner, 'NET-027')).toBeVisible(reply);
       await expect(
         owner.getByRole('region', { name: 'Допуск импортированной копии' }),
@@ -533,6 +541,540 @@ test('Remote import decline returns to the player menu and frees only the unclai
 }) => {
   test.setTimeout(240_000);
   await importAdmissionScenario(browser, false);
+});
+
+type LocalOutcome = 'accept' | 'decline' | 'decline-admission' | 'gm-reject';
+
+async function localOwnerWire(
+  page: Page,
+  host: Awaited<ReturnType<typeof createHostLocalBrowserScenario>>['host'],
+  outcome: LocalOutcome,
+) {
+  const commands: string[] = [];
+  const acknowledgements: string[] = [];
+  const overlap = { observed: false, released: false };
+  let releaseLookup: (() => Promise<void>) | undefined;
+  const frames: string[] = [];
+  const failures: string[] = [];
+  const lookups: string[] = [];
+  const loss: { receipt?: JsonObject; restart?: Promise<void> } = {};
+  await page.routeWebSocket('**/state', (route) => {
+    const server = route.connectToServer();
+    let interrupted = false;
+    route.onMessage((raw) => {
+      if (interrupted) return;
+      const request = JSON.parse(String(raw)) as JsonObject;
+      if (request['workflowCommandId'] === 'UI-CMD-IMPORTED-OWNER-CLAIM')
+        commands.push(wireText(request, 'commandId'));
+      if (request['workflowCommandId'] === 'UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK')
+        acknowledgements.push(wireText(request, 'commandId'));
+      if (request['pendingImport']) {
+        const lookup = request['pendingImport'] as JsonObject;
+        lookups.push(wireText(lookup, 'commandId'));
+      }
+      if (request['messageType'] === 'protocol.refusal') failures.push('protocol refusal');
+      server.send(raw);
+    });
+    server.onMessage((raw) => {
+      if (interrupted) return;
+      const frame = JSON.parse(String(raw)) as JsonObject;
+      const receipt = frame['receipt'] as JsonObject | undefined;
+      const interrupt =
+        outcome === 'accept'
+          ? commands
+          : outcome === 'decline-admission'
+            ? acknowledgements
+            : outcome === 'gm-reject'
+              ? acknowledgements.slice(1)
+              : [];
+      if (
+        !loss.receipt &&
+        frame['messageType'] === 'command.result' &&
+        receipt &&
+        interrupt.includes(wireText(receipt, 'commandId'))
+      ) {
+        // The authorized command committed, but no byte of the answer reaches the browser.
+        interrupted = true;
+        loss.receipt = receipt;
+        loss.restart = Promise.all([
+          route.close({ code: 1012, reason: 'Lost handoff receipt' }),
+          server.close(),
+          outcome === 'accept' ? host.restart() : Promise.resolve(),
+        ])
+          .then(() => undefined)
+          .catch((error: unknown) => {
+            failures.push(String(error));
+          });
+        return;
+      }
+      if (
+        outcome === 'gm-reject' &&
+        frame['messageType'] === 'command.replay' &&
+        receipt &&
+        wireText(receipt, 'commandId') === acknowledgements[1]
+      ) {
+        // Keep the replay transport open on the server until the *next* connection
+        // has received the private result. The lookup must own no live delivery.
+        route.onClose(() => {
+          overlap.observed = true;
+        });
+        releaseLookup = () => server.close();
+      }
+      if (
+        releaseLookup &&
+        frame['messageType'] === 'projection.snapshot' &&
+        ((frame['presentation'] as JsonObject)['base'] as JsonObject)['formId'] === 'NET-007'
+      ) {
+        void releaseLookup()
+          .then(() => {
+            overlap.released = true;
+          })
+          .catch((error: unknown) => failures.push(String(error)));
+        releaseLookup = undefined;
+      }
+      frames.push(String(raw));
+      route.send(raw);
+    });
+  });
+  return { commands, acknowledgements, frames, failures, lookups, loss, overlap };
+}
+
+async function observeSharedScreen(page: Page) {
+  const errors: string[] = [];
+  page.on('pageerror', () => errors.push('Browser runtime error'));
+  page.on('console', (event) => {
+    if (event.text() === 'overlapping local roles') errors.push(event.text());
+  });
+  // Observe each DOM change, including the turns between two Playwright assertions.
+  await page.addInitScript(`
+    new MutationObserver(() => {
+      const visible = (s) => document.querySelector(s);
+      const gm = visible('[data-atlas-form-id^="GM-"],[data-atlas-form-id^="CHR-04"],[data-atlas-form-id="NET-017"],[data-atlas-form-id="NET-018"],[data-atlas-form-id="NET-021"]');
+      const owner = visible('[data-atlas-form-id="NET-028"],[data-atlas-form-id="NET-027"],[data-atlas-form-id="NET-007"],[data-atlas-form-id="NET-006"]');
+      const curtain = visible('[data-atlas-form-id="PLY-030"]');
+      if ((gm && owner) || (curtain && (gm || owner))) console.error('overlapping local roles');
+    }).observe(document, { subtree: true, childList: true, attributes: true });
+  `);
+  return errors;
+}
+
+async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
+  const resources: (() => Promise<unknown>)[] = [];
+  let failure: unknown;
+  const click = (page: Page, key: string) => atlasControl(page, key).click();
+  const field = (page: Page, label: string) => page.getByLabel(label, { exact: true });
+  const button = (page: Page, label: string) =>
+    page.getByRole('button', { name: label, exact: true });
+  try {
+    const author = await createNetworkBrowserProcess(1);
+    resources.unshift(() => author.close());
+    const authorContext = await browser.newContext();
+    resources.unshift(() => authorContext.close());
+    const source = await authorContext.newPage();
+    const { bytes } = await downloadFromAuthor(source, author);
+    const original = author.inspectOwnerBinding().originalsSha256;
+    const scenario = await createHostLocalBrowserScenario(browser, 0);
+    resources.unshift(() => scenario.close());
+    const { host, master } = scenario;
+    let owner = scenario.participant;
+    expect(author.deviceId).not.toBe(host.deviceId);
+    const timeout = { timeout: host.operationTimeoutMs };
+    const screen = (page: Page, form: string) =>
+      expect(networkForm(page, form)).toBeVisible(timeout);
+    const gmErrors = await observeSharedScreen(master);
+    let ownerErrors = await observeSharedScreen(owner);
+    let wire = await localOwnerWire(owner, host, outcome);
+    const masterFrames: string[] = [];
+    master.on('websocket', (socket) => {
+      if (new URL(socket.url()).pathname === '/state')
+        socket.on('framereceived', ({ payload }) => masterFrames.push(String(payload)));
+    });
+    await createNetworkCampaign(master, host.baseURL);
+    const profile = 'Владелец за общим столом';
+    for (const key of [
+      'CMP-006::CTA::001',
+      'CMP-007::CTA::003',
+      'CMP-008::CTA::001',
+      'CMP-009::CTA::002',
+    ])
+      await click(master, key);
+    await field(master, 'Метка нового профиля').fill(profile);
+    await click(master, 'APP-003::CTA::011');
+    await expect(master.getByText('Выбран профиль:', { exact: false })).toContainText(profile);
+    for (const key of [
+      'APP-003::CTA::005',
+      'CMP-009::CTA::001',
+      'CMP-008::CTA::009',
+      'CMP-007::CTA::004',
+      'GM-001::CTA::001',
+      'GM-002::CTA::006',
+    ])
+      await click(master, key);
+    const ownerBaseline = host.inspectOwnerBinding();
+    expect(ownerBaseline.profiles).toHaveLength(1);
+    await upload(master, 'external.json', bytes);
+    await click(master, 'CHR-044::CTA::001');
+    await click(master, 'CHR-045::CTA::004');
+    await expect(field(master, 'Идентификатор кандидата')).toBeVisible(timeout);
+    const record = host.inspectGmImport().candidates[0]!;
+    expect(record.fileSha256).toBe(createHash('sha256').update(bytes).digest('hex'));
+    await button(source, 'Обновить квитанции').click();
+    await expect(field(source, 'Идентификатор источника')).toHaveValue(author.deviceId, timeout);
+    await field(master, 'Идентификатор источника').fill(author.deviceId);
+    await field(master, 'Отпечаток источника').fill(
+      await field(source, 'Отпечаток источника').inputValue(),
+    );
+    await field(master, 'Я сверил обе установки и отпечатки ключей').check();
+    await click(master, 'CHR-045::CTA::008');
+    await expect(master.getByText(/Ожидается подтверждение автора/u)).toBeVisible(timeout);
+    await field(source, 'Квитанция экспорта').selectOption({ index: 1 });
+    await field(source, 'Адрес хоста').fill(host.baseURL);
+    await field(source, 'Отпечаток хоста').fill(
+      await field(master, 'Отпечаток хоста').inputValue(),
+    );
+    await field(source, 'Кандидат').fill(record.candidateId);
+    await button(source, 'Запросить сведения о проверке').click();
+    await expect(source.getByText(host.deviceId, { exact: true })).toBeVisible(timeout);
+    await field(source, 'Я сверил обе установки и разрешаю проверку этой версии').check();
+    await button(source, 'Подтвердить историю экспорта').click();
+    await expect(master.getByText(/История создания подтверждена/u)).toBeVisible(timeout);
+
+    const forbidden = [
+      'pendingCandidates',
+      'importedReviews',
+      'gmLocalContextId',
+      'masterAuthorityRevision',
+      'canonicalWitnessText',
+      'privateKey',
+      'Network-test-master-secret',
+      'APP-004',
+      'UI-CMD-CHAR-IMPORT-COMMIT',
+      'ownerLink',
+      record.receiptId,
+    ];
+    const privateSheet = [record.candidateId, record.sourceUuid, name, 'localImport'];
+    const offer = async () => {
+      const select = master.getByRole('combobox', { name: 'Получатель', exact: true });
+      const row = select.locator('option').filter({ hasText: profile });
+      await expect(row).toContainText('На этом компьютере', timeout);
+      const option = await row.getAttribute('value');
+      if (!option) throw new Error('No addressed local profile');
+      await select.selectOption(option);
+      await click(master, 'CHR-045::CTA::005');
+      await expect(networkForm(master, 'PLY-030')).toContainText(profile, timeout);
+      await assertPlayerPrivacy(master, [], [...forbidden, ...privateSheet]);
+    };
+    await offer();
+    await owner.goto(host.baseURL);
+    await expect(networkForm(owner, 'PLY-030')).toContainText(profile, timeout);
+    await assertPlayerPrivacy(owner, wire.frames, [...forbidden, ...privateSheet]);
+    const receive = async () => {
+      await click(owner, 'PLY-030::CTA::001');
+      await screen(owner, 'NET-028');
+      await expect(owner.getByText(name, { exact: true })).toBeVisible();
+      await assertPlayerPrivacy(owner, wire.frames, forbidden);
+      expect(host.inspect().requests).toEqual([]);
+      expect(host.inspect().copies).toEqual([]);
+      expect(host.inspectOwnerLink().controllers).toEqual([]);
+    };
+    const returnToMaster = async (target: 'GM-002' | 'NET-017') => {
+      await expect(networkForm(master, 'PLY-030')).toContainText('Мастер', timeout);
+      await expect(networkForm(owner, 'PLY-030')).toContainText('Мастер', timeout);
+      await assertPlayerPrivacy(owner, [], [...forbidden, ...privateSheet, profile]);
+      await click(master, 'PLY-030::CTA::002');
+      await screen(master, target);
+      await expect(networkForm(owner, target)).toHaveCount(0);
+    };
+    let gmMark = masterFrames.length;
+    await receive();
+    if (outcome === 'decline-admission') {
+      expect(wire.acknowledgements).toHaveLength(1);
+      expect(wire.loss.receipt).toBeDefined();
+      const replay = wire.frames
+        .map((raw) => JSON.parse(raw) as JsonObject)
+        .find(
+          (f) =>
+            f['messageType'] === 'command.replay' &&
+            (f['receipt'] as JsonObject)['commandId'] === wire.acknowledgements[0],
+        );
+      expect(replay?.['receipt']).toEqual(wire.loss.receipt);
+    }
+    if (outcome === 'decline') {
+      const firstOffer = host.inspectOwnerLink();
+      const checkpoint = wire.frames.length;
+      await owner.reload();
+      await expect(networkForm(owner, 'PLY-030')).toContainText(profile, timeout);
+      await assertPlayerPrivacy(owner, wire.frames.slice(checkpoint), [
+        ...forbidden,
+        ...privateSheet,
+      ]);
+      expect(host.inspectOwnerLink()).toEqual(firstOffer);
+      await receive();
+      await expect(networkForm(master, 'PLY-030')).toHaveCount(0);
+      const end = masterFrames.length;
+      await owner.close();
+      // The surviving window must recover without a reload or a new connection
+      // initiated by the test. The replacement tab has no session storage.
+      await expect(networkForm(master, 'PLY-030')).toContainText(profile, timeout);
+      await assertPlayerPrivacy(master, masterFrames.slice(end), [...forbidden, ...privateSheet]);
+      expect([...ownerErrors, ...wire.failures, ...wire.commands]).toEqual([]);
+      owner = await scenario.openPage();
+      ownerErrors = await observeSharedScreen(owner);
+      wire = await localOwnerWire(owner, host, outcome);
+      await owner.goto(host.baseURL);
+      await expect(networkForm(owner, 'PLY-030')).toContainText(profile, timeout);
+      await assertPlayerPrivacy(owner, wire.frames, [...forbidden, ...privateSheet]);
+      expect(host.inspectOwnerLink()).toEqual(firstOffer);
+      await click(owner, 'PLY-030::CTA::008');
+      await returnToMaster('GM-002');
+      expect(wire.commands).toEqual([]);
+      expect(host.inspectOwnerLink()).toEqual(firstOffer);
+      await click(master, 'GM-002::CTA::007');
+      await click(master, 'CHR-045::CTA::006');
+      await offer();
+      expect(new Set(host.inspectOwnerLink().offers).size).toBe(2);
+      gmMark = masterFrames.length;
+      await receive();
+    }
+    await assertPlayerPrivacy(master, masterFrames.slice(gmMark), [...forbidden, ...privateSheet]);
+    const ownerMark = wire.frames.length;
+    await click(owner, outcome === 'decline' ? 'NET-028::CTA::002' : 'NET-028::CTA::001');
+    if (outcome === 'accept') {
+      await expect.poll(() => !!wire.loss.receipt, timeout).toBe(true);
+      await wire.loss.restart;
+      await screen(owner, 'PLY-030');
+      expect(wire.lookups).toContain(wire.commands[0]);
+      const replay = wire.frames
+        .map((raw) => JSON.parse(raw) as JsonObject)
+        .find(
+          (f) =>
+            f['messageType'] === 'command.replay' &&
+            (f['receipt'] as JsonObject)['commandId'] === wire.commands[0],
+        );
+      expect(replay?.['receipt']).toEqual(wire.loss.receipt);
+    }
+    await expect(networkForm(owner, 'PLY-030')).toContainText('Мастер', timeout);
+    expect(wire.commands).toHaveLength(1);
+    const link = host.inspectOwnerLink();
+    const claim = link.links[0]!;
+    expect(claim.owner_claim_receipt_id).toBeTruthy();
+    expect(link.controllers).toEqual([]);
+    await assertPlayerPrivacy(owner, wire.frames.slice(ownerMark), [
+      ...forbidden,
+      ...privateSheet,
+      profile,
+    ]);
+    if (outcome === 'decline') {
+      await returnToMaster('GM-002');
+      await expect(atlasControl(master, 'GM-002::CTA::007')).toHaveCount(0);
+      expect(claim).toMatchObject({
+        status: 'DECLINE',
+        reserved_source_uuid: null,
+        admission_batch_id: null,
+        campaign_character_id: null,
+      });
+      expect(host.inspect().copies).toEqual([]);
+    } else {
+      expect(claim.status).toBe('CLAIM');
+      expect(host.inspect().copies).toMatchObject([
+        {
+          campaign_character_id: claim.campaign_character_id,
+          source_uuid: record.sourceUuid,
+          lifecycle_state: 'PROPOSED',
+        },
+      ]);
+      const journal = host.inspectOrdinarySeats().events;
+      await owner.reload();
+      await screen(owner, 'PLY-030');
+      expect(host.inspectOrdinarySeats().events).toEqual(journal);
+      await returnToMaster('NET-017');
+      expect(host.inspectOwnerLink()).toEqual(link);
+      const reason = 'Состав группы пока не согласован';
+      if (outcome === 'gm-reject') {
+        await button(master, 'Проверить лист — ' + name).click();
+        await click(master, 'NET-018::CTA::004');
+        await click(master, 'NET-021::CTA::002');
+        await field(master, 'Причина окончательного отказа').fill(reason);
+        await button(master, 'Сохранить причину').click();
+        await click(master, 'NET-022::CTA::003');
+        await click(master, 'NET-022::CTA::001');
+      } else await publishImportedAdmission(master, timeout);
+      await click(master, 'NET-021::CTA::001');
+      const selector = master.getByRole('combobox', {
+        name: 'Получатель импорта на этом компьютере',
+        exact: true,
+      });
+      await expect(selector).toContainText(profile, timeout);
+      await selector.selectOption(claim.owner_claim_receipt_id);
+      await click(master, 'NET-017::CTA::012');
+      await expect(networkForm(master, 'PLY-030')).toContainText(profile, timeout);
+      await expect(networkForm(owner, 'PLY-030')).toContainText(profile, timeout);
+      await assertPlayerPrivacy(owner, wire.frames.slice(ownerMark), [
+        ...forbidden,
+        ...privateSheet,
+      ]);
+      gmMark = masterFrames.length;
+      await click(owner, 'PLY-030::CTA::001');
+      if (outcome === 'gm-reject') {
+        await screen(owner, 'NET-007');
+        expect(wire.acknowledgements).toHaveLength(2);
+        expect(wire.loss.receipt?.['commandId']).toEqual(wire.acknowledgements[1]);
+        await expect.poll(() => wire.overlap, timeout).toEqual({ observed: true, released: true });
+        const replay = wire.frames
+          .map((raw) => JSON.parse(raw) as JsonObject)
+          .find(
+            (frame) =>
+              frame['messageType'] === 'command.replay' &&
+              (frame['receipt'] as JsonObject)['commandId'] === wire.acknowledgements[1],
+          );
+        expect(replay?.['receipt']).toEqual(wire.loss.receipt);
+        await expect(owner.getByRole('region', { name: 'Решение мастера' })).toContainText(reason);
+        await expect(atlasControl(owner, 'NET-007::CTA::001')).toHaveCount(0);
+        await assertPlayerPrivacy(master, masterFrames.slice(gmMark), [
+          ...forbidden,
+          ...privateSheet,
+          reason,
+        ]);
+        const rejected = host.inspectOwnerLink();
+        expect(rejected.controllers).toEqual([]);
+        expect(rejected.links).toEqual(link.links);
+        await click(owner, 'NET-007::CTA::004');
+        await returnToMaster('NET-017');
+        await expect(atlasControl(master, 'NET-017::CTA::012')).toHaveCount(0);
+        expect(host.inspectOwnerLink()).toEqual(rejected);
+      } else {
+        await screen(owner, 'NET-027');
+        await expect(
+          owner.getByRole('region', { name: 'Допуск импортированной копии' }),
+        ).toContainText('Лагерь');
+        await assertPlayerPrivacy(owner, wire.frames, forbidden);
+        await assertPlayerPrivacy(master, masterFrames.slice(gmMark), [
+          ...forbidden,
+          ...privateSheet,
+          'Лагерь',
+        ]);
+        expect(host.inspectOwnerLink().controllers).toEqual([]);
+        await click(owner, outcome === 'accept' ? 'NET-027::CTA::003' : 'NET-027::CTA::004');
+        const result = outcome === 'accept' ? 'NET-006' : 'NET-007';
+        await screen(owner, result);
+        const decided = host.inspectOwnerLink();
+        const copies = host.inspect().copies;
+        expect(decided.links).toEqual(link.links);
+        await click(owner, result + '::CTA::001');
+        await screen(owner, 'NET-027');
+        await expect(atlasControl(owner, 'NET-027::CTA::003')).toHaveCount(0);
+        await expect(atlasControl(owner, 'NET-027::CTA::004')).toHaveCount(0);
+        await click(owner, outcome === 'accept' ? 'NET-027::CTA::001' : 'NET-027::CTA::002');
+        await screen(owner, result);
+        if (outcome === 'accept') {
+          expect(copies).toMatchObject([
+            { campaign_character_id: claim.campaign_character_id, lifecycle_state: 'ACTIVE' },
+          ]);
+          expect(decided.controllers).toMatchObject([
+            { campaign_character_id: claim.campaign_character_id, owner_device_id: host.deviceId },
+          ]);
+          await click(owner, 'NET-006::CTA::003');
+          await expect(atlasControl(owner, 'NET-006::CTA::004')).toBeEnabled(timeout);
+          await host.restart();
+          await owner.reload();
+          await expect(atlasControl(owner, 'NET-006::CTA::004')).toBeEnabled(timeout);
+          await assertPlayerPrivacy(owner, wire.frames, forbidden);
+          await click(owner, 'NET-006::CTA::005');
+          await click(master, 'PLY-030::CTA::001');
+          await screen(master, 'NET-016');
+          const seatId = wireText(decided.controllers[0] as JsonObject, 'local_controller_seat_id');
+          const transfer = async (action: 'NET-016::CTA::006' | 'PLY-028::CTA::003') => {
+            await master
+              .getByRole('combobox', { name: 'Место для передачи', exact: true })
+              .selectOption(seatId);
+            await click(master, action);
+            await screen(owner, 'PLY-030');
+            await click(owner, 'PLY-030::CTA::001');
+          };
+          // The time change invalidates Ready. A new curtain must address the
+          // admitted seat, without replaying either of the two prior answers.
+          await field(master, 'День календаря').fill('2');
+          await field(master, 'Час').fill('21');
+          await field(master, 'Минута').fill('7');
+          await click(master, 'NET-016::CTA::004');
+          await expect(
+            master.getByText('Устройство ' + host.deviceId + ': не готово.', { exact: false }),
+          ).toBeVisible(timeout);
+          await transfer('NET-016::CTA::006');
+          await screen(owner, 'NET-006');
+          await click(owner, 'NET-006::CTA::003');
+          await expect(atlasControl(owner, 'NET-006::CTA::004')).toBeEnabled(timeout);
+          await click(owner, 'NET-006::CTA::005');
+          await click(master, 'PLY-030::CTA::001');
+          await click(master, 'NET-016::CTA::002');
+          await screen(master, 'GM-001');
+          await click(master, 'GM-001::CTA::012');
+          await click(master, 'PLY-027::CTA::004');
+          await transfer('PLY-028::CTA::003');
+          await screen(owner, 'PLY-001');
+          await expect(owner.getByRole('region', { name: 'Мирная сцена персонажа' })).toContainText(
+            'День 2, 21:07',
+          );
+          await assertPlayerPrivacy(owner, wire.frames, forbidden);
+          await click(owner, 'PLY-001::CTA::015');
+          await click(owner, 'PLY-027::CTA::004');
+          await click(owner, 'PLY-028::CTA::002');
+          await click(master, 'PLY-030::CTA::001');
+          await screen(master, 'GM-001');
+          expect(wire.commands).toHaveLength(1);
+        } else {
+          expect(decided.controllers).toEqual([]);
+          await click(owner, 'NET-007::CTA::004');
+          await returnToMaster('NET-017');
+        }
+        expect(host.inspectOwnerLink()).toEqual(decided);
+        expect(host.inspect().copies).toEqual(copies);
+      }
+    }
+    await assertPlayerPrivacy(owner, wire.frames, forbidden);
+    expect(await owner.evaluate('Promise.all([indexedDB.databases(), caches.keys()])')).toEqual([
+      [],
+      [],
+    ]);
+    expect(host.inspectOwnerBinding()).toEqual(ownerBaseline);
+    expect(author.inspectOwnerBinding().originalsSha256).toBe(original);
+    expect(host.inspectGmImport().candidates).toEqual([record]);
+    expect(host.inspect().requests).toEqual([]);
+    expect([...gmErrors, ...ownerErrors, ...wire.failures]).toEqual([]);
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    await disposeNetworkResources(resources, failure);
+  }
+}
+
+test('Host-local imported owner reads the GM rejection once and returns without receiving a seat', async ({
+  browser,
+}) => {
+  test.setTimeout(240_000);
+  await localImportScenario(browser, 'gm-reject');
+});
+
+test('Host-local imported owner recovers a lost CLAIM receipt, checks the diff and returns the admitted lobby to the GM', async ({
+  browser,
+}) => {
+  test.setTimeout(900_000);
+  await localImportScenario(browser, 'accept');
+});
+
+test('Host-local imported owner can cancel interrupted delivery, then DECLINE a fresh offer without opening a player library', async ({
+  browser,
+}) => {
+  test.setTimeout(240_000);
+  await localImportScenario(browser, 'decline');
+});
+
+test('Host-local imported owner recovers a lost ACK, declines admission and returns the private result to the initiating GM through PLY-030', async ({
+  browser,
+}) => {
+  test.setTimeout(300_000);
+  await localImportScenario(browser, 'decline-admission');
 });
 
 async function upload(page: Page, filename: string, buffer: Buffer) {

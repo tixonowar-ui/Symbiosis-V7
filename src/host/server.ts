@@ -7659,6 +7659,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
     },
   });
   const gmNetwork: ReturnType<typeof createGmNetworkRuntime> = createGmNetworkRuntime({
+    canOfferLocalImport: (campaign) => hostSeat.canOfferLocalImport(campaign),
     managesHostLocalGm: (scope): boolean => hostSeat.managesGmOrigin(scope),
     enemyCatalog,
     enemyAuthoring,
@@ -7683,6 +7684,10 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
       }),
     listUnassignedBindingFinals: localNetwork.listUnassignedBindingFinals,
     readUnassignedBindingFinal: localNetwork.readUnassignedBindingFinal,
+    imports: {
+      rules: gmNetwork.hostImportRules,
+      offer: gmNetwork.offerToHostSeat,
+    },
     readApplicant: (origin, id) => gmNetwork.hostSeatApplicant(origin, id),
     readScene: (origin) => gmNetwork.hostSeatScene(origin),
     heldNetworkConfiguration: (campaignId) => campaignNetwork.heldNetworkConfiguration(campaignId),
@@ -7826,6 +7831,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
       campaign: connection.campaign,
       network: connection.network,
       trusted: trustedTransport,
+      retryHandoff: () => socket.close(1013, 'Local handoff still in use'),
       supports: (id) => supported.includes(id),
       characterContextId: () => connection.current?.contextId ?? null,
       replayReceipts(role, ids) {

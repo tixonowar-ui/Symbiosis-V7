@@ -5049,6 +5049,7 @@ import type { PresentedLayerForm } from '../shared/wire-v2-protocol.js';
 
 /** Local GM authority and technical QUEUE heads remain separate from campaign birth/checkpoints. */
 export function createGmNetworkRuntime(d: {
+  readonly canOfferLocalImport?: (c: CampaignConnection) => boolean;
   readonly managesHostLocalGm?: (scope: GmRequestReviewScope) => boolean;
   readonly enemyCatalog?: EnemySourceCatalog;
   readonly enemyAuthoring?: EnemyAuthoringSourceCatalog;
@@ -5417,6 +5418,7 @@ export function createGmNetworkRuntime(d: {
     }
     return createGmImportApplication({
       db,
+      localOffers: d.canOfferLocalImport?.(c) === true,
       management:
         readAppliedMigrationVersion(db) >= 30 &&
         Object.values(GM_LINK_COMMANDS).every((id) => c.executableReview?.includes(id)),
@@ -5834,7 +5836,7 @@ export function createGmNetworkRuntime(d: {
           requestIdOrNull: null,
           reviewCopyIdOrNull: null,
           reviewRevisionOrNull: null,
-          returnMode: 'REMOTE_PLAYER',
+          returnMode: state.claim.returnMode,
         });
       }
     }
@@ -7537,6 +7539,12 @@ export function createGmNetworkRuntime(d: {
           }
         : null;
     },
+    hostImportRules: () => admissionService().rules,
+    offerToHostSeat: (
+      c: CampaignConnection,
+      message: Parameters<ReturnType<typeof createGmImportApplication>['localOffer']>[0],
+      id: string,
+    ) => gmImportApplication(c).localOffer(message, id),
     hostSeatApplicant: (origin: HostSeatOrigin, requestId: string) => {
       const own = {
         ownerDeviceId: loadDeviceId(db),
