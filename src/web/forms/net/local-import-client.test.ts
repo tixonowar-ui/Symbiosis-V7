@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { HOST_SEAT_ACK } from '@shared/host-seat.js';
+import { HOST_SEAT_ACK, type HostSeatView } from '@shared/host-seat.js';
 import {
   CLAIM_IMPORT,
   localImportBrowserCommand,
@@ -8,7 +8,7 @@ import {
 } from '@shared/import-recipient.js';
 import { reconnectFingerprint as fingerprint } from '@shared/reconnect-fingerprint.js';
 import type { ProjectionSnapshotV2Message } from '@shared/wire-v2-protocol.js';
-import type { JsonObject } from '@shared/wire-protocol.js';
+import type { JsonObject, WorkflowCommandRequestMessage } from '@shared/wire-protocol.js';
 import {
   connectProjection,
   type ConfirmedProjectionSnapshot,
@@ -132,52 +132,210 @@ function fixture() {
   return { frame, active, snapshot, curtain, localImport };
 }
 
+function neutral(view: HostSeatView): ConfirmedProjectionSnapshot {
+  return {
+    hostSeat: view,
+    formId: 'APP-003',
+    path: '/local/app-003',
+    layers: [],
+    availableActionKeys: [],
+    projection: { hostSeatView: 'WAITING', revision: view.revision },
+    revisions: rev(view.revision),
+    executableWorkflowCommandIds: [HOST_SEAT_ACK],
+  };
+}
+
+function stubOwnerSockets(deviceId: string) {
+  const sockets: OwnerSocket[] = [];
+  class OwnerSocket {
+    static readonly OPEN = 1;
+    readyState = 0;
+    sent: JsonObject[] = [];
+    onopen?: () => void;
+    onclose?: (event: { code: number; reason: string }) => void;
+    onmessage?: (event: { data: string }) => void;
+    constructor() {
+      sockets.push(this);
+    }
+    open() {
+      this.readyState = OwnerSocket.OPEN;
+      this.onopen?.();
+      return this.sent[0]!['requestId'] as string;
+    }
+    close() {
+      this.readyState = 3;
+    }
+    send(text: string) {
+      this.sent.push(JSON.parse(text) as JsonObject);
+    }
+    receive(message: unknown) {
+      this.onmessage?.({ data: JSON.stringify(message) });
+    }
+    reconnect(next: ProjectionSnapshotV2Message, capabilities: readonly string[]) {
+      this.receive({
+        messageType: 'session.reconnect.capabilities',
+        protocolVersion: 2,
+        reconnectRequestId: next.presentation.assignment.correlationId,
+        revisions: next.revisions,
+        executableWorkflowCommandIds: capabilities,
+      });
+      this.receive(next);
+    }
+  }
+  vi.stubGlobal('WebSocket', OwnerSocket);
+  vi.stubGlobal('fetch', () => Promise.resolve(new Response(JSON.stringify({ deviceId }))));
+  return sockets;
+}
+
 afterEach(() => sessionStorage.clear());
 
 describe('host-local imported owner at PLY-030 and NET-028', () => {
+  it('lets a neutral waiting tab recover the cancellation curtain without activating its recipient', async () => {
+    const { curtain, localImport } = fixture();
+    const states: WebClientState[] = [];
+    writeHostDelivery({ kind: 'NEUTRAL' });
+    const sockets = stubOwnerSockets(localImport.address.controllingDeviceId);
+    const client = connectProjection((state) => states.push(state));
+    try {
+      await vi.waitFor(() => expect(sockets).toHaveLength(1));
+      const waiting = sockets[0]!;
+      const id = waiting.open();
+      waiting.reconnect(
+        hostSeatSnapshot(
+          { hostSeatView: 'WAITING', revision: curtain.revision - 1 },
+          id,
+          'RECONNECT',
+        ),
+        [HOST_SEAT_ACK],
+      );
+      expect(states.at(-1)).toMatchObject({
+        kind: 'ready',
+        snapshot: { hostSeat: { hostSeatView: 'WAITING' } },
+      });
+      const actions = ['PLY-030::CTA::001', 'PLY-030::CTA::008'] as const;
+      waiting.receive(hostSeatSnapshot(curtain, randomUUID(), 'HOST_SYSTEM_EVENT', actions));
+      const recovery = sockets[1]!;
+      const resumeId = recovery.open();
+      expect(recovery.sent[0]).toMatchObject({
+        operation: 'RESUME',
+        deliveryKeyOrNull: null,
+        unacknowledgedCommandIds: [],
+      });
+      recovery.reconnect(hostSeatSnapshot(curtain, resumeId, 'RECONNECT', actions), [
+        HOST_SEAT_ACK,
+      ]);
+      expect(states.at(-1)).toMatchObject({
+        kind: 'ready',
+        snapshot: {
+          hostSeat: curtain,
+          layers: [{ formId: 'PLY-030', availableActionKeys: actions }],
+        },
+      });
+      expect(readHostDelivery()).toEqual({ kind: 'NEUTRAL' });
+      expect(sockets.every((s) => s.sent.length === 1)).toBe(true);
+      expect(JSON.stringify(states)).not.toContain(localImport.offer.candidateId);
+    } finally {
+      client.disconnect();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(['CLAIM', 'ADMISSION', 'PLAYER'] as const)(
+    'restores an interrupted %s ACK before publishing any projection and retains the grant through a busy socket',
+    async (phase) => {
+      const { curtain, localImport, frame, active } = fixture();
+      const { controllingDeviceId, controllerSeat } = localImport.address;
+      const pending = hostAckDelivery(
+        phase === 'PLAYER'
+          ? {
+              hostSeatView: 'CURTAIN',
+              revision: curtain.revision,
+              handoffId: curtain.handoffId,
+              decision: 'ACTIVATE_TARGET',
+              signedReturnContext: curtain.signedReturnContext,
+              target: { ...curtain.target, kind: 'PLAYER', localControllerSeatId: controllerSeat },
+            }
+          : { ...curtain, importPhase: phase },
+        rev(curtain.revision),
+        randomUUID(),
+      );
+      writeHostDelivery(pending);
+      const states: WebClientState[] = [];
+      const sockets = stubOwnerSockets(controllingDeviceId);
+      const client = connectProjection((state) => states.push(state));
+      try {
+        await vi.waitFor(() => expect(sockets).toHaveLength(1));
+        const probe = sockets[0]!;
+        probe.open();
+        const commandId = pending.request.commandId;
+        const receiptId = active.receiptId;
+        const receipt = {
+          commandId,
+          receiptId,
+          revisions: rev(curtain.revision + 1),
+          result: { receiptId, handoffId: curtain.handoffId, decision: curtain.decision },
+        };
+        expect(probe.sent[0]).toMatchObject({
+          operation: 'RESUME',
+          deliveryKeyOrNull: pending.key,
+          unacknowledgedCommandIds: [commandId],
+        });
+        probe.receive({
+          messageType: 'command.replay',
+          protocolVersion: 1,
+          lifecycleState: 'IDEMPOTENT_REPLAY',
+          receipt,
+        });
+        const grant = hostAckReceipt(pending, receipt);
+        expect(readHostDelivery()).toEqual(grant);
+        const resume = {
+          operation: 'RESUME',
+          deliveryKeyOrNull: pending.key,
+          unacknowledgedCommandIds: [],
+        };
+        const blocked = sockets[1]!;
+        blocked.open();
+        expect(blocked.sent[0]).toMatchObject(resume);
+        vi.useFakeTimers();
+        blocked.close();
+        blocked.onclose?.({ code: 1013, reason: 'Seat in use' });
+        expect(states.at(-1)).toMatchObject({ kind: 'disconnected', code: 1013, snapshot: null });
+        expect(readHostDelivery()).toEqual(grant);
+        await vi.advanceTimersByTimeAsync(1_000);
+        const retry = sockets[2]!;
+        const correlationId = retry.open();
+        expect(retry.sent[0]).toMatchObject(resume);
+        expect(states.some((s) => s.kind === 'ready')).toBe(false);
+        expect(sockets.every((s) => s.sent.length === 1)).toBe(true);
+        if (phase === 'CLAIM') {
+          retry.reconnect(
+            {
+              ...frame,
+              presentation: {
+                ...frame.presentation,
+                assignment: { correlationId, reason: 'RECONNECT' },
+                layers: [hostSeatLayer('PLY-029', active, [])],
+              },
+            },
+            caps,
+          );
+          expect(states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { hostSeat: active } });
+          expect(states.filter((s) => s.kind === 'ready')).toHaveLength(1);
+        }
+      } finally {
+        client.disconnect();
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it.each(['confirmed', 'absent', 'missing replay', 'forged digest'] as const)(
     'retires NET-028 before writing to the wire and resolves an interrupted command on reload (%s)',
     async (outcome) => {
       const { frame, active, curtain, localImport } = fixture();
-      const { controllingDeviceId: deviceId } = localImport.address;
-      const sockets: OwnerSocket[] = [];
+      const sockets = stubOwnerSockets(localImport.address.controllingDeviceId);
       const states: WebClientState[] = [];
-      class OwnerSocket {
-        static readonly OPEN = 1;
-        readyState = 0;
-        sent: JsonObject[] = [];
-        onopen?: () => void;
-        onmessage?: (event: { data: string }) => void;
-        constructor() {
-          sockets.push(this);
-        }
-        open() {
-          this.readyState = OwnerSocket.OPEN;
-          this.onopen?.();
-          return this.sent[0]!['requestId'] as string;
-        }
-        close() {
-          this.readyState = 3;
-        }
-        send(text: string) {
-          this.sent.push(JSON.parse(text) as JsonObject);
-        }
-        receive(message: unknown) {
-          this.onmessage?.({ data: JSON.stringify(message) });
-        }
-        reconnect(next: ProjectionSnapshotV2Message, capabilities: readonly string[]) {
-          this.receive({
-            messageType: 'session.reconnect.capabilities',
-            protocolVersion: 2,
-            reconnectRequestId: next.presentation.assignment.correlationId,
-            revisions: next.revisions,
-            executableWorkflowCommandIds: capabilities,
-          });
-          this.receive(next);
-        }
-      }
-      vi.stubGlobal('WebSocket', OwnerSocket);
-      vi.stubGlobal('fetch', () => Promise.resolve(new Response(JSON.stringify({ deviceId }))));
       const key = 'b'.repeat(64);
       writeHostDelivery({
         kind: 'ACTIVE',
@@ -386,6 +544,7 @@ describe('host-local imported owner at PLY-030 and NET-028', () => {
     ).toBe(true);
     for (const recipient of [
       undefined,
+      { ...active, revision: active.revision + 1 },
       { ...active, target: { ...curtain.target, targetLocalOwnerId: randomUUID() } },
       { ...active, receiptId: randomUUID() },
       { ...active, importHandoffId: randomUUID() },
@@ -393,6 +552,14 @@ describe('host-local imported owner at PLY-030 and NET-028', () => {
       { ...active, networkScopeIdOrNull: randomUUID() },
     ])
       expect(() => decodeLocalImportPresentation(frame, caps, recipient)).toThrow();
+    for (const field of [
+      'stateRevision',
+      'projectionRevision',
+      'actorVisibilityRevision',
+    ] as const) {
+      const revisions = { ...frame.revisions, [field]: active.revision - 1 };
+      expect(() => decodeLocalImportPresentation({ ...frame, revisions }, caps, active)).toThrow();
+    }
     for (const extra of ['gmLocalContextId', 'importedRecipient', 'networkScopeId', 'ownerLink']) {
       const bad = structuredClone(frame);
       Object.assign(bad.presentation.base.roleFilteredPayload, { [extra]: randomUUID() });
@@ -402,6 +569,88 @@ describe('host-local imported owner at PLY-030 and NET-028', () => {
       decodeLocalImportPresentation(frame, [...caps, 'UI-CMD-CHAR-IMPORT-COMMIT'], active),
     ).toThrow();
     expect(() => decodeLocalImportPresentation(frame, [HOST_SEAT_ACK], active)).toThrow();
+  });
+
+  it('pins the setup issuer from the original OFFER replay and permits a later neutral GM return', () => {
+    const { curtain, localImport } = fixture();
+    const { address } = localImport;
+    const source: ConfirmedProjectionSnapshot = {
+      formId: 'CHR-045',
+      path: '',
+      layers: [],
+      hostSetupGm: true,
+      revisions: rev(72),
+      availableActionKeys: ['CHR-045::CTA::005'],
+      projection: {
+        campaignId: address.campaignId,
+        contextId: randomUUID(),
+        importId: randomUUID(),
+      },
+      executableWorkflowCommandIds: ['UI-CMD-IMPORT-OWNER-OFFER'],
+    };
+    const command: WorkflowCommandRequestMessage = {
+      commandId: randomUUID(),
+      protocolVersion: 1,
+      messageType: 'command.request',
+      role: 'gm',
+      commandKind: 'workflow-command',
+      workflowCommandId: 'UI-CMD-IMPORT-OWNER-OFFER',
+      payload: { selection: { ...address } },
+      expectedRevisions: source.revisions,
+    };
+    const witness = localImportWitness(source, command);
+    expect(witness.issuerRevision).toBeNull();
+    const receipt = {
+      commandId: command.commandId,
+      receiptId: randomUUID(),
+      revisions: rev(curtain.revision - 1),
+      result: { requestSha256: fingerprint(command) },
+    };
+    const replay = {
+      messageType: 'command.replay',
+      protocolVersion: 1,
+      lifecycleState: 'IDEMPOTENT_REPLAY',
+      receipt,
+    };
+    const confirmed = confirmLocalImport(witness, replay);
+    expect(confirmed.issuerRevision).toBe(curtain.revision - 1);
+    expect(confirmLocalImport(confirmed, replay)).toEqual(confirmed);
+    expect(localImportDestination(confirmed, neutral(curtain), curtain)).toBe(true);
+    const gm = {
+      ...curtain,
+      revision: curtain.revision + 3,
+      handoffId: randomUUID(),
+      importPhase: 'GM_RETURN',
+      decision: 'RETURN_INITIATOR',
+      target: { kind: 'GM' },
+    } as const;
+    expect(localImportDestination(witness, neutral(gm), gm)).toBe(false);
+    expect(localImportDestination(confirmed, neutral(gm), gm)).toBe(true);
+    const deferred = {
+      hostSeatView: 'DEFERRED',
+      revision: gm.revision + 1,
+      continuations: [
+        {
+          targetLocalOwnerId: randomUUID(),
+          targetProfileLabel: 'Отложенный профиль',
+          pendingContinuationId: randomUUID(),
+        },
+      ],
+    } as const;
+    expect(localImportDestination(confirmed, neutral(deferred), deferred)).toBe(true);
+    expect(localImportDestination(witness, neutral(deferred), deferred)).toBe(false);
+    const forged = { ...gm, revision: curtain.revision };
+    expect(localImportDestination(confirmed, neutral(forged), forged)).toBe(false);
+    expect(localImportDestination(confirmed, source, gm)).toBe(false);
+    expect(
+      localImportDestination(confirmed, { ...neutral(gm), executableWorkflowCommandIds: caps }, gm),
+    ).toBe(false);
+    expect(() =>
+      confirmLocalImport(confirmed, {
+        ...replay,
+        receipt: { ...receipt, revisions: rev(curtain.revision) },
+      }),
+    ).toThrow();
   });
 
   it.each(['NET-028::CTA::001', 'NET-028::CTA::002'] as const)(
@@ -450,8 +699,10 @@ describe('host-local imported owner at PLY-030 and NET-028', () => {
         decision: 'RETURN_INITIATOR',
         target: { kind: 'GM' },
       } as const;
-      expect(localImportDestination(witness, snapshot, gm)).toBe(false);
-      expect(localImportDestination(witness, snapshot, curtain)).toBe(true);
+      expect(localImportDestination(witness, neutral(gm), gm)).toBe(false);
+      expect(localImportDestination(witness, neutral(curtain), curtain)).toBe(false);
+      const restored = { ...curtain, revision: active.revision + 1, handoffId: randomUUID() };
+      expect(localImportDestination(witness, neutral(restored), restored)).toBe(true);
       const receipt = {
         commandId: request.commandId,
         receiptId: randomUUID(),
@@ -465,8 +716,16 @@ describe('host-local imported owner at PLY-030 and NET-028', () => {
         receipt,
       };
       const confirmed = confirmLocalImport(witness, replay);
-      expect(localImportDestination(confirmed, snapshot, curtain)).toBe(false);
-      expect(localImportDestination(confirmed, snapshot, gm)).toBe(true);
+      expect(localImportDestination(confirmed, neutral(curtain), curtain)).toBe(false);
+      expect(localImportDestination(confirmed, neutral(restored), restored)).toBe(false);
+      expect(localImportDestination(confirmed, neutral(gm), gm)).toBe(true);
+      const later = { ...restored, revision: gm.revision + 2, importPhase: 'ADMISSION' as const };
+      expect(localImportDestination(confirmed, neutral(later), later)).toBe(true);
+      expect(localImportDestination(witness, neutral(later), later)).toBe(false);
+      const anotherClaim = { ...restored, revision: later.revision, handoffId: randomUUID() };
+      expect(localImportDestination(witness, neutral(anotherClaim), anotherClaim)).toBe(false);
+      const stale = { ...gm, revision: active.revision };
+      expect(localImportDestination(confirmed, neutral(stale), stale)).toBe(false);
       for (const changed of [
         { ...receipt, commandId: randomUUID() },
         { ...receipt, receiptId: randomUUID() },

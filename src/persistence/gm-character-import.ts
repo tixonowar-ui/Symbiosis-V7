@@ -15,6 +15,7 @@ import {
 } from '../shared/import-recipient.js';
 import {
   hostLocalProfileHasPendingBinding,
+  hostLocalProfileHasPendingImport,
   readHostImportRecipients,
   readHostLocalProfileScope,
   readHostLocalSeatHandoff,
@@ -778,6 +779,7 @@ function availableSeat(db: Database.Database, address: LocalImportAddress) {
   const { controllingDeviceId: device, controllerSeat: seat } = address;
   if (
     readHostLocalProfileScope(db, device, address.claimingPlayerId, address.campaignId) ||
+    hostLocalProfileHasPendingImport(db, device, address.claimingPlayerId, address.campaignId) ||
     hostLocalProfileHasPendingBinding(db, device, address.claimingPlayerId, address.campaignId)
   )
     return false;

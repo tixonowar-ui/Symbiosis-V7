@@ -449,17 +449,18 @@ function beginImport(
   if (source?.kind !== 'GM' || !c.activeProof || st.setupOrNull) return s.fail('FOREIGN_OWNER');
   const profile = importProfile(imported.address);
   const id = profile.targetLocalOwnerId;
+  const claim = imported.ownerClaimReceiptIdOrNull;
   checkImport(imported, source.origin, profile);
   verifiedProfile(st, profile);
   if (
     h.profileSeats.get(id) !== imported.address.controllerSeat ||
     pendingBinding(h, id, source.origin.campaignId) ||
+    pendingImport(h, id, source.origin.campaignId, claim) ||
     h.scopes.some(
       (row) => row.campaignId === source.origin.campaignId && row.ownerId === id && !row.released,
     )
   )
     return s.fail('FOREIGN_OWNER');
-  const claim = imported.ownerClaimReceiptIdOrNull;
   if (claim === null) {
     if (r.handoffId !== imported.handoffIdOrNull || h.importOffers.has(imported.offerId))
       return s.fail('FOREIGN_OWNER');
@@ -893,7 +894,12 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
     }
     case 'SELECT_PROFILE': {
       const profile = st.profiles.find((p) => p.targetLocalOwnerId === c.targetLocalOwnerId);
-      if (!st.setupOrNull || !profile) return s.fail('FOREIGN_OWNER');
+      if (
+        !st.setupOrNull ||
+        !profile ||
+        pendingImport(h, profile.targetLocalOwnerId, st.setupOrNull.origin.campaignId)
+      )
+        return s.fail('FOREIGN_OWNER');
       next = { ...next, setupOrNull: { ...st.setupOrNull, selectedProfileOrNull: profile } };
       break;
     }
@@ -1007,6 +1013,8 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
       };
       if (c.target.kind !== 'GM') {
         verifiedProfile(st, c.target.profile);
+        if (pendingImport(h, c.target.profile.targetLocalOwnerId, origin.campaignId))
+          return s.fail('FOREIGN_OWNER');
         if (
           st.setupOrNull?.selectedProfileOrNull &&
           !s.same(st.setupOrNull.selectedProfileOrNull, c.target.profile)
@@ -1172,7 +1180,7 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
       if (c.decision !== 'ACTIVATE_TARGET' && c.decision !== 'RETURN_INITIATOR')
         return s.fail('INVALID_INPUT');
       const active = pending.target;
-      h.importAck = pending.importPhase ? r : null;
+      h.importAck = pending.importPhase || active.kind === 'PLAYER' ? r : null;
       if (pending.importPhase === 'ADMISSION') {
         if (active.kind !== 'CANDIDATE' || !active.imported) return s.fail('FOREIGN_OWNER');
         const { imported } = active;
@@ -1320,6 +1328,7 @@ function transition(h: History, c: Command, r: SeatEventReceipt, signature: stri
         !continuation ||
         gm?.kind !== 'GM' ||
         !s.same(gm.origin, c.origin) ||
+        pendingImport(h, continuation.targetLocalOwnerId, c.origin.campaignId) ||
         !s.same(h.bindingOrigins.get(continuation.pendingContinuationId), c.origin)
       )
         return s.fail('FOREIGN_OWNER');
@@ -1626,6 +1635,7 @@ type OwnershipIndex = Pick<
   History,
   | 'state'
   | 'profileSeats'
+  | 'importClaims'
   | 'importAdmissions'
   | 'importIssuers'
   | 'importAck'
@@ -1670,6 +1680,7 @@ function withOwnershipIndex<T>(
       ? s.read(db, device, () => {
           const {
             profileSeats,
+            importClaims,
             importAdmissions,
             importIssuers,
             importAck,
@@ -1683,6 +1694,7 @@ function withOwnershipIndex<T>(
           } = history(db, device);
           return {
             profileSeats,
+            importClaims,
             importAdmissions,
             importIssuers,
             importAck,
@@ -1789,10 +1801,39 @@ export function readHostBindingContinuations(
   const index = ownershipIndex(db, device);
   if (!index) return [];
   return structuredClone(
-    index.state.bindingContinuations.filter((row) =>
-      s.same(index.bindingOrigins.get(row.pendingContinuationId), origin),
+    index.state.bindingContinuations.filter(
+      (row) =>
+        s.same(index.bindingOrigins.get(row.pendingContinuationId), origin) &&
+        !pendingImport(index, row.targetLocalOwnerId, origin.campaignId),
     ),
   );
+}
+/** A GM rejection is still owed to this profile until the addressed NET-007 ACK.
+ * The matching admission delivery itself must be allowed to settle that claim. */
+function pendingImport(
+  index: Pick<History, 'importClaims' | 'importAdmissions'>,
+  profileId: string,
+  campaignId: string,
+  deliveringClaimId: string | null = null,
+) {
+  for (const [claimId, { imported, origin }] of index.importClaims)
+    if (
+      claimId !== deliveringClaimId &&
+      origin.campaignId === campaignId &&
+      imported.address.claimingPlayerId === profileId &&
+      !index.importAdmissions.has(claimId)
+    )
+      return true;
+  return false;
+}
+export function hostLocalProfileHasPendingImport(
+  db: Db,
+  device: string,
+  profileId: string,
+  campaignId: string,
+): boolean {
+  const index = ownershipIndex(db, device);
+  return index !== null && pendingImport(index, profileId, campaignId);
 }
 function pendingBinding(
   index: Pick<History, 'state' | 'bindingOrigins'>,
@@ -1889,12 +1930,16 @@ export function hostLocalCampaignBoundarySafe(db: Db, device: string, campaignId
 function profileCanReenter(
   db: Db,
   device: string,
-  index: Pick<History, 'scopes' | 'state' | 'characters' | 'bindingOrigins'>,
+  index: Pick<
+    History,
+    'scopes' | 'state' | 'characters' | 'bindingOrigins' | 'importClaims' | 'importAdmissions'
+  >,
   profileId: string,
   campaignId: string,
 ) {
   return (
     !pendingBinding(index, profileId, campaignId) &&
+    !pendingImport(index, profileId, campaignId) &&
     hasFinal(db, device, index.characters, profileId) &&
     hostLocalCampaignOperationsSettled(db, device, campaignId, (id) =>
       index.scopes.some(
@@ -2033,6 +2078,7 @@ export function hostLocalProfileReturnedBeforeSubmit(
     !!origin &&
     index.state.active?.kind === 'GM' &&
     s.same(index.state.active.origin, origin) &&
+    !pendingImport(index, ownerId, campaignId) &&
     !index.scopes.some((q) => !q.released && q.ownerId === ownerId && q.campaignId === campaignId)
   );
 }

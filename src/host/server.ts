@@ -7831,6 +7831,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
       campaign: connection.campaign,
       network: connection.network,
       trusted: trustedTransport,
+      retryHandoff: () => socket.close(1013, 'Local handoff still in use'),
       supports: (id) => supported.includes(id),
       characterContextId: () => connection.current?.contextId ?? null,
       replayReceipts(role, ids) {

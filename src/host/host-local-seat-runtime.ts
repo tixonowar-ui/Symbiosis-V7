@@ -66,6 +66,7 @@ import {
   readHostBindingReceiptForSelector,
   hostLocalCampaignBoundarySafe,
   hostLocalProfileCanReenter,
+  hostLocalProfileHasPendingImport,
   readHostLocalCampaignRelease,
   readHostLocalProfileScope,
   readHostLocalTerminalApplicant,
@@ -120,6 +121,7 @@ export interface HostSeatClient {
   readonly campaign: CampaignConnection;
   readonly trusted: () => boolean;
   readonly supports?: (id: WorkflowCommandCapabilityId) => boolean;
+  readonly retryHandoff?: () => void;
   readonly send: (message: LocalNetworkHostMessage) => void;
   readonly revoke: (scope: 'CONNECTION' | 'HANDOFF') => void;
   readonly characterContextId: () => string | null;
@@ -658,6 +660,15 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
   function setup(s: HostLocalSeatHandoff, id: string, reason: RestoreReason) {
     const prep = s.setupOrNull ?? denied();
     const bindingExisting = prep.mode === 'BIND_EXISTING';
+    const profiles = s.profiles.filter(
+      (p) =>
+        !hostLocalProfileHasPendingImport(
+          db,
+          owner(),
+          p.targetLocalOwnerId,
+          prep.origin.campaignId,
+        ),
+    );
     const keys: ActionKey[] = ['APP-003::CTA::010', 'APP-003::CTA::011'];
     if (bindingExisting) {
       if (prep.selectedProfileOrNull) {
@@ -676,7 +687,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       keys.unshift('APP-003::CTA::005');
       if (roster(s, prep.origin).length === 0) keys.push('APP-003::CTA::004');
     }
-    if (s.profiles.length) keys.push('APP-003::CTA::012');
+    if (profiles.length) keys.push('APP-003::CTA::012');
     if (
       prep.selectedProfileOrNull &&
       !readHostLocalOwnedCharacters(db, owner(), prep.selectedProfileOrNull.targetLocalOwnerId)
@@ -694,7 +705,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         hostSeatView: 'SETUP',
         ...(bindingExisting ? { bindingExisting: true as const } : {}),
         revision: s.revision,
-        profiles: s.profiles.map((p) => ({ ...p })),
+        profiles: profiles.map((p) => ({ ...p })),
         selectedProfileOrNull: prep.selectedProfileOrNull && { ...prep.selectedProfileOrNull },
       },
       id,
@@ -1582,9 +1593,40 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     }
     return shown;
   }
+  function liveImportHolder(s: HostLocalSeatHandoff, except: HostSeatClient) {
+    return [...sockets].some(
+      ([client, binding]) =>
+        client !== except &&
+        binding.proof === s.activeProof &&
+        client.trusted() &&
+        !client.network.transportClosed?.(),
+    );
+  }
+  function restoreUnanswered(s: HostLocalSeatHandoff, except: HostSeatClient, id: string) {
+    const t = s.active;
+    if (t?.kind !== 'CANDIDATE' || t.imported?.destinationFormId !== 'NET-028') return denied();
+    restoreHostImportCurtain(
+      db,
+      owner(),
+      {
+        commandId: 'host-import-restore:' + (s.activeReceiptIdOrNull ?? denied()),
+        expectedRevision: s.revision,
+        activeProof: s.activeProof,
+      },
+      () => {
+        safe(t.origin);
+        if (liveImportHolder(s, except)) denied();
+      },
+    );
+    const now = fresh();
+    revoke();
+    broadcast(now, except, id);
+    return now;
+  }
   async function resume(
     c: HostSeatClient,
     m: Extract<HostSeatControlV3Message, { operation: 'RESUME' }>,
+    freshBrowser = false,
   ) {
     if (!enabled || !c.trusted()) return denied();
     const s = fresh(),
@@ -1619,7 +1661,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       );
       assign(c, view);
     }
-    function waitWithoutGrant() {
+    function waitWithoutGrant(keepCurtain = false) {
       b.proof = null;
       b.bindReplayProof = null;
       b.addressed = null;
@@ -1632,7 +1674,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
           m.requestId,
           'RECONNECT',
         ),
-        [],
+        keepCurtain ? [HOST_SEAT_ACK] : [],
       );
     }
     const grant = authority(c);
@@ -1667,67 +1709,65 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         });
       }
     }
+    const id = m.unacknowledgedCommandIds[0];
+    if (
+      b.proof &&
+      key &&
+      id &&
+      !m.pendingImport &&
+      (s.active?.kind === 'PLAYER' || (s.active?.kind === 'CANDIDATE' && s.active.imported))
+    ) {
+      const ack = readHostImportAck(db, owner(), key, id);
+      if (ack && m.unacknowledgedCommandIds.length === 1) {
+        // ACK recovery only answers this lookup. The next socket requests the projection.
+        b.proof = null;
+        b.bindReplayProof = null;
+        c.send({
+          protocolVersion: 1,
+          messageType: 'command.replay',
+          lifecycleState: 'IDEMPOTENT_REPLAY',
+          receipt: {
+            commandId: id,
+            receiptId: ack.receiptId,
+            revisions: hostSeatVector(ack.revision),
+            result: {
+              receiptId: ack.receiptId,
+              handoffId: ack.handoffId,
+              decision: 'ACTIVATE_TARGET',
+            },
+          },
+        });
+        return;
+      }
+      if (importedSeat(s.active)) return waitWithoutGrant(true);
+    }
     if (imports && s.active && importedSeat(s.active)) {
       const t = s.active;
       const claim = t.kind === 'CANDIDATE' && t.imported?.destinationFormId === 'NET-028';
-      const id = m.unacknowledgedCommandIds[0];
-      if (claim && key && key === s.activeProof && id && !m.pendingImport) {
-        const ack = readHostImportAck(db, owner(), key, id);
-        if (ack && m.unacknowledgedCommandIds.length === 1) {
-          // ACK recovery only answers this lookup. The next socket requests the projection.
-          b.proof = null;
-          b.bindReplayProof = null;
-          c.send({
-            protocolVersion: 1,
-            messageType: 'command.replay',
-            lifecycleState: 'IDEMPOTENT_REPLAY',
-            receipt: {
-              commandId: id,
-              receiptId: ack.receiptId,
-              revisions: hostSeatVector(ack.revision),
-              result: {
-                receiptId: ack.receiptId,
-                handoffId: ack.handoffId,
-                decision: 'ACTIVATE_TARGET',
-              },
-            },
-          });
-          return;
-        }
-        return waitWithoutGrant();
-      }
       // Another tab cannot replace the acknowledged recipient of a live delivery.
+      if (liveImportHolder(s, c)) {
+        if (!b.proof) return waitWithoutGrant(true);
+        // A reconnect can overtake close on the previous transport. WAITING
+        // would permanently discard this still valid delivery key.
+        revokeClient(c, b, 'CONNECTION');
+        (c.retryHandoff ?? denied())();
+        return;
+      }
+      // A new browser may arrive after an ACK was committed but its tab
+      // disappeared before the very first private snapshot. A neutral seat
+      // reconnecting during ACK must not preempt the new holder.
       if (
-        [...sockets].some(
-          ([client, binding]) =>
-            client !== c &&
-            binding.proof === s.activeProof &&
-            client.trusted() &&
-            !client.network.transportClosed?.(),
-        )
-      )
-        return waitWithoutGrant();
-      if (claim && s.importDelivered) {
-        restoreHostImportCurtain(
-          db,
-          owner(),
-          {
-            commandId: 'host-import-restore:' + (s.activeReceiptIdOrNull ?? denied()),
-            expectedRevision: s.revision,
-            activeProof: s.activeProof,
-          },
-          () => {
-            safe(t.origin);
-            if (!c.trusted()) denied();
-          },
-        );
-        const now = fresh();
-        revoke();
-        broadcast(now, c, m.requestId);
+        claim &&
+        (s.importDelivered ||
+          (freshBrowser &&
+            !key &&
+            ![...sockets.values()].some((entry) => entry.acknowledgedProof === s.activeProof)))
+      ) {
+        const now = restoreUnanswered(s, c, m.requestId);
         publish(neutral(c, now, m.requestId, 'RECONNECT'), [HOST_SEAT_ACK]);
         return;
       }
-      if (!b.proof || b.proof !== s.activeProof) return waitWithoutGrant();
+      if (!b.proof || b.proof !== s.activeProof) return waitWithoutGrant(true);
       const check = () => {
         licensed(c, s);
         safe(t.origin);
@@ -1914,15 +1954,19 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
           m.messageType === 'campaign.local-context.resume' ||
           m.messageType === 'network.local-context.resume')
       ) {
-        await resume(c, {
-          messageType: 'host.seat.control',
-          protocolVersion: 3,
-          operation: 'RESUME',
-          deliveryKeyOrNull: null,
-          requestId: m.reconnectRequestId,
-          supportedWorkflowCommandIds: m.supportedWorkflowCommandIds,
-          unacknowledgedCommandIds: [],
-        });
+        await resume(
+          c,
+          {
+            messageType: 'host.seat.control',
+            protocolVersion: 3,
+            operation: 'RESUME',
+            deliveryKeyOrNull: null,
+            requestId: m.reconnectRequestId,
+            supportedWorkflowCommandIds: m.supportedWorkflowCommandIds,
+            unacknowledgedCommandIds: [],
+          },
+          m.messageType === 'session.reconnect',
+        );
         return true;
       }
       if (control?.operation === 'RESUME') {
@@ -2819,6 +2863,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     canOfferLocalImport: (campaign: CampaignConnection): boolean => {
       if (!imports || state?.active?.kind !== 'GM' || !state.activeProof || !state.profiles.length)
         return false;
+      if (d.readScene(state.active.origin) !== null) return false;
       for (const [client, b] of sockets)
         if (
           client.campaign === campaign &&
@@ -2851,7 +2896,36 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     deliveryEpoch: () => epoch,
     decorate,
     forget: (c: HostSeatClient) => {
+      const binding = sockets.get(c);
       sockets.delete(c);
+      const proof = binding?.proof;
+      if (
+        !proof ||
+        !state?.importDelivered ||
+        state.active?.kind !== 'CANDIDATE' ||
+        state.active.imported?.destinationFormId !== 'NET-028'
+      )
+        return;
+      // Serialize with the answer. Only the exact delivery which disappeared
+      // may be rearmed, never the GM return already committed in its place.
+      const receipt = state.activeReceiptIdOrNull;
+      frames = frames
+        .then(() => {
+          const current = fresh();
+          if (
+            current.activeProof !== proof ||
+            current.activeReceiptIdOrNull !== receipt ||
+            !current.importDelivered ||
+            liveImportHolder(current, c)
+          )
+            return;
+          restoreUnanswered(current, c, randomUUID());
+        })
+        .catch(() => {
+          // Recovery can lose its safe boundary while the connection closes.
+          // Force a new verified RESUME, without sending any cached projection.
+          for (const client of sockets.keys()) if (client.trusted()) client.retryHandoff?.();
+        });
     },
     mayReadGmArt(gmContextId: string, key: string, checksum?: string) {
       if (state?.active?.kind !== 'GM' || !state.activeProof) return false;

@@ -552,6 +552,8 @@ async function localOwnerWire(
 ) {
   const commands: string[] = [];
   const acknowledgements: string[] = [];
+  const overlap = { observed: false, released: false };
+  let releaseLookup: (() => Promise<void>) | undefined;
   const frames: string[] = [];
   const failures: string[] = [];
   const lookups: string[] = [];
@@ -578,7 +580,13 @@ async function localOwnerWire(
       const frame = JSON.parse(String(raw)) as JsonObject;
       const receipt = frame['receipt'] as JsonObject | undefined;
       const interrupt =
-        outcome === 'accept' ? commands : outcome === 'decline-admission' ? acknowledgements : [];
+        outcome === 'accept'
+          ? commands
+          : outcome === 'decline-admission'
+            ? acknowledgements
+            : outcome === 'gm-reject'
+              ? acknowledgements.slice(1)
+              : [];
       if (
         !loss.receipt &&
         frame['messageType'] === 'command.result' &&
@@ -599,11 +607,36 @@ async function localOwnerWire(
           });
         return;
       }
+      if (
+        outcome === 'gm-reject' &&
+        frame['messageType'] === 'command.replay' &&
+        receipt &&
+        wireText(receipt, 'commandId') === acknowledgements[1]
+      ) {
+        // Keep the replay transport open on the server until the *next* connection
+        // has received the private result. The lookup must own no live delivery.
+        route.onClose(() => {
+          overlap.observed = true;
+        });
+        releaseLookup = () => server.close();
+      }
+      if (
+        releaseLookup &&
+        frame['messageType'] === 'projection.snapshot' &&
+        ((frame['presentation'] as JsonObject)['base'] as JsonObject)['formId'] === 'NET-007'
+      ) {
+        void releaseLookup()
+          .then(() => {
+            overlap.released = true;
+          })
+          .catch((error: unknown) => failures.push(String(error)));
+        releaseLookup = undefined;
+      }
       frames.push(String(raw));
       route.send(raw);
     });
   });
-  return { commands, acknowledgements, frames, failures, lookups, loss };
+  return { commands, acknowledgements, frames, failures, lookups, loss, overlap };
 }
 
 async function observeSharedScreen(page: Page) {
@@ -642,14 +675,15 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
     const original = author.inspectOwnerBinding().originalsSha256;
     const scenario = await createHostLocalBrowserScenario(browser, 0);
     resources.unshift(() => scenario.close());
-    const { host, master, participant: owner } = scenario;
+    const { host, master } = scenario;
+    let owner = scenario.participant;
     expect(author.deviceId).not.toBe(host.deviceId);
     const timeout = { timeout: host.operationTimeoutMs };
     const screen = (page: Page, form: string) =>
       expect(networkForm(page, form)).toBeVisible(timeout);
     const gmErrors = await observeSharedScreen(master);
-    const ownerErrors = await observeSharedScreen(owner);
-    const wire = await localOwnerWire(owner, host, outcome);
+    let ownerErrors = await observeSharedScreen(owner);
+    let wire = await localOwnerWire(owner, host, outcome);
     const masterFrames: string[] = [];
     master.on('websocket', (socket) => {
       if (new URL(socket.url()).pathname === '/state')
@@ -775,6 +809,22 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
         ...privateSheet,
       ]);
       expect(host.inspectOwnerLink()).toEqual(firstOffer);
+      await receive();
+      await expect(networkForm(master, 'PLY-030')).toHaveCount(0);
+      const end = masterFrames.length;
+      await owner.close();
+      // The surviving window must recover without a reload or a new connection
+      // initiated by the test. The replacement tab has no session storage.
+      await expect(networkForm(master, 'PLY-030')).toContainText(profile, timeout);
+      await assertPlayerPrivacy(master, masterFrames.slice(end), [...forbidden, ...privateSheet]);
+      expect([...ownerErrors, ...wire.failures, ...wire.commands]).toEqual([]);
+      owner = await scenario.openPage();
+      ownerErrors = await observeSharedScreen(owner);
+      wire = await localOwnerWire(owner, host, outcome);
+      await owner.goto(host.baseURL);
+      await expect(networkForm(owner, 'PLY-030')).toContainText(profile, timeout);
+      await assertPlayerPrivacy(owner, wire.frames, [...forbidden, ...privateSheet]);
+      expect(host.inspectOwnerLink()).toEqual(firstOffer);
       await click(owner, 'PLY-030::CTA::008');
       await returnToMaster('GM-002');
       expect(wire.commands).toEqual([]);
@@ -867,6 +917,17 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       await click(owner, 'PLY-030::CTA::001');
       if (outcome === 'gm-reject') {
         await screen(owner, 'NET-007');
+        expect(wire.acknowledgements).toHaveLength(2);
+        expect(wire.loss.receipt?.['commandId']).toEqual(wire.acknowledgements[1]);
+        await expect.poll(() => wire.overlap, timeout).toEqual({ observed: true, released: true });
+        const replay = wire.frames
+          .map((raw) => JSON.parse(raw) as JsonObject)
+          .find(
+            (frame) =>
+              frame['messageType'] === 'command.replay' &&
+              (frame['receipt'] as JsonObject)['commandId'] === wire.acknowledgements[1],
+          );
+        expect(replay?.['receipt']).toEqual(wire.loss.receipt);
         await expect(owner.getByRole('region', { name: 'Решение мастера' })).toContainText(reason);
         await expect(atlasControl(owner, 'NET-007::CTA::001')).toHaveCount(0);
         await assertPlayerPrivacy(master, masterFrames.slice(gmMark), [

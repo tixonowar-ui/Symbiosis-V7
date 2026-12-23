@@ -82,6 +82,7 @@ import {
   hostLocalProfileCanReenter,
   hostLocalProfileHasFinal,
   hostLocalProfileHasPendingBinding,
+  hostLocalProfileHasPendingImport,
   readHostLocalCampaignRelease,
   type HostLocalSeatTarget,
 } from './host-local-seat.js';
@@ -660,20 +661,23 @@ it.each(['CANCEL', 'DECLINE', 'GM_REJECT', 'PLAYER_DECLINE', 'ACCEPT'] as const)
       const ack = () => {
         const pending = state().pending!;
         const gm = pending.target.kind === 'GM';
+        const returning =
+          pending.importPhase === 'GM_RETURN' ||
+          (pending.target.kind === 'GM' && pending.target.destinationFormId === 'CMP-009');
         const message = {
           commandId: randomUUID(),
           expectedRevision: state().revision,
           handoffId: pending.handoffId,
           signedReturnContext: pending.signedReturnContext,
           role: gm ? ('gm' as const) : ('player' as const),
-          decision: gm ? ('RETURN_INITIATOR' as const) : ('ACTIVATE_TARGET' as const),
+          decision: returning ? ('RETURN_INITIATOR' as const) : ('ACTIVATE_TARGET' as const),
           recipientProof: sha(randomUUID()),
         };
         expect(() =>
           ackHostLocalSeatHandoff(
             db,
             device,
-            { ...message, decision: gm ? 'ACTIVATE_TARGET' : 'RETURN_INITIATOR' },
+            { ...message, decision: returning ? 'ACTIVATE_TARGET' : 'RETURN_INITIATOR' },
             allow,
           ),
         ).toThrow();
@@ -682,15 +686,39 @@ it.each(['CANCEL', 'DECLINE', 'GM_REJECT', 'PLAYER_DECLINE', 'ACCEPT'] as const)
           receipt,
           replayed: true,
         });
-        expect(readHostImportAck(db, device, message.recipientProof, message.commandId)).toEqual(
-          receipt,
-        );
+        const recovered = readHostImportAck(db, device, message.recipientProof, message.commandId);
+        if (pending.importPhase || pending.target.kind === 'PLAYER')
+          expect(recovered).toEqual(receipt);
+        else expect(recovered).toBeNull();
         expect(readHostImportAck(db, device, sha('other'), message.commandId)).toBeNull();
         return message;
       };
       const origin = storedCampaign(db, device);
       const { campaignId } = origin;
       const profile = { targetLocalOwnerId: randomUUID(), targetProfileLabel: 'Shared name' };
+      const { targetLocalOwnerId } = profile;
+      const isWaiting = () =>
+        hostLocalProfileHasPendingImport(db, device, targetLocalOwnerId, campaignId);
+      const canReenter = () =>
+        hostLocalProfileCanReenter(db, device, targetLocalOwnerId, campaignId);
+      const canResume = () =>
+        hostLocalProfileReturnedBeforeSubmit(db, device, targetLocalOwnerId, campaignId);
+      const ordinary = () =>
+        beginHostLocalSeatHandoff(
+          db,
+          device,
+          {
+            ...mutate(),
+            target: {
+              kind: 'CANDIDATE',
+              profile,
+              origin,
+              networkScopeIdOrNull: null,
+              requestOrNull: null,
+            },
+          },
+          allow,
+        );
       openHostLocalSeatSetup(
         db,
         device,
@@ -699,7 +727,47 @@ it.each(['CANCEL', 'DECLINE', 'GM_REJECT', 'PLAYER_DECLINE', 'ACCEPT'] as const)
       );
       for (const p of [profile, { ...profile, targetLocalOwnerId: randomUUID() }])
         createHostSeatProfile(db, device, { ...mutate(), origin, profile: p }, allow);
-      returnHostSeatSetup(db, device, { ...mutate(), formId: 'CMP-009' }, allow);
+      if (outcome === 'GM_REJECT') {
+        // Establish both a real pre-SUBMIT return and a re-enterable FINAL before the import.
+        selectHostSeatProfile(db, device, { ...mutate(), targetLocalOwnerId }, allow);
+        ordinary();
+        ack();
+        const localCharacterId = randomUUID();
+        const checkpointId = randomUUID();
+        const candidateAckReceiptId = state().candidateAckReceiptIdOrNull!;
+        commitNewLocalCharacterCheckpoint(
+          db,
+          localCharacterId,
+          checkpointId,
+          (create) => create('DRAFT', '{}'),
+          {
+            bindOwnerToDeviceId: device,
+            recordHostLocalBirth: () => {
+              recordHostLocalCharacterBirth(
+                db,
+                device,
+                { ...mutate(), localCharacterId, checkpointId, candidateAckReceiptId },
+                allow,
+              );
+            },
+          },
+        );
+        commitLocalCharacterCheckpoint(db, localCharacterId, checkpointId, (update) =>
+          update(
+            { lifecycleState: 'FINAL' },
+            { stateChanged: true, projectionChanged: true, actorVisibilityChanged: false },
+          ),
+        );
+        beginHostLocalSeatHandoff(
+          db,
+          device,
+          { ...mutate(), target: { kind: 'GM', origin, destinationFormId: 'CMP-009' } },
+          allow,
+        );
+        ack();
+        expect(canReenter()).toBe(true);
+        expect(canResume()).toBe(true);
+      } else returnHostSeatSetup(db, device, { ...mutate(), formId: 'CMP-009' }, allow);
       const [addressed, other] = readHostImportRecipients(db, campaignId);
       expect(addressed).toMatchObject(profile);
       expect(addressed!.localControllerSeatId).not.toBe(other!.localControllerSeatId);
@@ -888,6 +956,7 @@ it.each(['CANCEL', 'DECLINE', 'GM_REJECT', 'PLAYER_DECLINE', 'ACCEPT'] as const)
       ack();
       expect(returnHostImportHandoff(db, device, back, allow).replayed).toBe(true);
       expect(state().active?.kind).toBe('GM');
+      expect(isWaiting()).toBe(outcome !== 'DECLINE');
       if (outcome === 'DECLINE') return;
       const second: HostSeatImport = {
         ...imported,
@@ -902,12 +971,66 @@ it.each(['CANCEL', 'DECLINE', 'GM_REJECT', 'PLAYER_DECLINE', 'ACCEPT'] as const)
         formId: second.destinationFormId === 'NET-007' ? 'NET-007' : 'NET-027',
         decisionReceiptId: gmId,
       });
+      const replacement: HostSeatImport = {
+        ...imported,
+        candidateId: randomUUID(),
+        offerId: randomUUID(),
+        deliveryId: randomUUID(),
+        handoffIdOrNull: randomUUID(),
+      };
+      const offerAgain = () => {
+        recipient.mockReturnValueOnce({
+          ...current,
+          candidateId: replacement.candidateId,
+          offerId: replacement.offerId,
+          handoffIdOrNull: replacement.handoffIdOrNull,
+        });
+        beginHostImportHandoff(db, device, { ...mutate(), imported: replacement }, allow);
+      };
+      if (outcome === 'GM_REJECT') {
+        reopen();
+        const waiting = state();
+        expect(isWaiting()).toBe(true);
+        expect(
+          hostLocalProfileHasPendingImport(db, device, other!.targetLocalOwnerId, campaignId),
+        ).toBe(false);
+        expect(hostLocalProfileHasPendingImport(db, device, targetLocalOwnerId, randomUUID())).toBe(
+          false,
+        );
+        expect(canResume()).toBe(false);
+        expect(canReenter()).toBe(false);
+        expect(ordinary).toThrow();
+        expect(offerAgain).toThrow();
+        expect(() =>
+          db.transaction(() => {
+            openHostLocalSeatSetup(
+              db,
+              device,
+              { ...mutate(), origin, mode: 'BIND_EXISTING', setupProof: sha(randomUUID()) },
+              allow,
+            );
+            expect(() =>
+              selectHostSeatProfile(db, device, { ...mutate(), targetLocalOwnerId }, allow),
+            ).toThrow();
+            selectHostSeatProfile(
+              db,
+              device,
+              { ...mutate(), targetLocalOwnerId: other!.targetLocalOwnerId },
+              allow,
+            );
+            throw new Error('rollback setup probe');
+          })(),
+        ).toThrow('rollback setup probe');
+        expect(state()).toEqual(waiting);
+      }
       beginHostImportHandoff(db, device, next, allow);
       expect(state().pending?.importPhase).toBe('ADMISSION');
       expect(state().pending?.handoffId).not.toBe(imported.handoffIdOrNull);
       reopen();
-      ack();
+      expect(isWaiting()).toBe(true);
+      const admissionAck = ack();
       expect(state().importDelivered).toBe(true);
+      expect(isWaiting()).toBe(false);
       const admissionReceiptId = outcome === 'GM_REJECT' ? gmId : randomUUID();
       if (outcome !== 'ACCEPT') {
         admission.mockReturnValue({ formId: 'NET-007', decisionReceiptId: admissionReceiptId });
@@ -917,6 +1040,21 @@ it.each(['CANCEL', 'DECLINE', 'GM_REJECT', 'PLAYER_DECLINE', 'ACCEPT'] as const)
         returnHostImportHandoff(db, device, { ...mutate(), receipt, admissionReceiptId }, allow);
         ack();
         expect(state().active).toEqual({ kind: 'GM', origin, destinationFormId: 'NET-017' });
+        if (outcome === 'GM_REJECT') {
+          reopen();
+          expect(canResume()).toBe(true);
+          expect(canReenter()).toBe(true);
+          expect(() =>
+            beginHostImportHandoff(
+              db,
+              device,
+              { ...mutate(), imported: { ...second, deliveryId: randomUUID() } },
+              allow,
+            ),
+          ).toThrow();
+          offerAgain();
+          expect(state().pending?.target).toMatchObject({ imported: replacement, profile });
+        }
         return;
       }
       admission.mockReturnValue({ formId: 'NET-006', decisionReceiptId: admissionReceiptId });
@@ -971,6 +1109,20 @@ it.each(['CANCEL', 'DECLINE', 'GM_REJECT', 'PLAYER_DECLINE', 'ACCEPT'] as const)
         allow,
       );
       expect(state().pending?.importPhase).toBeUndefined();
+      ack();
+      beginHostLocalSeatHandoff(db, device, { ...mutate(), target }, allow);
+      const lobbyAck = ack();
+      expect(lobbyAck.handoffId).not.toBe(admissionAck.handoffId);
+      reopen();
+      expect(
+        readHostImportAck(db, device, lobbyAck.recipientProof, lobbyAck.commandId),
+      ).toMatchObject({
+        handoffId: lobbyAck.handoffId,
+        receiptId: state().activeReceiptIdOrNull,
+      });
+      expect(
+        readHostImportAck(db, device, admissionAck.recipientProof, admissionAck.commandId),
+      ).toBeNull();
     } finally {
       vi.restoreAllMocks();
       db.close();

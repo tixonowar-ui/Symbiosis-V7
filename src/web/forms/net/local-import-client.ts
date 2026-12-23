@@ -90,6 +90,9 @@ export function decodeLocalImportPresentation(
         : undefined;
   if (
     message.projectionRole !== 'player' ||
+    message.revisions.stateRevision !== active.revision ||
+    message.revisions.projectionRevision !== active.revision ||
+    message.revisions.actorVisibilityRevision !== active.revision ||
     layers.length ||
     target.kind === 'GM' ||
     target.kind === 'SELECTOR' ||
@@ -260,7 +263,9 @@ export function confirmLocalImport(witness: LocalImportWitness, message: unknown
     (witness.receipt !== null && witness.receipt !== receipt)
   )
     fail();
-  return { ...witness, receipt };
+  // The setup GM has no PLY-029. Its first verified receipt fixes the issuer's
+  // seat revision even if the neutral reconnect pair is lost a second time.
+  return { ...witness, receipt, issuerRevision: r.revisions.projectionRevision };
 }
 
 export function localImportDestination(
@@ -268,10 +273,34 @@ export function localImportDestination(
   next: Snapshot,
   view: HostSeatView | undefined,
 ): boolean {
-  if (view?.hostSeatView === 'WAITING') return true;
   const expected = witness.receipt === null ? witness.previous : witness.next;
-  if (view?.hostSeatView === 'CURTAIN')
-    return !!view.importPhase && expected === curtainState(view.importPhase, view.target);
+  if (
+    view?.hostSeatView === 'WAITING' ||
+    view?.hostSeatView === 'CURTAIN' ||
+    view?.hostSeatView === 'DEFERRED'
+  ) {
+    const issuer = witness.issuerRevision;
+    if (
+      next.formId !== 'APP-003' ||
+      next.projection['hostSeatView'] !== 'WAITING' ||
+      next.projection['revision'] !== view.revision ||
+      next.executableWorkflowCommandIds.some((id) => id !== HOST_SEAT_ACK) ||
+      (witness.receipt !== null && issuer === null) ||
+      (issuer !== null && view.revision <= issuer)
+    )
+      return false;
+    if (view.hostSeatView === 'WAITING') return true;
+    // The first curtain must be the precise addressed result. Another tab may
+    // already have moved past it. Only a verified replay may retire the old
+    // proof at a later public boundary. The new recipient still needs an ACK.
+    if (issuer === null) return false;
+    if (view.revision > issuer + 1) return witness.receipt !== null;
+    return (
+      view.hostSeatView === 'CURTAIN' &&
+      !!view.importPhase &&
+      expected === curtainState(view.importPhase, view.target)
+    );
+  }
   if (next.formId === 'CHR-045') return expected === gmState(next);
   if (view?.hostSeatView !== 'ACTIVE' || !next.projection['localImport']) return false;
   const value = localImportDeliveryValue(next.projection['localImport']);

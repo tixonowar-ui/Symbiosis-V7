@@ -11051,6 +11051,8 @@ export function connectProjection(
     hostDelivery?.kind === 'ACTIVE' || hostDelivery?.kind === 'SETUP'
       ? hostDelivery.pendingImport
       : undefined;
+  const needsAckLookup = (delivery: Extract<HostDelivery, { kind: 'ACK' }>) =>
+    delivery.importPhase !== undefined || delivery.playerHandoff === true;
   const clearPendingBinding = () => {
     if (hostDelivery?.kind !== 'ACTIVE') return;
     const { pendingBinding, ...grant } = hostDelivery;
@@ -13183,7 +13185,7 @@ export function connectProjection(
             message.receipt.commandId === hostDelivery.request.commandId &&
             (hostAckSent ||
               (expectingCapabilities &&
-                hostDelivery.importPhase === 'CLAIM' &&
+                needsAckLookup(hostDelivery) &&
                 message.messageType === 'command.replay'))
           ) {
             try {
@@ -16498,7 +16500,7 @@ export function connectProjection(
               ],
               unacknowledgedCommandIds: lookup
                 ? [lookup.commandId]
-                : hostDelivery.kind === 'ACK' && hostDelivery.importPhase === 'CLAIM'
+                : hostDelivery.kind === 'ACK' && needsAckLookup(hostDelivery)
                   ? [hostDelivery.request.commandId]
                   : hostDelivery.kind === 'ACTIVE' && hostDelivery.pendingBinding
                     ? [hostDelivery.pendingBinding.id]
