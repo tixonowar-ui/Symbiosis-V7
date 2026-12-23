@@ -5655,14 +5655,16 @@ export function createGmNetworkRuntime(d: {
   function receipt(c: CampaignConnection, id: string): CommandReceipt | null {
     return db
       .transaction(() => {
+        const released = finish.releasedReceipt(c, id);
+        if (released) return released;
+        if (
+          c.gmLocalContextId &&
+          ['MENU', 'DRAFT'].includes(readCampaignCreationCursor(db, c.gmLocalContextId).kind)
+        )
+          return null;
         const closedCampaign = finish.terminal(c);
         if (closedCampaign)
           return closedCampaign.receipt.commandId === id ? closedCampaign.receipt : null;
-        if (
-          c.gmLocalContextId &&
-          readCampaignCreationCursor(db, c.gmLocalContextId).kind === 'MENU'
-        )
-          return finish.menuReceipt(c, id);
         const own = scope(c);
         if (c.executableReview?.includes(GM_IMPORT_COMMAND) && hasImportHistory(own)) {
           const imported = gmImportApplication(c).receipt(id);

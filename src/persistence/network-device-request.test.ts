@@ -8,6 +8,8 @@ import { advanceRevisions, commitCampaignCheckpoint, loadCampaignCheckpoint } fr
 import {
   commitCampaignFinish,
   readCampaignFinish,
+  readReleasedFinishReceipt,
+  hasFinishedGmVisit,
   readCampaignFinishPreview,
   readLaterFinishedVisit,
 } from './campaign-finish.js';
@@ -765,7 +767,17 @@ describe('CMP-013 terminal checkpoint and immutable archive', () => {
     expect(reopened.serialize().equals(after)).toBe(true);
     expect(() => returnFinishedCampaignToMenu(reopened, scope, randomUUID(), allow)).toThrow();
     expect(reopened.serialize().equals(after)).toBe(true);
+    const lookup = (id: string) =>
+      readReleasedFinishReceipt(reopened, scope.ownerDeviceId, scope.gmLocalContextId, id);
+    const hasVisit = (contextId: string) =>
+      hasFinishedGmVisit(reopened, scope.ownerDeviceId, contextId);
+    expect(lookup(request.commandId)).toBeNull();
+    expect(hasVisit(scope.gmLocalContextId)).toBe(false);
     const menu = returnFinishedCampaignToMenu(reopened, scope, receipt.archiveId, allow);
+    expect(lookup(request.commandId)).toMatchObject({ scope, receipt, request });
+    expect(lookup(randomUUID())).toBeNull();
+    expect(hasVisit(scope.gmLocalContextId)).toBe(true);
+    expect(hasVisit(randomUUID())).toBe(false);
     expect(readLaterFinishedVisit(reopened, scope)).toBeNull();
     expect(readCampaignCreationCursor(reopened, scope.gmLocalContextId)).toMatchObject({
       kind: 'MENU',

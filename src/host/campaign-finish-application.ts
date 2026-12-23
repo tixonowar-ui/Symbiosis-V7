@@ -10,9 +10,10 @@ import {
 } from '../persistence/campaign-creation.js';
 import {
   commitCampaignFinish,
+  hasCampaignFinishEvidence,
   readCampaignFinish,
   readCampaignFinishPreview,
-  readMenuFinishReceipt,
+  readReleasedFinishReceipt,
 } from '../persistence/campaign-finish.js';
 import { loadDeviceId } from '../persistence/index.js';
 import { hostLocalCampaignOperationsSettled } from '../persistence/host-local-campaign-operations.js';
@@ -133,18 +134,7 @@ export function createCampaignFinishApplication(d: {
     if (!enabled || !c.gmLocalContextId || !c.trusted()) return null;
     // Routing also sees unknown context IDs. Leave those to the normal guarded
     // handler so it can return its typed refusal without trying to open a cursor.
-    if (
-      !db
-        .prepare(
-          `SELECT 1 FROM campaign_private_owner o
-       JOIN campaign c ON c.campaign_id=o.campaign_id
-       LEFT JOIN campaign_finish f ON f.campaign_id=o.campaign_id
-       WHERE o.context_id=? AND (f.campaign_id IS NOT NULL OR c.lifecycle_state='IMMUTABLE_ARCHIVE')
-       LIMIT 1`,
-        )
-        .get(c.gmLocalContextId)
-    )
-      return null;
+    if (!hasCampaignFinishEvidence(db, c.gmLocalContextId)) return null;
     const cursor = readCampaignCreationCursor(db, c.gmLocalContextId);
     if (cursor.kind !== 'QUEUE' || cursor.formId !== 'GM-001') return null;
     const own = d.authority(c);
@@ -283,10 +273,10 @@ export function createCampaignFinishApplication(d: {
     });
     return own;
   }
-  function menuReceipt(c: CampaignConnection, commandId: string) {
+  function releasedReceipt(c: CampaignConnection, commandId: string) {
     if (!enabled || !admitted(c) || !c.trusted() || !c.gmLocalContextId) return null;
-    const saved = readMenuFinishReceipt(db, loadDeviceId(db), c.gmLocalContextId, commandId);
+    const saved = readReleasedFinishReceipt(db, loadDeviceId(db), c.gmLocalContextId, commandId);
     return saved ? confirmation(saved.scope, saved).receipt : null;
   }
-  return { admitted, available, preview, terminal, commit, leave, menuReceipt };
+  return { admitted, available, preview, terminal, commit, leave, releasedReceipt };
 }

@@ -28,6 +28,7 @@ import {
   readHostedCampaignCreationOrigin,
   readCampaignOwnerBinding,
 } from '../persistence/campaign-creation.js';
+import { hasFinishedGmVisit } from '../persistence/campaign-finish.js';
 import { readNpcCalendarContextInTransaction } from '../persistence/campaign-admission-decision.js';
 import { createCampaignAdmissionRules } from './campaign-admission-service.js';
 import { validateMasterSecretVerifier } from './campaign-secret.js';
@@ -500,6 +501,7 @@ interface CreationWizardCapabilities {
   readonly weaponProfileSubmit: boolean;
 }
 interface ConfirmedNavigationContext {
+  readonly finishedGmLocalContextId?: string;
   readonly postSaveScopeId?: string | undefined;
   readonly postSaveReplayCommandId?: string | undefined;
   readonly variantInitializationProof?: VariantInitializationProof | undefined;
@@ -6905,6 +6907,61 @@ export function confirmedHostedContext(
   }
 }
 
+function isCampaignLaunch(message: LocalNetworkClientMessage) {
+  return (
+    message.messageType === 'navigation.form-action' &&
+    message.sourceFormId === 'APP-001' &&
+    message.actionKey === 'APP-001::CTA::002'
+  );
+}
+
+/** A completed visit can reopen its menu and draft, never the GM network handlers.
+ * The neutral home carries its return address only in this socket's shell context. */
+export function finishedGmRoute(
+  database: HostServerConfig['database'],
+  message: LocalNetworkClientMessage,
+  connection: {
+    readonly trusted: boolean;
+    readonly gmLocalContextId: string | null;
+    readonly networkScopeId: string | null;
+    readonly networkContextId: string | null;
+    readonly ordinaryParticipant: boolean;
+    readonly current: Pick<
+      ConfirmedNavigationContext,
+      'formId' | 'contextId' | 'finishedGmLocalContextId'
+    > | null;
+  },
+): string | null {
+  const { current, networkScopeId, networkContextId, ordinaryParticipant } = connection;
+  if (
+    !connection.trusted ||
+    networkScopeId !== null ||
+    networkContextId !== null ||
+    ordinaryParticipant
+  )
+    return null;
+  let id = connection.gmLocalContextId;
+  if (current !== null) {
+    if (
+      id !== null ||
+      current.formId !== 'APP-001' ||
+      current.contextId !== null ||
+      !isCampaignLaunch(message)
+    )
+      return null;
+    id = current.finishedGmLocalContextId ?? null;
+  } else if (message.messageType === 'campaign.local-context.resume') {
+    if (id !== null && id !== message.gmLocalContextId) return null;
+    id = message.gmLocalContextId;
+  }
+  if (id === null) return null;
+  try {
+    return hasFinishedGmVisit(database, loadDeviceId(database), id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 async function handleImportSource(
   socket: WebSocket,
   message: LocalNetworkClientMessage,
@@ -7110,16 +7167,30 @@ async function handleFrame(
       const gmLocalContextId =
         connection.campaign.gmLocalContextId ??
         (message.messageType === 'campaign.local-context.resume' ? message.gmLocalContextId : null);
-      if (
-        confirmedHostedContext(dependencies.database, {
-          gmLocalContextId,
-          networkScopeId: connection.network.networkScopeId,
-          ordinaryParticipant: dependencies.network.ordinaryParticipant(connection.network),
-        })
-      ) {
+      const participation = {
+        networkScopeId: connection.network.networkScopeId,
+        ordinaryParticipant: dependencies.network.ordinaryParticipant(connection.network),
+      };
+      if (confirmedHostedContext(dependencies.database, { gmLocalContextId, ...participation })) {
         if (
           (await handleGmNetworkMessage(socket, message, dependencies, connection)) ||
           (await handleCampaignMessage(socket, message, dependencies, connection))
+        )
+          return true;
+      } else {
+        const finished = finishedGmRoute(dependencies.database, message, {
+          ...participation,
+          gmLocalContextId: connection.campaign.gmLocalContextId,
+          trusted:
+            connection.campaign.trusted() &&
+            !ordinaryOnlySockets.has(socket) &&
+            connection.network.zeroSeatReturn === undefined,
+          networkContextId: connection.network.contextId,
+          current: connection.current,
+        });
+        if (
+          finished !== null &&
+          (await handleCampaignMessage(socket, message, dependencies, connection, finished))
         )
           return true;
       }
@@ -7331,11 +7402,9 @@ async function handleCampaignMessage(
   message: ClientToHostMessage | ClientToHostV2Message | ClientToHostV3Message,
   dependencies: NavigationDependencies,
   connection: ConnectionNavigation,
+  finishedGmLocalContextId: string | null = null,
 ): Promise<boolean> {
-  const launch =
-    message.messageType === 'navigation.form-action' &&
-    message.sourceFormId === 'APP-001' &&
-    message.actionKey === 'APP-001::CTA::002';
+  const launch = isCampaignLaunch(message);
   const command =
     message.messageType === 'command.request' &&
     message.commandKind === 'workflow-command' &&
@@ -7352,7 +7421,7 @@ async function handleCampaignMessage(
   const released = grant?.role === 'GM' && grant.released;
   const shellBase = (): PresentedBaseForm => ({
     availableActionKeys: APP_001_ACTION_KEYS.filter((key) =>
-      released
+      released || finishedGmLocalContextId !== null
         ? key === 'APP-001::CTA::002'
         : key !== 'APP-001::CTA::002' || connection.campaign.trusted(),
     ),
@@ -7393,6 +7462,7 @@ async function handleCampaignMessage(
       },
       exit: () => {
         connection.current = {
+          ...(finishedGmLocalContextId === null ? {} : { finishedGmLocalContextId }),
           contextId: null,
           deviceId: loadDeviceId(dependencies.database),
           entityLocalCharacterId: null,

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Browser, type Page } from '@playwright/test';
 import type { JsonObject } from '../../src/shared/wire-protocol.js';
 import {
   CAMPAIGN_FINISH,
@@ -31,6 +31,7 @@ import {
 import {
   atlasControl,
   createNetworkCampaign,
+  createNetworkCampaignFromMenu,
   networkForm,
 } from '../fixtures/network-admission-browser.js';
 import { createHostLocalBrowserScenario } from '../fixtures/network-application-e2e.js';
@@ -38,6 +39,7 @@ import { createHostLocalBrowserScenario } from '../fixtures/network-application-
 test.use({ channel: 'chrome' });
 type Master = Awaited<ReturnType<typeof createHostLocalBrowserScenario>>['host'];
 const secret = 'Network-test-master-secret';
+const secondSecret = 'Separate-campaign-secret';
 const wrong = 'campaign-finish-wrong-password';
 const finishAction = 'CMP-013::CTA::002';
 const password = (page: Page) => page.getByLabel('Пароль мастера', { exact: true });
@@ -168,11 +170,15 @@ async function admissionPeer(host: Master, campaignId: string) {
 
 async function observeFinish(page: Page, loseCommit: boolean) {
   let committed: JsonObject | undefined;
+  let created: JsonObject | undefined;
+  const views: JsonObject[] = [];
   const replays: JsonObject[] = [],
     requests: string[] = [],
     refusals: string[] = [],
     resumes: string[][] = [];
   let secretLeak = false;
+  const containsSecret = (message: string) =>
+    [secret, wrong, secondSecret].some((value) => message.includes(value));
   function commandId(frame: JsonObject) {
     const id = frame['commandId'];
     if (typeof id !== 'string' || !id) throw new Error('Missing command ID on Finish frame');
@@ -188,16 +194,37 @@ async function observeFinish(page: Page, loseCommit: boolean) {
       if (frame['workflowCommandId'] === CAMPAIGN_FINISH) requests.push(commandId(frame));
       if (frame['messageType'] === 'campaign.local-context.resume') {
         resumes.push(frame['unacknowledgedCommandIds'] as string[]);
-        if (String(message).includes(secret) || String(message).includes(wrong)) secretLeak = true;
+        if (containsSecret(String(message))) secretLeak = true;
       }
       server.send(message);
     });
     server.onMessage((message) => {
       if (cut) return;
       const frame = JSON.parse(String(message)) as JsonObject;
-      if (String(message).includes(secret) || String(message).includes(wrong)) secretLeak = true;
+      if (containsSecret(String(message))) secretLeak = true;
+      if (frame['messageType'] === 'projection.snapshot') {
+        const base = (frame['presentation'] as JsonObject)['base'] as JsonObject;
+        const payload = base['roleFilteredPayload'] as JsonObject;
+        views.push({
+          role: frame['projectionRole'] ?? null,
+          formId: base['formId'] ?? null,
+          hostDeviceId: payload['hostDeviceId'] ?? null,
+          gmLocalContextId: payload['gmLocalContextId'] ?? null,
+          masterAuthorityRevision: payload['masterAuthorityRevision'] ?? null,
+          campaignDraftId: payload['campaignDraftId'] ?? null,
+          campaignId: payload['campaignId'] ?? null,
+          creationReceiptId: payload['creationReceiptId'] ?? null,
+          creationCommandId: payload['creationCommandId'] ?? null,
+        });
+      }
       if (frame['messageType'] === 'command.refusal') refusals.push(commandId(frame));
       const receipt = frame['receipt'] as JsonObject | undefined;
+      if (
+        receipt &&
+        frame['messageType'] === 'command.result' &&
+        (receipt['result'] as JsonObject)['stage'] === 'CAMPAIGN_CREATE'
+      )
+        created = receipt;
       if (
         receipt &&
         (frame['messageType'] === 'command.result' || frame['messageType'] === 'command.replay') &&
@@ -214,19 +241,22 @@ async function observeFinish(page: Page, loseCommit: boolean) {
     });
   });
   return {
+    views,
     requests,
     refusals,
     resumes,
     replays,
     errors,
+    created: () => created,
     committed: () => committed,
     secretLeak: () => secretLeak,
   };
 }
 
-test('GM recovers the exact Finish receipt after a second tab left the archive before restart', async ({
-  browser,
-}) => {
+async function recoverAfterArchiveExit(
+  browser: Browser,
+  destination: 'APP-011' | 'CMP-001' | 'CMP-006',
+) {
   test.setTimeout(180_000);
   const scenario = await createHostLocalBrowserScenario(browser, 0);
   const { host, master } = scenario;
@@ -255,28 +285,100 @@ test('GM recovers the exact Finish receipt after a second tab left the archive b
     const receipt = wire.committed()!;
     const result = campaignArchiveConfirmationValue(receipt['result']);
     await expect(networkForm(sibling, 'CMP-012')).toContainText(result.archiveId, { timeout });
+    const archived = host.inspect();
     await atlasControl(sibling, 'CMP-012::CTA::002').click();
     await expect(networkForm(sibling, 'APP-011')).toBeVisible({ timeout });
+    if (destination === 'CMP-001') {
+      await atlasControl(sibling, 'APP-011::CTA::006').click();
+      await expect(networkForm(sibling, destination)).toBeVisible({ timeout });
+    } else if (destination === 'CMP-006') {
+      await createNetworkCampaignFromMenu(sibling, host.baseURL, secondSecret);
+    }
+    const current = observer.views.at(-1);
+    expect(current).toMatchObject({
+      role: 'gm',
+      formId: destination,
+      hostDeviceId: host.deviceId,
+      gmLocalContextId: result.contextId,
+      masterAuthorityRevision: result.masterAuthorityRevision,
+    });
+    if (destination === 'CMP-001') expect(current?.['campaignDraftId']).toMatch(/.+/u);
+    const before = destination === 'CMP-006' ? host.inspect() : archived;
+    if (destination === 'CMP-006') {
+      const creation = observer.created();
+      if (!creation) throw new Error('Missing second campaign CREATE receipt');
+      const created = creation['result'] as JsonObject;
+      expect(created['campaignId']).not.toBe(result.campaignId);
+      expect(current).toMatchObject({
+        campaignId: created['campaignId'],
+        creationCommandId: creation['commandId'],
+        creationReceiptId: created['creationReceiptId'],
+      });
+      expect(before.campaigns).toMatchObject([
+        { campaign_id: result.campaignId, lifecycle_state: 'IMMUTABLE_ARCHIVE' },
+        { campaign_id: created['campaignId'], lifecycle_state: 'PAUSED' },
+      ]);
+      for (const table of ['campaigns', 'checkpoints', 'copies'] as const)
+        expect(before[table].filter((row) => row['campaign_id'] === result.campaignId)).toEqual(
+          archived[table],
+        );
+    }
     await expect(networkForm(master, 'CMP-012')).toHaveCount(0);
     await expect(networkForm(master, 'APP-011')).toHaveCount(0);
-    const before = host.inspect();
+    await expect(networkForm(master, 'CMP-001')).toHaveCount(0);
+    await expect(networkForm(master, 'CMP-006')).toHaveCount(0);
+    const boundary = wire.views.length;
+    const pid = host.pid;
     await host.restart();
+    expect(host.pid).not.toBe(pid);
     await master.getByRole('button', { name: 'Переподключиться', exact: true }).click({ timeout });
-    await expect(networkForm(master, 'APP-011')).toBeVisible({ timeout });
-    await expect(atlasControl(master, 'APP-011::CTA::006')).toBeEnabled({ timeout });
+    await expect(networkForm(master, destination)).toBeVisible({ timeout });
+    const action = {
+      'APP-011': 'APP-011::CTA::006',
+      'CMP-001': 'CMP-001::CTA::002',
+      'CMP-006': 'CMP-006::CTA::001',
+    }[destination];
+    await expect(atlasControl(master, action)).toBeEnabled({ timeout });
+    // The issuing tab must receive only the sibling's current GM view, even on the wire.
+    // B is independently resumed without A's command before its controls are enabled.
+    expect(wire.views.slice(boundary)).toEqual(
+      destination === 'CMP-006' ? [current, current] : [current],
+    );
+    if (destination === 'CMP-006') expect(wire.resumes.slice(-2)).toEqual([[result.commandId], []]);
     expect(wire.requests).toEqual([result.commandId]);
     expect(wire.resumes).toContainEqual([result.commandId]);
     expect(wire.replays).toEqual([receipt]);
     expect(observer.requests).toEqual([]);
+    expect(observer.replays).toEqual([]);
     expect(wire.secretLeak() || observer.secretLeak()).toBe(false);
     expect([...wire.errors, ...observer.errors, ...wire.refusals]).toEqual([]);
-    expect(host.inspect().checkpoints).toEqual(before.checkpoints);
-    expect(host.inspect().campaigns).toEqual(before.campaigns);
+    const after = host.inspect();
+    expect(after.checkpoints).toEqual(before.checkpoints);
+    expect(after.campaigns).toEqual(before.campaigns);
+    expect(after.copies).toEqual(before.copies);
   } catch (error) {
     failure = error;
   } finally {
     await scenario.close(failure);
   }
+}
+
+test('GM recovers the exact Finish receipt after a second tab left the archive before restart', async ({
+  browser,
+}) => {
+  await recoverAfterArchiveExit(browser, 'APP-011');
+});
+
+test('GM recovers the exact Finish receipt after a second tab opened a campaign draft before restart', async ({
+  browser,
+}) => {
+  await recoverAfterArchiveExit(browser, 'CMP-001');
+});
+
+test('GM recovers the first Finish receipt after a second tab created another campaign before restart', async ({
+  browser,
+}) => {
+  await recoverAfterArchiveExit(browser, 'CMP-006');
 });
 
 test('GM blocks Finish during an admission transfer and recovers one immutable archive after a lost reply and host restart', async ({

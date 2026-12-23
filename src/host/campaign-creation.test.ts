@@ -27,7 +27,7 @@ import {
   createBaselineLineageFixture,
 } from '../../tests/fixtures/baseline-lineage.js';
 import { createCampaignBindManager } from './campaign-bind.js';
-import { confirmedHostedContext } from './server.js';
+import { confirmedHostedContext, finishedGmRoute } from './server.js';
 import { loadProtocolVocabulary } from './protocol-vocabulary.js';
 import {
   createCampaignCreationRuntime,
@@ -340,6 +340,33 @@ async function freePort() {
 }
 
 describe('campaign creation runtime with real SQLite and TCP bind', () => {
+  it('keeps a fresh draft and its cancelled menu behind the ordinary lock', async () => {
+    const h = await setup();
+    const gm = {
+      gmLocalContextId: h.ctx(),
+      trusted: true,
+      networkScopeId: null,
+      networkContextId: null,
+      ordinaryParticipant: false,
+      current: null,
+    };
+    const resume = {
+      messageType: 'campaign.local-context.resume',
+      protocolVersion: 3,
+      gmLocalContextId: h.ctx(),
+      reconnectRequestId: randomUUID(),
+      knownRevisions: zero,
+      supportedWorkflowCommandIds: ['UI-CMD-CAMPAIGN-CREATE'],
+      unacknowledgedCommandIds: [],
+    } as const;
+    expect(h.cursor().kind).toBe('DRAFT');
+    expect(finishedGmRoute(h.db, resume, gm)).toBeNull();
+    await h.nav('CMP-001::CTA::002');
+    expect(h.cursor().kind).toBe('MENU');
+    expect(confirmedHostedContext(h.db, gm)).toBe(false);
+    expect(finishedGmRoute(h.db, resume, gm)).toBeNull();
+  });
+
   it('routes the ordinary lock to the active hosted GM only after campaign creation', async () => {
     const h = await setup();
     const gm = { gmLocalContextId: h.ctx(), networkScopeId: null, ordinaryParticipant: false };

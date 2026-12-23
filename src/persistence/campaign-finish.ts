@@ -330,6 +330,21 @@ export function readCampaignFinishPreview(
   });
 }
 
+/** Routing hint only. Even a damaged archive must still reach verification. */
+export function hasCampaignFinishEvidence(db: Db, gmLocalContextId: string): boolean {
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM campaign_private_owner o
+       JOIN campaign c ON c.campaign_id=o.campaign_id
+       LEFT JOIN campaign_finish f ON f.campaign_id=o.campaign_id
+       WHERE o.context_id=? AND (f.campaign_id IS NOT NULL OR c.lifecycle_state='IMMUTABLE_ARCHIVE')
+       LIMIT 1`,
+      )
+      .get(gmLocalContextId) !== undefined
+  );
+}
+
 /** Startup and APP-011 have no pending GM command. They still verify the whole seal
  * and historical owner without selecting an active profile on someone else's behalf. */
 export function verifiedCampaignFinish(
@@ -411,33 +426,59 @@ export function verifiedCampaignFinish(
 /** A physical seat can still refer to A when its GM created and completed B
  * without binding another player. Only a later signed visit of that same GM
  * can justify the native menu. Timestamps and SQL row order are not authority. */
-export function readLaterFinishedVisit(db: Db, previous: Scope) {
-  return s.read(db, previous.ownerDeviceId, () => {
-    const activeContext = readActiveLocalGmContext(db, previous.ownerDeviceId);
-    if (activeContext?.gmLocalContextId !== previous.gmLocalContextId) return null;
-    const cursor = readCampaignCreationCursor(db, previous.gmLocalContextId);
+function latestFinishedVisit(
+  db: Db,
+  ownerDeviceId: string,
+  gmLocalContextId: string,
+  previousCampaignId?: string,
+) {
+  if (!db.prepare('SELECT 1 FROM schema_migration WHERE version=31').get()) return null;
+  return s.read(db, ownerDeviceId, () => {
+    const activeContext = readActiveLocalGmContext(db, ownerDeviceId);
+    if (activeContext?.gmLocalContextId !== gmLocalContextId) return null;
+    const cursor = readCampaignCreationCursor(db, gmLocalContextId);
     if (cursor.kind !== 'MENU' && cursor.kind !== 'DRAFT') return null;
-    const first = verifiedCampaignFinish(db, previous);
-    if (!first) return null;
     const rows = db
       .prepare<[string], { campaign_id: string }>(
         'SELECT campaign_id FROM campaign_private_owner WHERE context_id=?',
       )
-      .all(previous.gmLocalContextId);
-    let latest = first;
-    const seen = new Set([first.contextProjectionRevision]);
+      .all(gmLocalContextId);
+    let latest: ReturnType<typeof verifiedCampaignFinish> = null;
+    let previousFound = previousCampaignId === undefined;
+    const seen = new Set<number>();
     for (const { campaign_id: campaignId } of rows) {
-      if (campaignId === previous.campaignId) continue;
-      const saved = verifiedCampaignFinish(db, { ...previous, campaignId });
+      const saved = verifiedCampaignFinish(db, { ownerDeviceId, gmLocalContextId, campaignId });
       if (!saved) continue;
+      if (campaignId === previousCampaignId) previousFound = true;
       if (seen.has(saved.contextProjectionRevision)) return s.fail();
       seen.add(saved.contextProjectionRevision);
-      if (saved.contextProjectionRevision > latest.contextProjectionRevision) latest = saved;
+      if (!latest || saved.contextProjectionRevision > latest.contextProjectionRevision)
+        latest = saved;
     }
-    if (latest === first || latest.contextProjectionRevision >= activeContext.projectionRevision)
+    if (
+      !latest ||
+      !previousFound ||
+      latest.receipt.campaignId === previousCampaignId ||
+      latest.contextProjectionRevision >= activeContext.projectionRevision
+    )
       return null;
     return latest.receipt.campaignId;
   });
+}
+export function readLaterFinishedVisit(db: Db, previous: Scope) {
+  return latestFinishedVisit(
+    db,
+    previous.ownerDeviceId,
+    previous.gmLocalContextId,
+    previous.campaignId,
+  );
+}
+export function hasFinishedGmVisit(
+  db: Db,
+  ownerDeviceId: string,
+  gmLocalContextId: string,
+): boolean {
+  return latestFinishedVisit(db, ownerDeviceId, gmLocalContextId) !== null;
 }
 
 /** A terminal reply can only be delivered to the same current authenticated visit. */
@@ -464,8 +505,8 @@ export function readCampaignFinish(db: Db, value: Scope): Finished | null {
 }
 
 /** A second tab may leave CMP-012 while the issuer is still recovering its receipt.
- * The menu has its own cursor. Never use this lookup to restore campaign authority. */
-export function readMenuFinishReceipt(
+ * A later draft or campaign has its own cursor. This lookup grants no campaign authority. */
+export function readReleasedFinishReceipt(
   db: Db,
   ownerDeviceId: string,
   gmLocalContextId: string,
@@ -473,17 +514,28 @@ export function readMenuFinishReceipt(
 ) {
   return s.read(db, ownerDeviceId, () => {
     const cursor = readCampaignCreationCursor(db, gmLocalContextId);
-    if (cursor.kind !== 'MENU' || cursor.ownerDeviceId !== ownerDeviceId) return null;
+    if (
+      cursor.ownerDeviceId !== ownerDeviceId ||
+      !['MENU', 'DRAFT', 'CAMPAIGN', 'QUEUE', 'ADMISSION'].includes(cursor.kind)
+    )
+      return null;
     const hit = db
       .prepare<[string], { campaign_id: string }>(
         'SELECT campaign_id FROM campaign_finish WHERE command_id=?',
       )
       .get(commandId);
     if (!hit) return null;
+    if (cursor.kind !== 'MENU' && cursor.kind !== 'DRAFT' && cursor.targetId === hit.campaign_id)
+      return null;
     const scope = { ownerDeviceId, gmLocalContextId, campaignId: hit.campaign_id };
-    active(db, scope);
+    const visit = readActiveLocalGmContext(db, ownerDeviceId);
+    if (visit?.gmLocalContextId !== gmLocalContextId) return null;
     const saved = verifiedCampaignFinish(db, scope) ?? s.fail();
-    if (saved.receipt.commandId !== commandId) return s.fail();
+    if (
+      saved.receipt.commandId !== commandId ||
+      saved.contextProjectionRevision >= visit.projectionRevision
+    )
+      return s.fail();
     return {
       scope,
       receipt: saved.receipt,

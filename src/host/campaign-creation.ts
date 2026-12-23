@@ -1125,7 +1125,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
             const reviewed =
               known === null &&
               d.requestReview !== undefined &&
-              ['QUEUE', 'ADMISSION', 'CAMPAIGN', 'MENU'].includes(
+              ['QUEUE', 'ADMISSION', 'CAMPAIGN', 'MENU', 'DRAFT'].includes(
                 readCampaignCreationCursor(db, resumed.gmLocalContextId).kind,
               )
                 ? d.requestReview.receipt(c, id)

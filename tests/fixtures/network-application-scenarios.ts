@@ -1,7 +1,9 @@
 import { createFixtureHostedCampaign } from './hosted-campaign-birth.js';
+import { confirmedHostedContext, finishedGmRoute } from '../../src/host/server.js';
 import { GM_IMPORT_COMMAND } from '../../src/host/gm-import-application.js';
 import {
   CAMPAIGN_FINISH,
+  archiveMenuPrefix,
   campaignFinishProjectionValue,
   campaignFinishRequest,
   campaignArchiveConfirmationValue,
@@ -4406,7 +4408,7 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
     await update();
     if (reason !== '' && view().values.decisionReason === '') await update();
   };
-  const resume = async () => {
+  const campaignFrame = async (message: LocalNetworkClientMessage) => {
     sent.length = 0;
     const shell = {
       formId: null,
@@ -4419,27 +4421,23 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
         throw new Error('No unrelated GM shell projection');
       },
     };
-    expect(
-      await campaign.handle(
-        {
-          messageType: 'campaign.local-context.resume',
-          protocolVersion: 3,
-          gmLocalContextId: h.gmLocalContextId,
-          reconnectRequestId: randomUUID(),
-          knownRevisions: vector(view()),
-          supportedWorkflowCommandIds: NETWORK_GM_REQUEST_REVIEW_WORKFLOW_IDS,
-          unacknowledgedCommandIds: [],
-        },
-        c,
-        shell,
-        (value) => sent.push(value),
-      ),
-    ).toBe(true);
+    expect(await campaign.handle(message, c, shell, (value) => sent.push(value))).toBe(true);
   };
+  const resume = () =>
+    campaignFrame({
+      messageType: 'campaign.local-context.resume',
+      protocolVersion: 3,
+      gmLocalContextId: h.gmLocalContextId,
+      reconnectRequestId: randomUUID(),
+      knownRevisions: vector(view()),
+      supportedWorkflowCommandIds: NETWORK_GM_REQUEST_REVIEW_WORKFLOW_IDS,
+      unacknowledgedCommandIds: [],
+    });
   return {
     c,
     runtime,
     campaign,
+    campaignFrame,
     sent,
     scope,
     view,
@@ -9608,6 +9606,87 @@ const gmLifecycleCases = () => {
     });
     expect(h.db.serialize().equals(saved)).toBe(true);
     expect(stop).toHaveBeenCalledTimes(1);
+
+    // A separate ordinary handoff may still own this installation's player views.
+    // The local GM can recover the menu without inheriting those views or GM network rights.
+    if (reply?.messageType !== 'command.result') throw new Error('Missing Finish receipt');
+    const archive = campaignArchiveConfirmationValue(reply.receipt.result);
+    const finishedRows = witness();
+    await gm.send({
+      messageType: 'navigation.form-action',
+      protocolVersion: 2,
+      navigationRequestId: archiveMenuPrefix(archive.archiveId) + randomUUID(),
+      sourceFormId: 'CMP-012',
+      actionKey: 'CMP-012::CTA::002',
+      expectedProjectionRevision: archive.projectionRevision,
+    });
+    expect(gm.sent[0]).toMatchObject({
+      presentation: {
+        base: { formId: 'APP-011', roleFilteredPayload: { gmLocalContextId: h.gmLocalContextId } },
+      },
+    });
+    expect(JSON.stringify(gm.sent)).not.toContain(archive.finalCheckpointHash);
+    const menu = await gm.campaign.project(gm.c);
+    const action = {
+      messageType: 'navigation.form-action',
+      protocolVersion: 2,
+      navigationRequestId: randomUUID(),
+      sourceFormId: 'APP-011',
+      actionKey: 'APP-011::CTA::006',
+      expectedProjectionRevision: menu.revisions.projectionRevision,
+    } as const;
+    const owner = {
+      trusted: gm.c.trusted(),
+      gmLocalContextId: h.gmLocalContextId,
+      networkScopeId: null,
+      networkContextId: null,
+      ordinaryParticipant: false,
+      current: null,
+    };
+    expect(confirmedHostedContext(h.db, owner)).toBe(false);
+    expect(finishedGmRoute(h.db, action, owner)).toBe(h.gmLocalContextId);
+    for (const other of [
+      { trusted: false },
+      { ordinaryParticipant: true },
+      { networkScopeId: randomUUID() },
+      { networkContextId: randomUUID() },
+      { gmLocalContextId: randomUUID() },
+      { gmLocalContextId: null },
+    ])
+      expect(finishedGmRoute(h.db, action, { ...owner, ...other })).toBeNull();
+    const freshSocket = { ...owner, gmLocalContextId: null };
+    const resume = {
+      messageType: 'campaign.local-context.resume',
+      protocolVersion: 3,
+      gmLocalContextId: h.gmLocalContextId,
+      reconnectRequestId: randomUUID(),
+      knownRevisions: menu.revisions,
+      supportedWorkflowCommandIds: [
+        'UI-CMD-CAMPAIGN-CREATE',
+        CAMPAIGN_FINISH,
+        GM_IMPORT_COMMAND,
+        ...Object.values(GM_LINK_COMMANDS),
+      ],
+      unacknowledgedCommandIds: [fresh.commandId],
+    } as const;
+    expect(finishedGmRoute(h.db, resume, freshSocket)).toBe(h.gmLocalContextId);
+    const home = {
+      ...freshSocket,
+      current: { formId: 'APP-001', contextId: null, finishedGmLocalContextId: h.gmLocalContextId },
+    } as const;
+    const launch = { ...action, sourceFormId: 'APP-001', actionKey: 'APP-001::CTA::002' } as const;
+    expect(finishedGmRoute(h.db, launch, home)).toBe(h.gmLocalContextId);
+    expect(finishedGmRoute(h.db, launch, freshSocket)).toBeNull();
+    expect(finishedGmRoute(h.db, action, home)).toBeNull();
+    gm.c.gmLocalContextId = null;
+    await gm.campaignFrame(resume);
+    expect(gm.sent[0]).toMatchObject({ messageType: 'command.replay', receipt: reply.receipt });
+    expect(gm.sent.at(-1)).toMatchObject({ presentation: { base: { formId: 'APP-011' } } });
+    await gm.campaignFrame(action);
+    expect(gm.sent[0]).toMatchObject({ presentation: { base: { formId: 'CMP-001' } } });
+    expect(finishedGmRoute(h.db, resume, freshSocket)).toBe(h.gmLocalContextId);
+    expect(confirmedHostedContext(h.db, owner)).toBe(false);
+    expect(witness()).toEqual(finishedRows);
   }, 60000);
   it('checks private password proofs, persists no raw secret, and replays A-to-B after B-to-C', async () => {
     await nav('CMP-008', 'CMP-008::CTA::006');

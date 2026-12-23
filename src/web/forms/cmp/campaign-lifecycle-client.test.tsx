@@ -777,6 +777,54 @@ describe('GM-002 Finish and terminal confirmation', () => {
     },
   );
 
+  for (const resume of [false, true]) {
+    it.each(['unchanged', 'hash', 'authority'] as const)(
+      'revalidates the preview after a ' +
+        (resume ? 'replayed' : 'live') +
+        ' refusal and a projection advance (%s)',
+      async (mode) => {
+        const h = await setup();
+        expect(h.send().ok).toBe(true);
+        const commandId = String(last(h.socket)['commandId']);
+        const socket = resume ? h.reconnect() : h.socket;
+        const id = resume ? String(last(socket)['reconnectRequestId']) : commandId;
+        socket.message({
+          messageType: 'command.refusal',
+          protocolVersion: 1,
+          commandId,
+          lastLifecycleState: null,
+          revisions: rev,
+          refusal: { code: 'GUARD_REJECTED' },
+        });
+        const update = dialog(id, 0, resume ? 'RECONNECT' : 'COMMAND_DESTINATION');
+        update.revisions = { ...rev, projectionRevision: rev.projectionRevision + 1 };
+        const panel = update.presentation.base.roleFilteredPayload;
+        const layer = update.presentation.layers[0]!.roleFilteredPayload;
+        panel.projectionRevision =
+          panel.currentCampaignLifecycle.projectionRevision =
+          layer.projectionRevision =
+            update.revisions.projectionRevision;
+        if (mode === 'hash') layer.finalCheckpointPreview.finalCheckpointHash = 'f'.repeat(64);
+        if (mode === 'authority') {
+          panel.masterAuthorityRevision++;
+          layer.masterAuthorityRevision++;
+        }
+        if (resume) connect(socket, update);
+        else socket.message(update);
+        if (mode === 'unchanged')
+          expect(h.states.at(-1)).toMatchObject({
+            kind: 'ready',
+            snapshot: { finishRefused: true },
+          });
+        else {
+          expect(h.states.at(-1)?.kind).toBe('protocol-error');
+          expect(h.send().ok).toBe(false);
+        }
+        expect(JSON.stringify(h.states)).not.toContain(secret);
+      },
+    );
+  }
+
   it('requires an explicit new secret after a confirmed missing command', async () => {
     const h = await setup();
     expect(h.send()).toEqual({ ok: true });
@@ -880,6 +928,61 @@ describe('GM-002 Finish and terminal confirmation', () => {
     },
   );
 
+  it.each(['confirmed', 'changed campaign', 'changed authority', 'missing receipt'] as const)(
+    'does not use a previous Finish receipt to enter a later campaign (%s)',
+    async (mode) => {
+      const h = await setup();
+      expect(h.send().ok).toBe(true);
+      const commandId = String(last(h.socket)['commandId']);
+      const lookup = h.reconnect();
+      const result = confirmation(commandId, poll).presentation.base.roleFilteredPayload;
+      if (mode !== 'missing receipt')
+        lookup.message({
+          messageType: 'command.replay',
+          protocolVersion: 1,
+          lifecycleState: 'IDEMPOTENT_REPLAY',
+          receipt: { receiptId: result.receiptId, commandId, revisions: terminal, result },
+        });
+      const second = '99999999-9999-4999-8999-999999999999';
+      const later = (socket: Socket) => {
+        const view = dialog(String(last(socket)['reconnectRequestId']));
+        return JSON.parse(JSON.stringify(view).replaceAll(CAMPAIGN, second)) as typeof view;
+      };
+      connect(lookup, later(lookup));
+      expect(JSON.stringify(h.states)).not.toContain(second);
+      if (mode === 'missing receipt') {
+        expect(h.states.at(-1)?.kind).toBe('protocol-error');
+        return;
+      }
+      const fresh = Socket.instances.at(-1)!;
+      expect(fresh).not.toBe(lookup);
+      expect(lookup.readyState).toBe(Socket.CLOSED);
+      fresh.open();
+      expect(last(fresh)).toMatchObject({
+        messageType: 'campaign.local-context.resume',
+        gmLocalContextId: CONTEXT,
+        unacknowledgedCommandIds: [],
+      });
+      const destination =
+        mode === 'changed campaign'
+          ? dialog(String(last(fresh)['reconnectRequestId']))
+          : later(fresh);
+      if (mode === 'changed authority') {
+        destination.presentation.base.roleFilteredPayload.masterAuthorityRevision++;
+        destination.presentation.layers[0]!.roleFilteredPayload.masterAuthorityRevision++;
+      }
+      connect(fresh, destination);
+      if (mode === 'confirmed')
+        expect(h.states.at(-1)).toMatchObject({
+          kind: 'ready',
+          snapshot: { projection: { campaignId: second } },
+        });
+      else expect(h.states.at(-1)?.kind).toBe('protocol-error');
+      expect(fresh.sent.join('')).not.toContain(secret);
+      expect(JSON.stringify(h.states)).not.toContain(secret);
+    },
+  );
+
   it('binds the archive exit to its ID even when two archives have equal projection revisions', async () => {
     const h = await setup();
     const archive = confirmation(COMMAND, poll, 'HOST_SYSTEM_EVENT');
@@ -893,6 +996,41 @@ describe('GM-002 Finish and terminal confirmation', () => {
     h.socket.message(menu(id, 'FORM_ACTION'));
     expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'APP-011' } });
   });
+
+  it.each(['same', 'foreign'] as const)(
+    'settles concurrent exits only for the same archive (%s)',
+    async (mode) => {
+      const h = await setup();
+      const view = confirmation(COMMAND, poll, 'HOST_SYSTEM_EVENT');
+      h.socket.message(view);
+      expect(h.connection.requestFormAction('CMP-012::CTA::002')).toEqual({ ok: true });
+      const navigationRequestId = last(h.socket)['navigationRequestId'];
+      const archiveId =
+        mode === 'same' ? view.presentation.base.roleFilteredPayload.archiveId : DEVICE;
+      h.socket.message(
+        menu('campaign-menu:archive-menu/' + archiveId + '/' + COMMAND, 'HOST_SYSTEM_EVENT'),
+      );
+      if (mode === 'foreign') {
+        expect(h.states.at(-1)?.kind).toBe('protocol-error');
+        return;
+      }
+      const next = Socket.instances.at(-1)!;
+      expect(next).not.toBe(h.socket);
+      expect(h.socket.readyState).toBe(Socket.CLOSED);
+      next.open();
+      h.socket.message({
+        messageType: 'navigation.form-action.refusal',
+        protocolVersion: 2,
+        navigationRequestId,
+        presentationUnchanged: true,
+        revisions: terminal,
+        refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+      });
+      connect(next, menu(String(last(next)['reconnectRequestId'])));
+      expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'APP-011' } });
+      expect(next.sent).toHaveLength(1);
+    },
+  );
 
   it.each(['current', 'other', 'unbound'] as const)(
     'binds the peer menu notification to the %s archive',
