@@ -28,6 +28,8 @@ export const LOCAL_SEAT_COMPONENTS = [
 ] as const satisfies readonly FormId[];
 
 export const IMPLEMENTED_FORM_IDS = [
+  'CMP-012',
+  'CMP-013',
   'NET-028',
   ...GM_IMPORT_FORMS,
   ...ENEMY_LIBRARY_FORMS,
@@ -48,6 +50,8 @@ export const IMPLEMENTED_FORM_IDS = [
   'NET-017',
 ] as const;
 export type ImplementedFormId =
+  | 'CMP-012'
+  | 'CMP-013'
   | 'NET-028'
   | (typeof GM_IMPORT_FORMS)[number]
   | (typeof ENEMY_AUTHORING_FORMS)[number]
@@ -67,6 +71,8 @@ export type ImplementedFormId =
   | NetworkApplicationFormId
   | 'NET-017';
 export type SupportedPresentationFormId =
+  | 'CMP-012'
+  | 'CMP-013'
   | 'NET-028'
   | (typeof GM_IMPORT_FORMS)[number]
   | (typeof ENEMY_AUTHORING_FORMS)[number]
@@ -134,6 +140,8 @@ export type SupportedPresentationFormId =
 
 const IMPLEMENTED = new Set<string>(IMPLEMENTED_FORM_IDS);
 const SUPPORTED = new Set<FormId>([
+  'CMP-012',
+  'CMP-013',
   'NET-028',
   ...GM_IMPORT_FORMS,
   ...ENEMY_LIBRARY_FORMS,

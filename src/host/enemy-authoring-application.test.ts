@@ -11,6 +11,7 @@ import { migration0027 } from '../persistence/migrations/0027-gm-character-impor
 import { migration0028 } from '../persistence/migrations/0028-import-owner-link.js';
 import { migration0029 } from '../persistence/migrations/0029-master-import-admission.js';
 import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
+import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
 import type * as NodeCrypto from 'node:crypto';
 import { createCampaignCreationRuntime } from './campaign-creation.js';
 import { createCampaignBindManager } from './campaign-bind.js';
@@ -1395,6 +1396,7 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
       hosted_import_recipient: [],
       local_import_recipient_event: [],
       local_import_recipient_head: [],
+      campaign_finish: [],
       schema_migration: [
         ...originalRegistry,
         {
@@ -1442,6 +1444,11 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
           name: migration0030.name,
           checksum_sha256: createHash('sha256').update(migration0030.sql).digest('hex'),
         },
+        {
+          version: migration0031.version,
+          name: migration0031.name,
+          checksum_sha256: createHash('sha256').update(migration0031.sql).digest('hex'),
+        },
       ],
     };
     db = openPersistenceDatabase(filename);
@@ -1475,7 +1482,7 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
     expect(compositionStorageRows({ db: database() })).toEqual(migratedRows);
     expect(
       database().prepare('SELECT MAX(version) version,COUNT(*) count FROM schema_migration').get(),
-    ).toEqual({ version: 30, count: 30 });
+    ).toEqual({ version: 31, count: 31 });
     expect(database().pragma('user_version', { simple: true })).toBe(0);
     const current = enemyAuthoringProjectionValue(app().project().base.roleFilteredPayload);
     expect(current.formId).toBe('ENM-009');

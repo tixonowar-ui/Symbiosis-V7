@@ -7,7 +7,7 @@ import {
   creationPropertySummaryRequest,
 } from '../../tests/fixtures/creation-finalization-stage.js';
 import { bootstrapDeviceIdentity, openPersistenceDatabase } from '../persistence/index.js';
-import { commitCampaignCheckpoint } from '../persistence/store.js';
+import { seedLegacyArchive } from '../../tests/fixtures/legacy-archive.js';
 import { BASELINE_LINEAGE_SEALS } from './baseline-lineage-seals.js';
 import { commitCreationFinalization } from './creation-finalization.js';
 import { validateGmImportBytes, validateGmImportDocument } from './gm-import-document.js';
@@ -40,26 +40,13 @@ function archivedDownload(document: JsonObject): string {
   };
   try {
     bootstrapDeviceIdentity(database);
-    database
-      .prepare(
-        "INSERT INTO campaign (campaign_id,lifecycle_state,payload_json) VALUES (?, 'IMMUTABLE_ARCHIVE', '{}')",
-      )
-      .run(authority.campaignId);
-    database
-      .prepare(
-        "INSERT INTO campaign_character_copy (campaign_character_id,campaign_id,source_uuid,lifecycle_state,payload_json) VALUES (?,?,?,'ARCHIVED',?)",
-      )
-      .run(
-        authority.campaignCharacterId,
-        authority.campaignId,
-        document['sourceUuid'],
-        JSON.stringify({
-          kind: 'COMPLETED_CHARACTER_EXPORT_SNAPSHOT',
-          schemaVersion: 1,
-          exportDocument: document,
-        }),
-      );
-    commitCampaignCheckpoint(database, authority.campaignId, () => undefined);
+    seedLegacyArchive(
+      database,
+      authority.campaignId,
+      authority.campaignCharacterId,
+      document['sourceUuid'],
+      document,
+    );
     const deps = { database, baseline, readAuthority: () => authority };
     const head = createArchivedCharacterExportContext(deps);
     const payload = projectArchivedCharacterExport(deps, head).roleFilteredPayload;

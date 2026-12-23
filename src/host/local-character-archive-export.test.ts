@@ -10,7 +10,8 @@ import {
   readPostSaveHeadById,
   loadDeviceId,
 } from '../persistence/index.js';
-import { commitCampaignCheckpoint, loadCampaignCheckpoint } from '../persistence/store.js';
+import { loadCampaignCheckpoint } from '../persistence/store.js';
+import { seedLegacyArchive } from '../../tests/fixtures/legacy-archive.js';
 import {
   createCreationFinalizationSetup,
   creationPropertySummaryRequest,
@@ -83,20 +84,7 @@ function setup(path = ':memory:', inner: JsonObject = document) {
   const db = openPersistenceDatabase(path);
   databases.push(db);
   bootstrapDeviceIdentity(db);
-  db.prepare(
-    "INSERT INTO campaign (campaign_id, lifecycle_state, payload_json) VALUES ('archive-campaign', 'IMMUTABLE_ARCHIVE', '{}')",
-  ).run();
-  db.prepare(
-    "INSERT INTO campaign_character_copy (campaign_character_id, campaign_id, source_uuid, lifecycle_state, payload_json) VALUES ('archive-copy', 'archive-campaign', ?, 'ARCHIVED', ?)",
-  ).run(
-    inner['sourceUuid'],
-    JSON.stringify({
-      kind: 'COMPLETED_CHARACTER_EXPORT_SNAPSHOT',
-      schemaVersion: 1,
-      exportDocument: inner,
-    }),
-  );
-  commitCampaignCheckpoint(db, 'archive-campaign', () => undefined);
+  seedLegacyArchive(db, 'archive-campaign', 'archive-copy', inner['sourceUuid'], inner);
   let authority: ArchivedCharacterExportAuthority | null = {
     campaignId: 'archive-campaign',
     campaignCharacterId: 'archive-copy',

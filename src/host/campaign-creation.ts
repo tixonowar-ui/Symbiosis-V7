@@ -561,6 +561,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
               id === 'UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW' ||
               id === HOST_OWNER_PROFILE_CREATE ||
               id === 'UI-CMD-CHAR-IMPORT-COMMIT' ||
+              id === 'UI-CMD-CAMPAIGN-FINISH' ||
               id === 'UI-CMD-IMPORT-OWNER-OFFER' ||
               id === 'UI-CMD-IMPORT-OWNER-REVOKE' ||
               id === 'UI-CMD-IMPORT-CLOSE-WAITING' ||
@@ -1124,7 +1125,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
             const reviewed =
               known === null &&
               d.requestReview !== undefined &&
-              ['QUEUE', 'ADMISSION', 'CAMPAIGN'].includes(
+              ['QUEUE', 'ADMISSION', 'CAMPAIGN', 'MENU'].includes(
                 readCampaignCreationCursor(db, resumed.gmLocalContextId).kind,
               )
                 ? d.requestReview.receipt(c, id)

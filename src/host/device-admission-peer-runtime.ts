@@ -1506,6 +1506,29 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
       },
     };
   }
+  function pendingTransferCount(campaignId: string, deviceIdOrNull: string | null = null) {
+    if (closed) throw new DeviceAdmissionPeerRuntimeError('CLOSED');
+    // DEVICE_REQUEST_BEGIN already tracks its upload on an executor lease. An import
+    // proof, however, can span several calls before the source has any admission lease.
+    let count = d.executor.pendingTransferCount(campaignId, deviceIdOrNull);
+    for (const c of connections) {
+      if (
+        c.handle.campaignId === campaignId &&
+        (deviceIdOrNull === null || c.handle.peerDeviceId === deviceIdOrNull) &&
+        sourcePeer.active(c.channel)
+      )
+        count++;
+    }
+    return count;
+  }
+  function retireCampaign(campaignId: string): void {
+    for (const c of connections) {
+      if (c.handle.campaignId !== campaignId) continue;
+      c.gate = null;
+      sourcePeer.close(c.channel);
+    }
+    d.executor.retireCampaign(campaignId);
+  }
   function close(): Promise<void> {
     if (closePromise !== undefined) return closePromise;
     closed = true;
@@ -1527,16 +1550,11 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
     requestConnectionFacts,
     requestConnectionFactsFromSource,
     prepareDisconnect,
+    pendingTransferCount,
+    retireCampaign,
     conflictingOperationPending(campaignId: string): boolean {
       if (closed) throw new DeviceAdmissionPeerRuntimeError('CLOSED');
-      return (
-        d.executor.hasPending(campaignId) ||
-        [...connections].some(
-          (c) =>
-            c.handle.campaignId === campaignId &&
-            (c.stage !== null || sourcePeer.active(c.channel)),
-        )
-      );
+      return d.executor.hasPending(campaignId) || pendingTransferCount(campaignId) > 0;
     },
     hasStagedUpload(campaignId: string): boolean {
       if (closed) throw new DeviceAdmissionPeerRuntimeError('CLOSED');

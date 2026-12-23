@@ -7347,9 +7347,14 @@ async function handleCampaignMessage(
     !command
   )
     return false;
+  const seat = seatSockets.get(socket);
+  const grant = seat?.runtime.authority(seat.client);
+  const released = grant?.role === 'GM' && grant.released;
   const shellBase = (): PresentedBaseForm => ({
-    availableActionKeys: APP_001_ACTION_KEYS.filter(
-      (key) => key !== 'APP-001::CTA::002' || connection.campaign.trusted(),
+    availableActionKeys: APP_001_ACTION_KEYS.filter((key) =>
+      released
+        ? key === 'APP-001::CTA::002'
+        : key !== 'APP-001::CTA::002' || connection.campaign.trusted(),
     ),
     formId: 'APP-001',
     formType: 'screen',
@@ -7357,6 +7362,7 @@ async function handleCampaignMessage(
     routeBindings: [],
     roleFilteredPayload: projectApp001Bootstrap(dependencies.catalog),
   });
+  let createdEpoch: number | null = null;
   const handled = await dependencies.campaignCreation.handle(
     message,
     connection.campaign,
@@ -7399,11 +7405,31 @@ async function handleCampaignMessage(
       },
     },
     (result: CampaignHostMessage) => {
-      if (result.protocolVersion === 3) sendCheckedV3(socket, result, dependencies.vocabulary);
-      else if (result.protocolVersion === 2) sendCheckedV2(socket, result, dependencies.vocabulary);
-      else sendChecked(socket, result, dependencies.vocabulary);
+      if (
+        seat &&
+        released &&
+        command &&
+        result.messageType === 'command.result' &&
+        result.receipt.commandId === message.commandId &&
+        currentDelivery(socket)
+      )
+        createdEpoch = seat.runtime.acceptCreatedCampaign(seat.client, result.receipt);
+      const publish = () => {
+        if (result.protocolVersion === 3) sendCheckedV3(socket, result, dependencies.vocabulary);
+        else if (result.protocolVersion === 2)
+          sendCheckedV2(socket, result, dependencies.vocabulary);
+        else sendChecked(socket, result, dependencies.vocabulary);
+      };
+      // Only the issuer crosses the revocation of the previous campaign.
+      if (createdEpoch !== null) deliveryEpoch.run(createdEpoch, publish);
+      else publish();
     },
   );
+  if (handled && released && seat) {
+    if (createdEpoch === seat.runtime.deliveryEpoch()) seat.client.watchGm?.();
+    else dependencies.gmNetwork.unwatch(connection.campaign);
+    return true;
+  }
   if (handled) {
     const onGmNotice = bindDelivery((result: CampaignHostMessage) => {
       if (result.protocolVersion === 3) sendCheckedV3(socket, result, dependencies.vocabulary);
@@ -7900,7 +7926,13 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
         let ids: readonly WorkflowCommandCapabilityId[] = [];
         if (role === 'GM') {
           campaignCreation.negotiate(connection.campaign, supported);
-          ids = connection.campaign.executableReview ?? [];
+          const grant = authority();
+          ids = [
+            ...(grant.role === 'GM' && grant.released && connection.campaign.executableCreate
+              ? (['UI-CMD-CAMPAIGN-CREATE'] as const)
+              : []),
+            ...(connection.campaign.executableReview ?? []),
+          ];
         } else if (role !== null && role !== 'SELECTOR') {
           ids = supported.filter(
             (id) =>
@@ -7924,9 +7956,17 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
       async restoreGm(origin, formId, correlationId, reason) {
         const device = loadDeviceId(config.database);
         const cursor = readCampaignCreationCursor(config.database, origin.gmContextId);
+        const grant = authority();
+        const released =
+          grant.role === 'GM' &&
+          grant.released &&
+          grant.gmContextId === origin.gmContextId &&
+          grant.campaignId === origin.campaignId &&
+          formId === 'CURRENT' &&
+          (cursor.kind === 'MENU' || cursor.kind === 'DRAFT');
         if (
           !gmTrusted() ||
-          cursor.targetId !== origin.campaignId ||
+          (!released && cursor.targetId !== origin.campaignId) ||
           readCampaignOwnerBinding(config.database, origin.gmContextId, origin.campaignId)
             .ownerDeviceId !== device
         )
@@ -7934,6 +7974,10 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
         connection.campaign.gmLocalContextId = origin.gmContextId;
         connection.sessionEstablished = true;
         client.capabilities('GM');
+        if (released) {
+          gmNetwork.unwatch(connection.campaign);
+          return campaignCreation.snapshot(connection.campaign, correlationId, reason);
+        }
         gmNetwork.refreshConnectionPresentation(connection.campaign);
         const initial = await campaignCreation.snapshot(connection.campaign, correlationId, reason);
         const result = await restoreHostSeatGmForm(

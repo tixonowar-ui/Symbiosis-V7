@@ -313,7 +313,7 @@ for (const [folder, file, kind, variant] of [
             ),
           ).toBe(true);
           expect(db.prepare('SELECT MAX(version) n FROM schema_migration').get()).toEqual({
-            n: 30,
+            n: 31,
           });
           expect(
             structural.events.some(

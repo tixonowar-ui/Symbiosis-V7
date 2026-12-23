@@ -30,6 +30,15 @@ const action = (page: Page, key: string) => atlasControl(page, key).click();
 export async function createNetworkCampaign(page: Page, baseURL: string, artwork?: Buffer) {
   await page.goto(baseURL);
   await action(page, 'APP-001::CTA::002');
+  await createNetworkCampaignFromMenu(page, baseURL, 'Network-test-master-secret', artwork);
+}
+
+export async function createNetworkCampaignFromMenu(
+  page: Page,
+  baseURL: string,
+  secret: string,
+  artwork?: Buffer,
+) {
   await action(page, 'APP-011::CTA::006');
   await page.getByLabel('Название кампании', { exact: true }).fill('Два независимых устройства');
   if (artwork) {
@@ -53,12 +62,8 @@ export async function createNetworkCampaign(page: Page, baseURL: string, artwork
     .selectOption(await loopback.getAttribute('value'));
   await page.getByLabel('Порт хоста', { exact: true }).fill(new URL(baseURL).port);
   await action(page, 'CMP-002::CTA::002');
-  await page
-    .getByLabel('Секрет передачи мастера', { exact: true })
-    .fill('Network-test-master-secret');
-  await page
-    .getByLabel('Подтверждение секрета', { exact: true })
-    .fill('Network-test-master-secret');
+  await page.getByLabel('Секрет передачи мастера', { exact: true }).fill(secret);
+  await page.getByLabel('Подтверждение секрета', { exact: true }).fill(secret);
   await action(page, 'CMP-003::CTA::002');
   await page.getByLabel('Режим будущих бросков', { exact: true }).selectOption('MANUAL');
   await action(page, 'CMP-004::CTA::002');

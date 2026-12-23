@@ -18,6 +18,7 @@ import { migration0027 } from '../persistence/migrations/0027-gm-character-impor
 import { migration0028 } from '../persistence/migrations/0028-import-owner-link.js';
 import { migration0029 } from '../persistence/migrations/0029-master-import-admission.js';
 import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
+import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
 import type { GmRequestReviewScope } from '../persistence/campaign-creation.js';
 import { readGmRequestReviewSourceWith } from '../persistence/network-device-request.js';
 import { loadLocalCharacterExportBaseline } from './local-character-export.js';
@@ -131,6 +132,11 @@ it('physically opens genuine B15 schema21 empty V1 and open attempt under B21 an
                 name: migration0030.name,
                 checksum_sha256: createHash('sha256').update(migration0030.sql).digest('hex'),
               },
+              {
+                version: migration0031.version,
+                name: migration0031.name,
+                checksum_sha256: createHash('sha256').update(migration0031.sql).digest('hex'),
+              },
             ],
           },
     );
@@ -152,6 +158,7 @@ it('physically opens genuine B15 schema21 empty V1 and open attempt under B21 an
       { name: 'hosted_import_recipient', rows: [] },
       { name: 'local_import_recipient_event', rows: [] },
       { name: 'local_import_recipient_head', rows: [] },
+      { name: 'campaign_finish', rows: [] },
     );
     expectedRows.sort((left, right) =>
       Buffer.compare(Buffer.from(left.name), Buffer.from(right.name)),
@@ -200,7 +207,7 @@ it('physically opens genuine B15 schema21 empty V1 and open attempt under B21 an
     expect(database().memory).toBe(false);
     expect(
       database().prepare('SELECT MAX(version) version,COUNT(*) count FROM schema_migration').get(),
-    ).toEqual({ version: 30, count: 30 });
+    ).toEqual({ version: 31, count: 31 });
     expect(database().pragma('user_version', { simple: true })).toBe(0);
     const view = enemyAuthoringProjectionValue(app().project().base.roleFilteredPayload);
     expect(storedBaselines).toEqual([BASELINE_FIXTURE_IDS.B15]);

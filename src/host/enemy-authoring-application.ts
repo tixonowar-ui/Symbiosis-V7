@@ -160,7 +160,7 @@ export function validateEnemyAuthoringSource(
             event.mutation.cause.committedVersionOrNull?.kind === 'CUSTOM_MONSTER')),
     );
   if (monsterRelevant) {
-    if (![22, 23, 24, 25, 26, 27, 28, 29, 30].includes(readAppliedMigrationVersion(db)))
+    if (![22, 23, 24, 25, 26, 27, 28, 29, 30, 31].includes(readAppliedMigrationVersion(db)))
       return s.fail('SOURCE_CHANGED');
     catalog.assertMonsterCurrent();
   }
@@ -173,7 +173,7 @@ export function validateEnemyAuthoringSource(
     );
   if (
     versionRelevant &&
-    ![23, 24, 25, 26, 27, 28, 29, 30].includes(readAppliedMigrationVersion(db))
+    ![23, 24, 25, 26, 27, 28, 29, 30, 31].includes(readAppliedMigrationVersion(db))
   )
     return s.fail('SOURCE_CHANGED');
   const statRollRelevant =
@@ -184,7 +184,10 @@ export function validateEnemyAuthoringSource(
         (event.mutation.kind === 'ENEMY_AUTHORING' &&
           event.mutation.cause.preparedMonsterStatRoll !== undefined),
     );
-  if (statRollRelevant && ![24, 25, 26, 27, 28, 29, 30].includes(readAppliedMigrationVersion(db)))
+  if (
+    statRollRelevant &&
+    ![24, 25, 26, 27, 28, 29, 30, 31].includes(readAppliedMigrationVersion(db))
+  )
     return s.fail('SOURCE_CHANGED');
   validateEnemyArtUploads(db, source.scope, state.events);
   validateEnemyCompositionReservations(db, source.scope, state.events);

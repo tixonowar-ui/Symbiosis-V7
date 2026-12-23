@@ -32,6 +32,7 @@ export const HOST_DELIVERY_STORAGE = 'symbiosis.host-seat.delivery.v1';
 type HostAck = WorkflowCommandRequestMessage<typeof HOST_SEAT_ACK, HostSeatAckPayload>;
 type ActiveGrant = {
   readonly kind: 'ACTIVE';
+  readonly archiveMenuFingerprint?: string;
   readonly pendingImport?: LocalImportWitness;
   readonly importFingerprint?: string;
   readonly playerHandoffFingerprint?: string;
@@ -43,6 +44,7 @@ type ActiveGrant = {
 };
 type SetupGrant = {
   readonly kind: 'SETUP';
+  readonly archiveMenuFingerprint?: string;
   readonly pendingImport?: LocalImportWitness;
   readonly key: string;
   readonly gmFingerprint: string;
@@ -116,6 +118,25 @@ function parseHostDelivery(value: unknown, allowSetupSource: boolean): HostDeliv
   if (value.kind === 'NEUTRAL' && Object.keys(value).length === 1) return { kind: 'NEUTRAL' };
   if (!('key' in value) || typeof value.key !== 'string' || !/^[0-9a-f]{64}$/u.test(value.key))
     throw new Error('Invalid host handoff key');
+  if ('archiveMenuFingerprint' in value) {
+    const { archiveMenuFingerprint, ...saved } = value;
+    if (
+      !allowSetupSource ||
+      typeof archiveMenuFingerprint !== 'string' ||
+      !/^[0-9a-f]{64}$/u.test(archiveMenuFingerprint) ||
+      'previous' in saved ||
+      'pendingImport' in saved ||
+      'pendingBinding' in saved
+    )
+      throw new Error('Invalid archive menu reference');
+    const grant = parseHostDelivery(saved, false);
+    if (
+      grant.kind !== 'SETUP' &&
+      !(grant.kind === 'ACTIVE' && grant.targetFingerprint === reconnectFingerprint({ kind: 'GM' }))
+    )
+      throw new Error('The archive menu belongs to a GM');
+    return { ...grant, archiveMenuFingerprint };
+  }
   if ('pendingImport' in value) {
     if (!allowSetupSource || 'pendingBinding' in value || 'previous' in value)
       throw new Error('Conflicting pending handoff commands');
@@ -330,6 +351,25 @@ function parseHostDelivery(value: unknown, allowSetupSource: boolean): HostDeliv
       };
   }
   throw new Error('Invalid saved host handoff');
+}
+
+/** APP-011 and its drafts no longer carry the previous campaignId. Only a
+ * confirmed native GM boundary may extend an existing delivery to this menu. */
+export function archiveGmFingerprint(
+  grant: Extract<HostDelivery, { kind: 'ACTIVE' | 'SETUP' }>,
+  deviceId: string,
+  contextId: string,
+  authority: number,
+) {
+  return reconnectFingerprint([
+    grant.kind,
+    grant.key,
+    grant.revision ?? null,
+    grant.kind === 'ACTIVE' ? grant.receiptId : grant.gmFingerprint,
+    deviceId,
+    contextId,
+    authority,
+  ]);
 }
 
 export function writeHostDelivery(delivery: HostDelivery | null): void {

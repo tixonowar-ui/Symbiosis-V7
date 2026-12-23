@@ -30,6 +30,7 @@ import { migration0027 } from '../persistence/migrations/0027-gm-character-impor
 import { migration0028 } from '../persistence/migrations/0028-import-owner-link.js';
 import { migration0029 } from '../persistence/migrations/0029-master-import-admission.js';
 import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
+import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
 
 vi.mock('node:crypto', async (original) => {
   const actual = await original<typeof NodeCrypto>();
@@ -70,7 +71,7 @@ for (const [kind, gzipSha256, inflatedSha256] of [
     'bf668fce4379cd3b941279065dabd000bd07c9ef4634dd235fb77cfa4d49fe93',
   ],
 ] as const)
-  it(`preserves genuine delivered259 ${kind} schema23 V1/V2/open attempt and exact original receipts through30 and physical reopen`, () => {
+  it(`preserves genuine delivered259 ${kind} schema23 V1/V2/open attempt and exact original receipts through31 and physical reopen`, () => {
     const root = join(process.cwd(), 'tests/fixtures/enemy-versioned-v2'),
       metadata = r.record(
         JSON.parse(readFileSync(join(root, 'metadata.json'), 'utf8')),
@@ -134,6 +135,7 @@ for (const [kind, gzipSha256, inflatedSha256] of [
         hosted_import_recipient: [],
         local_import_recipient_event: [],
         local_import_recipient_head: [],
+        campaign_finish: [],
         schema_migration: [
           ...(before['schema_migration'] ?? []),
           {
@@ -171,6 +173,11 @@ for (const [kind, gzipSha256, inflatedSha256] of [
             name: migration0030.name,
             checksum_sha256: hash(migration0030.sql),
           },
+          {
+            version: migration0031.version,
+            name: migration0031.name,
+            checksum_sha256: hash(migration0031.sql),
+          },
         ],
       };
       vi.mocked(randomInt).mockClear();
@@ -201,7 +208,7 @@ for (const [kind, gzipSha256, inflatedSha256] of [
           readCurrent,
           validateOwner: () => undefined,
         });
-      expect(readAppliedMigrationVersion(database())).toBe(30);
+      expect(readAppliedMigrationVersion(database())).toBe(31);
       expect(rows(database())).toEqual(expected);
       const originalResult = r.record(f['originalCommitResult'], '$.originalResult'),
         newResult = r.record(f['newVersionResult'], '$.newResult');

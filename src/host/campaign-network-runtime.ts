@@ -27,6 +27,7 @@ export class CampaignNetworkRuntimeError extends Error {
     readonly code:
       | 'SOURCE_UNAVAILABLE'
       | 'PUBLICATION_UNAVAILABLE'
+      | 'CAMPAIGN_STOP_FAILED'
       | 'DISCOVERY_UNAVAILABLE'
       | 'PEER_REJECTED'
       | 'CLOSED',
@@ -91,7 +92,7 @@ export function createCampaignNetworkRuntime(d: {
     bind: d.bind,
     readPublicCampaignHeaders: (ids) => ids.map(header),
     onError: () => report('PUBLICATION_UNAVAILABLE'),
-    accept: async (socket, request, ids) => {
+    accept: async (socket, request, ids, selectAuthenticatedCampaign) => {
       try {
         if (closed) throw new CampaignNetworkRuntimeError('CLOSED');
         const channel = await acceptCampaignPeerChannel(socket, request, {
@@ -107,6 +108,9 @@ export function createCampaignNetworkRuntime(d: {
             return { hostMaterial: loadNetworkInstallation(d.database), campaign: header(id) };
           },
         });
+        const id = channel.campaign.campaignId;
+        if (closed || !published.has(id)) throw new CampaignNetworkRuntimeError('PEER_REJECTED');
+        selectAuthenticatedCampaign(id);
         await receiver.run(channel);
       } catch {
         socket.terminate();
@@ -173,13 +177,13 @@ export function createCampaignNetworkRuntime(d: {
     try {
       const row = current(id);
       // Settings describe the next listener. Reopening a panel must not rebind a held lease.
-      const recovery: CampaignBindRecovery =
-        d.bind.configurationForCampaign(id) !== null
-          ? { status: 'RESERVED', reasonCode: null }
-          : await d.bind.recover(id, {
-              ...row.bindConfiguration,
-              activePlayerCapacity: row.activePlayerCapacity,
-            });
+      const held = d.bind.configurationForCampaign(id) !== null;
+      const recovery: CampaignBindRecovery = held
+        ? { status: 'RESERVED', reasonCode: null }
+        : await d.bind.recover(id, {
+            ...row.bindConfiguration,
+            activePlayerCapacity: row.activePlayerCapacity,
+          });
       if (closed) throw new CampaignNetworkRuntimeError('CLOSED');
       if (recovery.status !== 'RESERVED') {
         endpoint.unpublishCampaign(id);
@@ -187,6 +191,8 @@ export function createCampaignNetworkRuntime(d: {
         report('PUBLICATION_UNAVAILABLE');
         return recovery;
       }
+      // Revalidate after an asynchronous bind. Finish may have committed during recovery.
+      if (!held) current(id);
       endpoint.publishCampaign(id);
       published.add(id);
       return recovery;
@@ -195,6 +201,26 @@ export function createCampaignNetworkRuntime(d: {
       published.delete(id);
       report('PUBLICATION_UNAVAILABLE');
       return { status: 'UNAVAILABLE', reasonCode: 'BIND_FAILED' };
+    }
+  }
+  /** Called only after durable Finish. A close failure cannot undo the receipt or block
+   * revocation of the other surfaces. No await before all three have been retired. */
+  async function finishCampaign(id: string): Promise<void> {
+    published.delete(id);
+    try {
+      receiver.retireCampaign(id);
+    } catch {
+      report('CAMPAIGN_STOP_FAILED');
+    }
+    try {
+      endpoint.unpublishCampaign(id);
+    } catch {
+      report('CAMPAIGN_STOP_FAILED');
+    }
+    try {
+      await d.bind.releaseCampaign(id);
+    } catch {
+      report('CAMPAIGN_STOP_FAILED');
     }
   }
   function start(): Promise<void> {
@@ -282,6 +308,7 @@ export function createCampaignNetworkRuntime(d: {
     localUpgradeServer: endpoint.localUpgradeServer,
     servePublicLocator: endpoint.servePublicLocator,
     publishCampaign,
+    finishCampaign,
     start,
     discover,
     availableNetworkInterfaces() {
@@ -301,7 +328,7 @@ export function createCampaignNetworkRuntime(d: {
     },
     operationCounts(campaignId: string, deviceIdOrNull: string | null = null) {
       const commands = executor.pendingCounts(campaignId, deviceIdOrNull);
-      const stagedTransferCount = executor.pendingTransferCount(campaignId, deviceIdOrNull);
+      const stagedTransferCount = receiver.pendingTransferCount(campaignId, deviceIdOrNull);
       return {
         ...commands,
         stagedTransferCount,
@@ -309,9 +336,7 @@ export function createCampaignNetworkRuntime(d: {
           commands.queuedCommandCount + commands.executingCommandCount + stagedTransferCount,
       };
     },
-    conflictingOperationPending(campaignId: string): boolean {
-      return executor.hasPending(campaignId) || executor.pendingTransferCount(campaignId) > 0;
-    },
+    conflictingOperationPending: receiver.conflictingOperationPending,
     prepareDisconnect: receiver.prepareDisconnect,
     requestConnectionFacts: receiver.requestConnectionFacts,
     requestConnectionFactsFromSource: receiver.requestConnectionFactsFromSource,

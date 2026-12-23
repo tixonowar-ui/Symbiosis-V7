@@ -75,7 +75,7 @@ describe('device identity migration', () => {
       )
       .run('preserved', 'DRAFT', '{ "source": "v2" }');
 
-    expect(applyMigrations(database)).toBe(30);
+    expect(applyMigrations(database)).toBe(31);
     expect(
       database.prepare('SELECT version, name FROM schema_migration ORDER BY version').all(),
     ).toEqual([
@@ -109,6 +109,7 @@ describe('device identity migration', () => {
       { version: 28, name: 'import-owner-link' },
       { version: 29, name: 'master-import-admission' },
       { version: 30, name: 'import-recipient' },
+      { version: 31, name: 'campaign-finish' },
     ]);
     expect(
       database
@@ -181,7 +182,7 @@ describe('device identity store', () => {
     databases.splice(databases.indexOf(firstDatabase), 1);
     const restartedDatabase = new Database(carrier);
     configurePersistenceDatabase(restartedDatabase);
-    expect(applyMigrations(restartedDatabase)).toBe(30);
+    expect(applyMigrations(restartedDatabase)).toBe(31);
     databases.push(restartedDatabase);
 
     expect(bootstrapDeviceIdentity(restartedDatabase)).toBe(firstBootstrap);

@@ -51,6 +51,7 @@ import {
   selectHostBindingFinals,
 } from '../persistence/host-local-seat.js';
 import {
+  IMPORT_SEAL_OVERHEAD,
   pendingImportSourceRequest,
   readImportSource,
   sendImportSource,
@@ -864,6 +865,33 @@ it.each([false, true])(
     ).rejects.toThrow();
     const { preview } = await readImportSource(d(), postSaveScopeId, expectedRevisions, selection);
     expect(preview?.challengeId).toBe(challenge.challengeId);
+    if (!sameInstallation) {
+      // Finish must see a pending proof between BEGIN and COMMIT, even though its
+      // sender need not own an admission session or an executor lease.
+      const sender = await h.connect(loadNetworkInstallation(db));
+      const request = canonicalPostSaveJson({
+        schemaVersion: 1,
+        operation: 'IMPORT_SOURCE',
+        kind: 'BEGIN',
+        candidateId,
+        challengeId: challenge.challengeId,
+        commandId: randomUUID(),
+        bytes: IMPORT_SEAL_OVERHEAD + Buffer.byteLength(documentText),
+      });
+      const begun = JSON.parse(await sender.call(request)) as { transferId?: unknown };
+      expect(begun.transferId).toEqual(expect.any(String));
+      expect(h.runtime.conflictingOperationPending(campaignId)).toBe(true);
+      expect(h.runtime.pendingTransferCount(campaignId)).toBe(1);
+      expect(h.runtime.pendingTransferCount(campaignId, sender.deviceIdentity.ownerDeviceId)).toBe(
+        1,
+      );
+      expect(h.runtime.pendingTransferCount(campaignId, ownerDeviceId)).toBe(0);
+      expect(h.runtime.pendingTransferCount(randomUUID())).toBe(0);
+      sender.close();
+      await vi.waitFor(() => expect(h.runtime.pendingTransferCount(campaignId)).toBe(0));
+      expect(h.runtime.conflictingOperationPending(campaignId)).toBe(false);
+      expect(readImportChallenge(h.db, campaignId, candidateId).accepting).toBe(true);
+    }
     const replacement = campaignPeerPublicIdentity(
       generateDeviceInstallationIdentityMaterial(ownerDeviceId),
     );
@@ -1661,6 +1689,7 @@ describe('actual owner-bound campaign peer application', () => {
       prepared = batch(a.session),
       started = await call(a.peer, begin(prepared));
     if (started.outcome !== 'TRANSFER_READY') throw new Error('Expected transfer');
+    expect(p.runtime.pendingTransferCount(p.campaignId)).toBe(1);
     const fresh = await p.connect();
     const negative = await call(fresh, {
       schemaVersion: 1,
@@ -1676,6 +1705,7 @@ describe('actual owner-bound campaign peer application', () => {
       technicalSessionId: a.session.technicalSessionId,
       submitCommandId: 'submit-command',
     });
+    expect(p.runtime.pendingTransferCount(p.campaignId)).toBe(0);
     expect(
       await call(a.peer, {
         schemaVersion: 1,

@@ -3,6 +3,8 @@ import {
   readGmRequestReviewSource,
 } from '../persistence/network-device-request.js';
 import { createImportRecipientRuntime } from './import-recipient-runtime.js';
+import { createCampaignFinishApplication } from './campaign-finish-application.js';
+import { CAMPAIGN_FINISH, type CampaignFinishRequest } from '../shared/campaign-finish.js';
 import { listImportRecipients } from './import-peer.js';
 import { confirmOrdinaryRosterSource, createOrdinarySeatRuntime } from './ordinary-seat-runtime.js';
 import { createOrdinaryCandidateLibrary } from './ordinary-candidate-library.js';
@@ -5068,6 +5070,7 @@ export function createGmNetworkRuntime(d: {
     | 'heldNetworkConfiguration'
     | 'availableNetworkInterfaces'
     | 'prepareDisconnect'
+    | 'finishCampaign'
   >;
   readonly campaignPresentation: (
     c: CampaignConnection,
@@ -5094,7 +5097,7 @@ export function createGmNetworkRuntime(d: {
   const importStorageAvailable = readAppliedMigrationVersion(db) >= 27;
   const watchers = new Map<
     CampaignConnection,
-    { send: (m: LocalNetworkHostMessage) => void; lastHash: string }
+    { send: (m: LocalNetworkHostMessage) => void; lastHash: string; terminal?: boolean }
   >();
   const validateOwner = (o: GmRequestReviewSource['privateOwner']): void => {
     validateMasterSecretVerifier(o.verifier);
@@ -5168,6 +5171,15 @@ export function createGmNetworkRuntime(d: {
         peer.pendingOperationCount + gm.queuedCommandCount + gm.executingCommandCount,
     };
   }
+  const finish = createCampaignFinishApplication({
+    db,
+    authority: authorityScope,
+    validate: validateOwner,
+    rules: () => admissionService().rules,
+    pending: (id) => pendingOperations(id).pendingOperationCount,
+    confirmDialog: (c, expected) => gmImportApplication(c).confirmFinish(expected),
+    stop: (id) => d.campaignNetwork.finishCampaign(id),
+  });
   function lifecycleFacts(source: GmRequestReviewSource) {
     const campaignId = source.scope.campaignId,
       connections = d.campaignNetwork.requestConnectionFactsFromSource(source);
@@ -5418,6 +5430,14 @@ export function createGmNetworkRuntime(d: {
     }
     return createGmImportApplication({
       db,
+      ...(finish.admitted(c)
+        ? {
+            finish: {
+              available: () => finish.available(c, own),
+              preview: (revisions: RevisionVector) => finish.preview(c, own, revisions),
+            },
+          }
+        : {}),
       localOffers: d.canOfferLocalImport?.(c) === true,
       management:
         readAppliedMigrationVersion(db) >= 30 &&
@@ -5635,6 +5655,14 @@ export function createGmNetworkRuntime(d: {
   function receipt(c: CampaignConnection, id: string): CommandReceipt | null {
     return db
       .transaction(() => {
+        const closedCampaign = finish.terminal(c);
+        if (closedCampaign)
+          return closedCampaign.receipt.commandId === id ? closedCampaign.receipt : null;
+        if (
+          c.gmLocalContextId &&
+          readCampaignCreationCursor(db, c.gmLocalContextId).kind === 'MENU'
+        )
+          return finish.menuReceipt(c, id);
         const own = scope(c);
         if (c.executableReview?.includes(GM_IMPORT_COMMAND) && hasImportHistory(own)) {
           const imported = gmImportApplication(c).receipt(id);
@@ -5875,6 +5903,8 @@ export function createGmNetworkRuntime(d: {
     };
   }
   const project = async (c: CampaignConnection): Promise<GmPresentation> => {
+    const completed = finish.terminal(c);
+    if (completed) return completed.presentation;
     const { source, historyOrNull } = sourceForPresentation(c);
     if (inAdmission(c)) return withLifecycle(c, admissionPresentation(c));
     if (source.viewOrNull !== null && enemyForm(source.viewOrNull.formId))
@@ -5913,6 +5943,12 @@ export function createGmNetworkRuntime(d: {
     value: GmPresentation,
     verifiedRead?: SynchronousLifecycleRead,
   ): GmPresentation {
+    if (value.base.formId === 'CMP-012') {
+      const current = finish.terminal(c) ?? unavailable();
+      exact(current.presentation.base, value.base);
+      exact(current.presentation.revisions, value.revisions);
+      return current.presentation;
+    }
     if (!(c.executableReview ?? []).some(isCampaignLifecycleWorkflow)) return value;
     return db
       .transaction(() => {
@@ -5974,7 +6010,7 @@ export function createGmNetworkRuntime(d: {
   const presentationHash = (c: CampaignConnection, value: GmPresentation) =>
     postSaveSha256(
       canonicalPostSaveJson({
-        scope: scope(c),
+        scope: value.base.formId === 'CMP-012' ? authorityScope(c) : scope(c),
         formId: value.base.formId,
         revisions: value.revisions,
         projectionPayload: value.base.roleFilteredPayload,
@@ -6020,12 +6056,14 @@ export function createGmNetworkRuntime(d: {
   ): void {
     send(message);
     const watched = watchers.get(c);
-    if (watched !== undefined)
+    if (watched !== undefined) {
       watched.lastHash = presentationHash(c, {
         base: message.presentation.base,
         layers: message.presentation.layers,
         revisions: message.revisions,
       });
+      watched.terminal = message.presentation.base.formId === 'CMP-012';
+    }
   }
   function connectionSource(c: CampaignConnection, includeHistory = true) {
     let paired = sourceForPresentation(c, includeHistory);
@@ -6123,9 +6161,12 @@ export function createGmNetworkRuntime(d: {
   // A publication may discover a real channel change while no browser watcher existed.
   // Seal that technical P-only event explicitly; the public project() reader stays read-only.
   function refreshConnectionPresentation(c: CampaignConnection): void {
+    if (finish.terminal(c)) return;
     connectionSource(c, false);
   }
   const publication = (c: CampaignConnection): GmPresentation | Promise<GmPresentation> => {
+    const completed = finish.terminal(c);
+    if (completed) return completed.presentation;
     const { source, facts, historyOrNull } = connectionSource(c);
     if (inAdmission(c)) return withLifecycle(c, admissionPresentation(c));
     if (source.viewOrNull !== null && enemyForm(source.viewOrNull.formId))
@@ -6173,6 +6214,16 @@ export function createGmNetworkRuntime(d: {
     c: CampaignConnection,
     send: (m: LocalNetworkHostMessage) => void,
   ): Promise<void> {
+    const completed = finish.terminal(c);
+    if (completed) {
+      const p = completed.presentation;
+      const hash = presentationHash(c, p);
+      const watched = watchers.get(c);
+      if (watched?.lastHash !== hash)
+        sendSnapshot(c, send, encodeSnapshot(p, 'network-gm-view:' + hash, 'HOST_SYSTEM_EVENT'));
+      else watched.terminal = true;
+      return Promise.resolve();
+    }
     const { source, facts, historyOrNull } = connectionSource(c);
     const lobby = source.viewOrNull !== null && campaignPanelForm(source.viewOrNull.formId);
     const npc = source.viewOrNull !== null && npcForm(source.viewOrNull.formId);
@@ -6748,6 +6799,7 @@ export function createGmNetworkRuntime(d: {
     let revisions: RevisionVector | null = null;
     if (m.messageType === 'command.request' || m.messageType === 'navigation.form-action') {
       try {
+        revisions = finish.terminal(c)?.presentation.revisions ?? null;
         const source = verifiedSource(c);
         if (importStorageAvailable) {
           revisions = gmImportApplication(c).currentRevisions(
@@ -6788,6 +6840,92 @@ export function createGmNetworkRuntime(d: {
         refusal: { code: 'UNRECOGNIZED', path: '$.gmImportSource', value: null },
       });
     }
+  }
+  const finishRelevant = (m: LocalNetworkClientMessage) =>
+    (m.messageType === 'command.request' &&
+      m.commandKind === 'workflow-command' &&
+      m.workflowCommandId === CAMPAIGN_FINISH) ||
+    (m.messageType === 'navigation.form-action' && m.sourceFormId === 'CMP-012');
+  async function handleFinish(
+    m: LocalNetworkClientMessage,
+    c: CampaignConnection,
+    send: (m: LocalNetworkHostMessage) => void,
+  ) {
+    if (!finishRelevant(m)) return false;
+    let committed = false;
+    let publish: GmRequestReviewScope | null = null;
+    try {
+      if (m.messageType === 'navigation.form-action') {
+        const own = finish.leave(c, m);
+        committed = true;
+        // All tabs in this context must leave the archive together. The menu belongs to
+        // the local GM revision domain rather than the campaign's final vector.
+        const menu = await d.campaignPresentation(c);
+        if (
+          menu.base.formId !== 'APP-011' ||
+          menu.base.roleFilteredPayload['gmLocalContextId'] !== own.gmLocalContextId
+        )
+          unavailable();
+        const targets = Array.from(watchers.entries()).filter(
+          ([peer]) => peer.gmLocalContextId === own.gmLocalContextId,
+        );
+        for (const [peer] of targets) watchers.delete(peer);
+        for (const [peer, watcher] of targets) {
+          if (peer === c || !peer.trusted()) continue;
+          try {
+            watcher.send(
+              encodeSnapshot(menu, 'campaign-menu:' + m.navigationRequestId, 'HOST_SYSTEM_EVENT'),
+            );
+          } catch {
+            /* Disconnected tabs restore the saved menu. */
+          }
+        }
+        if (c.trusted()) send(encodeSnapshot(menu, m.navigationRequestId, 'FORM_ACTION'));
+        return true;
+      }
+      if (
+        m.messageType !== 'command.request' ||
+        m.commandKind !== 'workflow-command' ||
+        m.workflowCommandId !== CAMPAIGN_FINISH
+      )
+        unavailable();
+      const result = await finish.commit(c, m as CampaignFinishRequest, (own) => {
+        committed = true;
+        publish = own;
+      });
+      committed = true;
+      watchers.set(c, { send, lastHash: watchers.get(c)?.lastHash ?? '' });
+      const destination = encodeSnapshot(result.presentation, m.commandId, 'COMMAND_DESTINATION');
+      send(
+        result.replayed
+          ? {
+              messageType: 'command.replay',
+              protocolVersion: 1,
+              lifecycleState: 'IDEMPOTENT_REPLAY',
+              receipt: result.receipt,
+            }
+          : {
+              messageType: 'command.result',
+              protocolVersion: 1,
+              lifecycleState: 'COMMITTED',
+              receipt: result.receipt,
+            },
+      );
+      sendSnapshot(c, send, destination);
+    } catch (error) {
+      if (committed) throw error;
+      sendImportRefusal(m, c, send, error);
+      if (m.messageType === 'command.request') {
+        try {
+          sendSnapshot(c, send, await snapshot(c, m.commandId, 'COMMAND_DESTINATION'));
+        } catch {
+          /* A foreign or corrupted scope cannot supply a projection. */
+        }
+      }
+    } finally {
+      if (publish) await refreshGmWatchers({ actor: c, scope: publish });
+    }
+    return true;
   }
   async function handleImport(
     m: LocalNetworkClientMessage,
@@ -7016,6 +7154,11 @@ export function createGmNetworkRuntime(d: {
     c: CampaignConnection,
     send: (m: LocalNetworkHostMessage) => void,
   ): Promise<boolean> {
+    if (await handleFinish(m, c, send)) return true;
+    if (finish.terminal(c)) {
+      sendImportRefusal(m, c, send);
+      return true;
+    }
     if (await handleImport(m, c, send)) return true;
     if (ownsImport(c)) {
       sendImportRefusal(m, c, send);
@@ -7502,6 +7645,9 @@ export function createGmNetworkRuntime(d: {
           continue;
         }
         if (change) exact(authorityScope(c), change.scope);
+        // Keep the socket for a sibling's menu transition. A delivered, immutable
+        // snapshot needs no polling. Every explicit request still verifies the archive.
+        if (w.terminal) continue;
         // Rebuild each watcher's own projection. Never forward another socket's FILE.
         await refresh(c, w.send);
       } catch {
@@ -7598,11 +7744,12 @@ export function createGmNetworkRuntime(d: {
       send: (m: LocalNetworkHostMessage) => void,
     ) {
       const relevant =
+        finishRelevant(m) ||
         gmImportRelevant(m) ||
         ((m.messageType === 'navigation.form-action' ||
           m.messageType === 'command.request' ||
           m.messageType === 'navigation.addressable-route') &&
-          ownsImport(c)) ||
+          (finish.terminal(c) !== null || ownsImport(c))) ||
         enemyRelevant(m) ||
         npcRelevant(m) ||
         (m.messageType === 'command.request' &&

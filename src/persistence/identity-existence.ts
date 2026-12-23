@@ -1,9 +1,9 @@
 import type Database from 'better-sqlite3';
 
-// 0028–0030 add 8 + 3 + 4 probes to the 66 distinct queries in assertUnusedOutsideNpc.
+// 0028–0031 add 8 + 3 + 4 + 4 probes to the 66 distinct queries in assertUnusedOutsideNpc.
 // Evicting even the first one before the next ID makes a sequential scan recompile every SQL.
 // The full-schema regression in network-local-application.test.ts guards this bound.
-const MAX_IDENTITY_QUERIES = 81;
+const MAX_IDENTITY_QUERIES = 85;
 const caches = new WeakMap<
   Database.Database,
   {

@@ -3,6 +3,10 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { JsonObject, CommandReceipt } from '@shared/wire-protocol.js';
+import { HOST_SEAT_ACK } from '@shared/host-seat.js';
+import { reconnectFingerprint } from '@shared/reconnect-fingerprint.js';
+import { hostSeatLayer } from '../../../host/host-local-seat-presentation.js';
+import { HOST_DELIVERY_STORAGE, readHostDelivery } from '../ply/host-seat-client.js';
 import {
   CAMPAIGN_LIFECYCLE_WORKFLOW_IDS as caps,
   campaignLifecycleGmActions,
@@ -13,6 +17,7 @@ import {
   type CampaignLifecycleGmProjection,
 } from '@shared/campaign-lifecycle.js';
 import { App } from '../../app.js';
+import { presentedFormDefinition } from '../index.js';
 import {
   connectProjection,
   type ProjectionConnection,
@@ -482,6 +487,604 @@ describe('campaign lifecycle browser delivery', () => {
       campaignId: CAMPAIGN,
       expectedCampaignRevision: 2,
     });
+  });
+});
+
+describe('GM-002 Finish and terminal confirmation', () => {
+  const capabilities = [...caps, 'UI-CMD-CHAR-IMPORT-COMMIT', 'UI-CMD-CAMPAIGN-FINISH'] as const;
+  const poll = 'network-gm-view:' + 'b'.repeat(64);
+  const scope = { contextId: CONTEXT, campaignId: CAMPAIGN, masterAuthorityRevision: 1 };
+  const rev = {
+    stateRevision: p.stateRevision,
+    projectionRevision: p.projectionRevision,
+    actorVisibilityRevision: p.actorVisibilityRevision,
+  };
+  const terminal = { stateRevision: 5, projectionRevision: 10, actorVisibilityRevision: 4 };
+  const hash = 'a'.repeat(64);
+  const routeBindings = [{ parameterIndex: 0, source: 'inherited', value: CAMPAIGN }];
+  const secret = 'finish-private-once';
+
+  function dialog(id: string, pending = 0, reason = 'RECONNECT') {
+    return {
+      messageType: 'projection.snapshot',
+      protocolVersion: 2,
+      projectionRole: 'gm',
+      revisions: rev,
+      presentation: {
+        assignment: { reason, correlationId: id },
+        base: {
+          formId: 'GM-002',
+          formType: 'screen',
+          routeTemplate: '/master/campaigns/:campaignId/gm-operations/gm-002',
+          routeBindings,
+          availableActionKeys: [] as string[],
+          roleFilteredPayload: {
+            ...scope,
+            ...rev,
+            currentCampaignLifecycle: anchorOf(p),
+            formId: 'GM-002',
+            campaignStatus: 'PAUSED',
+            characterPanelVariant: 'EMPTY_NO_CHARACTER',
+            selectedCampaignCharacterIdOrNull: null,
+            selectedCharacterOrNull: null,
+            importJournalRevision: 2,
+            safeBoundary: false,
+            finishAvailable: false,
+            characters: [],
+            pendingCandidates: [],
+          },
+        },
+        layers: [
+          {
+            formId: 'CMP-013',
+            formType: 'dialog',
+            routeTemplate: '@dialog/cmp-013',
+            routeBindings: [],
+            availableActionKeys: pending
+              ? ['CMP-013::CTA::003']
+              : ['CMP-013::CTA::002', 'CMP-013::CTA::003'],
+            roleFilteredPayload: {
+              ...scope,
+              ...rev,
+              formId: 'CMP-013',
+              campaignRevision: p.campaignRevision,
+              safeBoundary: pending === 0,
+              pendingOperationCount: pending,
+              finalCheckpointPreview: {
+                activeCopyCount: 0,
+                totalCopyCount: 0,
+                finalCheckpointHash: hash,
+              },
+            },
+          },
+        ],
+      },
+    };
+  }
+  function confirmation(commandId: string, id: string, reason = 'RECONNECT') {
+    return {
+      messageType: 'projection.snapshot',
+      protocolVersion: 2,
+      projectionRole: 'gm',
+      revisions: terminal,
+      presentation: {
+        assignment: { reason, correlationId: id },
+        layers: [],
+        base: {
+          formId: 'CMP-012',
+          formType: 'screen',
+          routeTemplate: '/master/campaigns/:campaignId/campaign/cmp-012',
+          routeBindings,
+          availableActionKeys: ['CMP-012::CTA::002'],
+          roleFilteredPayload: {
+            ...scope,
+            ...terminal,
+            formId: 'CMP-012',
+            campaignRevision: p.campaignRevision + 1,
+            commandId,
+            receiptId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            archiveId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+            checkpointId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+            completedAt: '2026-12-23T12:00:00.000Z',
+            finalCheckpointHash: hash,
+            readOnly: true,
+          },
+        },
+      },
+    };
+  }
+  function menu(id: string, reason = 'RECONNECT') {
+    return {
+      messageType: 'projection.snapshot',
+      protocolVersion: 2,
+      projectionRole: 'gm',
+      revisions: { stateRevision: 0, projectionRevision: 1, actorVisibilityRevision: 0 },
+      presentation: {
+        assignment: { reason, correlationId: id },
+        layers: [],
+        base: {
+          formId: 'APP-011',
+          formType: 'screen',
+          routeTemplate: presentedFormDefinition('APP-011')!.route,
+          routeBindings: [],
+          availableActionKeys: ['APP-011::CTA::001', 'APP-011::CTA::006'],
+          roleFilteredPayload: {
+            gmLocalContextId: CONTEXT,
+            hostDeviceId: DEVICE,
+            masterAuthorityRevision: 1,
+            campaignLibraryState: { status: 'NO_CAMPAIGNS', draftCount: 0, pausedCampaignCount: 0 },
+            masterAuthorityState: {
+              status: 'CONFIRMED_LOCAL',
+              masterProfileId: COMMAND,
+              revision: 1,
+            },
+          },
+        },
+      },
+    };
+  }
+  function connect(
+    socket: Socket,
+    snapshot: ReturnType<typeof dialog> | ReturnType<typeof confirmation> | ReturnType<typeof menu>,
+  ) {
+    socket.message({
+      messageType: 'session.reconnect.capabilities',
+      protocolVersion: 2,
+      executableWorkflowCommandIds: capabilities,
+      revisions: snapshot.revisions,
+      reconnectRequestId: snapshot.presentation.assignment.correlationId,
+    });
+    socket.message(snapshot);
+  }
+  async function setup() {
+    stub();
+    const states: WebClientState[] = [];
+    const connection = connectProjection((state) => states.push(state));
+    connections.push(connection);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const socket = Socket.instances.at(-1)!;
+    socket.open();
+    connect(socket, dialog(String(last(socket)['reconnectRequestId'])));
+    expect(states.at(-1)).toMatchObject({
+      kind: 'ready',
+      snapshot: { layers: [{ formId: 'CMP-013' }] },
+    });
+    const send = () =>
+      connection.requestFormAction('CMP-013::CTA::002', undefined, null, {
+        gmTransferPassword: secret,
+      });
+    const reconnect = () => {
+      socket.serverClose();
+      expect(connection.reconnect()).toEqual({ ok: true });
+      const next = Socket.instances.at(-1)!;
+      next.open();
+      return next;
+    };
+    return { socket, connection, states, send, reconnect };
+  }
+
+  function expectFinishFrames(socket: Socket, sentCommand: boolean, rejected: boolean) {
+    const sent = socket.sent.map((text) => JSON.parse(text) as JsonObject);
+    expect(sent.map((message) => message['messageType'])).toEqual([
+      'campaign.local-context.resume',
+      ...(sentCommand ? ['command.request'] : []),
+      ...(rejected ? ['protocol.refusal'] : []),
+    ]);
+    if (rejected)
+      expect(sent.at(-1)).toMatchObject({
+        protocolVersion: 1,
+        relatedCommandId: null,
+        refusal: { code: 'UNRECOGNIZED', value: null },
+      });
+  }
+
+  it('updates live blockers at one checkpoint and keeps the underlying GM panel inert', async () => {
+    const h = await setup();
+    expect(h.connection.requestFormAction('GM-002::CTA::006').ok).toBe(false);
+    h.socket.message(dialog(poll, 1, 'HOST_SYSTEM_EVENT'));
+    expect(h.states.at(-1)).toMatchObject({
+      kind: 'ready',
+      snapshot: { layers: [{ availableActionKeys: ['CMP-013::CTA::003'] }] },
+    });
+    expect(h.send().ok).toBe(false);
+    h.socket.message(dialog(poll, 0, 'HOST_SYSTEM_EVENT'));
+    expect(h.send()).toEqual({ ok: true });
+    expect(h.send().ok).toBe(false);
+  });
+
+  it.each(['scope', 'authority', 'hash', 'revision', 'underlay', 'secret'] as const)(
+    'rejects changed %s on a same-vector dialog refresh',
+    async (change) => {
+      const h = await setup();
+      const changed = dialog(poll, 1, 'HOST_SYSTEM_EVENT');
+      const layer = changed.presentation.layers[0]!.roleFilteredPayload;
+      if (change === 'scope') layer.contextId = DEVICE;
+      if (change === 'authority') layer.masterAuthorityRevision++;
+      if (change === 'revision') layer.actorVisibilityRevision++;
+      if (change === 'hash') layer.finalCheckpointPreview.finalCheckpointHash = '0'.repeat(64);
+      if (change === 'underlay')
+        changed.presentation.base.availableActionKeys.push('GM-002::CTA::006');
+      if (change === 'secret') Object.assign(layer, { gmTransferPassword: secret });
+      h.socket.message(changed);
+      expect(h.states.at(-1)?.kind).toBe('protocol-error');
+      expect(JSON.stringify(h.states)).not.toContain(secret);
+    },
+  );
+
+  it.each(['guard', 'hash', 'hidden'] as const)(
+    'checks the idle dialog again after reconnect (%s)',
+    async (mode) => {
+      const h = await setup();
+      const next = h.reconnect();
+      const fresh = dialog(String(last(next)['reconnectRequestId']), 1);
+      if (mode === 'hash')
+        fresh.presentation.layers[0]!.roleFilteredPayload.finalCheckpointPreview.finalCheckpointHash =
+          'f'.repeat(64);
+      if (mode === 'hidden') fresh.presentation.layers = [];
+      connect(next, fresh);
+      expect(h.states.at(-1)?.kind).toBe(mode === 'guard' ? 'ready' : 'protocol-error');
+      expect(h.send().ok).toBe(false);
+      expectFinishFrames(next, false, mode !== 'guard');
+    },
+  );
+
+  it('rejects a changed preview on a connection-only refresh', async () => {
+    const h = await setup();
+    const update = dialog(poll, 0, 'HOST_SYSTEM_EVENT');
+    update.revisions = { ...rev, projectionRevision: rev.projectionRevision + 1 };
+    const panel = update.presentation.base.roleFilteredPayload;
+    const layer = update.presentation.layers[0]!.roleFilteredPayload;
+    panel.projectionRevision =
+      panel.currentCampaignLifecycle.projectionRevision =
+      layer.projectionRevision =
+        update.revisions.projectionRevision;
+    h.socket.message(update);
+    expect(h.states.at(-1)?.kind).toBe('ready');
+    update.revisions.projectionRevision++;
+    panel.projectionRevision =
+      panel.currentCampaignLifecycle.projectionRevision =
+      layer.projectionRevision =
+        update.revisions.projectionRevision;
+    layer.finalCheckpointPreview.finalCheckpointHash = 'f'.repeat(64);
+    h.socket.message(update);
+    expect(h.states.at(-1)?.kind).toBe('protocol-error');
+  });
+
+  it.each(['dialog', 'archive'] as const)(
+    'keeps a live refusal separate from a successful finish (%s)',
+    async (mode) => {
+      const h = await setup();
+      expect(h.send()).toEqual({ ok: true });
+      const commandId = String(last(h.socket)['commandId']);
+      h.socket.message({
+        messageType: 'command.refusal',
+        protocolVersion: 1,
+        commandId,
+        lastLifecycleState: null,
+        revisions: rev,
+        refusal: { code: 'GUARD_REJECTED' },
+      });
+      h.socket.message(
+        mode === 'dialog'
+          ? dialog(commandId, 0, 'COMMAND_DESTINATION')
+          : confirmation(commandId, commandId, 'COMMAND_DESTINATION'),
+      );
+      if (mode === 'dialog')
+        expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { finishRefused: true } });
+      else expect(h.states.at(-1)?.kind).toBe('protocol-error');
+      expectFinishFrames(h.socket, true, mode === 'archive');
+      expect(JSON.stringify(h.states)).not.toContain(secret);
+    },
+  );
+
+  it('requires an explicit new secret after a confirmed missing command', async () => {
+    const h = await setup();
+    expect(h.send()).toEqual({ ok: true });
+    const commandId = String(last(h.socket)['commandId']);
+    const next = h.reconnect();
+    expect(last(next)['unacknowledgedCommandIds']).toEqual([commandId]);
+    next.message({
+      messageType: 'command.refusal',
+      protocolVersion: 1,
+      commandId,
+      lastLifecycleState: null,
+      revisions: rev,
+      refusal: { code: 'GUARD_REJECTED' },
+    });
+    connect(next, dialog(String(last(next)['reconnectRequestId'])));
+    expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { finishRefused: true } });
+    expect(next.sent).toHaveLength(1);
+    expect(next.sent.join('')).not.toContain(secret);
+    expect(h.connection.requestFormAction('CMP-013::CTA::002').ok).toBe(false);
+    expect(h.send()).toEqual({ ok: true });
+    expect(last(next)['commandId']).not.toBe(commandId);
+    expect(JSON.stringify(h.states)).not.toContain(secret);
+  });
+
+  it.each(['exact', 'missing', 'changed', 'foreign', 'stale'] as const)(
+    'requires the matching commit and terminal view on resume (%s)',
+    async (mode) => {
+      const h = await setup();
+      expect(h.send()).toEqual({ ok: true });
+      const commandId = String(last(h.socket)['commandId']);
+      const next = h.reconnect();
+      const destination = confirmation(commandId, String(last(next)['reconnectRequestId']));
+      const result = { ...destination.presentation.base.roleFilteredPayload };
+      if (mode === 'foreign') result.masterAuthorityRevision++;
+      if (mode === 'stale') result.campaignRevision--;
+      if (mode === 'changed')
+        destination.presentation.base.roleFilteredPayload.completedAt = '2026-12-24T12:00:00.000Z';
+      if (mode !== 'missing')
+        next.message({
+          messageType: 'command.replay',
+          protocolVersion: 1,
+          lifecycleState: 'IDEMPOTENT_REPLAY',
+          receipt: { receiptId: result.receiptId, commandId, revisions: terminal, result },
+        });
+      connect(next, destination);
+      if (mode === 'exact') {
+        expect(h.states.at(-1)).toMatchObject({
+          kind: 'ready',
+          snapshot: {
+            formId: 'CMP-012',
+            projection: result,
+            availableActionKeys: ['CMP-012::CTA::002'],
+          },
+        });
+        expect(h.send().ok).toBe(false);
+      } else expect(h.states.at(-1)?.kind).toBe('protocol-error');
+      expectFinishFrames(next, false, mode !== 'exact');
+      expect(next.sent.join('')).not.toContain(secret);
+      expect(JSON.stringify(h.states)).not.toContain(secret);
+    },
+  );
+
+  it.each([
+    'exact',
+    'missing',
+    'other context',
+    'other authority',
+    'other host',
+    'other hash',
+  ] as const)(
+    'requires the exact replay when another tab has already returned to the menu (%s)',
+    async (mode) => {
+      const h = await setup();
+      expect(h.send().ok).toBe(true);
+      const commandId = String(last(h.socket)['commandId']);
+      const next = h.reconnect();
+      const destination = menu(String(last(next)['reconnectRequestId']));
+      const target = destination.presentation.base.roleFilteredPayload;
+      const result = confirmation(commandId, poll).presentation.base.roleFilteredPayload;
+      if (mode === 'other context') target.gmLocalContextId = COMMAND;
+      if (mode === 'other authority') {
+        target.masterAuthorityRevision++;
+        target.masterAuthorityState.revision++;
+      }
+      if (mode === 'other host') target.hostDeviceId = COMMAND;
+      if (mode === 'other hash') result.finalCheckpointHash = 'f'.repeat(64);
+      if (mode !== 'missing')
+        next.message({
+          messageType: 'command.replay',
+          protocolVersion: 1,
+          lifecycleState: 'IDEMPOTENT_REPLAY',
+          receipt: { receiptId: result.receiptId, commandId, revisions: terminal, result },
+        });
+      connect(next, destination);
+      if (mode === 'exact')
+        expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'APP-011' } });
+      else expect(h.states.at(-1)?.kind).toBe('protocol-error');
+      expectFinishFrames(next, false, mode !== 'exact');
+      expect(next.sent.join('')).not.toContain(secret);
+      expect(h.send().ok).toBe(false);
+    },
+  );
+
+  it('binds the archive exit to its ID even when two archives have equal projection revisions', async () => {
+    const h = await setup();
+    const archive = confirmation(COMMAND, poll, 'HOST_SYSTEM_EVENT');
+    h.socket.message(archive);
+    expect(h.connection.requestFormAction('CMP-012::CTA::002')).toEqual({ ok: true });
+    const id = String(last(h.socket)['navigationRequestId']);
+    const [prefix, archiveId, uuid] = id.split('/');
+    expect(prefix).toBe('archive-menu');
+    expect(archiveId).toBe(archive.presentation.base.roleFilteredPayload.archiveId);
+    expect(uuid).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u);
+    h.socket.message(menu(id, 'FORM_ACTION'));
+    expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'APP-011' } });
+  });
+
+  it.each(['current', 'other', 'unbound'] as const)(
+    'binds the peer menu notification to the %s archive',
+    async (mode) => {
+      const h = await setup();
+      const view = confirmation(COMMAND, poll, 'HOST_SYSTEM_EVENT');
+      h.socket.message(view);
+      const archiveId =
+        mode === 'current' ? view.presentation.base.roleFilteredPayload.archiveId : DEVICE;
+      const requestId = mode === 'unbound' ? COMMAND : 'archive-menu/' + archiveId + '/' + COMMAND;
+      h.socket.message(menu('campaign-menu:' + requestId, 'HOST_SYSTEM_EVENT'));
+      if (mode === 'current')
+        expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'APP-011' } });
+      else expect(h.states.at(-1)?.kind).toBe('protocol-error');
+      expectFinishFrames(h.socket, false, mode !== 'current');
+    },
+  );
+
+  for (const kind of ['ACTIVE', 'SETUP'] as const) {
+    const key = 'c'.repeat(64);
+    const holder = { kind: 'GM' } as const;
+    const revision = 4;
+    const grant =
+      kind === 'ACTIVE'
+        ? {
+            kind,
+            key,
+            revision,
+            receiptId: DEVICE,
+            targetFingerprint: reconnectFingerprint(holder),
+          }
+        : { kind, key, revision, gmFingerprint: reconnectFingerprint([CAMPAIGN, CONTEXT]) };
+    function present(
+      socket: Socket,
+      snapshot: ReturnType<typeof menu> | ReturnType<typeof confirmation>,
+      resume = true,
+    ) {
+      if (resume)
+        socket.message({
+          messageType: 'session.reconnect.capabilities',
+          protocolVersion: 2,
+          executableWorkflowCommandIds: [...capabilities, HOST_SEAT_ACK],
+          revisions: snapshot.revisions,
+          reconnectRequestId: snapshot.presentation.assignment.correlationId,
+        });
+      const layers =
+        kind === 'ACTIVE'
+          ? [
+              hostSeatLayer(
+                'PLY-029',
+                {
+                  hostSeatView: 'ACTIVE',
+                  revision,
+                  target: holder,
+                  contextId: CONTEXT,
+                  receiptId: DEVICE,
+                  networkScopeIdOrNull: null,
+                },
+                [],
+              ),
+            ]
+          : [];
+      socket.message({ ...snapshot, presentation: { ...snapshot.presentation, layers } });
+    }
+    async function keyed() {
+      stub();
+      sessionStorage.removeItem(GM_CONTEXT_STORAGE_KEY);
+      sessionStorage.setItem(HOST_DELIVERY_STORAGE, JSON.stringify(grant));
+      const states: WebClientState[] = [];
+      const connection = connectProjection((state) => states.push(state));
+      connections.push(connection);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const socket = Socket.instances.at(-1)!;
+      socket.open();
+      expect(last(socket)).toMatchObject({
+        messageType: 'host.seat.control',
+        operation: 'RESUME',
+        deliveryKeyOrNull: key,
+      });
+      return { socket, connection, states, id: String(last(socket)['requestId']) };
+    }
+    it(
+      'does not trust an old ' + kind + ' grant alone as a receipt for the archive menu',
+      async () => {
+        const h = await keyed();
+        present(h.socket, menu(h.id));
+        expect(h.states.at(-1)?.kind).toBe('protocol-error');
+        expect(sessionStorage.getItem(GM_CONTEXT_STORAGE_KEY)).toBeNull();
+      },
+    );
+    it(
+      'binds the ' + kind + ' archive menu to the previous device, GM and authority across reload',
+      async () => {
+        const h = await keyed();
+        present(h.socket, confirmation(COMMAND, h.id));
+        expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'CMP-012' } });
+        const delivery = readHostDelivery();
+        expect(delivery).toMatchObject(grant);
+        expect(delivery).toHaveProperty(
+          'archiveMenuFingerprint',
+          expect.stringMatching(/^[0-9a-f]{64}$/u),
+        );
+        expect(h.connection.requestFormAction('CMP-012::CTA::002')).toEqual({ ok: true });
+        present(
+          h.socket,
+          menu(String(last(h.socket)['navigationRequestId']), 'FORM_ACTION'),
+          false,
+        );
+        expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'APP-011' } });
+        const resumed = Socket.instances.at(-1)!;
+        resumed.open();
+        expect(last(resumed)).toMatchObject({
+          messageType: 'host.seat.control',
+          operation: 'RESUME',
+          deliveryKeyOrNull: key,
+        });
+        present(resumed, menu(String(last(resumed)['requestId'])));
+        expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'APP-011' } });
+        expect(sessionStorage.getItem(GM_CONTEXT_STORAGE_KEY)).toBeNull();
+        expect(readHostDelivery()).toMatchObject(grant);
+        expect(h.connection.requestFormAction('APP-011::CTA::001')).toEqual({ ok: true });
+        resumed.message({
+          messageType: 'projection.snapshot',
+          protocolVersion: 2,
+          projectionRole: null,
+          revisions: { stateRevision: 0, projectionRevision: 0, actorVisibilityRevision: 0 },
+          presentation: {
+            assignment: {
+              reason: 'FORM_ACTION',
+              correlationId: last(resumed)['navigationRequestId'],
+            },
+            layers: [],
+            base: {
+              formId: 'APP-001',
+              formType: 'screen',
+              routeTemplate: presentedFormDefinition('APP-001')!.route,
+              routeBindings: [],
+              availableActionKeys: ['APP-001::CTA::002'],
+              roleFilteredPayload: {
+                baselineCompatibility: {
+                  builtAgainstTuple: { status: 'PASS', value: 'tuple-test' },
+                  catalogVersion: { status: 'PASS', value: 'catalog-test' },
+                  registryVersion: { status: 'PASS', value: 'registry-test' },
+                },
+                bootState: 'READY',
+                buildVersion: 'build-test',
+                formId: 'APP-001',
+                integrityStatus: { changed: [], missing: [], ok: true, tracked: 22, untracked: [] },
+              },
+            },
+          },
+        });
+        expect(h.states.at(-1)).toMatchObject({
+          kind: 'ready',
+          snapshot: { formId: 'APP-001', availableActionKeys: ['APP-001::CTA::002'] },
+        });
+        expect(h.connection.requestFormAction('APP-001::CTA::001').ok).toBe(false);
+        expect(h.connection.requestFormAction('APP-001::CTA::002')).toEqual({ ok: true });
+        present(resumed, menu(String(last(resumed)['navigationRequestId']), 'FORM_ACTION'), false);
+        expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'APP-011' } });
+        const next = Socket.instances.at(-1)!;
+        next.open();
+        const foreign = menu(String(last(next)['requestId']));
+        foreign.presentation.base.roleFilteredPayload.masterAuthorityRevision++;
+        foreign.presentation.base.roleFilteredPayload.masterAuthorityState.revision++;
+        present(next, foreign);
+        expect(h.states.at(-1)?.kind).toBe('protocol-error');
+        expect(sessionStorage.getItem(GM_CONTEXT_STORAGE_KEY)).toBeNull();
+      },
+    );
+  }
+
+  it('rejects a replaced archive when an idle terminal tab reconnects', async () => {
+    const h = await setup();
+    h.socket.message(confirmation(COMMAND, poll, 'HOST_SYSTEM_EVENT'));
+    const next = h.reconnect();
+    const changed = confirmation(COMMAND, String(last(next)['reconnectRequestId']));
+    changed.presentation.base.roleFilteredPayload.completedAt = '2026-12-24T12:00:00.000Z';
+    connect(next, changed);
+    expect(h.states.at(-1)?.kind).toBe('protocol-error');
+  });
+
+  it('receives the other GM tab’s completion without creating a local command or reviving the campaign', async () => {
+    const h = await setup();
+    h.socket.message(confirmation(COMMAND, poll, 'HOST_SYSTEM_EVENT'));
+    expect(h.states.at(-1)).toMatchObject({
+      kind: 'ready',
+      snapshot: { formId: 'CMP-012', projection: { commandId: COMMAND } },
+    });
+    expect(h.socket.sent).toHaveLength(1);
+    h.socket.message(dialog(poll, 0, 'HOST_SYSTEM_EVENT'));
+    expect(h.states.at(-1)?.kind).toBe('protocol-error');
   });
 });
 

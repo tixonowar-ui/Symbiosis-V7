@@ -1,5 +1,11 @@
 import { createFixtureHostedCampaign } from './hosted-campaign-birth.js';
 import { GM_IMPORT_COMMAND } from '../../src/host/gm-import-application.js';
+import {
+  CAMPAIGN_FINISH,
+  campaignFinishProjectionValue,
+  campaignFinishRequest,
+  campaignArchiveConfirmationValue,
+} from '../../src/shared/campaign-finish.js';
 import { GM_LINK_COMMANDS, gmImportProjectionValue } from '@shared/gm-import.js';
 import { importedBinding, type ImportedEdit } from '../../src/shared/campaign-admission-review.js';
 import { importedOwnerAdmissionValue } from '../../src/shared/campaign-admission-import.js';
@@ -986,7 +992,7 @@ async function submitConnectedPlayer(
         h.db.prepare('SELECT * FROM hosted_network_command WHERE command_id=?').get(commandId),
       ).toEqual(originalHostedSubmit);
       expect(h.db.prepare('SELECT MAX(version) AS version FROM schema_migration').get()).toEqual({
-        version: 30,
+        version: 31,
       });
     });
   if (loseFirstBindingAck)
@@ -4239,6 +4245,11 @@ async function host(
     validate,
     runtime: {
       ...runtime,
+      async finishCampaign(id: string) {
+        runtime.retireCampaign(id);
+        endpoint.unpublishCampaign(id);
+        await bind.releaseCampaign(id);
+      },
       trackedTransferCount: ex.trackedTransferCount,
       availableNetworkInterfaces: () => bind.interfaces(),
       heldNetworkConfiguration: (id: string) => {
@@ -4253,7 +4264,7 @@ async function host(
       },
       operationCounts: (id: string, device: string | null = null) => {
         const commands = ex.pendingCounts(id, device),
-          stagedTransferCount = ex.pendingTransferCount(id, device);
+          stagedTransferCount = runtime.pendingTransferCount(id, device);
         return {
           ...commands,
           stagedTransferCount,
@@ -6503,6 +6514,73 @@ function createAdmissionScenario(
                     }
                   });
                 });
+                it('rolls back a failed ACTIVE transition and fences the old GM after finishing the real PEACE campaign', async () => {
+                  gm.c.executableReview = [
+                    ...(gm.c.executableReview ?? []),
+                    GM_IMPORT_COMMAND,
+                    ...Object.values(GM_LINK_COMMANDS),
+                    CAMPAIGN_FINISH,
+                  ];
+                  await gmNav('CMP-016', 'CMP-016::CTA::004');
+                  await gmNav('CMP-008', 'CMP-008::CTA::009');
+                  await gmNav('CMP-007', 'CMP-007::CTA::004');
+                  await gmNav('GM-001', 'GM-001::CTA::001');
+                  await gmNav('GM-002', 'GM-002::CTA::004');
+                  const dialog = await gm.runtime.project(gm.c);
+                  const preview = campaignFinishProjectionValue(
+                    dialog.layers?.at(-1)?.roleFilteredPayload,
+                  );
+                  expect(preview.finalCheckpointPreview.activeCopyCount).toBe(1);
+                  const request = campaignFinishRequest(
+                    preview,
+                    randomUUID(),
+                    'Valid fixture secret',
+                  );
+                  const originalCopies = () =>
+                    h.db
+                      .prepare(
+                        'SELECT * FROM campaign_character_copy ORDER BY campaign_character_id',
+                      )
+                      .all();
+                  const before = originalCopies() as Record<string, unknown>[];
+                  const users = h.db.prepare('SELECT * FROM campaign_peace_scene').all();
+                  h.db.exec(
+                    "CREATE TEMP TRIGGER no_archive BEFORE UPDATE OF lifecycle_state ON campaign_character_copy WHEN NEW.lifecycle_state='ARCHIVED' BEGIN SELECT RAISE(ABORT,'archive fault'); END",
+                  );
+                  await gm.send(request);
+                  expect(gm.sent[0]).toMatchObject({ messageType: 'command.refusal' });
+                  expect(originalCopies()).toEqual(before);
+                  expect(h.db.prepare('SELECT * FROM campaign_finish').all()).toEqual([]);
+                  expect(h.header().status).toBe('HOSTING');
+                  h.db.exec('DROP TRIGGER no_archive');
+                  await gm.send(request);
+                  const out = gm.sent[0];
+                  expect(out, JSON.stringify(out)).toMatchObject({ messageType: 'command.result' });
+                  if (out?.messageType !== 'command.result')
+                    throw new Error('Missing Finish receipt');
+                  const archive = campaignArchiveConfirmationValue(out.receipt.result);
+                  expect(archive.finalCheckpointHash).toBe(
+                    preview.finalCheckpointPreview.finalCheckpointHash,
+                  );
+                  expect(originalCopies()).toEqual(
+                    before.map((x) =>
+                      x['lifecycle_state'] === 'ACTIVE' ? { ...x, lifecycle_state: 'ARCHIVED' } : x,
+                    ),
+                  );
+                  expect(h.db.prepare('SELECT * FROM campaign_peace_scene').all()).toEqual(users);
+                  expect(p.db.prepare('SELECT * FROM local_character').all()).toEqual(sourceRows);
+                  expect(readHostedPausedCampaignIds(h.db, h.validate)).not.toContain(h.campaignId);
+                  const stored = h.db.serialize();
+                  await gm.send({ ...request, commandId: randomUUID() });
+                  expect(gm.sent[0]).toMatchObject({ messageType: 'command.refusal' });
+                  await gm.send(request);
+                  expect(gm.sent[0]).toEqual({
+                    ...out,
+                    messageType: 'command.replay',
+                    lifecycleState: 'IDEMPOTENT_REPLAY',
+                  });
+                  expect(h.db.serialize().equals(stored)).toBe(true);
+                }, 60000);
                 it('pauses and resumes the same PEACE scene through CMP-016 and replays Pause after Resume', async () => {
                   const view = await gm.runtime.project(gm.c),
                     p = lifecycleProjection(view),
@@ -9450,6 +9528,87 @@ const gmLifecycleCases = () => {
       }
     },
   );
+  it('guards CMP-013 with the latest GM password, exact signed dialog and zero pending operations', async () => {
+    const changed = 'Updated fixture secret';
+    await nav('CMP-008', 'CMP-008::CTA::006');
+    await gm.send(
+      campaignLifecycleGmRequest(await current(), 'CMP-015::CTA::003', randomUUID(), {
+        currentMasterPassword: 'Valid fixture secret',
+        newMasterPassword: changed,
+        newMasterPasswordConfirmation: changed,
+      }),
+    );
+    expect(gm.sent[0]).toMatchObject({ messageType: 'command.result' });
+    gm.c.executableReview = [
+      ...(gm.c.executableReview ?? []),
+      GM_IMPORT_COMMAND,
+      ...Object.values(GM_LINK_COMMANDS),
+      CAMPAIGN_FINISH,
+    ];
+    await nav('CMP-008', 'CMP-008::CTA::009');
+    await nav('CMP-007', 'CMP-007::CTA::004');
+    await nav('GM-001', 'GM-001::CTA::001');
+    await nav('GM-002', 'GM-002::CTA::004');
+    const dialog = async () =>
+      campaignFinishProjectionValue(
+        (await gm.runtime.project(gm.c)).layers?.at(-1)?.roleFilteredPayload,
+      );
+    const previous = await dialog();
+    const stale = campaignFinishRequest(previous, randomUUID(), changed);
+    await nav('CMP-013', 'CMP-013::CTA::003');
+    await nav('GM-001', 'GM-001::CTA::001');
+    await nav('GM-002', 'GM-002::CTA::004');
+    const preview = await dialog();
+    const request = campaignFinishRequest(preview, randomUUID(), changed);
+    const witness = () => h.db.prepare('SELECT * FROM campaign_checkpoint').all();
+    const baselineRows = witness();
+    const stop = vi.spyOn(h.runtime, 'finishCampaign');
+    for (const bad of [
+      stale,
+      { ...request, payload: { ...request.payload, contextId: randomUUID() } },
+      { ...request, payload: { ...request.payload, gmTransferPassword: 'Valid fixture secret' } },
+    ]) {
+      await gm.send(bad);
+      expect(gm.sent[0]).toMatchObject({ messageType: 'command.refusal' });
+      expect(witness()).toEqual(baselineRows);
+      expect(stop).not.toHaveBeenCalled();
+    }
+    const { peer } = await stageDeviceRequest(h);
+    try {
+      expect((await dialog()).pendingOperationCount).toBeGreaterThan(0);
+      await gm.send(request);
+      expect(gm.sent[0]).toMatchObject({ messageType: 'command.refusal' });
+      expect(witness()).toEqual(baselineRows);
+      expect(stop).not.toHaveBeenCalled();
+    } finally {
+      peer.close();
+    }
+    await expect.poll(() => h.runtime.operationCounts(h.campaignId).pendingOperationCount).toBe(0);
+    const fresh = campaignFinishRequest(await dialog(), randomUUID(), changed);
+    await gm.send(fresh);
+    const reply = gm.sent[0];
+    expect(reply, JSON.stringify(gm.sent)).toMatchObject({ messageType: 'command.result' });
+    expect(stop).toHaveBeenCalledExactlyOnceWith(h.campaignId);
+    expect(gm.sent[1]).toMatchObject({
+      presentation: { base: { formId: 'CMP-012', availableActionKeys: ['CMP-012::CTA::002'] } },
+    });
+    expect(h.db.serialize().includes(Buffer.from(changed))).toBe(false);
+    expect(JSON.stringify(gm.sent)).not.toContain(changed);
+    const saved = h.db.serialize();
+    await gm.send({
+      ...fresh,
+      payload: { ...fresh.payload, gmTransferPassword: 'Valid fixture secret' },
+    });
+    expect(gm.sent[0]).toMatchObject({ messageType: 'command.refusal' });
+    await gm.send(fresh);
+    expect(gm.sent[0]).toEqual({
+      ...reply,
+      messageType: 'command.replay',
+      lifecycleState: 'IDEMPOTENT_REPLAY',
+    });
+    expect(h.db.serialize().equals(saved)).toBe(true);
+    expect(stop).toHaveBeenCalledTimes(1);
+  }, 60000);
   it('checks private password proofs, persists no raw secret, and replays A-to-B after B-to-C', async () => {
     await nav('CMP-008', 'CMP-008::CTA::006');
     const a = 'Valid fixture secret',

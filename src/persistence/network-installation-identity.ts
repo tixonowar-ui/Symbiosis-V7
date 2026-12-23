@@ -165,9 +165,11 @@ function requireSchema(db: Database.Database): void {
     row?.version !== 27 &&
     row?.version !== 28 &&
     row?.version !== 29 &&
-    row?.version !== 30
+    row?.version !== 30 &&
+    row?.version !== 31
   )
     return fail('CORRUPT_STORAGE');
+  if (row.version === 31) db.prepare('SELECT 1 FROM campaign_finish LIMIT 1').get();
   if (row.version >= 9) {
     for (const table of LOCAL_NETWORK_TAB_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -195,7 +197,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 27 ||
     row.version === 28 ||
     row.version === 29 ||
-    row.version === 30
+    row.version === 30 ||
+    row.version === 31
   )
     for (const table of DEVICE_REQUEST_REVIEW_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -218,7 +221,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 27 ||
     row.version === 28 ||
     row.version === 29 ||
-    row.version === 30
+    row.version === 30 ||
+    row.version === 31
   )
     for (const table of CAMPAIGN_ADMISSION_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -240,7 +244,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 27 ||
     row.version === 28 ||
     row.version === 29 ||
-    row.version === 30
+    row.version === 30 ||
+    row.version === 31
   )
     for (const table of CAMPAIGN_LOBBY_TABLES) db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
   if (db.prepare('SELECT 1 FROM schema_migration WHERE version=14').get() !== undefined)
@@ -262,7 +267,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 27 ||
     row.version === 28 ||
     row.version === 29 ||
-    row.version === 30
+    row.version === 30 ||
+    row.version === 31
   )
     for (const table of NPC_TABLES) db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
 }

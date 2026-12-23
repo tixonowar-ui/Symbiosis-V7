@@ -305,7 +305,12 @@ function handoffJournalPresent(db: Database.Database, currentDeviceOnly: boolean
       const version = readAppliedMigrationVersion(db);
       if (version < 26) return count === 0 ? false : s.fail();
       if (
-        (version !== 26 && version !== 27 && version !== 28 && version !== 29 && version !== 30) ||
+        (version !== 26 &&
+          version !== 27 &&
+          version !== 28 &&
+          version !== 29 &&
+          version !== 30 &&
+          version !== 31) ||
         count !== 2
       )
         return s.fail();

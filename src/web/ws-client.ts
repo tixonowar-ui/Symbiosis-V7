@@ -40,6 +40,7 @@ import {
   matchesBindingReceipt,
   matchesBindingSelector,
   matchesHostRecipient,
+  archiveGmFingerprint,
   newHostDeliveryKey,
   readHostDelivery,
   writeHostDelivery,
@@ -182,6 +183,17 @@ import {
   campaignLifecycleGmReceiptDestination,
   type CampaignLifecycleGmRequest,
 } from '@shared/campaign-lifecycle.js';
+import {
+  CAMPAIGN_FINISH,
+  archiveMenuPrefix,
+  campaignArchiveConfirmationValue,
+  campaignFinishActions,
+  campaignFinishPendingRequest,
+  campaignFinishProjectionValue,
+  campaignFinishReceiptValue,
+  campaignFinishRequest,
+  type CampaignFinishRequest,
+} from '@shared/campaign-finish.js';
 import {
   lobbyReadyBrowserCommand,
   isCampaignOwnerForm,
@@ -434,6 +446,7 @@ import {
 } from '@shared/gm-import.js';
 import {
   GM_IMPORT_COMMAND,
+  archiveConfirmationProof,
   gmImportCommitObservation,
   gmImportCommitRequest,
   gmImportDestinationMatches,
@@ -446,6 +459,7 @@ import {
   gmImportRefreshMatches,
   gmImportResumeProof,
   gmImportScopeMatches,
+  gmPanelCheckpoint,
   type GmImportCommitRequest,
   type GmImportFileInput,
   linkRequest,
@@ -743,7 +757,12 @@ export const WEB_PROTOCOL_VOCABULARY: ProtocolVocabulary & WireV3Vocabulary = {
         DEVICE_ID_PATTERN.test(binding.value)
       );
     }
-    if (isCampaignLifecycleForm(formId) || formId === 'CMP-009') {
+    if (
+      formId === 'CMP-013' ||
+      formId === 'CMP-012' ||
+      isCampaignLifecycleForm(formId) ||
+      formId === 'CMP-009'
+    ) {
       if (formType === 'dialog') return bindings.length === 0;
       return (
         bindings.length === 1 &&
@@ -822,6 +841,7 @@ export const WEB_PROTOCOL_VOCABULARY: ProtocolVocabulary & WireV3Vocabulary = {
     );
   },
   isWorkflowCommandId: (value): value is WorkflowCommandId =>
+    value === CAMPAIGN_FINISH ||
     value === REGISTER_IMPORT ||
     value === CLAIM_IMPORT ||
     value === ORDINARY_SEAT_ACK ||
@@ -848,6 +868,7 @@ export const WEB_PROTOCOL_VOCABULARY: ProtocolVocabulary & WireV3Vocabulary = {
 
 // A handoff acknowledgement belongs to both roles. Only these capabilities retire on GM exit.
 const GM_ONLY_WORKFLOW_IDS: readonly WorkflowCommandId[] = [
+  CAMPAIGN_FINISH,
   GM_IMPORT_COMMAND,
   ...Object.values(GM_LINK_COMMANDS),
   HOST_OWNER_PROFILE_CREATE,
@@ -2170,6 +2191,7 @@ type SymbiontPresentationFormId =
 interface ConfirmedProjectionSnapshotBase {
   /** Local delivery notice, released only with the original authenticated import picker. */
   readonly gmImportFileRefused?: boolean;
+  readonly finishRefused?: boolean;
   readonly currentCampaignLifecycle?: CampaignLifecycleGmAnchor;
   readonly availableActionKeys: readonly ActionKey[];
   readonly executableWorkflowCommandIds: readonly WorkflowCommandId[];
@@ -2251,6 +2273,7 @@ export type ConfirmedPresentationLayer =
         | 'NET-020'
         | 'NET-021'
         | 'NET-022'
+        | 'CMP-013'
         | 'CMP-014'
         | 'CMP-015'
         | 'NET-023'
@@ -4598,6 +4621,47 @@ function decodePresentationLayers(
       return unrecognized('$.ordinarySeat.layer', null);
     }
   }
+  if (baseFormId === 'GM-002') {
+    const layer = layers[0];
+    if (
+      layers.length !== 1 ||
+      layer?.formId !== 'CMP-013' ||
+      layer.routeBindings.length !== 0 ||
+      baseProjection['safeBoundary'] !== false ||
+      baseProjection['finishAvailable'] !== false ||
+      !executableWorkflowCommandIds.includes(CAMPAIGN_FINISH)
+    )
+      return unrecognized('$.presentation.layers', null);
+    try {
+      const p = campaignFinishProjectionValue(layer.roleFilteredPayload);
+      if (
+        p.contextId !== baseProjection['contextId'] ||
+        p.campaignId !== baseProjection['campaignId'] ||
+        p.masterAuthorityRevision !== baseProjection['masterAuthorityRevision'] ||
+        !sameCampaignRevisions(p, message.revisions)
+      )
+        return unrecognized('$.presentation.layers.campaignFinish', null);
+      const actions = exactSymbiontActionKeys(
+        layer.availableActionKeys,
+        campaignFinishActions(p),
+        '$.presentation.layers.availableActionKeys',
+      );
+      if (!actions.ok) return actions;
+      return {
+        ok: true,
+        value: [
+          {
+            formId: layer.formId,
+            path: layer.routeTemplate,
+            projection: layer.roleFilteredPayload,
+            availableActionKeys: layer.availableActionKeys,
+          },
+        ],
+      };
+    } catch {
+      return unrecognized('$.presentation.layers.campaignFinish', null);
+    }
+  }
   if (baseFormId === 'CMP-008') {
     const layer = layers[0];
     if (
@@ -4885,6 +4949,8 @@ function decodeConfirmedSnapshot(
     if (
       active &&
       ((typeof p['contextId'] === 'string' && p['contextId'] !== active.contextId) ||
+        (typeof p['gmLocalContextId'] === 'string' &&
+          (active.target.kind !== 'GM' || p['gmLocalContextId'] !== active.contextId)) ||
         (isJsonObject(p['identityDraftScope']) &&
           p['identityDraftScope']['contextId'] !== active.contextId) ||
         (typeof p['networkScopeId'] === 'string' &&
@@ -4934,6 +5000,11 @@ function decodeConfirmedSnapshot(
               'PLY-001::CTA::015',
             ]
           : [];
+    if (
+      (base.formId === 'CMP-012' || layers.some((l) => l.formId === 'CMP-013')) &&
+      base.availableActionKeys.some((key) => extras.includes(key))
+    )
+      return unrecognized('$.hostSeat.campaignFinish', null);
     const native = decodeNativeSnapshot(
       {
         ...message,
@@ -5002,6 +5073,7 @@ function decodeNativeSnapshot(
   inputMessage: ProjectionSnapshotV2Message,
   executableWorkflowCommandIds: readonly WorkflowCommandId[],
   activeHost?: ActiveHostSeat,
+  managedMenuExit = false,
 ): DecodeResult<ConfirmedProjectionSnapshot> {
   let message = inputMessage;
   let currentCampaignLifecycle: CampaignLifecycleGmAnchor | undefined;
@@ -5075,7 +5147,8 @@ function decodeNativeSnapshot(
   const expectedRole =
     base.formId === 'APP-001'
       ? null
-      : isGmImportForm(base.formId) ||
+      : base.formId === 'CMP-012' ||
+          isGmImportForm(base.formId) ||
           isEnemyLibraryForm(base.formId) ||
           isEnemyAuthoringForm(base.formId) ||
           isNpcControlForm(base.formId) ||
@@ -5121,6 +5194,27 @@ function decodeNativeSnapshot(
     } catch {
       return unrecognized('$.ordinarySeat.base', null);
     }
+  } else if (base.formId === 'CMP-012') {
+    try {
+      const p = campaignArchiveConfirmationValue(base.roleFilteredPayload);
+      if (
+        !executableWorkflowCommandIds.includes(CAMPAIGN_FINISH) ||
+        !sameCampaignRevisions(p, message.revisions) ||
+        message.presentation.layers.length !== 0 ||
+        base.routeBindings.length !== 1 ||
+        base.routeBindings[0]?.value !== p.campaignId
+      )
+        return unrecognized('$.campaignArchive', null);
+      const actions = exactSymbiontActionKeys(
+        base.availableActionKeys,
+        ['CMP-012::CTA::002'],
+        '$.availableActionKeys',
+      );
+      if (!actions.ok) return actions;
+      projection = { ok: true, value: base.roleFilteredPayload };
+    } catch {
+      return unrecognized('$.campaignArchive', null);
+    }
   } else if (isGmImportForm(base.formId)) {
     try {
       const p = gmImportProjectionValue(base.roleFilteredPayload);
@@ -5133,7 +5227,14 @@ function decodeNativeSnapshot(
         (p.formId === 'GM-002' &&
           currentCampaignLifecycle &&
           p.campaignStatus !== currentCampaignLifecycle.campaignStatus) ||
-        message.presentation.layers.length !== 0 ||
+        (p.formId === 'GM-002' &&
+          p.finishAvailable === true &&
+          (!currentCampaignLifecycle || !executableWorkflowCommandIds.includes(CAMPAIGN_FINISH))) ||
+        (message.presentation.layers.length !== 0 &&
+          (p.formId !== 'GM-002' ||
+            !currentCampaignLifecycle ||
+            message.presentation.layers[0]?.roleFilteredPayload['campaignRevision'] !==
+              currentCampaignLifecycle.campaignRevision)) ||
         !sameCampaignRevisions(p, message.revisions) ||
         (binding === null
           ? base.routeBindings.length !== 0
@@ -5532,9 +5633,16 @@ function decodeNativeSnapshot(
         if (projection.ok) {
           const actions = exactActionKeys(
             base.availableActionKeys,
-            base.availableActionKeys.includes('APP-001::CTA::002')
-              ? ['APP-001::CTA::001', 'APP-001::CTA::002', 'APP-001::CTA::003', 'APP-001::CTA::004']
-              : ['APP-001::CTA::001', 'APP-001::CTA::003', 'APP-001::CTA::004'],
+            managedMenuExit
+              ? ['APP-001::CTA::002']
+              : base.availableActionKeys.includes('APP-001::CTA::002')
+                ? [
+                    'APP-001::CTA::001',
+                    'APP-001::CTA::002',
+                    'APP-001::CTA::003',
+                    'APP-001::CTA::004',
+                  ]
+                : ['APP-001::CTA::001', 'APP-001::CTA::003', 'APP-001::CTA::004'],
             '$.presentation.base.availableActionKeys',
           );
           if (!actions.ok) return actions;
@@ -6901,6 +7009,31 @@ function sameArchivedResult(
   );
 }
 
+function archiveMenuProof(source: ConfirmedProjectionSnapshot) {
+  const context = source.projection['contextId'];
+  const authority = source.projection['masterAuthorityRevision'];
+  const holder = source.hostSeat;
+  return (next: ConfirmedProjectionSnapshot) =>
+    next.formId === 'APP-011' &&
+    next.projection['gmLocalContextId'] === context &&
+    next.projection['masterAuthorityRevision'] === authority &&
+    (holder?.hostSeatView === 'ACTIVE'
+      ? next.hostSeat?.hostSeatView === 'ACTIVE' &&
+        holder.target.kind === 'GM' &&
+        next.hostSeat.target.kind === 'GM' &&
+        holder.contextId === context &&
+        next.hostSeat.contextId === context &&
+        holder.receiptId === next.hostSeat.receiptId &&
+        holder.revision === next.hostSeat.revision
+      : !holder && !next.hostSeat);
+}
+
+function matchesArchiveExit(source: ConfirmedProjectionSnapshot, id: string) {
+  if (source.formId !== 'CMP-012') return false;
+  const prefix = archiveMenuPrefix(campaignArchiveConfirmationValue(source.projection).archiveId);
+  return id.startsWith(prefix) && DEVICE_ID_PATTERN.test(id.slice(prefix.length));
+}
+
 function decodeFormActionSnapshot(
   message: ProjectionSnapshotV2Message,
   pending: FormActionIntentV2Message,
@@ -6964,6 +7097,18 @@ function decodeFormActionSnapshot(
       decoded.value.revisions.projectionRevision > previous.revisions.projectionRevision
       ? decoded
       : unrecognized('$.presentation', null);
+  }
+  if (pending.actionKey === 'CMP-012::CTA::002') {
+    const decoded = decodeConfirmedSnapshot(message, previous.executableWorkflowCommandIds);
+    return decoded.ok &&
+      previous.formId === 'CMP-012' &&
+      matchesArchiveExit(previous, pending.navigationRequestId) &&
+      pending.sourceFormId === previous.formId &&
+      previous.availableActionKeys.includes(pending.actionKey) &&
+      pending.expectedProjectionRevision === previous.revisions.projectionRevision &&
+      archiveMenuProof(previous)(decoded.value)
+      ? decoded
+      : unrecognized('$.campaignArchive.return', null);
   }
   if (Object.hasOwn(GM_IMPORT_NAV_TARGETS, pending.actionKey)) {
     const decoded = decodeConfirmedSnapshot(message, previous.executableWorkflowCommandIds);
@@ -7230,12 +7375,19 @@ function decodeFormActionSnapshot(
       'CMP-004::CTA::002': 'CMP-005',
       'CMP-005::CTA::002': 'CMP-004',
     };
-    const decoded = decodeConfirmedSnapshot(
-      message,
-      pending.actionKey === 'APP-011::CTA::001'
-        ? previous.executableWorkflowCommandIds.filter((id) => !GM_ONLY_WORKFLOW_IDS.includes(id))
-        : previous.executableWorkflowCommandIds,
-    );
+    const leaving = pending.actionKey === 'APP-011::CTA::001';
+    const capabilities = leaving
+      ? previous.executableWorkflowCommandIds.filter((id) => !GM_ONLY_WORKFLOW_IDS.includes(id))
+      : previous.executableWorkflowCommandIds;
+    const nativeGmReturn =
+      previous.executableWorkflowCommandIds.includes(HOST_SEAT_ACK) &&
+      message.presentation.base.availableActionKeys.length === 1 &&
+      message.presentation.base.availableActionKeys[0] === 'APP-001::CTA::002';
+    const decoded =
+      leaving &&
+      (previous.hostSetupGm || previous.hostSeat?.hostSeatView === 'ACTIVE' || nativeGmReturn)
+        ? decodeNativeSnapshot(message, capabilities, undefined, true)
+        : decodeConfirmedSnapshot(message, capabilities);
     if (!decoded.ok) return decoded;
     if (
       pending.sourceFormId !== previous.formId ||
@@ -10125,6 +10277,7 @@ type NetworkGmDecisionRequest =
     >
   | WorkflowCommandRequestMessage<'UI-CMD-DEVICE-REQUEST-REJECT', NetworkGmRejectRequestPayload>;
 type GmBrowserRequest =
+  | CampaignFinishRequest
   | GmImportCommitRequest
   | LinkRequest
   | EnemyWorkflowRequest
@@ -10201,6 +10354,7 @@ function gmQueueScope(
 ): { contextId: string; campaignId: string } | null {
   const contextId =
     s.formId === 'NET-017' ||
+    s.formId === 'CMP-012' ||
     isGmImportForm(s.formId) ||
     isAdmissionGmForm(s.formId) ||
     isCampaignLobbyGmForm(s.formId) ||
@@ -10323,6 +10477,8 @@ function gmQueueMonotonic(
 ): boolean {
   const a = gmQueueScope(next),
     b = gmQueueScope(previous);
+  if (next.formId === 'CMP-012' || previous.formId === 'CMP-012')
+    return archiveConfirmationProof(previous)(next);
   if (
     previous.currentCampaignLifecycle !== undefined &&
     (next.currentCampaignLifecycle === undefined ||
@@ -10361,6 +10517,11 @@ function gmQueueMonotonic(
       isNpcControlForm(previous.formId) ||
       isCampaignLifecycleForm(previous.formId)) &&
     sameCampaignRevisions(next.revisions, previous.revisions) &&
+    !(
+      next.formId === 'GM-002' &&
+      previous.formId === 'GM-002' &&
+      gmPanelCheckpoint(next) === gmPanelCheckpoint(previous)
+    ) &&
     (next.formId !== previous.formId ||
       !sameJson(next.projection, previous.projection) ||
       next.layers.length !== previous.layers.length ||
@@ -10428,6 +10589,13 @@ function gmDecisionReceipt(
   source: ConfirmedProjectionSnapshot,
   delivery: 'command.result' | 'command.replay',
 ): DecodeResult<CommandReceipt> {
+  if (request.workflowCommandId === CAMPAIGN_FINISH) {
+    try {
+      return { ok: true, value: campaignFinishReceiptValue(value, request) };
+    } catch {
+      return unrecognized('$.campaignFinish.receipt', null);
+    }
+  }
   if (isLinkWorkflow(request.workflowCommandId)) {
     try {
       if (linkReceiptMatches(value, request, source)) return { ok: true, value };
@@ -10553,6 +10721,19 @@ export function gmDecisionDestination(
   request?: GmBrowserRequest,
 ): boolean {
   const workflow = receipt.result['workflowCommandId'];
+  if (request?.workflowCommandId === CAMPAIGN_FINISH) {
+    try {
+      return (
+        source.formId === 'GM-002' &&
+        source.layers[0]?.formId === 'CMP-013' &&
+        next.formId === 'CMP-012' &&
+        gmQueueMonotonic(next, source) &&
+        sameJson(next.projection, campaignFinishReceiptValue(receipt, request).result)
+      );
+    } catch {
+      return false;
+    }
+  }
   if (request && isLinkWorkflow(request.workflowCommandId))
     return linkDestinationMatches(next, source, receipt, replay, request);
   if (request?.workflowCommandId === GM_IMPORT_COMMAND)
@@ -10880,6 +11061,7 @@ export function connectProjection(
       queueRevision: number | null;
       birth: JsonObject | null;
       lifecycle: CampaignLifecycleGmAnchor | null;
+      archive: string | null;
     }
   >();
   const ownGmQueue = (next: ConfirmedProjectionSnapshot): boolean => {
@@ -10888,6 +11070,17 @@ export function connectProjection(
     const key = JSON.stringify(scope),
       old = gmQueueHeads.get(key),
       p = next.formId === 'NET-017' ? gmRequestProjection(next.projection) : null;
+    if (old?.archive)
+      return next.formId === 'CMP-012' && old.archive === reconnectFingerprint(next.projection);
+    if (next.formId === 'CMP-012' && old?.lifecycle) {
+      const archive = campaignArchiveConfirmationValue(next.projection);
+      return (
+        archive.campaignRevision > old.lifecycle.campaignRevision &&
+        archive.stateRevision > old.revisions.stateRevision &&
+        archive.projectionRevision > old.revisions.projectionRevision &&
+        archive.actorVisibilityRevision > old.revisions.actorVisibilityRevision
+      );
+    }
     if (
       old?.lifecycle !== null &&
       old?.lifecycle !== undefined &&
@@ -10932,6 +11125,7 @@ export function connectProjection(
       old = gmQueueHeads.get(key),
       p = next.formId === 'NET-017' ? gmRequestProjection(next.projection) : null;
     gmQueueHeads.set(key, {
+      archive: next.formId === 'CMP-012' ? reconnectFingerprint(next.projection) : null,
       lifecycle: next.currentCampaignLifecycle ?? old?.lifecycle ?? null,
       revisions: next.revisions,
       queueRevision: p?.requestQueueRevision ?? old?.queueRevision ?? null,
@@ -11390,6 +11584,7 @@ export function connectProjection(
     );
     if (
       isGmImportForm(snapshot.formId) ||
+      snapshot.formId === 'CMP-012' ||
       isAdmissionGmForm(snapshot.formId) ||
       snapshot.formId === 'NET-028' ||
       isCampaignOwnerForm(snapshot.formId) ||
@@ -12234,6 +12429,11 @@ export function connectProjection(
       !pendingGmRefusal
     )
       suspendedGmImport = gmImportResumeProof(lastSnapshot, true);
+    if (lastSnapshot?.formId === 'CMP-012' && !pendingGmCommand && !pendingGmRefusal) {
+      const archive = archiveConfirmationProof(lastSnapshot);
+      const menu = archiveMenuProof(lastSnapshot);
+      suspendedGmImport = (next) => archive(next) || menu(next);
+    }
     pendingGmFile = null;
     nativeGmArtwork = null;
     hostReplayReceiptId = null;
@@ -12594,15 +12794,34 @@ export function connectProjection(
     notifyReady();
   };
 
+  const keyedMenuMatches = (next: ConfirmedProjectionSnapshot) => {
+    const grant = hostDelivery;
+    const context = next.projection['gmLocalContextId'];
+    const authority = next.projection['masterAuthorityRevision'];
+    return (
+      !!deviceId &&
+      next.projection['hostDeviceId'] === deviceId &&
+      typeof context === 'string' &&
+      typeof authority === 'number' &&
+      (grant?.kind === 'ACTIVE' || grant?.kind === 'SETUP') &&
+      grant.archiveMenuFingerprint === archiveGmFingerprint(grant, deviceId, context, authority)
+    );
+  };
   const receiptlessGmScope = (next: ConfirmedProjectionSnapshot) => {
     if (next.hostSeat || hostDelivery?.kind !== 'SETUP') return null;
+    if (isCampaignCreationForm(next.formId) && next.formId !== 'CMP-006' && keyedMenuMatches(next))
+      return { contextId: next.projection['gmLocalContextId'] as string };
     const scope = gmQueueScope(next);
     return scope &&
       hostDelivery.gmFingerprint === reconnectFingerprint([scope.campaignId, scope.contextId])
       ? scope
       : null;
   };
-  const adoptSnapshot = (next: ConfirmedProjectionSnapshot, reconnect: boolean): void => {
+  const adoptSnapshot = (
+    next: ConfirmedProjectionSnapshot,
+    reconnect: boolean,
+    nativeLaunch = false,
+  ): void => {
     suspendedHostOwner = null;
     if (recoveringSetupSource !== null) {
       const previous = recoveringSetupSource.previous;
@@ -12649,6 +12868,32 @@ export function connectProjection(
     suspendedGm = null;
     const previous = lastSnapshot;
     if (receiptlessGmScope(next)) next = { ...next, hostSetupGm: true };
+    // Older grants have no proof for the menu. Extend them only after checking
+    // a signed campaign boundary with the original recipient, never from APP-011 itself.
+    if (deviceId && (next.formId === 'CMP-012' || next.layers[0]?.formId === 'CMP-013')) {
+      const grant = hostDelivery;
+      const active = next.hostSeat;
+      const context = next.projection['contextId'];
+      const authority = next.projection['masterAuthorityRevision'];
+      if (
+        typeof context === 'string' &&
+        typeof authority === 'number' &&
+        ((grant?.kind === 'SETUP' && !grant.previous && next.hostSetupGm) ||
+          (grant?.kind === 'ACTIVE' &&
+            active?.hostSeatView === 'ACTIVE' &&
+            active.target.kind === 'GM' &&
+            active.contextId === context &&
+            matchesHostRecipient(grant, active)))
+      ) {
+        const verified =
+          grant.kind === 'ACTIVE' && active?.hostSeatView === 'ACTIVE'
+            ? { ...grant, revision: active.revision }
+            : grant;
+        const archiveMenuFingerprint = archiveGmFingerprint(verified, deviceId, context, authority);
+        if (archiveMenuFingerprint !== grant.archiveMenuFingerprint)
+          setHostDelivery({ ...verified, archiveMenuFingerprint });
+      }
+    }
     // Native v3 draft terminals describe just the edited form. They retain the current
     // recipient only after the native decoder has matched the outstanding edit and its scope.
     if (
@@ -12726,9 +12971,25 @@ export function connectProjection(
         networkContextTicket(null);
       }
     }
+    const managedHome =
+      previous?.formId === 'APP-011' &&
+      next.formId === 'APP-001' &&
+      next.availableActionKeys.length === 1 &&
+      next.availableActionKeys[0] === 'APP-001::CTA::002';
     const campaignLaunch =
-      previous?.formId === 'APP-001' && next.formId === 'APP-011' && !reconnect;
-    const campaignExit = previous?.formId === 'APP-011' && next.formId === 'APP-001' && !reconnect;
+      nativeLaunch ||
+      ((previous?.formId === 'APP-001' ||
+        (previous?.formId === 'CMP-012' &&
+          (hostDelivery !== null ||
+            !previous.executableWorkflowCommandIds.includes(CAMPAIGN_CREATE_COMMAND_ID)))) &&
+        next.formId === 'APP-011' &&
+        !reconnect);
+    const campaignExit =
+      previous?.formId === 'APP-011' &&
+      next.formId === 'APP-001' &&
+      !managedHome &&
+      !reconnect &&
+      hostDelivery === null;
     const sameCampaignDraft =
       previous !== null &&
       previous.formId === next.formId &&
@@ -12749,6 +13010,7 @@ export function connectProjection(
       }
     } else if (
       next.formId === 'NET-017' ||
+      next.formId === 'CMP-012' ||
       isGmImportForm(next.formId) ||
       isAdmissionGmForm(next.formId) ||
       isCampaignLobbyGmForm(next.formId) ||
@@ -12760,25 +13022,27 @@ export function connectProjection(
       const p =
         next.formId === 'NET-017'
           ? gmRequestProjection(next.projection)
-          : isGmImportForm(next.formId)
-            ? gmImportProjectionValue(next.projection)
-            : isEnemyAuthoringForm(next.formId)
-              ? enemyAuthoringProjectionValue(next.projection)
-              : isEnemyLibraryForm(next.formId)
-                ? enemyLibraryProjectionValue(next.projection)
-                : isNpcControlForm(next.formId)
-                  ? checkedNpc(next.formId, next.projection, next.revisions)
-                  : isCampaignLifecycleForm(next.formId)
-                    ? campaignLifecycleGmProjectionValue(next.projection)
-                    : isCampaignLobbyGmForm(next.formId)
-                      ? campaignLobbyGmProjectionValue(next.projection)
-                      : admissionGmProjectionValue(next.formId, next.projection);
+          : next.formId === 'CMP-012'
+            ? campaignArchiveConfirmationValue(next.projection)
+            : isGmImportForm(next.formId)
+              ? gmImportProjectionValue(next.projection)
+              : isEnemyAuthoringForm(next.formId)
+                ? enemyAuthoringProjectionValue(next.projection)
+                : isEnemyLibraryForm(next.formId)
+                  ? enemyLibraryProjectionValue(next.projection)
+                  : isNpcControlForm(next.formId)
+                    ? checkedNpc(next.formId, next.projection, next.revisions)
+                    : isCampaignLifecycleForm(next.formId)
+                      ? campaignLifecycleGmProjectionValue(next.projection)
+                      : isCampaignLobbyGmForm(next.formId)
+                        ? campaignLobbyGmProjectionValue(next.projection)
+                        : admissionGmProjectionValue(next.formId, next.projection);
       if (p === null || p.contextId !== gmLocalContextId) {
         failUnexpected('$.contextId', null, 'GM queue changed the owned ticket.');
         return;
       }
       if (!next.hostSeat && hostDelivery === null) storeGmContextTicket(gmLocalContextId);
-    } else if (next.formId === 'APP-001') {
+    } else if (next.formId === 'APP-001' && hostDelivery === null && !managedHome) {
       gmLocalContextId = null;
       storeGmContextTicket(null);
     }
@@ -12943,7 +13207,8 @@ export function connectProjection(
       const encoded =
         pendingGmDraft !== null
           ? encodeClientMessageV3(pendingGmDraft.request, WEB_PROTOCOL_VOCABULARY)
-          : pendingGmCommand !== null
+          : pendingGmCommand !== null &&
+              pendingGmCommand.request.workflowCommandId !== CAMPAIGN_FINISH
             ? encodeClientMessage(pendingGmCommand.request, WEB_PROTOCOL_VOCABULARY)
             : null;
       if (encoded?.ok) socket.send(encoded.text);
@@ -13003,6 +13268,8 @@ export function connectProjection(
     let expectingCapabilities = true;
     // A reply belongs to this resume only. Losing its paired cursor requires a fresh lookup.
     let importLookupReply: RevisionVector | 'REPLAY' | null = null;
+    let finishLookupProven = false;
+    let keyedCreateReplay = false;
     const bindingProbe = hostDelivery?.kind === 'ACTIVE' ? hostDelivery.pendingBinding : undefined;
     let importProbe = pendingImport();
     let importProbeReply: 'REPLAY' | 'ABSENT' | null = null;
@@ -13248,6 +13515,18 @@ export function connectProjection(
             return;
           } else if (pendingGmCommand !== null) {
             if (
+              pendingGmCommand.request.workflowCommandId === CAMPAIGN_FINISH &&
+              expectingCapabilities &&
+              (message.messageType !== 'command.replay' || finishLookupProven)
+            ) {
+              failUnexpected(
+                '$.receipt',
+                null,
+                'Expected a replay for the pending Finish command.',
+              );
+              return;
+            }
+            if (
               isImportOperation(pendingGmCommand.request) &&
               ((expectingCapabilities &&
                 (message.messageType !== 'command.replay' ||
@@ -13289,6 +13568,11 @@ export function connectProjection(
             }
             if (expectingCapabilities && isImportOperation(pendingGmCommand.request))
               importLookupReply = 'REPLAY';
+            if (
+              expectingCapabilities &&
+              pendingGmCommand.request.workflowCommandId === CAMPAIGN_FINISH
+            )
+              finishLookupProven = true;
             pendingGmCommand = {
               ...pendingGmCommand,
               receipt: receipt.value,
@@ -13317,6 +13601,14 @@ export function connectProjection(
               replay: message.messageType === 'command.replay',
             };
           } else if (pendingCampaignCreate !== null) {
+            if (
+              hostDelivery !== null &&
+              expectingCapabilities &&
+              (message.messageType !== 'command.replay' || keyedCreateReplay)
+            ) {
+              failUnexpected('$.receipt', null, 'Expected one lookup of the new GM campaign.');
+              return;
+            }
             const receipt = decodeCampaignCreateReceipt(
               message.receipt,
               pendingCampaignCreate.request,
@@ -13334,6 +13626,7 @@ export function connectProjection(
               failUnexpected('$.receipt', null, 'Host changed a campaign creation receipt.');
               return;
             }
+            if (expectingCapabilities && hostDelivery !== null) keyedCreateReplay = true;
             pendingCampaignCreate = { ...pendingCampaignCreate, receipt: receipt.value };
           } else if (pendingPostSave !== null) {
             const receipt = decodePostSaveTerminal(
@@ -13602,7 +13895,8 @@ export function connectProjection(
                 (suspendedPlayerRevisions !== null ||
                   (matchesGm &&
                     pendingGmCommand !== null &&
-                    isImportOperation(pendingGmCommand.request)))
+                    (isImportOperation(pendingGmCommand.request) ||
+                      pendingGmCommand.request.workflowCommandId === CAMPAIGN_FINISH)))
               ))
           ) {
             failUnexpected(
@@ -13654,7 +13948,8 @@ export function connectProjection(
               pendingGmCommand?.receipt === null &&
               message.lastLifecycleState === null &&
               message.refusal.code === 'GUARD_REJECTED' &&
-              pendingGmCommand.request.workflowCommandId !== 'UI-CMD-MASTER-PASSWORD-CHANGE'
+              pendingGmCommand.request.workflowCommandId !== 'UI-CMD-MASTER-PASSWORD-CHANGE' &&
+              pendingGmCommand.request.workflowCommandId !== CAMPAIGN_FINISH
             )
               return;
             if (
@@ -14262,6 +14557,7 @@ export function connectProjection(
           }
           if (
             !campaignDraftResultMatches(message, pending.request, candidate.value.projection) ||
+            (hostDelivery !== null && !keyedMenuMatches(candidate.value)) ||
             candidate.value.projection['hostDeviceId'] !== deviceId ||
             candidate.value.projection['gmLocalContextId'] !== gmLocalContextId ||
             (lastSnapshot.projection['campaignDraftId'] ===
@@ -14507,11 +14803,41 @@ export function connectProjection(
               base.roleFilteredPayload['hostSeatView'] !== 'WAITING'))
         )
           return;
+        // The managed menu can show a neutral one-button shell, or finish a
+        // separately receipted CREATE. Neither frame carries the former campaign badge.
+        const untaggedMenu =
+          hostDelivery !== null &&
+          !tagged &&
+          layers.length === 0 &&
+          hostIntent === null &&
+          deliveryBeforeGmResume === null &&
+          !expectingCapabilities;
+        const menuExit =
+          untaggedMenu &&
+          base.formId === 'APP-001' &&
+          lastSnapshot?.formId === 'APP-011' &&
+          keyedMenuMatches(lastSnapshot) &&
+          pendingFormAction?.actionKey === 'APP-011::CTA::001' &&
+          stagedCapabilities === null &&
+          assignment.reason === 'FORM_ACTION';
+        const nativeLaunch =
+          untaggedMenu &&
+          base.formId === 'CMP-006' &&
+          pendingCampaignCreate !== null &&
+          pendingCampaignCreate.receipt !== null &&
+          keyedMenuMatches(pendingCampaignCreate.source) &&
+          (stagedCapabilities !== null
+            ? keyedCreateReplay
+            : assignment.reason === 'COMMAND_DESTINATION');
+        if (nativeLaunch && pendingCampaignCreate?.receipt)
+          gmLocalContextId = pendingCampaignCreate.receipt.result.gmLocalContextId;
         if (
-          tagged ||
-          hostIntent !== null ||
-          hostDelivery !== null ||
-          deliveryBeforeGmResume !== null
+          !menuExit &&
+          !nativeLaunch &&
+          (tagged ||
+            hostIntent !== null ||
+            hostDelivery !== null ||
+            deliveryBeforeGmResume !== null)
         ) {
           const pair = stagedCapabilities;
           const caps =
@@ -14611,6 +14937,22 @@ export function connectProjection(
           const recipient = next.hostActive ?? (v?.hostSeatView === 'ACTIVE' ? v : null);
           const setupScope = message.projectionRole === 'gm' ? receiptlessGmScope(next) : null;
           const nativeSetupGm = setupScope !== null;
+          if (
+            hostDelivery !== null &&
+            isCampaignCreationForm(next.formId) &&
+            next.formId !== 'CMP-006' &&
+            (!keyedMenuMatches(next) ||
+              (!nativeSetupGm &&
+                (hostDelivery.kind !== 'ACTIVE' ||
+                  v?.hostSeatView !== 'ACTIVE' ||
+                  v.target.kind !== 'GM' ||
+                  !matchesHostRecipient(hostDelivery, v) ||
+                  v.revision !== hostDelivery.revision ||
+                  v.contextId !== next.projection['gmLocalContextId'])))
+          ) {
+            failUnexpected('$.hostSeat.menu', null, 'Menu or draft changed its GM recipient.');
+            return;
+          }
           if (setupScope) gmLocalContextId = setupScope.contextId;
           if (
             hostDraftFollowup !== null &&
@@ -15387,6 +15729,27 @@ export function connectProjection(
             failProtocol(candidate.refusal, 'Invalid current system view.');
             return;
           }
+          const correlation = message.presentation.assignment.correlationId;
+          if (correlation.startsWith('campaign-menu:')) {
+            if (
+              lastSnapshot.formId !== 'CMP-012' ||
+              !ownGmQueue(lastSnapshot) ||
+              commandPending() ||
+              pendingFormAction !== null ||
+              !matchesArchiveExit(lastSnapshot, correlation.slice('campaign-menu:'.length)) ||
+              !archiveMenuProof(lastSnapshot)(candidate.value) ||
+              candidate.value.projection['hostDeviceId'] !== deviceId
+            ) {
+              failUnexpected(
+                '$.campaignArchive.return',
+                null,
+                'Unexpected archive exit or GM menu.',
+              );
+              return;
+            }
+            adoptSnapshot(candidate.value, false);
+            return;
+          }
           if (
             lastSnapshot.projection['importedRecipient'] ||
             candidate.value.projection['importedRecipient']
@@ -15481,6 +15844,7 @@ export function connectProjection(
                 gmImportPeerCommit(lastSnapshot, candidate.value)));
           const gm =
             (peerImport ||
+              candidate.value.formId === 'CMP-012' ||
               gmImportRefreshMatches(lastSnapshot, candidate.value) ||
               ((lastSnapshot.formId === 'NET-017' ||
                 isAdmissionGmForm(lastSnapshot.formId) ||
@@ -15512,6 +15876,23 @@ export function connectProjection(
               null,
               'System refresh changed the active family or owner.',
             );
+            return;
+          }
+          if (
+            gm &&
+            candidate.value.formId === 'CMP-012' &&
+            pendingGmCommand?.request.workflowCommandId === CAMPAIGN_FINISH
+          ) {
+            // The poll is an observation, never a substitute for an addressed receipt.
+            if (
+              pendingGmCommand.receipt &&
+              !sameJson(candidate.value.projection, pendingGmCommand.receipt.result)
+            )
+              failUnexpected(
+                '$.campaignFinish',
+                null,
+                'Finish observation changed the verified receipt.',
+              );
             return;
           }
           if (gm && pendingGmCommand?.request.workflowCommandId === GM_IMPORT_COMMAND) {
@@ -15628,6 +16009,7 @@ export function connectProjection(
           if (
             snapshot.ok &&
             (snapshot.value.formId === 'NET-017' ||
+              snapshot.value.formId === 'CMP-012' ||
               isGmImportForm(snapshot.value.formId) ||
               isAdmissionGmForm(snapshot.value.formId) ||
               isCampaignLobbyGmForm(snapshot.value.formId) ||
@@ -15640,6 +16022,12 @@ export function connectProjection(
             snapshot = unrecognized('$.presentation.base.roleFilteredPayload.contextId', null);
           if (snapshot.ok && suspendedGmImport !== null && !suspendedGmImport(snapshot.value))
             snapshot = unrecognized('$.gmImport.reconnect', null);
+          if (
+            snapshot.ok &&
+            pendingGmCommand?.request.workflowCommandId === CAMPAIGN_FINISH &&
+            (!finishLookupProven || pendingGmCommand.receipt === null)
+          )
+            snapshot = unrecognized('$.campaignFinish.missingLookup', null);
           if (
             snapshot.ok &&
             pendingGmCommand &&
@@ -15732,6 +16120,19 @@ export function connectProjection(
             }
           }
           if (
+            snapshot.ok &&
+            snapshot.value.formId === 'APP-011' &&
+            pendingGmCommand?.request.workflowCommandId === CAMPAIGN_FINISH
+          ) {
+            // A sibling may have already left this archive. Only the addressed
+            // replay proves that this tab's command committed before the exit.
+            if (
+              !finishLookupProven ||
+              !pendingGmCommand.replay ||
+              !archiveMenuProof(pendingGmCommand.source)(snapshot.value)
+            )
+              snapshot = unrecognized('$.campaignFinish.menu', null);
+          } else if (
             snapshot.ok &&
             (pendingGmCommand !== null || pendingGmRefusal !== null || pendingGmDraft !== null)
           ) {
@@ -16198,6 +16599,21 @@ export function connectProjection(
           )
             pendingOwnerCommand = null;
         }
+        if (pendingGmRefusal?.request.workflowCommandId === CAMPAIGN_FINISH) {
+          if (
+            snapshot.value.formId === 'CMP-012' &&
+            snapshot.value.projection['commandId'] === pendingGmRefusal.request.commandId
+          ) {
+            failUnexpected(
+              '$.campaignFinish',
+              null,
+              'Refused Finish command cannot have committed.',
+            );
+            return;
+          }
+          if (snapshot.value.layers[0]?.formId === 'CMP-013')
+            snapshot = { ok: true, value: { ...snapshot.value, finishRefused: true } };
+        }
         if (pendingGmCommand?.receipt !== null && pendingGmCommand?.receipt !== undefined)
           pendingGmCommand = null;
         pendingGmRefusal = null;
@@ -16214,7 +16630,27 @@ export function connectProjection(
           } else lastSnapshot = snapshot.value;
           return;
         }
-        adoptSnapshot(snapshot.value, reconnecting);
+        if (nativeLaunch) {
+          // Both live and replay paths have checked the receipt, new campaign
+          // and device. Only now may this tab exchange its old key for a native ticket.
+          if (
+            snapshot.value.formId !== 'CMP-006' ||
+            !pendingCampaignCreate?.receipt ||
+            !gmCampaignCreateDestination(snapshot.value, pendingCampaignCreate.receipt) ||
+            snapshot.value.projection['gmLocalContextId'] !== gmLocalContextId
+          ) {
+            failUnexpected(
+              '$.campaignCreate',
+              null,
+              'Unconfirmed exit from the archived GM context.',
+            );
+            return;
+          }
+          storeGmContextTicket(gmLocalContextId);
+          setHostDelivery(null);
+          hostRevision = -1;
+        }
+        adoptSnapshot(snapshot.value, reconnecting, nativeLaunch);
         return;
       }
       if (message.messageType === 'navigation.addressable-route.refusal') {
@@ -16430,7 +16866,8 @@ export function connectProjection(
           : pendingGmCommand !== null
             ? [pendingGmLookupId()!]
             : pendingGmRefusal !== null
-              ? isCampaignLifecycleWorkflow(pendingGmRefusal.request.workflowCommandId)
+              ? isCampaignLifecycleWorkflow(pendingGmRefusal.request.workflowCommandId) ||
+                pendingGmRefusal.request.workflowCommandId === CAMPAIGN_FINISH
                 ? []
                 : [pendingGmRefusal.request.commandId]
               : pendingNetworkCommand !== null
@@ -19282,6 +19719,43 @@ export function connectProjection(
           return { ok: false, detail: 'Проверьте текущую попытку и полную проверку НПС.' };
         }
       }
+      if (activeForm.formId === 'CMP-013' && actionKey === 'CMP-013::CTA::002') {
+        const password = lifecycleInputs['gmTransferPassword'];
+        if (typeof password !== 'string' || password.length === 0)
+          return { ok: false, detail: 'Введите пароль мастера' };
+        if (
+          gmQueueScope(lastSnapshot)?.contextId !== gmLocalContextId ||
+          !lastSnapshot.executableWorkflowCommandIds.includes(CAMPAIGN_FINISH)
+        )
+          return { ok: false, detail: 'Полномочия мастера не подтверждены' };
+        const commandId = createNetworkCommandId();
+        if (!commandId) return { ok: false, detail: 'Не удалось создать идентификатор команды' };
+        try {
+          const request = campaignFinishRequest(
+            campaignFinishProjectionValue(activeForm.projection),
+            commandId,
+            password,
+          );
+          const encoded = encodeClientMessage(request, WEB_PROTOCOL_VOCABULARY);
+          if (!encoded.ok)
+            return { ok: false, detail: 'Поля завершения кампании не прошли проверку' };
+          pendingGmCommand = {
+            request: campaignFinishPendingRequest(request),
+            source: lastSnapshot,
+            replay: false,
+            receipt: null,
+          };
+          try {
+            socket.send(encoded.text);
+          } catch {
+            socket.close(1000, 'campaign finish interrupted');
+          }
+          notifyReady();
+          return { ok: true };
+        } catch {
+          return { ok: false, detail: 'Проверьте условия завершения кампании' };
+        }
+      }
       if (
         isCampaignLifecycleForm(activeForm.formId) &&
         [
@@ -20869,6 +21343,7 @@ export function connectProjection(
           : null;
       // CREATE binds its operation to the composition journal, whose domain reader requires UUID.
       const requestId =
+        actionKey === 'CMP-012::CTA::002' ||
         Object.hasOwn(GM_IMPORT_NAV_TARGETS, actionKey) ||
         Object.hasOwn(NPC_NAV_TARGETS, actionKey) ||
         Object.hasOwn(ENEMY_AUTHORING_NAV_TARGETS, actionKey) ||
@@ -20878,11 +21353,14 @@ export function connectProjection(
       if (requestId === null)
         return { ok: false, detail: 'Не удалось создать идентификатор перехода НПС.' };
       const navigationRequestId =
-        actionKey === 'GM-002::CTA::007'
-          ? reopenPrefix(lifecycleInputs['selection']) + requestId
-          : actionKey === 'CHR-043::CTA::004' || actionKey === 'CHR-045::CTA::003'
-            ? gmImportReturnPrefix(lastSnapshot.projection['importId']) + requestId
-            : requestId;
+        actionKey === 'CMP-012::CTA::002'
+          ? archiveMenuPrefix(campaignArchiveConfirmationValue(lastSnapshot.projection).archiveId) +
+            requestId
+          : actionKey === 'GM-002::CTA::007'
+            ? reopenPrefix(lifecycleInputs['selection']) + requestId
+            : actionKey === 'CHR-043::CTA::004' || actionKey === 'CHR-045::CTA::003'
+              ? gmImportReturnPrefix(lastSnapshot.projection['importId']) + requestId
+              : requestId;
       const request = {
         actionKey,
         expectedProjectionRevision:

@@ -4875,9 +4875,11 @@ describe('CHR-010 web protocol vocabulary', () => {
       'UI-CMD-MASTER-PASSWORD-CHANGE',
       'UI-CMD-CAMPAIGN-PAUSE-SET',
       'UI-CMD-CLIENT-DISCONNECT',
-    ])
+      'UI-CMD-CAMPAIGN-FINISH',
+    ]) {
       expect(WEB_PROTOCOL_VOCABULARY.isWorkflowCommandId(workflow), workflow).toBe(true);
-    expect(WEB_PROTOCOL_VOCABULARY.isWorkflowCommandId('UI-CMD-CAMPAIGN-FINISH')).toBe(false);
+      expect(WEB_PROTOCOL_VOCABULARY.isWorkflowCommandId(`${workflow}-EXTRA`)).toBe(false);
+    }
     expect(WEB_PROTOCOL_VOCABULARY.isWorkflowCommandId('unknown_command')).toBe(false);
   });
 });

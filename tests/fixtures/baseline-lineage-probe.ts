@@ -9,7 +9,7 @@ import {
   loadDeviceId,
   type PostSaveHead,
 } from '../../src/persistence/index.js';
-import { commitCampaignCheckpoint } from '../../src/persistence/store.js';
+import { seedLegacyArchive } from './legacy-archive.js';
 import {
   createCreationFinalizationSetup,
   creationPropertySummaryRequest,
@@ -119,24 +119,7 @@ function exportRequest(head: PostSaveHead, commandId: string): PostSaveRequest {
   };
 }
 function seedArchive(database: Database.Database, document: JsonObject): void {
-  database
-    .prepare(
-      "INSERT INTO campaign (campaign_id, lifecycle_state, payload_json) VALUES ('lineage-archive', 'IMMUTABLE_ARCHIVE', '{}')",
-    )
-    .run();
-  database
-    .prepare(
-      "INSERT INTO campaign_character_copy (campaign_character_id, campaign_id, source_uuid, lifecycle_state, payload_json) VALUES ('lineage-copy', 'lineage-archive', ?, 'ARCHIVED', ?)",
-    )
-    .run(
-      document['sourceUuid'],
-      JSON.stringify({
-        kind: 'COMPLETED_CHARACTER_EXPORT_SNAPSHOT',
-        schemaVersion: 1,
-        exportDocument: document,
-      }),
-    );
-  commitCampaignCheckpoint(database, 'lineage-archive', () => undefined);
+  seedLegacyArchive(database, 'lineage-archive', 'lineage-copy', document['sourceUuid'], document);
 }
 const archiveDependencies = (
   database: Database.Database,

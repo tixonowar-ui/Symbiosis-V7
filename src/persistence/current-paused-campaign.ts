@@ -92,6 +92,12 @@ function header(
   origin: CampaignCreationOrigin,
   validatePrivateOwner: CampaignPrivateOwnerValidator,
 ): CurrentPausedCampaignHeader {
+  // Restoring both live rows from an older snapshot cannot undo a committed Finish.
+  if (
+    db.prepare('SELECT 1 FROM schema_migration WHERE version=31').get() !== undefined &&
+    db.prepare('SELECT 1 FROM campaign_finish WHERE campaign_id=?').get(campaignId) !== undefined
+  )
+    return fail();
   const checkpoint = loadCampaignCheckpoint(db, campaignId);
   const snapshot = object(JSON.parse(checkpoint.snapshotJson) as unknown, [
     'campaign',

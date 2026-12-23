@@ -1,3 +1,4 @@
+import { verifiedCampaignFinish } from './campaign-finish.js';
 import type Database from 'better-sqlite3';
 import { types } from 'node:util';
 import type { CommandReceipt, WorkflowCommandRequestMessage } from '@shared/wire-protocol.js';
@@ -283,7 +284,8 @@ function reviewSchema(db: Database.Database): void {
     r['version'] !== 27 &&
     r['version'] !== 28 &&
     r['version'] !== 29 &&
-    r['version'] !== 30
+    r['version'] !== 30 &&
+    r['version'] !== 31
   )
     return s.fail();
 }
@@ -1665,7 +1667,8 @@ export function commitHostedNetworkCommand(
                 schemaVersion === 27 ||
                 schemaVersion === 28 ||
                 schemaVersion === 29 ||
-                schemaVersion === 30) &&
+                schemaVersion === 30 ||
+                schemaVersion === 31) &&
               i.batch.schemaVersion !== 2
             )
               return s.fail('INVALID_INPUT');
@@ -1700,7 +1703,8 @@ export function commitHostedNetworkCommand(
               schemaVersion === 27 ||
               schemaVersion === 28 ||
               schemaVersion === 29 ||
-              schemaVersion === 30
+              schemaVersion === 30 ||
+              schemaVersion === 31
             ) {
               if (admissionRules === undefined) assertNoCampaignAdmissionEvidence(db);
               else {
@@ -1764,7 +1768,8 @@ export function commitHostedNetworkCommand(
                 schemaVersion === 27 ||
                 schemaVersion === 28 ||
                 schemaVersion === 29 ||
-                schemaVersion === 30
+                schemaVersion === 30 ||
+                schemaVersion === 31
                   ? !released.has(r.requestId) &&
                     ['PENDING', 'IN_REVIEW'].includes(
                       readCurrentRequest(db, p, r.requestId).requestStatus,
@@ -1944,6 +1949,18 @@ export function readHostedPausedCampaignIds(
         if (lifecycle === 'PAUSED' || lifecycle === 'HOSTING') {
           readHostedCurrentPausedCampaign(db, id, validatePrivateOwner);
           result.push(id);
+        } else if (
+          lifecycle === 'IMMUTABLE_ARCHIVE' &&
+          db.prepare('SELECT 1 FROM schema_migration WHERE version=31').get() !== undefined
+        ) {
+          if (
+            verifiedCampaignFinish(db, {
+              ownerDeviceId,
+              gmLocalContextId: s.text(record['gmLocalContextId']),
+              campaignId: id,
+            }) === null
+          )
+            return s.fail();
         } else loadCampaignCheckpoint(db, id);
       }
       return result;

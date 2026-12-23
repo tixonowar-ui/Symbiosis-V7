@@ -450,6 +450,97 @@ describe('actual saved-campaign network coordinator', () => {
     ).toEqual([owned.campaignId]);
   });
 
+  it.each(['BORROWED_SHELL', 'OWNED_RESERVATION'] as const)(
+    'Finish retires only the authenticated %s campaign and preserves the neighbour and shell',
+    async (kind) => {
+      const h = await host(),
+        saved = await h.save(kind),
+        neighbour = await h.save('BORROWED_SHELL');
+      await h.runtime.start();
+      const open = async (target: typeof saved) => {
+        const peer = await h.connect(target.campaignId, target.port);
+        const request = encodeDeviceAdmissionPeerCommand(
+          {
+            schemaVersion: 1,
+            operation: 'CONNECTION_OPEN',
+            commandId: randomUUID(),
+            attemptId: randomUUID(),
+            campaignCheckpointSha256: peer.campaign.checkpointSha256,
+          },
+          {
+            maxSubmitBodyBytes: h.settings.transfer.maxSubmitBodyBytes,
+            maxWitnessBytes: h.settings.transfer.maxWitnessBytes,
+            maxChunkBytes: h.settings.transfer.maxChunkBytes,
+          },
+        );
+        const result = decodeDeviceAdmissionPeerResponse(await peer.call(request));
+        if (result.outcome !== 'ACK') throw new Error('Expected authenticated session');
+        return { peer, request, receipt: result.receipt };
+      };
+      const first = await open(saved),
+        other = await open(neighbour),
+        before = h.db.serialize();
+      // Exercise only the network half of Finish. Even the still-live fixture rows cannot
+      // republish a retired listener through a delayed CREATE continuation.
+      const stopped = h.runtime.finishCampaign(saved.campaignId);
+      expect(h.runtime.heldNetworkConfiguration(saved.campaignId)).toBeNull();
+      await stopped;
+      await vi.waitFor(() => expect(first.peer.closed).toBe(true));
+      await expect(first.peer.call(first.request)).rejects.toThrow();
+      expect(h.http.listening).toBe(true);
+      expect(await portOccupied(saved.port)).toBe(kind === 'BORROWED_SHELL');
+      expect(await h.runtime.publishCampaign(saved.campaignId)).toMatchObject({
+        status: 'UNAVAILABLE',
+      });
+      expect(h.runtime.heldNetworkConfiguration(saved.campaignId)).toBeNull();
+      expect(h.db.serialize().equals(before)).toBe(true);
+      expect(JSON.parse((await locator(h.shellPort)).text)).toMatchObject({
+        protocolVersion: 3,
+        campaigns: [{ campaignId: neighbour.campaignId }],
+      });
+      await expect(h.connect(saved.campaignId, h.shellPort)).rejects.toThrow();
+      expect(other.peer.closed).toBe(false);
+      expect(decodeDeviceAdmissionPeerResponse(await other.peer.call(other.request))).toMatchObject(
+        {
+          outcome: 'ACK',
+          receipt: other.receipt,
+        },
+      );
+    },
+  );
+
+  it('cancels listener recovery already in flight at Finish and refuses another recovery', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'campaign-recovery-finish-'));
+    directories.push(directory);
+    const path = join(directory, 'campaign.sqlite');
+    const old = await host({ path });
+    const saved = await old.save('OWNED_RESERVATION');
+    await old.close();
+    const fresh = await host({ path, shellPort: old.shellPort });
+    const recovery = fresh.runtime.publishCampaign(saved.campaignId);
+    await fresh.runtime.finishCampaign(saved.campaignId);
+    expect(await recovery).toMatchObject({ status: 'UNAVAILABLE' });
+    await fresh.runtime.start();
+    expect(fresh.bind.endpointForCampaign(saved.campaignId)).toBeNull();
+    expect(await portOccupied(saved.port)).toBe(false);
+    expect(fresh.http.listening).toBe(true);
+  });
+
+  it('reports a listener close failure without restoring publication or rejecting Finish', async () => {
+    const h = await host();
+    const saved = await h.save('BORROWED_SHELL');
+    await h.runtime.start();
+    const release = h.bind.releaseCampaign;
+    vi.spyOn(h.bind, 'releaseCampaign').mockImplementationOnce(async (id) => {
+      await release(id);
+      throw new Error('close failed');
+    });
+    await expect(h.runtime.finishCampaign(saved.campaignId)).resolves.toBeUndefined();
+    expect(h.runtime.diagnostics()).toContain('CAMPAIGN_STOP_FAILED');
+    expect(await upgradeStatus(h.shellPort, '/campaign-state')).toBe(403);
+    expect(h.http.listening).toBe(true);
+  });
+
   it('publishes a newly committed CREATE after an already empty startup without reallocating its held socket or source IDs', async () => {
     const h = await host();
     await h.runtime.start();

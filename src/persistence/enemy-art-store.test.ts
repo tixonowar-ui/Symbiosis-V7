@@ -35,7 +35,7 @@ beforeEach(() => {
   );
   db = new Database(filename, { fileMustExist: true });
   configurePersistenceDatabase(db);
-  expect(applyMigrations(db)).toBe(30);
+  expect(applyMigrations(db)).toBe(31);
   const views = db
     .prepare<[], GmRequestReviewScope>(
       'SELECT owner_device_id AS ownerDeviceId, context_id AS gmLocalContextId, campaign_id AS campaignId FROM gm_request_queue_view',
