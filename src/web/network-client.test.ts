@@ -3039,7 +3039,7 @@ describe('NET-017 actual GM client transport family', () => {
       ),
     ).toThrow();
   });
-  it('resumes the own GM ticket with import, creation, preliminary review and final admission capabilities, without player fields', async () => {
+  it('resumes the own GM ticket with Finish, import, creation, preliminary review and final admission capabilities, without player fields', async () => {
     const f = await gmStart();
     expect(sent(f.socket)).toMatchObject({
       messageType: 'campaign.local-context.resume',
@@ -3047,6 +3047,7 @@ describe('NET-017 actual GM client transport family', () => {
       supportedWorkflowCommandIds: [
         'UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK',
         'UI-CMD-LOCAL-OWNER-BIND-FINALS',
+        'UI-CMD-CAMPAIGN-FINISH',
         'UI-CMD-CHAR-IMPORT-COMMIT',
         'UI-CMD-IMPORT-OWNER-OFFER',
         'UI-CMD-IMPORT-OWNER-REVOKE',
