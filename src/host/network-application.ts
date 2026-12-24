@@ -6875,8 +6875,15 @@ export function createGmNetworkRuntime(d: {
         for (const [peer, watcher] of targets) {
           if (peer === c || !peer.trusted()) continue;
           try {
+            // A released menu can contain private archives. Recheck each recipient.
+            const recipient = await d.campaignPresentation(peer);
+            if (!isDeepStrictEqual(recipient, menu) || !peer.trusted()) continue;
             watcher.send(
-              encodeSnapshot(menu, 'campaign-menu:' + m.navigationRequestId, 'HOST_SYSTEM_EVENT'),
+              encodeSnapshot(
+                recipient,
+                'campaign-menu:' + m.navigationRequestId,
+                'HOST_SYSTEM_EVENT',
+              ),
             );
           } catch {
             /* Disconnected tabs restore the saved menu. */

@@ -682,6 +682,14 @@ export class NetworkApplicationStoreError extends Error {
   }
 }
 
+// Keep the subclass beside its base: the admission and startup readers import
+// one another, so a separate eager "extends" would depend on ESM entry order.
+export class CampaignArchiveIntegrityError extends NetworkApplicationStoreError {
+  constructor() {
+    super('CORRUPT_STORAGE');
+  }
+}
+
 type Row = Record<string, unknown>;
 const vectorKeys = ['stateRevision', 'projectionRevision', 'actorVisibilityRevision'] as const;
 const stateKeys = [

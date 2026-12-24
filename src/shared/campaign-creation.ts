@@ -1,3 +1,4 @@
+import type { CampaignArchiveRow } from './campaign-archive.js';
 import type {
   JsonObject,
   RevisionVector,
@@ -176,11 +177,21 @@ export interface CampaignGmReadCommon extends JsonObject {
   readonly masterAuthorityRevision: number;
 }
 export interface App011CampaignProjection extends CampaignGmReadCommon {
-  readonly campaignLibraryState: JsonObject & {
-    readonly status: 'NO_CAMPAIGNS' | 'DRAFT_AVAILABLE' | 'HOST_RECOVERABLE';
-    readonly draftCount: number;
-    readonly pausedCampaignCount: number;
-  };
+  readonly campaignLibraryState: JsonObject &
+    (
+      | {
+          readonly status: 'NO_CAMPAIGNS' | 'DRAFT_AVAILABLE' | 'HOST_RECOVERABLE';
+          readonly draftCount: number;
+          readonly pausedCampaignCount: number;
+        }
+      | {
+          readonly status: 'ARCHIVE_ONLY';
+          readonly draftCount: 0;
+          readonly pausedCampaignCount: 0;
+          readonly archives: readonly CampaignArchiveRow[];
+        }
+      | { readonly status: 'ARCHIVE_UNAVAILABLE' }
+    );
   readonly masterAuthorityState: JsonObject & {
     readonly status: 'CONFIRMED_LOCAL';
     readonly masterProfileId: string;

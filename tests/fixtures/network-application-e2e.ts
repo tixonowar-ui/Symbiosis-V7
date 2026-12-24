@@ -210,6 +210,49 @@ export async function createNetworkBrowserProcess(finalCount: number) {
       },
       inspectGmImport: (includeJournal = false) =>
         inspectGmImportCandidate(databasePath, includeJournal),
+      archiveFingerprints() {
+        const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+        try {
+          // Compare the actual bytes of records and receipts without logging private columns.
+          const tables = [
+            'campaign',
+            'campaign_checkpoint',
+            'campaign_character_copy',
+            'campaign_private_owner',
+            'campaign_creation_command',
+            'campaign_creation_cursor',
+            'campaign_lifecycle_event',
+            'campaign_lifecycle_head',
+            'campaign_finish',
+            'hosted_network_command',
+          ];
+          return db.transaction(() =>
+            Object.fromEntries(
+              tables.map((table) => {
+                const rows = db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all();
+                const digest = createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+                return [table, digest] as const;
+              }),
+            ),
+          )();
+        } finally {
+          db.close();
+        }
+      },
+      damageArchiveCheckpoint(campaignId: string) {
+        const db = new Database(databasePath, { fileMustExist: true });
+        try {
+          // Preserve valid JSON and its meaning. Only byte verification can detect the edit.
+          const change = db
+            .prepare(
+              "UPDATE campaign_checkpoint SET snapshot_json=snapshot_json || ' ' WHERE campaign_id=? AND EXISTS (SELECT 1 FROM campaign_finish WHERE campaign_id=?)",
+            )
+            .run(campaignId, campaignId);
+          if (change.changes !== 1) throw new Error('Missing archived campaign checkpoint');
+        } finally {
+          db.close();
+        }
+      },
       get baseURL() {
         return ready!.address;
       },

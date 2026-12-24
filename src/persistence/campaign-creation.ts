@@ -1,3 +1,4 @@
+import { CampaignArchiveIntegrityError } from './network-local-application.js';
 import { verifiedCampaignFinish } from './campaign-finish.js';
 import { IMPORT_OWNER_IDENTITIES } from './migrations/0028-import-owner-link.js';
 import { MASTER_IMPORT_IDENTITIES } from './migrations/0029-master-import-admission.js';
@@ -1846,14 +1847,18 @@ export function readCampaignCreationLibraryState(
   let pausedCampaignCount = 0;
   for (const row of campaigns) {
     const campaignId = text(row['campaign_id']);
-    if (
-      verifiedCampaignFinish(db, {
-        ownerDeviceId: context.ownerDeviceId,
-        gmLocalContextId,
-        campaignId,
-      }) !== null
-    )
-      continue;
+    try {
+      if (
+        verifiedCampaignFinish(db, {
+          ownerDeviceId: context.ownerDeviceId,
+          gmLocalContextId,
+          campaignId,
+        }) !== null
+      )
+        continue;
+    } catch {
+      throw new CampaignArchiveIntegrityError();
+    }
     readPausedCampaign(db, gmLocalContextId, campaignId);
     pausedCampaignCount++;
   }

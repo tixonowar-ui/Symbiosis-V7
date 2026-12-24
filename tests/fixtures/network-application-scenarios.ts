@@ -1,3 +1,8 @@
+import {
+  archiveNavigationId,
+  archiveReadRequest,
+  campaignArchiveViewValue,
+} from '@shared/campaign-archive.js';
 import { createFixtureHostedCampaign } from './hosted-campaign-birth.js';
 import { confirmedHostedContext, finishedGmRoute } from '../../src/host/server.js';
 import { GM_IMPORT_COMMAND } from '../../src/host/gm-import-application.js';
@@ -4314,7 +4319,10 @@ function lifecycleProjection(view: {
 function gmClient(h: Awaited<ReturnType<typeof host>>) {
   type ManagedGm = NonNullable<Parameters<typeof createGmNetworkRuntime>[0]['managesHostLocalGm']>;
   let managesHostLocalGm: ManagedGm | undefined;
+  const archiveAllowed = vi.fn(() => false);
+  const conflictingOperationPending = vi.fn(() => false);
   const c: CampaignConnection = {
+    archiveAllowed,
     gmLocalContextId: h.gmLocalContextId,
     executableCreate: true,
     executableReview: NETWORK_GM_REQUEST_REVIEW_WORKFLOW_IDS,
@@ -4333,6 +4341,7 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
     }
   });
   const campaign = createCampaignCreationRuntime({
+    conflictingOperationPending,
     gmScheduler,
     database: h.db,
     projectRoot: process.cwd(),
@@ -4435,6 +4444,8 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
     });
   return {
     c,
+    archiveAllowed,
+    conflictingOperationPending,
     runtime,
     campaign,
     campaignFrame,
@@ -9626,7 +9637,122 @@ const gmLifecycleCases = () => {
       },
     });
     expect(JSON.stringify(gm.sent)).not.toContain(archive.finalCheckpointHash);
+    // The assignment echoes the issuer's archive-menu/<id>/<nonce>. Only the
+    // addressed projection can disclose a new entry or grant access to browsing.
+    const restricted = gm.sent[0];
+    if (restricted?.messageType !== 'projection.snapshot' || restricted.protocolVersion !== 2)
+      throw new Error('Missing restricted menu');
+    expect(restricted.presentation.base.roleFilteredPayload['campaignLibraryState']).toEqual({
+      status: 'ARCHIVE_UNAVAILABLE',
+    });
+    expect(JSON.stringify(restricted.presentation.base)).not.toContain(archive.archiveId);
+    gm.archiveAllowed.mockReturnValue(true);
     const menu = await gm.campaign.project(gm.c);
+    expect(menu.base.roleFilteredPayload).toMatchObject({
+      campaignLibraryState: {
+        status: 'ARCHIVE_ONLY',
+        archives: [
+          {
+            archiveId: archive.archiveId,
+            campaignId: h.campaignId,
+            finalCheckpointHash: archive.finalCheckpointHash,
+          },
+        ],
+      },
+    });
+    const browse = {
+      messageType: 'navigation.form-action',
+      protocolVersion: 2,
+      sourceFormId: 'APP-011',
+      actionKey: 'APP-011::CTA::008',
+      expectedProjectionRevision: menu.revisions.projectionRevision,
+      navigationRequestId: archiveNavigationId('browse', archive.archiveId, randomUUID()),
+    } as const;
+    const atMenu = h.db.serialize();
+    for (const bad of [
+      { ...browse, navigationRequestId: archiveNavigationId('browse', randomUUID(), randomUUID()) },
+      {
+        ...browse,
+        expectedProjectionRevision:
+          archive.projectionRevision + menu.revisions.projectionRevision + 1,
+      },
+      { ...browse, sourceFormId: 'CMP-012' as const },
+    ]) {
+      await gm.campaignFrame(bad);
+      expect(gm.sent[0]).toMatchObject({ messageType: 'navigation.form-action.refusal' });
+      expect(JSON.stringify(gm.sent)).not.toContain(archive.finalCheckpointHash);
+    }
+    await gm.campaignFrame(browse);
+    const screen = gm.sent[0];
+    if (screen?.messageType !== 'projection.snapshot' || screen.protocolVersion !== 2)
+      throw new Error('Missing archive screen');
+    const view = campaignArchiveViewValue(screen.presentation.base.roleFilteredPayload);
+    await gm.campaignFrame(browse);
+    expect(gm.sent).toEqual([screen]);
+    await gm.campaignFrame({ ...browse, actionKey: 'APP-011::CTA::003' });
+    expect(gm.sent[0]).toMatchObject({
+      messageType: 'navigation.form-action.refusal',
+      refusal: { code: 'IDEMPOTENCY_CONFLICT', detail: 'PAYLOAD_MISMATCH' },
+    });
+    const read = archiveReadRequest(view, view.archiveId, randomUUID());
+    for (const bad of [
+      { ...read, role: 'player' as const },
+      { ...read, parameters: { ...read.parameters, contextId: randomUUID() } },
+      { ...read, parameters: { ...read.parameters, sourceArchiveId: randomUUID() } },
+      { ...read, parameters: { ...read.parameters, masterAuthorityRevision: 1 } },
+    ]) {
+      await gm.campaignFrame(bad);
+      expect(gm.sent).toEqual([
+        {
+          messageType: 'read.refusal',
+          protocolVersion: 1,
+          requestId: read.requestId,
+          revisions: menu.revisions,
+          refusal: { code: 'UNRECOGNIZED', path: '$.transition', value: null },
+        },
+      ]);
+    }
+    gm.archiveAllowed.mockReturnValueOnce(false);
+    await gm.campaignFrame(read);
+    expect(gm.sent[0]).toMatchObject({ messageType: 'read.refusal' });
+    gm.conflictingOperationPending.mockReturnValueOnce(true);
+    await gm.campaignFrame(read);
+    expect(gm.sent[0]).toMatchObject({ messageType: 'read.refusal' });
+    await gm.campaignFrame(read);
+    expect(gm.sent).toEqual([
+      {
+        messageType: 'read.result',
+        protocolVersion: 1,
+        requestId: read.requestId,
+        revisions: menu.revisions,
+        result: view,
+      },
+    ]);
+    await gm.campaignFrame({
+      ...browse,
+      actionKey: 'APP-011::CTA::006',
+      navigationRequestId: randomUUID(),
+    });
+    expect(gm.sent[0]).toMatchObject({ messageType: 'navigation.form-action.refusal' });
+    const back = {
+      ...browse,
+      sourceFormId: 'CMP-012',
+      actionKey: 'CMP-012::CTA::002',
+      navigationRequestId: archiveNavigationId('browse-menu', archive.archiveId, randomUUID()),
+    } as const;
+    await gm.campaignFrame(back);
+    expect(gm.sent[0]).toMatchObject({ presentation: { base: menu.base } });
+    const returned = gm.sent[0];
+    await gm.campaignFrame(back);
+    expect(gm.sent).toEqual([returned]);
+    await gm.campaignFrame({ ...browse, actionKey: 'APP-011::CTA::003' });
+    expect(gm.sent[0]).toMatchObject({
+      messageType: 'navigation.form-action.refusal',
+      refusal: { code: 'IDEMPOTENCY_CONFLICT', detail: 'PAYLOAD_MISMATCH' },
+    });
+    await gm.campaignFrame(read);
+    expect(gm.sent[0]).toMatchObject({ messageType: 'read.refusal' });
+    expect(h.db.serialize().equals(atMenu)).toBe(true);
     const action = {
       messageType: 'navigation.form-action',
       protocolVersion: 2,
@@ -9687,6 +9813,51 @@ const gmLifecycleCases = () => {
     expect(finishedGmRoute(h.db, resume, freshSocket)).toBe(h.gmLocalContextId);
     expect(confirmedHostedContext(h.db, owner)).toBe(false);
     expect(witness()).toEqual(finishedRows);
+    // A damaged earlier archive must not strand a healthy later draft when
+    // the GM enters from another tab without the context ticket (ADR 0064).
+    const draft = (await gm.campaign.project(gm.c)).base;
+    h.db
+      .prepare('UPDATE campaign_finish SET final_checkpoint_hash=? WHERE campaign_id=?')
+      .run('0'.repeat(64), h.campaignId);
+    const damaged = h.db.serialize();
+    gm.c.gmLocalContextId = null;
+    gm.sent.length = 0;
+    await gm.campaign.handle(
+      {
+        ...launch,
+        navigationRequestId: randomUUID(),
+        expectedProjectionRevision: zero.projectionRevision,
+      },
+      gm.c,
+      {
+        formId: 'APP-001',
+        ready: true,
+        revisions: zero,
+        advance: () => zero,
+        enter() {},
+        exit() {},
+        base: (): never => {
+          throw new Error('No shell exit during GM launch');
+        },
+      },
+      (message) => gm.sent.push(message),
+    );
+    expect(gm.sent[0]).toMatchObject({
+      presentation: {
+        base: {
+          formId: 'APP-011',
+          roleFilteredPayload: { campaignLibraryState: { status: 'ARCHIVE_UNAVAILABLE' } },
+        },
+      },
+    });
+    expect(JSON.stringify(gm.sent)).not.toContain(archive.archiveId);
+    await gm.campaignFrame({
+      ...resume,
+      reconnectRequestId: randomUUID(),
+      unacknowledgedCommandIds: [],
+    });
+    expect(gm.sent.at(-1)).toMatchObject({ presentation: { base: draft } });
+    expect(h.db.serialize().equals(damaged)).toBe(true);
   }, 60000);
   it('checks private password proofs, persists no raw secret, and replays A-to-B after B-to-C', async () => {
     await nav('CMP-008', 'CMP-008::CTA::006');

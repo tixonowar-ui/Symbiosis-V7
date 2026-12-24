@@ -431,6 +431,15 @@ import type {
   WorkflowCommandId,
 } from '@shared/index.js';
 
+import {
+  ARCHIVE_READ_TRANSITION,
+  archiveNavigationId,
+  archiveReadRequest,
+  archiveSelection,
+  campaignArchiveRowsValue,
+  campaignArchiveViewValue,
+  requestedArchive,
+} from '@shared/campaign-archive.js';
 import { isImplementedFormActionKey, presentedFormDefinition } from './forms/index.js';
 import {
   GM_IMPORT_NAV_TARGETS,
@@ -714,11 +723,15 @@ export const WEB_PROTOCOL_VOCABULARY: ProtocolVocabulary & WireV3Vocabulary = {
   isFormActionKey: isImplementedFormActionKey,
   isFormId: (value): value is FormId => FORM_ID_SET.has(value),
   isHostTransition: (value) =>
-    value.from === CREATION_FINAL_SAVE_TRANSITION.from &&
-    value.to === CREATION_FINAL_SAVE_TRANSITION.to &&
-    value.kind === CREATION_FINAL_SAVE_TRANSITION.kind &&
-    value.trigger === CREATION_FINAL_SAVE_TRANSITION.trigger &&
-    getAtlasFormModel('CHR-025').actions.items.some(
+    ((value.from === ARCHIVE_READ_TRANSITION.from &&
+      value.to === ARCHIVE_READ_TRANSITION.to &&
+      value.kind === ARCHIVE_READ_TRANSITION.kind &&
+      value.trigger === ARCHIVE_READ_TRANSITION.trigger) ||
+      (value.from === CREATION_FINAL_SAVE_TRANSITION.from &&
+        value.to === CREATION_FINAL_SAVE_TRANSITION.to &&
+        value.kind === CREATION_FINAL_SAVE_TRANSITION.kind &&
+        value.trigger === CREATION_FINAL_SAVE_TRANSITION.trigger)) &&
+    getAtlasFormModel(value.from).actions.items.some(
       ({ transition }) =>
         transition !== null &&
         transition.from === value.from &&
@@ -2294,6 +2307,7 @@ export type WebClientState =
       readonly code: number | null;
       readonly detail: string;
       readonly kind: 'disconnected';
+      readonly archiveWithdrawn?: boolean;
       readonly snapshot: ConfirmedProjectionSnapshot | null;
     }
   | {
@@ -2303,6 +2317,7 @@ export type WebClientState =
     }
   | {
       readonly kind: 'host-refusal';
+      readonly archiveWithdrawn?: boolean;
       readonly refusal: DecodeRefusal;
       readonly snapshot: ConfirmedProjectionSnapshot | null;
     }
@@ -5196,9 +5211,14 @@ function decodeNativeSnapshot(
     }
   } else if (base.formId === 'CMP-012') {
     try {
-      const p = campaignArchiveConfirmationValue(base.roleFilteredPayload);
+      const browse = base.roleFilteredPayload['mode'] === 'BROWSE';
+      const p = browse
+        ? campaignArchiveViewValue(base.roleFilteredPayload)
+        : campaignArchiveConfirmationValue(base.roleFilteredPayload);
       if (
-        !executableWorkflowCommandIds.includes(CAMPAIGN_FINISH) ||
+        (browse
+          ? message.presentation.assignment.reason !== 'FORM_ACTION'
+          : !executableWorkflowCommandIds.includes(CAMPAIGN_FINISH)) ||
         !sameCampaignRevisions(p, message.revisions) ||
         message.presentation.layers.length !== 0 ||
         base.routeBindings.length !== 1 ||
@@ -5207,7 +5227,7 @@ function decodeNativeSnapshot(
         return unrecognized('$.campaignArchive', null);
       const actions = exactSymbiontActionKeys(
         base.availableActionKeys,
-        ['CMP-012::CTA::002'],
+        browse ? ['CMP-012::CTA::002', 'CMP-012::CTA::003'] : ['CMP-012::CTA::002'],
         '$.availableActionKeys',
       );
       if (!actions.ok) return actions;
@@ -7009,6 +7029,54 @@ function sameArchivedResult(
   );
 }
 
+function browsing(s: ConfirmedProjectionSnapshot) {
+  return s.formId === 'CMP-012' && s.projection['mode'] === 'BROWSE';
+}
+function browsingAction(action: string | undefined) {
+  return action === 'APP-011::CTA::003' || action === 'APP-011::CTA::008';
+}
+function offeredArchives(s: ConfirmedProjectionSnapshot) {
+  const library = s.projection['campaignLibraryState'];
+  return s.formId === 'APP-011' && isJsonObject(library) && library['status'] === 'ARCHIVE_ONLY'
+    ? campaignArchiveRowsValue(library['archives'])
+    : [];
+}
+function archiveVisitMatches(
+  source: ConfirmedProjectionSnapshot,
+  next: ConfirmedProjectionSnapshot,
+  request: FormActionIntentV2Message,
+) {
+  if (
+    request.sourceFormId !== source.formId ||
+    !source.availableActionKeys.includes(request.actionKey) ||
+    request.expectedProjectionRevision !== source.revisions.projectionRevision ||
+    !sameCampaignRevisions(source.revisions, next.revisions)
+  )
+    return false;
+  if (browsing(source)) {
+    const view = campaignArchiveViewValue(source.projection);
+    return (
+      request.actionKey === 'CMP-012::CTA::002' &&
+      archiveSelection(request.navigationRequestId, 'browse-menu', [view]).archiveId ===
+        view.archiveId &&
+      archiveMenuProof(source)(next) &&
+      view.hostDeviceId === next.projection['hostDeviceId'] &&
+      (sameJson(view.archives, offeredArchives(next)) ||
+        (isJsonObject(next.projection['campaignLibraryState']) &&
+          next.projection['campaignLibraryState']['status'] === 'ARCHIVE_UNAVAILABLE'))
+    );
+  }
+  if (!browsing(next) || !browsingAction(request.actionKey)) return false;
+  const view = campaignArchiveViewValue(next.projection);
+  const rows = offeredArchives(source);
+  return (
+    archiveMenuProof(next)(source) &&
+    view.hostDeviceId === source.projection['hostDeviceId'] &&
+    sameJson(rows, view.archives) &&
+    archiveSelection(request.navigationRequestId, 'browse', rows).archiveId === view.archiveId
+  );
+}
+
 function archiveMenuProof(source: ConfirmedProjectionSnapshot, allowDraft = false) {
   const context = source.projection['contextId'];
   const authority = source.projection['masterAuthorityRevision'];
@@ -7061,7 +7129,7 @@ function laterCampaignProof(observed: ConfirmedProjectionSnapshot, receipt: Comm
 }
 
 function matchesArchiveExit(source: ConfirmedProjectionSnapshot, id: string) {
-  if (source.formId !== 'CMP-012') return false;
+  if (source.formId !== 'CMP-012' || browsing(source)) return false;
   const prefix = archiveMenuPrefix(campaignArchiveConfirmationValue(source.projection).archiveId);
   return id.startsWith(prefix) && DEVICE_ID_PATTERN.test(id.slice(prefix.length));
 }
@@ -10384,6 +10452,7 @@ function checkedNpc(
 function gmQueueScope(
   s: ConfirmedProjectionSnapshot,
 ): { contextId: string; campaignId: string } | null {
+  if (browsing(s)) return null;
   const contextId =
     s.formId === 'NET-017' ||
     s.formId === 'CMP-012' ||
@@ -11324,6 +11393,7 @@ export function connectProjection(
     seatDelivery = delivery;
   };
   let pendingFormAction: FormActionIntentV2Message | null = null;
+  let pendingArchiveRead: ReturnType<typeof archiveReadRequest> | null = null;
   let pendingAddressableRoute: AddressableRouteIntentV2Message | null = null;
   let playerContextId: string | null = null;
   let creationChoiceDraft: CharacterCreationChoiceDraft | null = null;
@@ -11564,6 +11634,7 @@ export function connectProjection(
   }
 
   const otherCommandPending = (ignoreLocalNpcInput = false) =>
+    pendingArchiveRead !== null ||
     hostIntent !== null ||
     pendingImport() !== undefined ||
     profileCommand !== null ||
@@ -11951,8 +12022,10 @@ export function connectProjection(
     campaignInputPending = false;
     publishCampaignDraft();
   };
+  const archiveVisible = () =>
+    lastSnapshot !== null && (browsing(lastSnapshot) || offeredArchives(lastSnapshot).length > 0);
   const visibleLast = () =>
-    lastSnapshot === null
+    lastSnapshot === null || browsing(lastSnapshot) || offeredArchives(lastSnapshot).length > 0
       ? null
       : visibleSnapshotBase(
           lastSnapshot,
@@ -11965,6 +12038,7 @@ export function connectProjection(
         );
 
   const hidePrivatePresentation = (retainConfirmedRoute = false) => {
+    pendingArchiveRead = null;
     finishSource(null);
     // An already queued frame can be discarded by subscription ID without retaining its former owner.
     if (peerSubscription !== null) retiredSeatPeerIds.add(peerSubscription.requestId);
@@ -12459,6 +12533,14 @@ export function connectProjection(
     gmLocalContextId !== null &&
     lastSnapshot?.executableWorkflowCommandIds.includes(HOST_OWNER_PROFILE_CREATE) === true;
   const resetSeatTransport = (withdrawOrdinaryGm = false) => {
+    pendingArchiveRead = null;
+    if (
+      browsingAction(pendingFormAction?.actionKey) ||
+      (pendingFormAction?.actionKey === 'CMP-012::CTA::002' &&
+        lastSnapshot &&
+        browsing(lastSnapshot))
+    )
+      pendingFormAction = null;
     finishSource(null);
     if (
       lastSnapshot &&
@@ -12469,9 +12551,15 @@ export function connectProjection(
     )
       suspendedGmImport = gmImportResumeProof(lastSnapshot, true);
     if (lastSnapshot?.formId === 'CMP-012' && !pendingGmCommand && !pendingGmRefusal) {
-      const archive = archiveConfirmationProof(lastSnapshot);
-      const menu = archiveMenuProof(lastSnapshot, true);
-      suspendedGmImport = (next) => archive(next) || menu(next);
+      if (browsing(lastSnapshot)) {
+        const menu = archiveMenuProof(lastSnapshot);
+        const device = lastSnapshot.projection['hostDeviceId'];
+        suspendedGmImport = (next) => menu(next) && next.projection['hostDeviceId'] === device;
+      } else {
+        const archive = archiveConfirmationProof(lastSnapshot);
+        const menu = archiveMenuProof(lastSnapshot, true);
+        suspendedGmImport = (next) => archive(next) || menu(next);
+      }
     }
     pendingGmFile = null;
     nativeGmArtwork = null;
@@ -12481,6 +12569,8 @@ export function connectProjection(
     hostDraftFollowup = null;
     const ordinaryGm =
       ordinaryHostGm() ||
+      (lastSnapshot !== null &&
+        (browsing(lastSnapshot) || offeredArchives(lastSnapshot).length > 0)) ||
       (gmLocalContextId !== null && lastSnapshot !== null && isGmImportForm(lastSnapshot.formId));
     const managed =
       hostDelivery !== null ||
@@ -12505,6 +12595,8 @@ export function connectProjection(
         globalThis.document.hasFocus?.() &&
         lastSnapshot.formId !== 'CMP-003' &&
         lastSnapshot.formId !== 'CMP-006' &&
+        !browsing(lastSnapshot) &&
+        offeredArchives(lastSnapshot).length === 0 &&
         !isGmImportForm(lastSnapshot.formId) &&
         !npc.pending &&
         !npc.dirty &&
@@ -12532,6 +12624,7 @@ export function connectProjection(
       const grant = lastSnapshot?.hostSeat;
       if (
         lastSnapshot &&
+        !browsing(lastSnapshot) &&
         grant?.hostSeatView === 'ACTIVE' &&
         hostDelivery?.kind === 'ACTIVE' &&
         matchesHostRecipient(hostDelivery, grant) &&
@@ -12835,7 +12928,7 @@ export function connectProjection(
 
   const keyedMenuMatches = (next: ConfirmedProjectionSnapshot) => {
     const grant = hostDelivery;
-    const context = next.projection['gmLocalContextId'];
+    const context = next.projection[browsing(next) ? 'contextId' : 'gmLocalContextId'];
     const authority = next.projection['masterAuthorityRevision'];
     return (
       !!deviceId &&
@@ -12848,6 +12941,8 @@ export function connectProjection(
   };
   const receiptlessGmScope = (next: ConfirmedProjectionSnapshot) => {
     if (next.hostSeat || hostDelivery?.kind !== 'SETUP') return null;
+    if (browsing(next) && keyedMenuMatches(next))
+      return { contextId: campaignArchiveViewValue(next.projection).contextId };
     if (isCampaignCreationForm(next.formId) && next.formId !== 'CMP-006' && keyedMenuMatches(next))
       return { contextId: next.projection['gmLocalContextId'] as string };
     const scope = gmQueueScope(next);
@@ -12909,7 +13004,10 @@ export function connectProjection(
     if (receiptlessGmScope(next)) next = { ...next, hostSetupGm: true };
     // Older grants have no proof for the menu. Extend them only after checking
     // a signed campaign boundary with the original recipient, never from APP-011 itself.
-    if (deviceId && (next.formId === 'CMP-012' || next.layers[0]?.formId === 'CMP-013')) {
+    if (
+      deviceId &&
+      ((next.formId === 'CMP-012' && !browsing(next)) || next.layers[0]?.formId === 'CMP-013')
+    ) {
       const grant = hostDelivery;
       const active = next.hostSeat;
       const context = next.projection['contextId'];
@@ -13019,6 +13117,7 @@ export function connectProjection(
       nativeLaunch ||
       ((previous?.formId === 'APP-001' ||
         (previous?.formId === 'CMP-012' &&
+          !browsing(previous) &&
           (hostDelivery !== null ||
             !previous.executableWorkflowCommandIds.includes(CAMPAIGN_CREATE_COMMAND_ID)))) &&
         next.formId === 'APP-011' &&
@@ -13062,7 +13161,9 @@ export function connectProjection(
         next.formId === 'NET-017'
           ? gmRequestProjection(next.projection)
           : next.formId === 'CMP-012'
-            ? campaignArchiveConfirmationValue(next.projection)
+            ? browsing(next)
+              ? campaignArchiveViewValue(next.projection)
+              : campaignArchiveConfirmationValue(next.projection)
             : isGmImportForm(next.formId)
               ? gmImportProjectionValue(next.projection)
               : isEnemyAuthoringForm(next.formId)
@@ -13386,6 +13487,55 @@ export function connectProjection(
           return;
         }
         const message = decoded.value;
+        if (message.messageType === 'read.result' || message.messageType === 'read.refusal') {
+          const request = pendingArchiveRead;
+          pendingArchiveRead = null;
+          try {
+            if (
+              !request ||
+              !lastSnapshot ||
+              !browsing(lastSnapshot) ||
+              expectingCapabilities ||
+              message.requestId !== request.requestId ||
+              message.messageType !== 'read.result' ||
+              !sameCampaignRevisions(request.knownRevisions, message.revisions)
+            )
+              throw new Error();
+            const previous = campaignArchiveViewValue(lastSnapshot.projection);
+            const next = campaignArchiveViewValue(message.result);
+            if (
+              requestedArchive(previous, request) !== next.archiveId ||
+              !sameCampaignRevisions(next, message.revisions) ||
+              previous.contextId !== next.contextId ||
+              next.contextId !== gmLocalContextId ||
+              previous.hostDeviceId !== next.hostDeviceId ||
+              next.hostDeviceId !== deviceId ||
+              previous.masterAuthorityRevision !== next.masterAuthorityRevision ||
+              !sameJson(previous.archives, next.archives) ||
+              (previous.archiveId === next.archiveId && !sameJson(previous, next)) ||
+              (hostDelivery !== null && !keyedMenuMatches(lastSnapshot))
+            )
+              throw new Error();
+            const path = getAtlasFormModel('CMP-012').route.replace(':campaignId', next.campaignId);
+            adoptSnapshot(
+              {
+                ...lastSnapshot,
+                formId: 'CMP-012',
+                projection: next,
+                path,
+                revisions: message.revisions,
+              },
+              false,
+            );
+          } catch {
+            failUnexpected(
+              '$.archive',
+              null,
+              'Не удалось проверить архив кампаний. Откройте меню заново.',
+            );
+          }
+          return;
+        }
         const witness = pendingImport();
         if (
           witness &&
@@ -14068,6 +14218,11 @@ export function connectProjection(
           return;
         }
         if (message.messageType === 'protocol.refusal') {
+          const archiveWithdrawn =
+            archiveVisible() ||
+            (message.refusal.path === '$.hostSeatContext' &&
+              (hostDelivery?.kind === 'ACTIVE' || hostDelivery?.kind === 'SETUP') &&
+              !!hostDelivery.archiveMenuFingerprint);
           if (
             seatControl !== null &&
             deviceId !== null &&
@@ -14094,6 +14249,7 @@ export function connectProjection(
           publishCampaignDraft();
           onState({
             kind: 'host-refusal',
+            archiveWithdrawn,
             refusal:
               seatAuthorityKnown ||
               suspendedPlayerRevisions !== null ||
@@ -14827,6 +14983,48 @@ export function connectProjection(
       }
       if (message.messageType === 'projection.snapshot') {
         const { base, layers, assignment } = message.presentation;
+        // A browse view is never a receipt, a reconnect destination or a system push.
+        if (
+          (base.formId === 'CMP-012' && base.roleFilteredPayload['mode'] === 'BROWSE') ||
+          (assignment.reason === 'FORM_ACTION' &&
+            (browsingAction(pendingFormAction?.actionKey) ||
+              (lastSnapshot &&
+                browsing(lastSnapshot) &&
+                pendingFormAction?.actionKey === 'CMP-012::CTA::002')))
+        ) {
+          try {
+            if (
+              !pendingFormAction ||
+              !lastSnapshot ||
+              assignment.reason !== 'FORM_ACTION' ||
+              assignment.correlationId !== pendingFormAction.navigationRequestId ||
+              expectingCapabilities ||
+              stagedCapabilities ||
+              hostIntent ||
+              deliveryBeforeGmResume ||
+              commandPending()
+            )
+              throw new Error();
+            const decoded = decodeConfirmedSnapshot(
+              message,
+              lastSnapshot.executableWorkflowCommandIds,
+            );
+            if (
+              !decoded.ok ||
+              !archiveVisitMatches(lastSnapshot, decoded.value, pendingFormAction) ||
+              decoded.value.projection['hostDeviceId'] !== deviceId ||
+              (hostDelivery !== null &&
+                (!keyedMenuMatches(lastSnapshot) || !keyedMenuMatches(decoded.value))) ||
+              (hostDelivery === null && (lastSnapshot.hostSeat || decoded.value.hostSeat))
+            )
+              throw new Error();
+            pendingFormAction = null;
+            adoptSnapshot(decoded.value, false);
+          } catch {
+            failUnexpected('$.archive', null, 'Не удалось подтвердить переход в архиве кампаний.');
+          }
+          return;
+        }
         // A system withdrawal can race the addressed result. It cannot consume
         // an outstanding command or replace its authenticated RESUME lookup.
         if (pendingImport() && !importProbe) return;
@@ -16752,6 +16950,17 @@ export function connectProjection(
         return;
       }
       if (message.messageType === 'navigation.form-action.refusal') {
+        if (
+          browsingAction(pendingFormAction?.actionKey) ||
+          (lastSnapshot && browsing(lastSnapshot))
+        ) {
+          failUnexpected(
+            '$.archive',
+            null,
+            'Не удалось проверить архив кампаний. Откройте меню заново.',
+          );
+          return;
+        }
         if (hostIntent?.id === message.navigationRequestId) {
           if (
             hostIntent.destination === 'SETUP' &&
@@ -16845,6 +17054,7 @@ export function connectProjection(
 
     activeSocket.onerror = () => {
       if (disposed || terminal || socket !== activeSocket) return;
+      const archiveWithdrawn = archiveVisible();
       resetSeatTransport();
       socket = null;
       scheduleSeatReconnect();
@@ -16859,6 +17069,7 @@ export function connectProjection(
       onState({
         code: null,
         detail: 'WebSocket transport reported an error.',
+        archiveWithdrawn,
         kind: 'disconnected',
         snapshot: visibleLast(),
       });
@@ -16866,6 +17077,7 @@ export function connectProjection(
 
     activeSocket.onclose = (event) => {
       if (disposed || terminal || socket !== activeSocket) return;
+      const archiveWithdrawn = archiveVisible();
       resetSeatTransport();
       socket = null;
       scheduleSeatReconnect();
@@ -16880,6 +17092,7 @@ export function connectProjection(
       const reason = event.reason.length === 0 ? 'no close reason' : event.reason;
       onState({
         code: event.code,
+        archiveWithdrawn,
         detail: `WebSocket closed with code ${String(event.code)}: ${reason}.`,
         kind: 'disconnected',
         snapshot: visibleLast(),
@@ -17148,6 +17361,7 @@ export function connectProjection(
     )
       return;
     if (event.type === 'pagehide') suspendedPage = true;
+    const archiveWithdrawn = archiveVisible();
     cancelSeatReconnect();
     const old = socket;
     socket = null;
@@ -17158,6 +17372,7 @@ export function connectProjection(
       kind: 'disconnected',
       code: null,
       detail: 'Ожидание соединения с хостом.',
+      archiveWithdrawn,
       snapshot: disconnectedOrdinaryGm === 'VISIBLE' ? visibleLast() : null,
     });
   };
@@ -19419,6 +19634,27 @@ export function connectProjection(
         return { ok: false, detail: 'WebSocket is not open' };
       }
       const managedView = lastSnapshot.hostSeat;
+      if (actionKey === 'CMP-012::CTA::003') {
+        try {
+          const id = createNetworkCommandId(),
+            target = lifecycleInputs['archiveId'];
+          if (!id || !browsing(lastSnapshot) || typeof target !== 'string') throw new Error();
+          const request = archiveReadRequest(
+            campaignArchiveViewValue(lastSnapshot.projection),
+            target,
+            id,
+          );
+          const encoded = encodeClientMessage(request, WEB_PROTOCOL_VOCABULARY);
+          if (!encoded.ok) throw new Error();
+          pendingArchiveRead = request;
+          socket.send(encoded.text);
+          notifyReady();
+          return { ok: true };
+        } catch {
+          pendingArchiveRead = null;
+          return { ok: false, detail: 'Не удалось запросить выбранный архив.' };
+        }
+      }
       if (
         managedView ||
         lastSnapshot.hostSetupGm ||
@@ -21412,6 +21648,7 @@ export function connectProjection(
           : null;
       // CREATE binds its operation to the composition journal, whose domain reader requires UUID.
       const requestId =
+        browsingAction(actionKey) ||
         actionKey === 'CMP-012::CTA::002' ||
         Object.hasOwn(GM_IMPORT_NAV_TARGETS, actionKey) ||
         Object.hasOwn(NPC_NAV_TARGETS, actionKey) ||
@@ -21421,15 +21658,29 @@ export function connectProjection(
           : (returning?.request?.requestId ?? createRequestId('navigation'));
       if (requestId === null)
         return { ok: false, detail: 'Не удалось создать идентификатор перехода НПС.' };
-      const navigationRequestId =
-        actionKey === 'CMP-012::CTA::002'
-          ? archiveMenuPrefix(campaignArchiveConfirmationValue(lastSnapshot.projection).archiveId) +
-            requestId
-          : actionKey === 'GM-002::CTA::007'
-            ? reopenPrefix(lifecycleInputs['selection']) + requestId
-            : actionKey === 'CHR-043::CTA::004' || actionKey === 'CHR-045::CTA::003'
-              ? gmImportReturnPrefix(lastSnapshot.projection['importId']) + requestId
-              : requestId;
+      const selectedArchive = lifecycleInputs['archiveId'];
+      if (
+        browsingAction(actionKey) &&
+        !offeredArchives(lastSnapshot).some((row) => row.archiveId === selectedArchive)
+      )
+        return { ok: false, detail: 'Выберите архив кампании.' };
+      const navigationRequestId = browsingAction(actionKey)
+        ? archiveNavigationId('browse', selectedArchive as string, requestId)
+        : actionKey === 'CMP-012::CTA::002' && browsing(lastSnapshot)
+          ? archiveNavigationId(
+              'browse-menu',
+              campaignArchiveViewValue(lastSnapshot.projection).archiveId,
+              requestId,
+            )
+          : actionKey === 'CMP-012::CTA::002'
+            ? archiveMenuPrefix(
+                campaignArchiveConfirmationValue(lastSnapshot.projection).archiveId,
+              ) + requestId
+            : actionKey === 'GM-002::CTA::007'
+              ? reopenPrefix(lifecycleInputs['selection']) + requestId
+              : actionKey === 'CHR-043::CTA::004' || actionKey === 'CHR-045::CTA::003'
+                ? gmImportReturnPrefix(lastSnapshot.projection['importId']) + requestId
+                : requestId;
       const request = {
         actionKey,
         expectedProjectionRevision:

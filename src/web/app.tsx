@@ -61,6 +61,11 @@ import {
 } from './forms/cmp/campaign-create-fields.js';
 import { isCampaignCreationForm } from './forms/cmp/campaign-create.js';
 import {
+  CampaignArchiveFields,
+  isArchiveSelectionAction,
+  isCampaignArchiveScreen,
+} from './forms/cmp/campaign-archive-fields.js';
+import {
   NetworkFields,
   NetworkGmRequestFields,
   type NetworkDraftClientState,
@@ -223,6 +228,9 @@ function ConnectionBanner({ state }: { readonly state: WebClientState }): ReactE
       return (
         <section role="alert" data-client-state={state.kind}>
           <h1>Хост отказал в подключении</h1>
+          {state.archiveWithdrawn && (
+            <p>Не удалось подтвердить права мастера или целостность архива. Данные скрыты.</p>
+          )}
           <pre>{JSON.stringify(state.refusal, null, 2)}</pre>
         </section>
       );
@@ -240,9 +248,13 @@ function ConnectionBanner({ state }: { readonly state: WebClientState }): ReactE
           <h1>Связь с хостом оборвана</h1>
           <p>{state.detail}</p>
           <p>
-            {state.snapshot === null
-              ? 'Подтверждённые данные APP-001 не были получены.'
-              : 'Последняя подтверждённая проекция оставлена только для чтения.'}
+            {state.archiveWithdrawn ||
+            (state.snapshot &&
+              isCampaignArchiveScreen(state.snapshot.formId, state.snapshot.projection))
+              ? 'Для доступа к архиву переподключитесь и заново выберите кампанию.'
+              : state.snapshot === null
+                ? 'Подтверждённые данные APP-001 не были получены.'
+                : 'Последняя подтверждённая проекция оставлена только для чтения.'}
           </p>
         </section>
       );
@@ -262,10 +274,15 @@ function confirmedSnapshot(state: WebClientState): ConfirmedProjectionSnapshot |
     case 'ready':
     case 'command-refusal':
     case 'navigation-refusal':
+      return state.snapshot;
     case 'disconnected':
     case 'host-refusal':
     case 'protocol-error':
-      return state.snapshot;
+      // The offline reader is bound to the verified local connection, even in the same tab.
+      return state.snapshot &&
+        isCampaignArchiveScreen(state.snapshot.formId, state.snapshot.projection)
+        ? null
+        : state.snapshot;
     case 'awaiting-snapshot':
     case 'client-error':
     case 'connecting':
@@ -2693,6 +2710,7 @@ function NpcContent({
 }
 export function App(): ReactElement {
   const [state, setState] = useState<WebClientState>({ kind: 'connecting' });
+  const [archiveId, setArchiveId] = useState('');
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [npcControls, setNpcControls] = useState<NpcControlPresentation | null>(null);
   const [npcInputBuffer, setNpcInputBuffer] = useState<NpcInputBufferState | null>(null);
@@ -2777,6 +2795,7 @@ export function App(): ReactElement {
             targetHostSeat.current = null;
             importTarget.current = null;
             selectedHostFinals.current = null;
+            setArchiveId('');
             setCampaignDraft(null);
             setNetworkDraft(null);
             setGmRequestDraft(null);
@@ -2792,6 +2811,8 @@ export function App(): ReactElement {
           return;
         }
         projectionVisible = confirmedSnapshot(next) !== null;
+        // Even equal revisions in two archives do not identify the same visit.
+        setArchiveId('');
         if (
           next.kind === 'awaiting-snapshot' ||
           (next.kind === 'ready' && next.snapshot.formId === 'APP-003')
@@ -2884,6 +2905,7 @@ export function App(): ReactElement {
       : snapshot?.availableActionKeys
   )?.filter(
     (actionKey) =>
+      (!isArchiveSelectionAction(actionKey) || archiveId !== '') &&
       actionKey !== 'CHR-043::CTA::001' &&
       actionKey !== 'GM-002::CTA::007' &&
       !Object.hasOwn(GM_LINK_COMMANDS, actionKey) &&
@@ -3886,6 +3908,13 @@ export function App(): ReactElement {
                       );
                     }}
                   />
+                ) : isCampaignArchiveScreen(snapshot.formId, snapshot.projection) ? (
+                  <CampaignArchiveFields
+                    formId={snapshot.formId}
+                    projection={snapshot.projection}
+                    archiveId={archiveId}
+                    onSelect={setArchiveId}
+                  />
                 ) : snapshot.formId === 'CMP-012' ? (
                   <CampaignArchiveConfirmationFields projection={snapshot.projection} />
                 ) : null
@@ -4056,7 +4085,9 @@ export function App(): ReactElement {
                     ? { recipientLabel: recipientLabel.current?.value.trim() }
                     : isCampaignLifecycleForm(snapshot.formId)
                       ? takeLifecycleInputs()
-                      : undefined,
+                      : isArchiveSelectionAction(selection.actionKey)
+                        ? { archiveId }
+                        : undefined,
                 );
                 setActionNotice(result.ok ? null : `Переход не отправлен: ${result.detail}.`);
               }}

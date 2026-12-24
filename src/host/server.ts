@@ -7239,6 +7239,12 @@ async function handleGmNetworkMessage(
   dependencies: NavigationDependencies,
   connection: ConnectionNavigation,
 ): Promise<boolean> {
+  if (
+    dependencies.campaignCreation.isBrowsing(connection.campaign) ||
+    (message.messageType === 'navigation.form-action' &&
+      /^(?:browse|browse-menu)\//u.test(message.navigationRequestId))
+  )
+    return false;
   return dependencies.gmNetwork.handle(
     message,
     connection.campaign,
@@ -7405,6 +7411,24 @@ async function handleCampaignMessage(
   finishedGmLocalContextId: string | null = null,
 ): Promise<boolean> {
   const launch = isCampaignLaunch(message);
+  // A native network screen has no connection.current. Reject an attempted
+  // role change before shell.enter() clears its network identity (ADR 0064).
+  if (
+    message.messageType === 'campaign.local-context.resume' &&
+    ((connection.sessionEstablished && connection.campaign.gmLocalContextId === null) ||
+      connection.network.networkScopeId !== null ||
+      connection.network.contextId !== null ||
+      connection.network.zeroSeatReturn !== undefined ||
+      ordinaryOnlySockets.has(socket) ||
+      dependencies.network.ordinaryParticipant(connection.network))
+  ) {
+    sendProtocolRefusal(socket, dependencies.vocabulary, {
+      code: 'UNRECOGNIZED',
+      path: '$.campaignContext',
+      value: null,
+    });
+    return true;
+  }
   const command =
     message.messageType === 'command.request' &&
     message.commandKind === 'workflow-command' &&
@@ -7495,6 +7519,12 @@ async function handleCampaignMessage(
       else publish();
     },
   );
+  if (handled && dependencies.campaignCreation.isBrowsing(connection.campaign)) {
+    // A sibling can advance the shared cursor to a different campaign. An offline
+    // reader must never subscribe to its live queue or publish a refresh there.
+    dependencies.gmNetwork.unwatch(connection.campaign);
+    return true;
+  }
   if (handled && released && seat) {
     if (createdEpoch === seat.runtime.deliveryEpoch()) seat.client.watchGm?.();
     else dependencies.gmNetwork.unwatch(connection.campaign);
@@ -7736,7 +7766,17 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
       return null;
     } // The normal handler produces the existing closed authority refusal.
   });
+  const conflictingOperationPending = (campaignId: string) => {
+    const gm = gmScheduler.pendingCounts(campaignId, gmScheduler.currentToken(campaignId));
+    return (
+      gm.queuedCommandCount +
+        gm.executingCommandCount +
+        campaignNetwork.operationCounts(campaignId).pendingOperationCount >
+      0
+    );
+  };
   const campaignCreation = createCampaignCreationRuntime({
+    conflictingOperationPending,
     defaultSentientCatalogVersion: enemyCatalog.catalogVersion,
     assertEnemyCatalogCurrent: enemyCatalog.assertCurrent,
     gmScheduler,
@@ -7787,15 +7827,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
     readApplicant: (origin, id) => gmNetwork.hostSeatApplicant(origin, id),
     readScene: (origin) => gmNetwork.hostSeatScene(origin),
     heldNetworkConfiguration: (campaignId) => campaignNetwork.heldNetworkConfiguration(campaignId),
-    conflictingOperationPending: (campaignId) => {
-      const gm = gmScheduler.pendingCounts(campaignId, gmScheduler.currentToken(campaignId));
-      return (
-        gm.queuedCommandCount +
-          gm.executingCommandCount +
-          campaignNetwork.operationCounts(campaignId).pendingOperationCount >
-        0
-      );
-    },
+    conflictingOperationPending,
   });
   const ownerSessions = new Map<
     string,
@@ -7882,6 +7914,25 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
         gmLocalContextId: null,
         executableCreate: false,
         trusted: gmTrusted,
+        archiveAllowed: () => {
+          if (
+            !gmTrusted() ||
+            ordinaryOnlySockets.has(socket) ||
+            connection.network.networkScopeId !== null ||
+            connection.network.contextId !== null ||
+            connection.network.zeroSeatReturn !== undefined ||
+            localNetwork.ordinaryParticipant(connection.network)
+          )
+            return false;
+          const grant = authority();
+          return (
+            grant.role === 'LEGACY' ||
+            (grant.role === 'GM' &&
+              !!grant.released &&
+              grant.gmContextId === connection.campaign.gmLocalContextId &&
+              grant.released.cursor.kind === 'MENU')
+          );
+        },
       },
       activeLayer: null,
       current: null,
@@ -7976,6 +8027,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
           else sendChecked(socket, message, vocabulary, true);
         }),
       revoke(scope) {
+        campaignCreation.resetArchive(connection.campaign);
         ordinaryOnlySockets.delete(socket);
         if (scope === 'HANDOFF') ownerSessions.clear();
         gmNetwork.unwatch(connection.campaign);

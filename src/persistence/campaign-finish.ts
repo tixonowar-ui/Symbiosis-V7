@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import type { CampaignArchiveSummary } from '@shared/campaign-archive.js';
 import type { JsonObject, RevisionVector } from '@shared/wire-protocol.js';
 import {
   readActiveLocalGmContext,
@@ -15,7 +16,10 @@ import {
   type AdmissionPublicationRules,
 } from './campaign-admission-decision.js';
 import { campaignCheckpointParts } from './campaign-lifecycle-state.js';
-import { readCampaignLifecycleLedger } from './campaign-lifecycle-ledger.js';
+import {
+  campaignLifecycleEventKind,
+  readCampaignLifecycleLedger,
+} from './campaign-lifecycle-ledger.js';
 import { checkImportSeal, sealImport } from './gm-character-import.js';
 import { readAppliedMigrationVersion } from './migrations/index.js';
 import {
@@ -138,7 +142,8 @@ function identities(commandId: string, values: Allocations) {
 /** Preserve the field order of buildCampaignSnapshot and every embedded payload byte.
  * Only ACTIVE advances to ARCHIVED in the campaign copy lifecycle (Atlas, ADR 0101). */
 function plan(before: CampaignCheckpoint) {
-  const { campaign, snapshot } = campaignCheckpointParts(before);
+  const { campaign, snapshot, payload } = campaignCheckpointParts(before);
+  if (payload['campaignId'] !== before.campaignId) return s.fail();
   const copies = snapshot['campaignCharacterCopies'];
   if (!Array.isArray(copies)) return s.fail();
   let activeCopyCount = 0;
@@ -176,6 +181,8 @@ function plan(before: CampaignCheckpoint) {
   };
   return {
     checkpoint,
+    title: s.text(s.object(payload['metadata'])['title']),
+    baselineVersion: s.text(payload['baselineVersion']),
     activeCopyCount,
     totalCopyCount: copies.length,
     finalCheckpointHash: s.sha(snapshotJson),
@@ -354,6 +361,8 @@ export function verifiedCampaignFinish(
   | (Finished & {
       readonly cursor: CampaignCreationCursor;
       readonly contextProjectionRevision: number;
+      readonly baselineVersion: string;
+      readonly archive: CampaignArchiveSummary;
     })
   | null {
   if (!db.inTransaction) return db.transaction(() => verifiedCampaignFinish(db, value)).deferred();
@@ -379,7 +388,14 @@ export function verifiedCampaignFinish(
   const { cursor, receipt, beforeCheckpoint: before } = event;
   const request = checkedRequest(event.request);
   identities(request.commandId, receipt);
-  const { checkpoint, finalCheckpointHash } = plan(before);
+  const {
+    checkpoint,
+    finalCheckpointHash,
+    baselineVersion,
+    title,
+    activeCopyCount,
+    totalCopyCount,
+  } = plan(before);
   const ledger = readCampaignLifecycleLedger(db, id);
   const effectiveVerifier =
     ledger.findLast((e) => e.passwordTransitionOrNull !== null)?.passwordTransitionOrNull
@@ -417,6 +433,23 @@ export function verifiedCampaignFinish(
     receipt,
     cursor,
     contextProjectionRevision: s.integer(event.contextProjectionRevision),
+    baselineVersion,
+    archive: {
+      archiveId: receipt.archiveId,
+      campaignId: id,
+      title,
+      completedAt: receipt.completedAt,
+      finalCheckpointHash,
+      campaignRevision: receipt.campaignRevision,
+      archivedCopyCount: activeCopyCount,
+      totalCopyCount,
+      history: ledger.map((entry) => {
+        const { campaignRevision } = entry.receipt;
+        if (!s.same(entry.scope, scope) || campaignRevision >= receipt.campaignRevision)
+          return s.fail();
+        return { kind: campaignLifecycleEventKind(entry), campaignRevision };
+      }),
+    },
     effectiveVerifier,
     masterProfileId: profile.masterProfileId,
     masterAuthorityRevision: profile.masterAuthorityRevision,

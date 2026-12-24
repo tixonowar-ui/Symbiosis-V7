@@ -1,3 +1,7 @@
+import {
+  CampaignArchiveIntegrityError,
+  readCampaignArchiveCandidates,
+} from './campaign-archive.js';
 import { verifiedCampaignFinish } from './campaign-finish.js';
 import type Database from 'better-sqlite3';
 import { types } from 'node:util';
@@ -1912,6 +1916,17 @@ export function readHostedPausedCampaignIds(
   db: Database.Database,
   validatePrivateOwner: CampaignPrivateOwnerValidator,
 ): readonly string[] {
+  const { campaignIds, archiveUnavailable } = readHostedCampaignStartup(db, validatePrivateOwner);
+  if (archiveUnavailable) throw new CampaignArchiveIntegrityError();
+  return campaignIds;
+}
+
+/** Only the startup coordinator can continue after an archive refusal. An
+ * unverified live binding still aborts the entire scan before any publication. */
+export function readHostedCampaignStartup(
+  db: Database.Database,
+  validatePrivateOwner: CampaignPrivateOwnerValidator,
+): { readonly campaignIds: readonly string[]; readonly archiveUnavailable: boolean } {
   return s.safe(() => {
     const ownerDeviceId = loadDeviceId(db);
     return s.read(db, ownerDeviceId, () => {
@@ -1922,8 +1937,8 @@ export function readHostedPausedCampaignIds(
         )
         .all() as Row[];
       const result: string[] = [];
-      for (const index of rows) {
-        const id = s.text(index['campaign_id']);
+      const archives = new Set(readCampaignArchiveCandidates(db).map((row) => row.campaign_id));
+      const check = (id: string) => {
         const row = s.at(db, 'campaign_private_owner', 'campaign_id', id) ?? s.fail();
         const record = s.object(s.checked(row), [
           'campaignId',
@@ -1941,29 +1956,49 @@ export function readHostedPausedCampaignIds(
           row['profile_id'] !== profile?.masterProfileId &&
           draft['ownerDeviceId'] !== ownerDeviceId
         )
-          continue;
-        readHostedCampaignCreationOrigin(db, id, validatePrivateOwner);
+          return;
+        const { payload } = readHostedCampaignCreationOrigin(db, id, validatePrivateOwner);
         const root = s.at(db, 'campaign', 'campaign_id', id) ?? s.fail();
         const lifecycle = root['lifecycle_state'];
         if (!V1_LIFECYCLE_STATES.campaign.some((state) => state === lifecycle)) return s.fail();
-        if (lifecycle === 'PAUSED' || lifecycle === 'HOSTING') {
-          readHostedCurrentPausedCampaign(db, id, validatePrivateOwner);
-          result.push(id);
-        } else if (
-          lifecycle === 'IMMUTABLE_ARCHIVE' &&
-          db.prepare('SELECT 1 FROM schema_migration WHERE version=31').get() !== undefined
-        ) {
+        if (archives.has(id)) {
+          const saved = verifiedCampaignFinish(db, {
+            ownerDeviceId,
+            gmLocalContextId: s.text(record['gmLocalContextId']),
+            campaignId: id,
+          });
           if (
-            verifiedCampaignFinish(db, {
-              ownerDeviceId,
-              gmLocalContextId: s.text(record['gmLocalContextId']),
-              campaignId: id,
-            }) === null
+            lifecycle !== 'IMMUTABLE_ARCHIVE' ||
+            saved?.baselineVersion !== payload.baselineVersion
           )
             return s.fail();
+        } else if (lifecycle === 'PAUSED' || lifecycle === 'HOSTING') {
+          readHostedCurrentPausedCampaign(db, id, validatePrivateOwner);
+          result.push(id);
         } else loadCampaignCheckpoint(db, id);
+      };
+      // An archive failure must not mask a separate invalid live publication.
+      for (const index of rows) {
+        const id = s.text(index['campaign_id']);
+        if (!archives.has(id)) check(id);
       }
-      return result;
+      if (archives.size > 0) {
+        // Roll back even a rejected validator's writes before keeping the live IDs.
+        const verifyArchives = db.transaction(() => {
+          try {
+            for (const id of archives) check(id);
+          } catch {
+            throw new CampaignArchiveIntegrityError();
+          }
+        });
+        try {
+          verifyArchives();
+        } catch (error) {
+          if (!(error instanceof CampaignArchiveIntegrityError) || !db.inTransaction) throw error;
+          return { campaignIds: result, archiveUnavailable: true };
+        }
+      }
+      return { campaignIds: result, archiveUnavailable: false };
     });
   });
 }

@@ -1294,6 +1294,10 @@ describe('GM-002 Finish and terminal confirmation', () => {
       kind: 'ready',
       snapshot: { formId: 'CMP-012', projection: { commandId: COMMAND } },
     });
+    const archiveId = confirmation(COMMAND, poll).presentation.base.roleFilteredPayload.archiveId;
+    expect(
+      h.connection.requestFormAction('CMP-012::CTA::003', undefined, null, { archiveId }).ok,
+    ).toBe(false);
     expect(h.socket.sent).toHaveLength(1);
     h.socket.message(dialog(poll, 0, 'HOST_SYSTEM_EVENT'));
     expect(h.states.at(-1)?.kind).toBe('protocol-error');
