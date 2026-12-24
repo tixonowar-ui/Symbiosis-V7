@@ -13492,12 +13492,14 @@ export function connectProjection(
           return;
         }
         const message = decoded.value;
-        if (message.messageType === 'read.result' || message.messageType === 'read.refusal') {
+        if (
+          pendingArchiveRead !== null &&
+          (message.messageType === 'read.result' || message.messageType === 'read.refusal')
+        ) {
           const request = pendingArchiveRead;
           pendingArchiveRead = null;
           try {
             if (
-              !request ||
               !lastSnapshot ||
               !browsing(lastSnapshot) ||
               expectingCapabilities ||
