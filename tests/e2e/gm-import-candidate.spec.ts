@@ -1097,6 +1097,10 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       await createNetworkCampaignFromMenu(master, host.baseURL, newSecret);
       await master.reload();
       await screen(master, 'CMP-006');
+      const live = host.inspect().campaigns.filter((row) => row['lifecycle_state'] === 'PAUSED');
+      expect(live).toHaveLength(1);
+      const secondCampaignId = live[0]?.['campaign_id'];
+      if (typeof secondCampaignId !== 'string') throw new Error('Missing second campaign');
       await expect(networkForm(master, 'PLY-029')).toHaveCount(0);
       expect(host.inspectOwnerBinding()).toEqual(ownerBaseline);
       // This campaign has never taken over the shared seat. Its native GM can
@@ -1155,6 +1159,33 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       ]);
       expect(masterFrames.join('')).not.toContain(secret);
       expect(masterFrames.join('')).not.toContain(newSecret);
+
+      // The earlier seat release is still valid. It cannot replace a damaged
+      // later visit when the native GM tries to switch back to that archive.
+      await expect(atlasControl(master, 'APP-011::CTA::006')).toBeEnabled(timeout);
+      await archiveChoice.selectOption(secondArchive);
+      await click(master, 'APP-011::CTA::003');
+      await screen(master, 'CMP-012');
+      await expect(summary).toContainText(secondArchive);
+      await archiveChoice.selectOption(firstArchive);
+      const mark = masterFrames.length;
+      host.damageArchiveCheckpoint(secondCampaignId);
+      const damaged = host.archiveFingerprints();
+      await click(master, 'CMP-012::CTA::003');
+      await expect(master.locator('[data-client-state="host-refusal"]')).toContainText(
+        'Не удалось подтвердить права мастера или целостность архива',
+      );
+      await expect(summary).toHaveCount(0);
+      await expect(archiveChoice).toHaveCount(0);
+      const replies = masterFrames.slice(mark);
+      expect(replies.map((frame) => JSON.parse(frame) as JsonObject)).toContainEqual(
+        expect.objectContaining({
+          messageType: 'protocol.refusal',
+          refusal: { code: 'UNRECOGNIZED', path: '$.hostSeatContext', value: null },
+        }),
+      );
+      await assertPlayerPrivacy(master, replies, [firstArchive, secondArchive, secondCampaignId]);
+      expect(host.archiveFingerprints()).toEqual(damaged);
     }
     expect([...gmErrors, ...ownerErrors, ...wire.failures]).toEqual([]);
   } catch (error) {

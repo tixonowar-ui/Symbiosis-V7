@@ -12023,9 +12023,20 @@ export function connectProjection(
     publishCampaignDraft();
   };
   const archiveVisible = () =>
-    lastSnapshot !== null && (browsing(lastSnapshot) || offeredArchives(lastSnapshot).length > 0);
+    lastSnapshot !== null &&
+    (lastSnapshot.formId === 'CMP-012' || offeredArchives(lastSnapshot).length > 0);
+  const archiveSurface = () => {
+    if (!lastSnapshot) return false;
+    if (lastSnapshot.formId === 'CMP-012') return true;
+    const library = lastSnapshot.projection['campaignLibraryState'];
+    return (
+      lastSnapshot.formId === 'APP-011' &&
+      isJsonObject(library) &&
+      (library['status'] === 'ARCHIVE_ONLY' || library['status'] === 'ARCHIVE_UNAVAILABLE')
+    );
+  };
   const visibleLast = () =>
-    lastSnapshot === null || browsing(lastSnapshot) || offeredArchives(lastSnapshot).length > 0
+    lastSnapshot === null || archiveVisible()
       ? null
       : visibleSnapshotBase(
           lastSnapshot,
@@ -12534,13 +12545,9 @@ export function connectProjection(
     lastSnapshot?.executableWorkflowCommandIds.includes(HOST_OWNER_PROFILE_CREATE) === true;
   const resetSeatTransport = (withdrawOrdinaryGm = false) => {
     pendingArchiveRead = null;
-    if (
-      browsingAction(pendingFormAction?.actionKey) ||
-      (pendingFormAction?.actionKey === 'CMP-012::CTA::002' &&
-        lastSnapshot &&
-        browsing(lastSnapshot))
-    )
-      pendingFormAction = null;
+    // A disconnected socket cannot settle an exit or creation intent. The
+    // durable cursor, including either outcome of a Finish exit, decides resume.
+    if (browsingAction(pendingFormAction?.actionKey) || archiveSurface()) pendingFormAction = null;
     finishSource(null);
     if (
       lastSnapshot &&
@@ -12569,8 +12576,7 @@ export function connectProjection(
     hostDraftFollowup = null;
     const ordinaryGm =
       ordinaryHostGm() ||
-      (lastSnapshot !== null &&
-        (browsing(lastSnapshot) || offeredArchives(lastSnapshot).length > 0)) ||
+      archiveVisible() ||
       (gmLocalContextId !== null && lastSnapshot !== null && isGmImportForm(lastSnapshot.formId));
     const managed =
       hostDelivery !== null ||
@@ -12595,8 +12601,7 @@ export function connectProjection(
         globalThis.document.hasFocus?.() &&
         lastSnapshot.formId !== 'CMP-003' &&
         lastSnapshot.formId !== 'CMP-006' &&
-        !browsing(lastSnapshot) &&
-        offeredArchives(lastSnapshot).length === 0 &&
+        !archiveVisible() &&
         !isGmImportForm(lastSnapshot.formId) &&
         !npc.pending &&
         !npc.dirty &&
@@ -13531,7 +13536,7 @@ export function connectProjection(
             failUnexpected(
               '$.archive',
               null,
-              'Не удалось проверить архив кампаний. Откройте меню заново.',
+              'Не удалось проверить архив кампаний. Обновите страницу для повторного входа в меню.',
             );
           }
           return;
@@ -16950,14 +16955,12 @@ export function connectProjection(
         return;
       }
       if (message.messageType === 'navigation.form-action.refusal') {
-        if (
-          browsingAction(pendingFormAction?.actionKey) ||
-          (lastSnapshot && browsing(lastSnapshot))
-        ) {
+        // Even a refused Create can mean the host has revoked the whole offer.
+        if (browsingAction(pendingFormAction?.actionKey) || archiveVisible()) {
           failUnexpected(
             '$.archive',
             null,
-            'Не удалось проверить архив кампаний. Откройте меню заново.',
+            'Не удалось проверить архив кампаний. Обновите страницу для повторного входа в меню.',
           );
           return;
         }
@@ -17350,6 +17353,7 @@ export function connectProjection(
       disposed ||
       terminal ||
       !(
+        archiveSurface() ||
         seatAuthorityKnown ||
         hostDelivery !== null ||
         (gmLocalContextId !== null &&
@@ -21657,7 +21661,7 @@ export function connectProjection(
           ? createNetworkCommandId()
           : (returning?.request?.requestId ?? createRequestId('navigation'));
       if (requestId === null)
-        return { ok: false, detail: 'Не удалось создать идентификатор перехода НПС.' };
+        return { ok: false, detail: 'Не удалось создать идентификатор перехода.' };
       const selectedArchive = lifecycleInputs['archiveId'];
       if (
         browsingAction(actionKey) &&

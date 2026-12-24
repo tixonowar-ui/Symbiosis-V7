@@ -9816,48 +9816,59 @@ const gmLifecycleCases = () => {
     // A damaged earlier archive must not strand a healthy later draft when
     // the GM enters from another tab without the context ticket (ADR 0064).
     const draft = (await gm.campaign.project(gm.c)).base;
-    h.db
-      .prepare('UPDATE campaign_finish SET final_checkpoint_hash=? WHERE campaign_id=?')
-      .run('0'.repeat(64), h.campaignId);
-    const damaged = h.db.serialize();
-    gm.c.gmLocalContextId = null;
-    gm.sent.length = 0;
-    await gm.campaign.handle(
-      {
-        ...launch,
-        navigationRequestId: randomUUID(),
-        expectedProjectionRevision: zero.projectionRevision,
-      },
-      gm.c,
-      {
-        formId: 'APP-001',
-        ready: true,
-        revisions: zero,
-        advance: () => zero,
-        enter() {},
-        exit() {},
-        base: (): never => {
-          throw new Error('No shell exit during GM launch');
+    for (const [select, update] of [
+      [
+        'SELECT record_sha256 AS original FROM campaign_draft WHERE draft_id IN (SELECT draft_id FROM campaign_creation_command WHERE campaign_id=?)',
+        'UPDATE campaign_draft SET record_sha256=? WHERE draft_id IN (SELECT draft_id FROM campaign_creation_command WHERE campaign_id=?)',
+      ],
+      [
+        'SELECT final_checkpoint_hash AS original FROM campaign_finish WHERE campaign_id=?',
+        'UPDATE campaign_finish SET final_checkpoint_hash=? WHERE campaign_id=?',
+      ],
+    ] as const) {
+      const { original } = h.db.prepare<[string], { original: string }>(select).get(h.campaignId)!;
+      expect(h.db.prepare(update).run('0'.repeat(64), h.campaignId).changes).toBe(1);
+      const damaged = h.db.serialize();
+      gm.c.gmLocalContextId = null;
+      gm.sent.length = 0;
+      await gm.campaign.handle(
+        {
+          ...launch,
+          navigationRequestId: randomUUID(),
+          expectedProjectionRevision: zero.projectionRevision,
         },
-      },
-      (message) => gm.sent.push(message),
-    );
-    expect(gm.sent[0]).toMatchObject({
-      presentation: {
-        base: {
-          formId: 'APP-011',
-          roleFilteredPayload: { campaignLibraryState: { status: 'ARCHIVE_UNAVAILABLE' } },
+        gm.c,
+        {
+          formId: 'APP-001',
+          ready: true,
+          revisions: zero,
+          advance: () => zero,
+          enter() {},
+          exit() {},
+          base: (): never => {
+            throw new Error('No shell exit during GM launch');
+          },
         },
-      },
-    });
-    expect(JSON.stringify(gm.sent)).not.toContain(archive.archiveId);
-    await gm.campaignFrame({
-      ...resume,
-      reconnectRequestId: randomUUID(),
-      unacknowledgedCommandIds: [],
-    });
-    expect(gm.sent.at(-1)).toMatchObject({ presentation: { base: draft } });
-    expect(h.db.serialize().equals(damaged)).toBe(true);
+        (message) => gm.sent.push(message),
+      );
+      expect(gm.sent[0]).toMatchObject({
+        presentation: {
+          base: {
+            formId: 'APP-011',
+            roleFilteredPayload: { campaignLibraryState: { status: 'ARCHIVE_UNAVAILABLE' } },
+          },
+        },
+      });
+      expect(JSON.stringify(gm.sent)).not.toContain(archive.archiveId);
+      await gm.campaignFrame({
+        ...resume,
+        reconnectRequestId: randomUUID(),
+        unacknowledgedCommandIds: [],
+      });
+      expect(gm.sent.at(-1)).toMatchObject({ presentation: { base: draft } });
+      expect(h.db.serialize().equals(damaged)).toBe(true);
+      expect(h.db.prepare(update).run(original, h.campaignId).changes).toBe(1);
+    }
   }, 60000);
   it('checks private password proofs, persists no raw secret, and replays A-to-B after B-to-C', async () => {
     await nav('CMP-008', 'CMP-008::CTA::006');

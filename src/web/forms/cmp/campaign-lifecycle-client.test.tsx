@@ -1071,6 +1071,38 @@ describe('GM-002 Finish and terminal confirmation', () => {
     expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'APP-011' } });
   });
 
+  it.each([
+    ['offline', 'confirmation'],
+    ['offline', 'menu'],
+    ['close', 'confirmation'],
+    ['close', 'menu'],
+  ])(
+    'withdraws Finish on %s and accepts a fresh action after resuming %s',
+    async (event, outcome) => {
+      const h = await setup();
+      h.socket.message(confirmation(COMMAND, poll, 'HOST_SYSTEM_EVENT'));
+      expect(h.connection.requestFormAction('CMP-012::CTA::002')).toEqual({ ok: true });
+      if (event === 'close') h.socket.serverClose();
+      else window.dispatchEvent(new Event(event));
+      expect(h.states.at(-1)).toMatchObject({
+        kind: 'disconnected',
+        snapshot: null,
+        archiveWithdrawn: true,
+      });
+      expect(h.connection.reconnect()).toEqual({ ok: true });
+      const next = Socket.instances.at(-1)!;
+      next.open();
+      const id = String(last(next)['reconnectRequestId']);
+      connect(next, outcome === 'menu' ? menu(id) : confirmation(COMMAND, id, 'RECONNECT'));
+      expect(h.states.at(-1)?.kind).toBe('ready');
+      expect(
+        h.connection.requestFormAction(
+          outcome === 'menu' ? 'APP-011::CTA::006' : 'CMP-012::CTA::002',
+        ),
+      ).toEqual({ ok: true });
+    },
+  );
+
   it.each(['same', 'foreign'] as const)(
     'settles concurrent exits only for the same archive (%s)',
     async (mode) => {

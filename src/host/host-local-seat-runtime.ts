@@ -291,9 +291,15 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       const { gmContextId, campaignId } = native;
       if (c.campaign.gmLocalContextId === gmContextId && currentOrigin(native))
         return { role: 'GM', gmContextId, campaignId };
-      const released = verifiedReleaseGrant(state);
-      if (released && nativeMenuCampaign(c, state, gmContextId) === campaignId)
-        return { role: 'GM', gmContextId, campaignId, released };
+      // The earlier seat release and the native GM's later visit are separate
+      // proofs. Losing either must fence this socket before message dispatch.
+      try {
+        const released = releasedGm(state);
+        if (released && nativeMenuCampaign(c, state, gmContextId) === campaignId)
+          return { role: 'GM', gmContextId, campaignId, released };
+      } catch {
+        return { role: 'WAITING' };
+      }
     }
     const k = binding?.proof;
     if (!c.trusted() || !state || !k || k !== state.activeProof || !state.active)

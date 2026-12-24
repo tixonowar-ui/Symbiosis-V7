@@ -575,6 +575,74 @@ describe('APP-011 and CMP-012 archive browser', () => {
     expect(JSON.stringify(sessionStorage)).not.toContain(second.archiveId);
   });
 
+  it.each(['offline', 'pagehide'])(
+    'withdraws private choices on %s without the host profile creation capability',
+    async (event) => {
+      const socket = await renderMenu();
+      expect(choice()).not.toBeNull();
+      act(() => {
+        window.dispatchEvent(new Event(event));
+      });
+      expect(choice()).toBeNull();
+      expect(document.body.innerHTML).not.toContain(first.archiveId);
+      expect(socket.readyState).toBe(Socket.CLOSED);
+      act(() =>
+        socket.message(
+          snapshot('APP-011', { ...menu, campaignLibraryState: library }, revisions, CONTEXT),
+        ),
+      );
+      expect(choice()).toBeNull();
+    },
+  );
+  it('withdraws the offered list when the host refuses creation from APP-011', async () => {
+    const socket = await renderMenu();
+    choose(first.archiveId);
+    act(() => control('APP-011::CTA::006')!.click());
+    const frame = lastFrame<{ navigationRequestId: string }>(socket);
+    expect(frame).toMatchObject({ actionKey: 'APP-011::CTA::006' });
+    act(() =>
+      socket.message({
+        messageType: 'navigation.form-action.refusal',
+        protocolVersion: 2,
+        navigationRequestId: frame.navigationRequestId,
+        presentationUnchanged: true,
+        revisions,
+        refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+      }),
+    );
+    expect(choice()).toBeNull();
+    expect(document.body.innerHTML).not.toContain(first.archiveId);
+    expect(document.body.textContent).toContain('Не удалось проверить архив кампаний');
+  });
+  it('allows a new exit after the previous APP-011 transition was interrupted', async () => {
+    const unavailable = { status: 'ARCHIVE_UNAVAILABLE' };
+    const socket = await renderMenu(unavailable, HOST_GM_CAPABILITIES);
+    act(() => control('APP-011::CTA::001')!.click());
+    const prior = lastFrame<{ navigationRequestId: string }>(socket);
+    expect(prior).toMatchObject({ actionKey: 'APP-011::CTA::001' });
+    act(() => {
+      window.dispatchEvent(new Event('offline'));
+    });
+    const button = [...document.querySelectorAll('button')].find(
+      (item) => item.textContent === 'Переподключиться',
+    );
+    act(() => button!.click());
+    const fresh = Socket.instances.at(-1)!;
+    expect(fresh).not.toBe(socket);
+    act(() =>
+      reconnect(
+        fresh,
+        'APP-011',
+        { ...menu, campaignLibraryState: unavailable },
+        revisions,
+        HOST_GM_CAPABILITIES,
+      ),
+    );
+    act(() => control('APP-011::CTA::001')!.click());
+    const next = lastFrame<{ navigationRequestId: string }>(fresh);
+    expect(next).toMatchObject({ actionKey: 'APP-011::CTA::001' });
+    expect(next.navigationRequestId).not.toEqual(prior.navigationRequestId);
+  });
   it('discards a pending browse on offline and accepts a new explicit choice after resume', async () => {
     const socket = await renderMenu(library, HOST_GM_CAPABILITIES);
     choose(second.archiveId);

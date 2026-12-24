@@ -889,6 +889,11 @@ describe('CMP-013 terminal checkpoint and immutable archive', () => {
     expect(last.completedAt).toBe(first.completedAt);
     returnFinishedCampaignToMenu(db, second.scope, last.archiveId, allow);
     const before = db.serialize();
+    const otherDevice = bootstrapDeviceIdentity(open());
+    expect(otherDevice).not.toBe(ownerDeviceId);
+    expect(() =>
+      readCampaignArchiveLibrary(db, otherDevice, gmLocalContextId, unexpected, unexpected),
+    ).toThrow('FOREIGN_OWNER');
     expect(library().archives).toEqual([
       {
         archiveId: last.archiveId,
@@ -941,6 +946,68 @@ describe('CMP-013 terminal checkpoint and immutable archive', () => {
     expect(readCampaignCreationCursor(db, gmLocalContextId)).toEqual(cursor);
     expect(library).toThrow(CampaignArchiveIntegrityError);
   });
+  const missingTerminalMarkers = `DELETE FROM campaign_finish;
+    UPDATE campaign SET lifecycle_state='PAUSED';
+    UPDATE campaign_checkpoint SET snapshot_json=replace(snapshot_json,
+      '"lifecycleState":"IMMUTABLE_ARCHIVE"','"lifecycleState":"PAUSED"')`;
+  it('does not publish an unexplained final revision even before leaving confirmation', () => {
+    const { db, commit } = prepare();
+    commit();
+    db.exec(missingTerminalMarkers);
+    const before = db.serialize();
+    expect(readHostedCampaignStartup(db, allow)).toEqual({
+      campaignIds: [],
+      archiveUnavailable: true,
+    });
+    expect(db.serialize().equals(before)).toBe(true);
+  });
+  it('rejects a released campaign even when its checkpoint is rewound to creation', () => {
+    const { db, scope, commit } = prepare();
+    const { ownerDeviceId, gmLocalContextId } = scope;
+    returnFinishedCampaignToMenu(db, scope, commit().receipt.archiveId, allow);
+    db.exec(missingTerminalMarkers);
+    db.exec(`UPDATE campaign SET stateRevision=0, projectionRevision=0, actorVisibilityRevision=0;
+             UPDATE campaign_checkpoint SET stateRevision=0, projectionRevision=0, actorVisibilityRevision=0`);
+    const before = db.serialize();
+    expect(() =>
+      readCampaignArchiveLibrary(db, ownerDeviceId, gmLocalContextId, allow, allow),
+    ).toThrow(CampaignArchiveIntegrityError);
+    expect(readHostedCampaignStartup(db, allow)).toEqual({
+      campaignIds: [],
+      archiveUnavailable: true,
+    });
+    expect(db.serialize().equals(before)).toBe(true);
+  });
+  it('never falls back to the first archive after the later visit loses its receipt and context indexes', () => {
+    const { db, scope, commit } = prepare();
+    const { ownerDeviceId, gmLocalContextId } = scope;
+    const menu = returnFinishedCampaignToMenu(db, scope, commit().receipt.archiveId, allow);
+    const second = prepare(':memory:', { db, menu });
+    returnFinishedCampaignToMenu(db, second.scope, second.commit().receipt.archiveId, allow);
+    const other = randomUUID();
+    createLocalGmContext(
+      db,
+      { ownerDeviceId, masterProfileId: menu.masterProfileId, gmLocalContextId: other },
+      allow,
+    );
+    const active = canonical({ ownerDeviceId, gmLocalContextId });
+    db.prepare('UPDATE local_gm_active_context SET context_id=?,record_json=?,record_sha256=?').run(
+      gmLocalContextId,
+      active,
+      sha(active),
+    );
+    const id = second.scope.campaignId;
+    db.prepare('DELETE FROM campaign_finish WHERE campaign_id=?').run(id);
+    db.prepare('UPDATE campaign_private_owner SET context_id=? WHERE campaign_id=?').run(other, id);
+    db.prepare(
+      'UPDATE campaign_draft SET context_id=? WHERE draft_id IN (SELECT draft_id FROM campaign_creation_command WHERE campaign_id=?)',
+    ).run(other, id);
+    const before = db.serialize();
+    expect(() =>
+      readCampaignArchiveLibrary(db, ownerDeviceId, gmLocalContextId, allow, allow),
+    ).toThrow(CampaignArchiveIntegrityError);
+    expect(db.serialize().equals(before)).toBe(true);
+  });
   it('denies a damaged archive, changed origin or rejected baseline without disclosing partial data', () => {
     const { db, scope, commit } = prepare();
     const { ownerDeviceId, gmLocalContextId } = scope;
@@ -973,6 +1040,7 @@ describe('CMP-013 terminal checkpoint and immutable archive', () => {
       "UPDATE campaign_finish SET final_checkpoint_hash=printf('%064d',0)",
       "UPDATE campaign SET lifecycle_state='PAUSED'",
       "DELETE FROM campaign_finish; UPDATE campaign SET lifecycle_state='PAUSED'",
+      missingTerminalMarkers,
       'UPDATE campaign_checkpoint SET stateRevision=stateRevision+1',
     ]) {
       expect(() =>

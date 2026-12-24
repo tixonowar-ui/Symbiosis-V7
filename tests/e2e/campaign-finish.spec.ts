@@ -494,7 +494,10 @@ async function expectExplicitSelection(page: Page, form: 'APP-011' | 'CMP-012') 
   await expect(networkForm(page, form)).toBeVisible();
   await expect(archiveChoice(page)).toHaveValue('');
   await expect(atlasControl(page, form + '::CTA::003')).toHaveCount(0);
-  if (form === 'APP-011') await expect(atlasControl(page, 'APP-011::CTA::008')).toHaveCount(0);
+  if (form === 'APP-011') {
+    await expect(atlasControl(page, 'APP-011::CTA::006')).toBeEnabled();
+    await expect(atlasControl(page, 'APP-011::CTA::008')).toHaveCount(0);
+  }
 }
 
 async function archiveFromMenu(
