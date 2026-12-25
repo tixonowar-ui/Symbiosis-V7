@@ -17,7 +17,7 @@ import {
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { readDeviceInstallationIdentity } from './network-installation-identity.js';
 import { sourceSignedInput } from './import-source.js';
-import { hasStoredIdentity } from './identity-existence.js';
+import { hasFinishedExportIdentity, hasStoredIdentity } from './identity-existence.js';
 import { types } from 'node:util';
 import type Database from 'better-sqlite3';
 import type { PublicCandidateRef } from '@shared/device-admission.js';
@@ -2991,6 +2991,11 @@ function assertUnused(db: Database.Database, id: string): void {
 }
 /** Existing non-NPC namespace checks, shared with immutable NPC child recovery. */
 function assertUnusedOutsideNpc(db: Database.Database, id: string): void {
+  if (hasFinishedExportIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
+  assertUnusedInCampaignJournals(db, id);
+}
+/** Replay of a signed post-save export already owns the matching post-save row. */
+function assertUnusedInCampaignJournals(db: Database.Database, id: string): void {
   for (const [version, identities] of [
     ['31', CAMPAIGN_FINISH_IDENTITIES],
     ['30', IMPORT_RECIPIENT_IDENTITIES],
@@ -3735,5 +3740,6 @@ export const networkApplicationStorage = {
   batch,
   assertUnused,
   assertUnusedOutsideNpc,
+  assertUnusedInCampaignJournals,
   semanticBody,
 };

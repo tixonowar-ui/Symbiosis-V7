@@ -4,6 +4,9 @@ import {
   archiveNavigationId,
   archiveReadRequest,
   archiveSelection,
+  archiveCopyNavigationId,
+  archiveViewActions,
+  selectedArchiveCopy,
   campaignArchiveViewValue,
   requestedArchive,
   type CampaignArchiveView,
@@ -97,5 +100,34 @@ describe('offline archive boundaries', () => {
     expect(() =>
       requestedArchive(view, { ...m, knownRevisions: { ...m.knownRevisions, stateRevision: 1 } }),
     ).toThrow();
+  });
+  it('only offers complete, distinct archived character selections for this visit', () => {
+    const characters = [0, 1].map(() => ({ campaignCharacterId: randomUUID(), name: 'Same name' }));
+    const ready = campaignArchiveViewValue({ ...view, characters });
+    expect(archiveViewActions(ready)).toContain('CMP-012::CTA::001');
+    expect(archiveViewActions(view)).not.toContain('CMP-012::CTA::001');
+    const id = archiveCopyNavigationId(
+      'export-copy',
+      view.archiveId,
+      characters[1]!.campaignCharacterId,
+      randomUUID(),
+    );
+    expect(selectedArchiveCopy(ready, 'export-copy', id)).toEqual(characters[1]);
+    for (const other of [
+      id + '/',
+      id.replace(view.archiveId, second.archiveId),
+      id.replace(characters[1]!.campaignCharacterId, randomUUID()),
+    ])
+      expect(() => selectedArchiveCopy(ready, 'export-copy', other)).toThrow();
+    expect(() => selectedArchiveCopy(ready, 'return-copy', id)).toThrow();
+    for (const entries of [
+      [],
+      characters.slice(0, 1),
+      [characters[0], characters[0]],
+      [characters[0], { ...characters[1], ownerDeviceId: randomUUID() }],
+      [characters[0], { ...characters[1], campaignCharacterId: first.campaignId }],
+      [characters[0], { ...characters[1], name: ' ' }],
+    ])
+      expect(() => campaignArchiveViewValue({ ...view, characters: entries })).toThrow();
   });
 });

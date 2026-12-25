@@ -1,4 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { initializeNetworkInstallation } from '../host/network-installation.js';
+import { ensureLocalGmProfile } from './campaign-creation.js';
+import { networkApplicationStorage } from './network-local-application.js';
+import { commitLocalNetworkTabEntry } from './network-local-tab.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -894,6 +898,205 @@ describe('post-save persistence authority and transactions', () => {
       }),
     ).toThrow('missing sole GM authority');
     expect(readPostSaveHead(p.db, gm)).toBeNull();
+  });
+  describe('finished campaign character source', () => {
+    // Isolate the journal from the admission and Finish readers. Their caller
+    // supplies the checked scope and rederives the exact receipt on every read.
+    function journal() {
+      const local = setup();
+      const { db, device } = local;
+      initializeNetworkInstallation(db);
+      writePostSaveCursor(db, local.scope);
+      const cursor = readPostSaveCursor(db, device);
+      const scope: PostSaveScope = {
+        ...local.scope,
+        scopeId: randomUUID(),
+        entityId: randomUUID(),
+        entityKind: 'COMPLETED_CAMPAIGN_COPY',
+        ownerContext: 'GM_ARCHIVE_EXPORT',
+        sourceBinding: { archiveId: randomUUID(), campaignId: randomUUID(), metadataRevision: 0 },
+      };
+      createPostSaveHead(db, scope, { formId: 'APP-010' }, local.validate);
+      expect(readPostSaveCursor(db, device)).toEqual(cursor);
+      const base = input({ ...local, scope }, 'UI-CMD-CHAR-EXPORT', randomUUID());
+      const command: PostSaveCommandInput = {
+        ...base,
+        receiptId: randomUUID(),
+        request: {
+          ...base.request,
+          payload: { sourceBindingHash: hash(JSON.stringify(scope.sourceBinding)) },
+        },
+      };
+      const receipt = {
+        commandId: command.commandId,
+        receiptId: command.receiptId,
+        revisions: { ...zero },
+        result: { contentText: 'archived character' },
+      };
+      const apply = vi.fn(() => receipt);
+      const verify = vi.fn(() => undefined);
+      const commit = (request = command) =>
+        commitPostSaveCommand(db, request, local.validate, apply, verify);
+      const lookup = () => readPostSaveCommandById(db, command.commandId, device);
+      return { db, device, command, receipt, commit, lookup, cursor, apply, verify, scope };
+    }
+    it('authenticates the original receipt on lookup and replay without moving the player cursor', () => {
+      const { db, device, command, receipt, commit, lookup, cursor, apply, verify } = journal();
+      const first = commit();
+      expect(first.replayed).toBe(false);
+      expect(first.command.receipt).toEqual(receipt);
+      expect(readPostSaveCursor(db, device)).toEqual(cursor);
+      const saved = db.serialize();
+      expect(lookup()).toEqual({ command: first.command, head: first.head });
+      expect(commit({ ...command, receiptId: randomUUID() })).toEqual({ ...first, replayed: true });
+      expect(apply).toHaveBeenCalledOnce();
+      expect(verify).toHaveBeenCalledTimes(2);
+      expect(db.serialize().equals(saved)).toBe(true);
+      verify.mockImplementationOnce(() => {
+        throw new Error('source was replaced');
+      });
+      expect(() => commit()).toThrow();
+      expect(db.serialize().equals(saved)).toBe(true);
+    });
+    it.each(['receipt ID', 'download', 'seal'] as const)(
+      'refuses a rehashed replacement of the %s before replay or lookup',
+      (field) => {
+        const { db, command, receipt, commit, lookup, apply, verify, scope } = journal();
+        const first = commit();
+        const changed = {
+          ...receipt,
+          ...(field === 'receipt ID' ? { receiptId: randomUUID() } : {}),
+          ...(field === 'download' ? { result: { contentText: 'different' } } : {}),
+        };
+        const json = JSON.stringify(changed);
+        const effects = JSON.stringify(field === 'seal' ? {} : first.command.effects);
+        db.prepare(
+          `UPDATE local_character_post_save_command SET receipt_id=?, receipt_json=?, receipt_sha256=?,
+           effects_json=?, effects_sha256=? WHERE command_id=?`,
+        ).run(changed.receiptId, json, hash(json), effects, hash(effects), command.commandId);
+        const damaged = db.serialize();
+        expect(lookup).toThrow();
+        expect(() => readPostSaveCommand(db, command.commandId, scope)).toThrow();
+        expect(() => commit()).toThrow();
+        expect(apply).toHaveBeenCalledOnce();
+        expect(verify).toHaveBeenCalledOnce();
+        expect(db.serialize().equals(damaged)).toBe(true);
+      },
+    );
+    it('never downgrades a real receipt after removing its archive binding and rehashing the head', () => {
+      const { db, commit, scope, lookup, device } = journal();
+      const { head, command } = commit();
+      // The persisted head hashes JSON in storage order. The caller's scope
+      // has equivalent fields in a different order before scopeAt normalizes it.
+      const { archiveId: _archiveId, ...binding } = head.scope.sourceBinding;
+      const rewritten = { ...head.scope, sourceBinding: binding };
+      db.prepare(
+        'UPDATE local_character_post_save_head SET scope_json=?,head_sha256=? WHERE scope_id=?',
+      ).run(
+        JSON.stringify(rewritten),
+        hash(JSON.stringify({ ...head, scope: rewritten })),
+        scope.scopeId,
+      );
+      expect(readPostSaveHeadById(db, scope.scopeId, device)?.scope).toEqual(rewritten);
+      expect(lookup).toThrow('archive request refers to a different source');
+      const replaceRequest = db.prepare(
+        'UPDATE local_character_post_save_command SET request_json=?,request_sha256=? WHERE scope_id=?',
+      );
+      const changed = JSON.stringify({
+        ...command.request,
+        payload: { sourceBindingHash: hash(JSON.stringify(binding)) },
+      });
+      replaceRequest.run(changed, hash(changed), scope.scopeId);
+      expect(lookup).toThrow('unbound archive export');
+      const original = JSON.stringify(command.request);
+      replaceRequest.run(original, hash(original), scope.scopeId);
+      db.prepare(
+        'UPDATE local_character_post_save_command SET effects_json=?,effects_sha256=? WHERE scope_id=?',
+      ).run('{}', hash('{}'), scope.scopeId);
+      const damaged = db.serialize();
+      expect(lookup).toThrow('archive request refers to a different source');
+      expect(() => commit()).toThrow('stored scope binding differs');
+      expect(db.serialize().equals(damaged)).toBe(true);
+    });
+    it.each(['commandId', 'receiptId'] as const)(
+      'reserves the archive %s against both campaign and network writers and refuses earlier collisions',
+      (field) => {
+        const { db, device, command, commit, lookup } = journal();
+        const id = command[field];
+        const profile = (masterProfileId: string) =>
+          ensureLocalGmProfile(db, { ownerDeviceId: device, masterProfileId }, () => undefined);
+        const occupied = randomUUID();
+        profile(occupied);
+        const initial = db.serialize();
+        const colliding = {
+          ...command,
+          [field]: occupied,
+          request: {
+            ...command.request,
+            commandId: field === 'commandId' ? occupied : command.commandId,
+          },
+        };
+        expect(() => commit(colliding)).toThrow('IDEMPOTENCY_CONFLICT');
+        expect(db.serialize().equals(initial)).toBe(true);
+        const saved = commit();
+        const before = db.serialize();
+        expect(() => networkApplicationStorage.assertUnused(db, id)).toThrow(
+          'IDEMPOTENCY_CONFLICT',
+        );
+        expect(() =>
+          commitLocalNetworkTabEntry(
+            db,
+            {
+              ownerDeviceId: device,
+              sourceContextId: randomUUID(),
+              sourceRevisions: zero,
+              tabId: randomUUID(),
+              networkScopeId: randomUUID(),
+              entryCommandId: id,
+              entryReceiptId: randomUUID(),
+            },
+            () => undefined,
+          ),
+        ).toThrow('IDEMPOTENCY_CONFLICT');
+        expect(lookup()?.command).toEqual(saved.command);
+        expect(db.serialize().equals(before)).toBe(true);
+        const other = journal();
+        other.commit();
+        const untouched = other.db.serialize();
+        expect(() =>
+          ensureLocalGmProfile(
+            other.db,
+            {
+              ownerDeviceId: other.device,
+              masterProfileId: other.command[field],
+            },
+            () => undefined,
+          ),
+        ).toThrow('IDEMPOTENCY_CONFLICT');
+        expect(other.db.serialize().equals(untouched)).toBe(true);
+      },
+    );
+    it('rolls back a rejected export and any attempted cursor change, including during replay', () => {
+      const { db, commit, verify } = journal();
+      const before = db.serialize();
+      verify.mockImplementationOnce(() => {
+        throw new Error('mismatched download');
+      });
+      expect(() => commit()).toThrow();
+      expect(db.serialize().equals(before)).toBe(true);
+      const moveCursor = () => {
+        writePostSaveCursor(db, null);
+        return undefined;
+      };
+      verify.mockImplementationOnce(moveCursor);
+      expect(() => commit()).toThrow();
+      expect(db.serialize().equals(before)).toBe(true);
+      commit();
+      const saved = db.serialize();
+      verify.mockImplementationOnce(moveCursor);
+      expect(() => commit()).toThrow();
+      expect(db.serialize().equals(saved)).toBe(true);
+    });
   });
   it('does not let an escaped writer or an async callback mutate after the transaction', () => {
     const p = setup();

@@ -110,7 +110,10 @@ async function confirmedGmCommand(
   return { request, receipt, destination: destination()! };
 }
 
-export async function connectOrdinaryPlayer({ gm, player, playerPage }: SeatScenario) {
+export async function connectOrdinaryPlayer(
+  { gm, player, playerPage }: SeatScenario,
+  campaignAddress = gm.baseURL,
+) {
   await playerPage.goto(player.baseURL);
   if (player.sourceIds.length === 1) {
     await expect(networkForm(playerPage, 'CHR-040')).toBeVisible();
@@ -121,17 +124,16 @@ export async function connectOrdinaryPlayer({ gm, player, playerPage }: SeatScen
   }
   await atlasControl(playerPage, 'APP-002::CTA::003').click();
   await atlasControl(playerPage, 'NET-001::CTA::001').click();
-  await playerPage.getByLabel('Адрес или содержимое QR', { exact: true }).fill(gm.baseURL);
+  await playerPage.getByLabel('Адрес или содержимое QR', { exact: true }).fill(campaignAddress);
   await atlasControl(playerPage, 'NET-002::CTA::003').click();
   await expect(networkForm(playerPage, 'NET-003')).toBeVisible();
 }
 
-export async function admitAndStart(
+export async function admitToPausedLobby(
   scenario: SeatScenario,
   locations: readonly string[],
   gmReview: GmReviewMonitor,
   playerWire: GmReviewMonitor,
-  currentLobby: () => CampaignLobbyPlayerProjection | null,
 ) {
   const { gm, player, masterPage, playerPage } = scenario;
   await atlasControl(masterPage, 'CMP-006::CTA::002').click();
@@ -184,6 +186,8 @@ export async function admitAndStart(
   await atlasControl(masterPage, 'NET-017::CTA::009').click();
   await atlasControl(masterPage, 'CMP-006::CTA::001').click();
   await atlasControl(masterPage, 'CMP-007::CTA::001').click();
+  // ACCEPT advances the campaign revision. Complete the GM navigation first.
+  await expect(networkForm(masterPage, 'NET-016')).toBeVisible({ timeout: gm.operationTimeoutMs });
   await atlasControl(playerPage, 'NET-027::CTA::003').click();
   await expect(networkForm(playerPage, 'NET-006')).toBeVisible({
     timeout: player.operationTimeoutMs,
@@ -197,6 +201,23 @@ export async function admitAndStart(
         c.owner_device_id === player.deviceId && c.local_controller_seat_id === c.input_lane_id,
     ),
   ).toBe(true);
+  return { controllers, originalSessions };
+}
+
+export async function admitAndStart(
+  scenario: SeatScenario,
+  locations: readonly string[],
+  gmReview: GmReviewMonitor,
+  playerWire: GmReviewMonitor,
+  currentLobby: () => CampaignLobbyPlayerProjection | null,
+) {
+  const { gm, player, masterPage, playerPage } = scenario;
+  const { controllers, originalSessions } = await admitToPausedLobby(
+    scenario,
+    locations,
+    gmReview,
+    playerWire,
+  );
   await masterPage.getByLabel('День календаря', { exact: true }).fill('2');
   await masterPage.getByLabel('Час', { exact: true }).fill('21');
   await masterPage.getByLabel('Минута', { exact: true }).fill('7');

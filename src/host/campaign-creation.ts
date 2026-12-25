@@ -1,4 +1,5 @@
 import { createCampaignArchiveReader } from './campaign-archive.js';
+import type { PostSaveRequest } from '@shared/local-character-post-save.js';
 import { isEnemyAuthoringForm } from '../shared/enemy-authoring.js';
 import { NPC_CONTROL_FORM_IDS } from '@shared/npc-presentation.js';
 import { isEnemyLibraryForm } from '@shared/enemy-library.js';
@@ -100,6 +101,8 @@ export interface CampaignConnection {
   readonly archiveAllowed?: () => boolean;
 }
 interface Dependencies {
+  readonly maxWitnessBytes?: number;
+  readonly allocateReceiptId?: () => string;
   readonly conflictingOperationPending?: (id: string) => boolean;
   readonly defaultSentientCatalogVersion?: string;
   readonly assertEnemyCatalogCurrent?: () => void;
@@ -241,6 +244,9 @@ export function createCampaignCreationRuntime(d: Dependencies) {
     context,
     assertStoredBaseline,
     d.conflictingOperationPending ?? (() => true),
+    d.baseline,
+    d.maxWitnessBytes,
+    d.allocateReceiptId,
   );
   const menuBase = (c: CampaignConnection, ctx: LocalGmContext) => {
     const { payload, available } = archive.menu(c, ctx);
@@ -546,6 +552,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
               id === 'UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW' ||
               id === HOST_OWNER_PROFILE_CREATE ||
               id === 'UI-CMD-CHAR-IMPORT-COMMIT' ||
+              (id === 'UI-CMD-CHAR-EXPORT' && d.maxWitnessBytes !== undefined) ||
               id === 'UI-CMD-CAMPAIGN-FINISH' ||
               id === 'UI-CMD-IMPORT-OWNER-OFFER' ||
               id === 'UI-CMD-IMPORT-OWNER-REVOKE' ||
@@ -631,6 +638,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
   ): Promise<void> {
     const known = navJournal.get(m.navigationRequestId);
     const entry = m.actionKey === 'APP-011::CTA::003' || m.actionKey === 'APP-011::CTA::008';
+    const copy = m.actionKey === 'CMP-012::CTA::001' || m.actionKey === 'APP-010::CTA::003';
     const exit =
       m.actionKey === 'CMP-012::CTA::002' && m.navigationRequestId.startsWith('browse-menu/');
     if (known && !isDeepStrictEqual(known.request, m)) {
@@ -639,13 +647,15 @@ export function createCampaignCreationRuntime(d: Dependencies) {
         c.gmLocalContextId === null ? shell.revisions : currentVector(c),
       );
       send(
-        /^(?:browse|browse-menu)\//u.test(m.navigationRequestId)
+        /^(?:browse|browse-menu|export-copy|return-copy)\//u.test(m.navigationRequestId)
           ? { ...refusal, refusal: { code: 'IDEMPOTENCY_CONFLICT', detail: 'PAYLOAD_MISMATCH' } }
           : refusal,
       );
       return;
     }
     if (!entry && !exit && /^(?:browse|browse-menu)\//u.test(m.navigationRequestId))
+      return unavailable();
+    if (!copy && /^(?:export-copy|return-copy)\//u.test(m.navigationRequestId))
       return unavailable();
     if (m.sourceFormId === 'APP-001' && m.actionKey === 'APP-001::CTA::002') {
       if (
@@ -694,6 +704,13 @@ export function createCampaignCreationRuntime(d: Dependencies) {
     const ctx = context(c),
       cursor = readCampaignCreationCursor(db, ctx.gmLocalContextId);
     if (known && known.contextId !== ctx.gmLocalContextId) return unavailable();
+    if (copy) {
+      if (cursor.kind !== 'MENU') return unavailable();
+      const target = archive.navigateCopy(c, m, !!known);
+      navJournal.set(m.navigationRequestId, { request: m, contextId: ctx.gmLocalContextId });
+      send(target);
+      return;
+    }
     if (exit) {
       if (cursor.kind !== 'MENU') return unavailable();
       archive.leave(c, m, cursor.revisions, !!known);
@@ -1114,6 +1131,11 @@ export function createCampaignCreationRuntime(d: Dependencies) {
         message.sourceFormId === 'APP-001' &&
         message.actionKey === 'APP-001::CTA::002';
       const campaignWrite = message.messageType === 'campaign.draft.replace';
+      const archiveExport =
+        message.messageType === 'command.request' &&
+        message.commandKind === 'workflow-command' &&
+        message.workflowCommandId === 'UI-CMD-CHAR-EXPORT';
+      let exportCommitted = false;
       const resume = message.messageType === 'campaign.local-context.resume';
       const campaignCommand =
         message.messageType === 'command.request' &&
@@ -1123,6 +1145,29 @@ export function createCampaignCreationRuntime(d: Dependencies) {
         return false;
       try {
         trust(c);
+        if (archiveExport) {
+          const result = archive.submit(c, message as unknown as PostSaveRequest);
+          exportCommitted = true;
+          const target = archive.destination(c, message.commandId);
+          const receipt = result.command.receipt as unknown as CommandReceipt;
+          send(
+            result.replayed
+              ? {
+                  messageType: 'command.replay',
+                  protocolVersion: 1,
+                  lifecycleState: 'IDEMPOTENT_REPLAY',
+                  receipt,
+                }
+              : {
+                  messageType: 'command.result',
+                  protocolVersion: 1,
+                  lifecycleState: 'COMMITTED',
+                  receipt,
+                },
+          );
+          send(target);
+          return true;
+        }
         if (message.messageType === 'read.request') {
           const result = archive.read(c, message);
           send({
@@ -1166,7 +1211,21 @@ export function createCampaignCreationRuntime(d: Dependencies) {
               ? await snapshot(c, message.reconnectRequestId, 'RECONNECT')
               : null;
           if (importTarget) context(c);
+          const exported = archive.recover(
+            c,
+            message.unacknowledgedCommandIds,
+            message.reconnectRequestId,
+          );
           for (const id of message.unacknowledgedCommandIds) {
+            if (exported) {
+              send({
+                messageType: 'command.replay',
+                protocolVersion: 1,
+                lifecycleState: 'IDEMPOTENT_REPLAY',
+                receipt: exported.receipt,
+              });
+              continue;
+            }
             const known = commandAt(resumed, id);
             const reviewed =
               known === null &&
@@ -1196,7 +1255,9 @@ export function createCampaignCreationRuntime(d: Dependencies) {
               });
           }
           const target =
-            importTarget ?? (await snapshot(c, message.reconnectRequestId, 'RECONNECT'));
+            exported?.target ??
+            importTarget ??
+            (await snapshot(c, message.reconnectRequestId, 'RECONNECT'));
           send({
             messageType: 'session.reconnect.capabilities',
             protocolVersion: 2,
@@ -1227,6 +1288,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
           await create(message as CampaignCreateRequest, c, send);
         } else unavailable();
       } catch (error) {
+        if (exportCommitted) throw error;
         // Refusals never interpolate the raw request or a KDF/library exception.
         const revisions =
           c.trusted() && c.gmLocalContextId !== null
@@ -1263,7 +1325,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
             revisions,
             refusal,
           });
-        } else if (campaignCommand)
+        } else if (campaignCommand || archiveExport)
           send({
             messageType: 'command.refusal',
             protocolVersion: 1,
@@ -1294,6 +1356,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
   return {
     negotiate,
     isBrowsing: archive.isBrowsing,
+    recoverArchive: archive.recover,
     resetArchive: archive.reset,
     snapshot,
     receipt(c: CampaignConnection, id: string) {

@@ -883,6 +883,34 @@ function seatDecisions(db: Db, campaignId: string) {
   return { claims, approvals, results };
 }
 
+/** Both remote and local recipients retain the signed ACCEPT after Finish.
+ * The archive caller checks the exact terminal checkpoint in this transaction. */
+export function readArchivedImportInTransaction(
+  db: Db,
+  campaignId: string,
+  ownerClaimReceiptId: string,
+) {
+  if (!db.inTransaction || !s.at(db, 'campaign_finish', 'campaign_id', campaignId))
+    return s.fail('UNAVAILABLE');
+  const { claims, approvals, results } = seatDecisions(db, campaignId);
+  const claim = claims.find((c) => c.ownerClaimReceiptId === ownerClaimReceiptId) ?? s.fail();
+  const approval = approvals.get(ownerClaimReceiptId) ?? s.fail();
+  const accepted = results.get(ownerClaimReceiptId) ?? s.fail();
+  if (
+    accepted.operation.kind !== 'PLAYER' ||
+    accepted.operation.decision.decision !== 'ACCEPT' ||
+    approval.operation.kind !== 'GM' ||
+    approval.operation.operation.kind !== 'ACCEPT' ||
+    approval.operation.operation.previewChecksum !== accepted.operation.decision.proposalChecksum
+  )
+    return s.fail();
+  return {
+    claim,
+    decision: accepted.operation.decision,
+    approvalReceiptId: approval.receiptId,
+    allocations: approval.allocated,
+  };
+}
 export function readLocalImportResult(db: Db, campaignId: string, ownerClaimReceiptId: string) {
   return s.read(db, loadDeviceId(db), () => {
     const { claims, approvals, results } = seatDecisions(db, campaignId);

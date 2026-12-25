@@ -1,8 +1,12 @@
+import { once } from 'node:events';
+import { createConnection, createServer } from 'node:net';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { campaignPeaceSceneValue } from '../../src/shared/campaign-lobby.js';
+import type { PostSaveCommandResult } from '../../src/shared/local-character-post-save.js';
 import type { OrdinarySeatControlV3Message } from '../../src/shared/ordinary-seat.js';
 import type {
   CommandRefusalMessage,
+  CommandReceipt,
   CommandReplayMessage,
   CommandResultMessage,
   JsonObject,
@@ -26,6 +30,114 @@ export const atlasControl = (page: Page, key: string) =>
   page.locator(`[data-atlas-action-key="${key}"]`);
 export const networkForm = (page: Page, id: string) => page.locator(`[data-atlas-form-id="${id}"]`);
 const action = (page: Page, key: string) => atlasControl(page, key).click();
+
+type ExportReceipt = CommandReceipt<PostSaveCommandResult>;
+
+export async function loseFirstExportReply(page: Page, observed?: string[]) {
+  const commands: JsonObject[] = [];
+  const resumes: string[][] = [];
+  const projections: ProjectionSnapshotV2Message[] = [];
+  const replays: ExportReceipt[] = [];
+  let beforeCommit = false,
+    afterReplay = false;
+  let committed: ExportReceipt | undefined;
+  await page.routeWebSocket('**/state', (route) => {
+    const server = route.connectToServer();
+    let interrupted = false;
+    route.onMessage((raw) => {
+      const frame = JSON.parse(String(raw)) as JsonObject;
+      if (interrupted) return;
+      if (frame['workflowCommandId'] === 'UI-CMD-CHAR-EXPORT') {
+        commands.push(frame);
+        if (beforeCommit) {
+          interrupted = true;
+          beforeCommit = false;
+          void Promise.all([
+            route.close({ code: 1012, reason: 'Before export commit' }),
+            server.close(),
+          ]).catch(() => undefined);
+          return;
+        }
+      }
+      if (
+        frame['messageType'] === 'campaign.local-context.resume' ||
+        (frame['messageType'] === 'host.seat.control' && frame['operation'] === 'RESUME')
+      )
+        resumes.push(frame['unacknowledgedCommandIds'] as string[]);
+      server.send(raw);
+    });
+    server.onMessage((raw) => {
+      if (interrupted) return;
+      const frame = JSON.parse(String(raw)) as JsonObject;
+      observed?.push(String(raw));
+      if (frame['messageType'] === 'projection.snapshot')
+        projections.push(frame as unknown as ProjectionSnapshotV2Message);
+      if (frame['messageType'] === 'command.result' || frame['messageType'] === 'command.replay') {
+        const receipt = frame['receipt'] as unknown as ExportReceipt;
+        if (receipt.result.variant === 'EXPORT') {
+          if (frame['messageType'] === 'command.replay') {
+            replays.push(receipt);
+            if (afterReplay) {
+              afterReplay = false;
+              interrupted = true;
+              route.send(raw);
+              return;
+            }
+          } else if (!committed) {
+            // SQLite committed before the browser lost the result and destination.
+            committed = receipt;
+            interrupted = true;
+            return;
+          }
+        }
+      }
+      route.send(raw);
+    });
+  });
+  return {
+    commands,
+    resumes,
+    projections,
+    replays,
+    committed: () => committed,
+    dropNextCommand: () => {
+      beforeCommit = true;
+    },
+    dropAfterReplay: () => {
+      afterReplay = true;
+    },
+  };
+}
+
+export async function campaignPort() {
+  const reservation = createServer((connection) => connection.destroy());
+  reservation.listen({ host: '127.0.0.1', port: 0, exclusive: true });
+  await once(reservation, 'listening');
+  try {
+    const address = reservation.address();
+    if (!address || typeof address === 'string') throw new Error('Missing campaign TCP port');
+    return address.port;
+  } finally {
+    reservation.close();
+    await once(reservation, 'close');
+  }
+}
+
+export async function connectToCampaign(port: number) {
+  const connection = createConnection({ port, host: '127.0.0.1' });
+  try {
+    await once(connection, 'connect');
+  } finally {
+    connection.destroy();
+  }
+}
+
+export async function openFinishFromPanel(page: Page) {
+  await action(page, 'CMP-007::CTA::004');
+  await action(page, 'GM-001::CTA::001');
+  await action(page, 'GM-002::CTA::004');
+  await expect(page.getByLabel('Пароль мастера', { exact: true })).toBeVisible();
+}
 
 export async function createNetworkCampaign(page: Page, baseURL: string, artwork?: Buffer) {
   await page.goto(baseURL);

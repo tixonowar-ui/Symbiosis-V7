@@ -27,6 +27,7 @@ export interface CampaignArchiveView extends CampaignArchiveSummary, RevisionVec
   readonly hostDeviceId: string;
   readonly masterAuthorityRevision: number;
   readonly archives: readonly CampaignArchiveRow[];
+  readonly characters?: readonly { readonly campaignCharacterId: string; readonly name: string }[];
 }
 
 const rowKeys = 'archiveId campaignId title completedAt finalCheckpointHash';
@@ -67,9 +68,11 @@ export function campaignArchiveRowsValue(value: unknown): readonly CampaignArchi
 }
 
 export function campaignArchiveViewValue(value: unknown): CampaignArchiveView {
+  const withCharacters = Object.hasOwn(w.record(value, '$.archive'), 'characters');
   const p = r.exact(
     value,
     rowKeys +
+      (withCharacters ? ' characters' : '') +
       ' campaignRevision archivedCopyCount totalCopyCount history mode formId readOnly contextId hostDeviceId masterAuthorityRevision archives stateRevision projectionRevision actorVisibilityRevision',
     '$.archive',
   );
@@ -96,6 +99,19 @@ export function campaignArchiveViewValue(value: unknown): CampaignArchiveView {
   const revision = r.integer(p['campaignRevision'], '$.campaignRevision', 1);
   const archived = r.integer(p['archivedCopyCount'], '$.archivedCopyCount', 0);
   r.integer(p['totalCopyCount'], '$.totalCopyCount', archived);
+  if (withCharacters) {
+    const ids = r.list(p['characters'], '$.characters').map((entry) => {
+      const item = r.exact(entry, 'campaignCharacterId name', '$.characters[]');
+      if (!r.text(item['name'], '$.name').trim()) r.invalid('$.name', 'non-empty name', null);
+      return r.uuid(item['campaignCharacterId'], '$.campaignCharacterId');
+    });
+    if (!ids.length || ids.length !== archived)
+      r.invalid('$.characters', 'all archived characters', null);
+    r.unique(
+      [...ids, contextId, deviceId, ...rows.flatMap((row) => [row.campaignId, row.archiveId])],
+      '$.characters',
+    );
+  }
   let previous = 0;
   for (const event of r.list(p['history'], '$.history')) {
     const item = r.exact(event, 'kind campaignRevision', '$.history[]');
@@ -112,6 +128,41 @@ export const ARCHIVE_READ_TRANSITION = {
   to: 'CMP-012',
   trigger: 'Открыть архив read-only',
 } as const;
+
+export function archiveViewActions(view: CampaignArchiveView) {
+  return view.characters
+    ? (['CMP-012::CTA::001', 'CMP-012::CTA::002', 'CMP-012::CTA::003'] as const)
+    : (['CMP-012::CTA::002', 'CMP-012::CTA::003'] as const);
+}
+
+export function archiveCopyNavigationId(
+  direction: 'export-copy' | 'return-copy',
+  archiveId: string,
+  campaignCharacterId: string,
+  requestId: string,
+) {
+  return [
+    direction,
+    r.uuid(archiveId, '$.archiveId'),
+    r.uuid(campaignCharacterId, '$.campaignCharacterId'),
+    r.uuid(requestId, '$.requestId'),
+  ].join('/');
+}
+export function selectedArchiveCopy(
+  view: CampaignArchiveView,
+  direction: 'export-copy' | 'return-copy',
+  id: string,
+) {
+  const [, , characterId, nonce] = id.split('/');
+  const row = view.characters?.find((item) => item.campaignCharacterId === characterId);
+  if (
+    !row ||
+    !nonce ||
+    archiveCopyNavigationId(direction, view.archiveId, row.campaignCharacterId, nonce) !== id
+  )
+    return r.invalid('$.navigationRequestId', 'selected archived character', null);
+  return row;
+}
 
 export function archiveNavigationId(
   direction: 'browse' | 'browse-menu',

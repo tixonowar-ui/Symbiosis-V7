@@ -17,6 +17,7 @@ import { recommendStartingWeaponQuality } from '../domain/rules/item-stage/start
 import { isApprovedBaselineLineagePair } from './baseline-lineage.js';
 import { canonicalFiveStartingPositionsCatalog } from './five-starting-positions-catalog.js';
 import {
+  characterCreationMechanics,
   matchesCharacterExportProvenance,
   validateCharacterExportProjection,
 } from './local-character-archive-export.js';
@@ -144,7 +145,7 @@ function importPropertyMatches(property: JsonObject, refs: readonly JsonObject[]
  * its owning operation. The shared archive validator also checks receipt IDs, requests and faces. */
 function importReceiptsMatch(document: JsonObject): boolean {
   const rolls = document['creationRandomReceipts'] as readonly JsonObject[];
-  const mechanics = document['mechanicsSnapshot'] as JsonObject;
+  const mechanics = characterCreationMechanics(document['mechanicsSnapshot'] as JsonObject);
   const property = mechanics['property'] as JsonObject;
   const refs = property['propertyRollReceipts'] as readonly JsonObject[];
   const manufacturing = mechanics['manufacturingReceipts'] as readonly JsonObject[];

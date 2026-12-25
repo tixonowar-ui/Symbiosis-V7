@@ -110,7 +110,7 @@ export function admissionMoneyReviewValue(value: unknown, path: string): Admissi
   } else finite(row['amountOrNull'], `${path}.amountOrNull`, 0);
   return validated(row);
 }
-function itemValue(value: unknown, path: string): AdmissionItem {
+export function admissionItemValue(value: unknown, path: string): AdmissionItem {
   const kind = oneOf(record(value, path)['kind'], ['CATALOG', 'CUSTOM_ITEM'], `${path}.kind`);
   const row = exact(
     value,
@@ -144,7 +144,7 @@ export function admissionInventoryReviewValue(
     );
     uuid(r['reviewItemId'], `${p}.reviewItemId`);
     nullable(r['sourceEntryIdOrNull'], `${p}.sourceEntryIdOrNull`, text);
-    itemValue(r['item'], `${p}.item`);
+    admissionItemValue(r['item'], `${p}.item`);
     integer(r['quantity'], `${p}.quantity`, 1);
     text(r['qualityLabel'], `${p}.qualityLabel`);
     nullable(r['weaponDecisionReceiptIdOrNull'], `${p}.weaponDecisionReceiptIdOrNull`, uuid);

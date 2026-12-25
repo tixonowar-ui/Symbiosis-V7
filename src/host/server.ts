@@ -7242,7 +7242,7 @@ async function handleGmNetworkMessage(
   if (
     dependencies.campaignCreation.isBrowsing(connection.campaign) ||
     (message.messageType === 'navigation.form-action' &&
-      /^(?:browse|browse-menu)\//u.test(message.navigationRequestId))
+      /^(?:browse|browse-menu|export-copy|return-copy)\//u.test(message.navigationRequestId))
   )
     return false;
   return dependencies.gmNetwork.handle(
@@ -7776,6 +7776,8 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
     );
   };
   const campaignCreation = createCampaignCreationRuntime({
+    maxWitnessBytes: networkConfig.transfer.maxWitnessBytes,
+    allocateReceiptId: config.allocateReceiptId,
     conflictingOperationPending,
     defaultSentientCatalogVersion: enemyCatalog.catalogVersion,
     assertEnemyCatalogCurrent: enemyCatalog.assertCurrent,
@@ -7981,6 +7983,10 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
       retryHandoff: () => socket.close(1013, 'Local handoff still in use'),
       supports: (id) => supported.includes(id),
       characterContextId: () => connection.current?.contextId ?? null,
+      recoverArchive: (ids, requestId) =>
+        gmScheduler.wire(connection.campaign, () =>
+          Promise.resolve(campaignCreation.recoverArchive(connection.campaign, ids, requestId)),
+        ),
       replayReceipts(role, ids) {
         const grant = authority();
         if (!trustedTransport() || grant.role !== role) return [];

@@ -6,6 +6,10 @@ import {
 } from './gm-character-import.js';
 import { advanceRevisions, commitCampaignCheckpoint, loadCampaignCheckpoint } from './store.js';
 import { CampaignArchiveIntegrityError, readCampaignArchiveLibrary } from './campaign-archive.js';
+import {
+  readFinishedCampaignCharacters,
+  readFinishedCampaignCharacterSource,
+} from './campaign-archive-character.js';
 import { commitCampaignLifecycleCommand } from './campaign-lifecycle.js';
 import {
   commitCampaignFinish,
@@ -850,6 +854,36 @@ describe('CMP-013 terminal checkpoint and immutable archive', () => {
     expect(() => returnFinishedCampaignToMenu(reopened, scope, receipt.archiveId, allow)).toThrow();
     expect(reopened.prepare('SELECT * FROM campaign_finish').all()).toEqual(bytes);
     expect(loadCampaignCheckpoint(reopened, scope.campaignId)).toEqual(saved);
+  });
+  it('only lists the signed visit after exit and never opens a missing copy or a foreign archive', () => {
+    const { db, scope, commit } = prepare();
+    const { archiveId } = commit().receipt;
+    const chosen = { ...scope, archiveId, masterAuthorityRevision: 0 };
+    const list = () => readFinishedCampaignCharacters(db, chosen);
+    const verify = vi.fn(unexpected);
+    expect(list).toThrow('FOREIGN_OWNER');
+    returnFinishedCampaignToMenu(db, scope, archiveId, allow);
+    const pristine = db.serialize();
+    expect(list()).toEqual([]);
+    for (const selector of [
+      chosen,
+      { ...chosen, campaignId: randomUUID() },
+      { ...chosen, archiveId: randomUUID() },
+      { ...chosen, masterAuthorityRevision: 1 },
+      { ...chosen, gmLocalContextId: randomUUID() },
+      { ...chosen, ownerDeviceId: randomUUID() },
+    ]) {
+      if (selector !== chosen) expect(() => readFinishedCampaignCharacters(db, selector)).toThrow();
+      expect(() =>
+        readFinishedCampaignCharacterSource(db, selector, randomUUID(), verify),
+      ).toThrow();
+    }
+    expect(verify).not.toHaveBeenCalled();
+    expect(db.serialize().equals(pristine)).toBe(true);
+    db.exec('DELETE FROM gm_import_head');
+    const damaged = db.serialize();
+    expect(list).toThrow();
+    expect(db.serialize().equals(damaged)).toBe(true);
   });
   it.each([true, 30, false] as const)('checks the active empty MENU on schema %s', (schema) => {
     const db = open(':memory:', schema),

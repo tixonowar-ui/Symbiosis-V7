@@ -6,6 +6,7 @@ import { NPC_TABLES } from './migrations/0015-persistent-npc.js';
 import { GM_IMPORT_IDENTITIES } from './migrations/0027-gm-character-import.js';
 import { LOCAL_SEAT_HANDOFF_IDENTITIES } from './migrations/0026-local-seat-handoff.js';
 import { npcIdentityInUse, campaignEnemyIdentityInUse } from './npc-identities.js';
+import { hasFinishedExportIdentity } from './identity-existence.js';
 import {
   CAMPAIGN_LIFECYCLE_TABLES,
   CAMPAIGN_LIFECYCLE_IDENTITIES,
@@ -1034,6 +1035,7 @@ function guarded(
   if (result !== undefined) return fail('INVALID_INPUT');
 }
 function assertUnused(db: Database.Database, id: string): void {
+  if (hasFinishedExportIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   if (campaignEnemyIdentityInUse(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   if (npcIdentityInUse(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   for (const column of ['network_scope_id', 'tab_id', 'entry_command_id', 'entry_receipt_id']) {

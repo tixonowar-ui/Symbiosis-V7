@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { CommandReceipt, JsonObject } from '@shared/index.js';
@@ -11,6 +12,7 @@ import {
 import { commitCreationFinalization } from '../../../host/creation-finalization.js';
 import { currentCreationWizardRevisions } from '../../../host/creation-set-decide.js';
 import {
+  canonicalPostSaveJson,
   deriveLocalFinalExport,
   loadLocalCharacterExportBaseline,
   type LocalCharacterExportBaseline,
@@ -356,6 +358,94 @@ describe('post-save terminal proof', () => {
         resumeFormId: 'CHR-010',
       },
     },
+  });
+  it('matches a recovered archive download to the original preview and the exact host bytes', () => {
+    const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+    const sourceSnapshotId = `sha256:${provenance.sourceChecksum}`;
+    const shared = {
+      ownerContext: 'GM_ARCHIVE_EXPORT',
+      sourceKind: 'COMPLETED_CAMPAIGN_COPY',
+      sourceUuid: common.sourceEntityId,
+      sourceSnapshotId,
+      schemaVersion: 1,
+      baselineVersion: exporting.baselineVersion,
+      metadata,
+      provenance: { ...provenance, sourceSnapshotId },
+    };
+    const body = { ...shared, metadataRevision: 0 };
+    const checksum = hash(canonicalPostSaveJson(body));
+    const projection = {
+      ...exporting,
+      ...shared,
+      checksum,
+      archiveId: 'archive',
+      campaignId: 'campaign',
+      originFormId: 'CMP-012',
+      returnFormId: 'CMP-012',
+      activeLocalOwnerIdOrNull: null,
+      masterAuthorityRevisionOrNull: 7,
+      hostDeviceId: 'host',
+      gmLocalContextId: 'gm',
+      menuRevisions: version,
+    };
+    const preview = {
+      fingerprint: hash(canonicalPostSaveJson(projection)),
+      menuRevision: version.projectionRevision,
+    };
+    const target = { formId: 'APP-010', layers: [], projection, revisions: version };
+    const bytes = canonicalPostSaveJson({ ...body, checksum }) + '\n';
+    const download = (
+      contentText: string,
+      bytesSha256 = hash(contentText),
+    ): CommandReceipt<PostSaveCommandResult> => ({
+      ...receipt(),
+      result: {
+        ...receipt().result,
+        variant: 'EXPORT',
+        sourceFormId: 'APP-010',
+        nextFormId: 'APP-010',
+        targetRevisions: version,
+        localMetadataRevision: 0,
+        restoredCheckpointOrNull: null,
+        downloadOrNull: {
+          fileName: 'character-character.json',
+          mediaType: 'application/json',
+          contentText,
+          bytesSha256,
+        },
+      },
+    });
+    const decoded = decodePostSaveProjection(projection, '$', 'APP-010', 'gm', version);
+    if (!decoded.ok) throw new Error('GM export refused');
+    expect(expectedPostSaveActions('APP-010', decoded.value, ['UI-CMD-CHAR-EXPORT'])).toEqual([
+      'APP-010::CTA::003',
+      'APP-010::CTA::005',
+    ]);
+    expect(postSaveDestinationMatches(target, download(bytes), preview)).toBe(true);
+    const afterMenuChange = (counter: number) => ({
+      ...target,
+      projection: { ...projection, menuRevisions: { ...version, projectionRevision: counter } },
+    });
+    expect(postSaveDestinationMatches(afterMenuChange(17), download(bytes), preview)).toBe(false);
+    expect(postSaveDestinationMatches(afterMenuChange(17), download(bytes), preview, true)).toBe(
+      true,
+    );
+    expect(postSaveDestinationMatches(afterMenuChange(14), download(bytes), preview, true)).toBe(
+      false,
+    );
+    expect(postSaveDestinationMatches(target, download(bytes))).toBe(false);
+    expect(postSaveDestinationMatches(target, download(bytes, hash('other')), preview)).toBe(false);
+    expect(postSaveDestinationMatches(target, download(bytes.trim()), preview)).toBe(false);
+    expect(
+      postSaveDestinationMatches(target, download(bytes.replace('Персонаж', 'Подмена')), preview),
+    ).toBe(false);
+    expect(
+      postSaveDestinationMatches(
+        { ...target, projection: { ...projection, archiveId: 'other' } },
+        download(bytes),
+        preview,
+      ),
+    ).toBe(false);
   });
   it('keeps only the metadata receipt binding after sending a private CHR-040 patch', () => {
     const patch: PostSaveRequest = {

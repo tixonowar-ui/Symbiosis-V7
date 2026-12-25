@@ -9,6 +9,7 @@ import {
   atlasControl,
   createNetworkCampaign,
   createNetworkCampaignFromMenu,
+  loseFirstExportReply,
   networkForm,
 } from '../fixtures/network-admission-browser.js';
 import {
@@ -1060,6 +1061,7 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       await click(master, 'CMP-012::CTA::002');
       await screen(master, 'APP-011');
       await host.restart();
+      const archiveWire = await loseFirstExportReply(master, masterFrames);
       await master.reload();
       await screen(master, 'APP-011');
       const archiveChoice = master.getByRole('combobox', { name: 'Архив кампании', exact: true });
@@ -1074,11 +1076,47 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       await screen(master, 'CMP-012');
       await expect(summary).toContainText(firstArchive);
       await expect(summary).toContainText('1 из 1');
+      // The released GM still owns this installation. The former controller
+      // must not see the archive or its download on the adjacent physical tab.
+      const copyId = host.inspect().copies[0]?.['campaign_character_id'];
+      if (typeof copyId !== 'string') throw new Error('Missing archived import');
+      await master
+        .getByRole('combobox', { name: 'Копия персонажа', exact: true })
+        .selectOption(copyId);
+      await click(master, 'CMP-012::CTA::001');
+      await screen(master, 'APP-010');
+      await master
+        .getByRole('button', { name: 'Экспортировать версионированный файл', exact: true })
+        .click();
+      await expect.poll(() => archiveWire.committed()?.commandId, timeout).toBeTruthy();
+      await host.restart();
+      const resumeExport = button(master, 'Переподключиться');
+      await expect(resumeExport).toBeVisible(timeout);
+      await expect(networkForm(master, 'APP-010')).toHaveCount(0);
+      const archiveDownload = master.waitForEvent('download', timeout);
+      await resumeExport.click();
+      await screen(master, 'APP-010');
+      expect(archiveWire.resumes.at(-1)).toEqual([archiveWire.committed()!.commandId]);
+      expect(archiveWire.replays).toEqual([archiveWire.committed()]);
+      expect(archiveWire.commands).toHaveLength(1);
+      const exportPath = await (await archiveDownload).path();
+      if (!exportPath) throw new Error('Missing archived import download');
+      const exported = JSON.parse(await readFile(exportPath, 'utf8')) as JsonObject;
+      expect(exported).toMatchObject({
+        sourceUuid: copyId,
+        sourceKind: 'COMPLETED_CAMPAIGN_COPY',
+        ownerContext: 'GM_ARCHIVE_EXPORT',
+        mechanicsSnapshot: { kind: 'COMPLETED_CAMPAIGN_COPY' },
+      });
+      await click(master, 'APP-010::CTA::003');
+      await expect(summary).toContainText(firstArchive);
       await owner.reload();
       await screen(owner, 'APP-003');
       await assertPlayerPrivacy(owner, wire.frames.slice(beforeFinish), [
         ...forbidden,
         firstArchive,
+        'GM_ARCHIVE_EXPORT',
+        exported['checksum'] as string,
       ]);
       await click(master, 'CMP-012::CTA::002');
       await screen(master, 'APP-011');
