@@ -173,6 +173,7 @@ async function prepareSource(
   expect(receipts[0]!.commandId).not.toBe(receipts[1]!.commandId);
   const digest = createHash('sha256').update(bytes).digest('hex');
   const archive = {
+    playerPage,
     approvals,
     selected: receipts[0]!,
     privateMarkers: [
@@ -314,6 +315,11 @@ async function publishImportedAdmission(
 
 async function checkArchiveDiff(owner: Page) {
   const region = owner.getByRole('region', { name: 'Допуск импортированной копии' });
+  const changes = region.getByRole('table', { name: 'Что изменилось', exact: true });
+  const money = changes.getByRole('row').filter({
+    has: owner.getByRole('rowheader', { name: 'Стартовые деньги', exact: true }),
+  });
+  await expect(money.getByRole('cell')).toHaveText(['42', '0']);
   const before = region
     .locator('details')
     .filter({ has: owner.getByText('До — исходный лист из файла', { exact: true }) });
@@ -917,8 +923,9 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome, fini
     let ownerErrors = await observeSharedScreen(owner);
     let wire = await localOwnerWire(owner, host, outcome);
     const masterFrames: string[] = [];
+    let recordingViaRoute = false;
     master.on('websocket', (socket) => {
-      if (new URL(socket.url()).pathname === '/state')
+      if (!recordingViaRoute && new URL(socket.url()).pathname === '/state')
         socket.on('framereceived', ({ payload }) => masterFrames.push(String(payload)));
     });
     await createNetworkCampaign(master, host.baseURL);
@@ -1289,6 +1296,9 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome, fini
       await screen(master, 'APP-011');
       await host.restart();
       const archiveWire = await loseFirstExportReply(master, masterFrames);
+      // The route records every server frame on subsequent connections, including
+      // the lost result. A second listener could count a single reply twice.
+      recordingViaRoute = true;
       await master.reload();
       await screen(master, 'APP-011');
       const archiveChoice = master.getByRole('combobox', { name: 'Архив кампании', exact: true });
@@ -1328,7 +1338,8 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome, fini
       expect(archiveWire.commands).toHaveLength(1);
       const exportPath = await (await archiveDownload).path();
       if (!exportPath) throw new Error('Missing archived import download');
-      const exported = JSON.parse(await readFile(exportPath, 'utf8')) as JsonObject;
+      const exportedBytes = await readFile(exportPath);
+      const exported = JSON.parse(exportedBytes.toString('utf8')) as JsonObject;
       expect(exported).toMatchObject({
         sourceUuid: copyId,
         sourceKind: 'COMPLETED_CAMPAIGN_COPY',
@@ -1344,6 +1355,148 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome, fini
         expect((exported['mechanicsSnapshot'] as JsonObject)['creation']).toEqual(
           (file['mechanicsSnapshot'] as JsonObject)['creation'],
         );
+        const training = (document: JsonObject) => {
+          const snapshot = document['mechanicsSnapshot'] as JsonObject;
+          const core = (snapshot['final'] as JsonObject)['core'] as JsonObject;
+          return core['trainingSlotLedger'];
+        };
+        expect(training(file)).toHaveProperty('maxPermanentWisdom');
+        expect(training(exported)).toEqual(training(file));
+
+        // A fresh third campaign must verify both Finish steps without querying the
+        // first GM's browser or granting a seat. Keep the original databases for
+        // the final byte comparisons, but release both now idle Chrome contexts.
+        await archive.playerPage.context().close();
+        await source.context().close();
+        archive.verifyUnchanged();
+        const next = await createNetworkBrowserProcess(0);
+        const cleanup = [() => next.close()];
+        let nextFailure: unknown;
+        try {
+          expect(new Set([author.deviceId, host.deviceId, next.deviceId]).size).toBe(3);
+          const nextContext = await browser.newContext();
+          cleanup.unshift(() => nextContext.close());
+          const recipient = await nextContext.newPage();
+          recipient.setDefaultTimeout(next.operationTimeoutMs);
+          const frames: string[] = [];
+          recipient.on('websocket', (socket) => {
+            if (new URL(socket.url()).pathname === '/state')
+              socket.on('framereceived', ({ payload }) => frames.push(String(payload)));
+          });
+          await createNetworkCampaign(recipient, next.baseURL);
+          for (const key of [
+            'CMP-006::CTA::001',
+            'CMP-007::CTA::004',
+            'GM-001::CTA::001',
+            'GM-002::CTA::006',
+          ])
+            await click(recipient, key);
+          await upload(recipient, 'second-finish.json', exportedBytes);
+          await click(recipient, 'CHR-044::CTA::001');
+          await click(recipient, 'CHR-045::CTA::004');
+          await expect(field(recipient, 'Идентификатор кандидата')).toBeVisible(timeout);
+          const candidate = next.inspectGmImport().candidates[0]!;
+          expect(candidate.sourceUuid).toBe(copyId);
+          expect(candidate.fileSha256).toBe(
+            createHash('sha256').update(exportedBytes).digest('hex'),
+          );
+          await expect(field(recipient, 'Идентификатор кандидата')).toHaveValue(
+            candidate.candidateId,
+          );
+          await expect(field(recipient, 'Идентификатор хоста')).toHaveValue(next.deviceId);
+          await expect(field(recipient, 'Отпечаток хоста')).toHaveValue(
+            next.publicHostIdentity().keyFingerprintSha256,
+          );
+          const keeper = master.getByRole('region', { name: 'Подтверждение источника' });
+          await button(master, 'Обновить квитанции').click();
+          await expect(keeper.getByLabel('Идентификатор источника')).toHaveValue(
+            host.deviceId,
+            timeout,
+          );
+          const sourceFingerprint = keeper.getByLabel('Отпечаток источника');
+          await expect(sourceFingerprint).toHaveValue(
+            host.publicHostIdentity().keyFingerprintSha256,
+          );
+          const selected = archiveWire.committed()!;
+          const receipts = keeper.getByLabel('Квитанция экспорта');
+          await receipts.selectOption(selected.commandId);
+          await expect(receipts.locator('option:checked')).toContainText(selected.receiptId);
+          await expect(keeper.getByText(candidate.fileSha256, { exact: true })).toBeVisible(
+            timeout,
+          );
+          await field(recipient, 'Идентификатор источника').fill(host.deviceId);
+          await field(recipient, 'Отпечаток источника').fill(await sourceFingerprint.inputValue());
+          await field(recipient, 'Я сверил обе установки и отпечатки ключей').check();
+          await click(recipient, 'CHR-045::CTA::008');
+          await expect(
+            recipient.getByText(/Ожидается подтверждение хранителя архива/u),
+          ).toBeVisible(timeout);
+          await field(master, 'Адрес хоста').fill(next.baseURL);
+          await field(master, 'Отпечаток хоста').fill(
+            await field(recipient, 'Отпечаток хоста').inputValue(),
+          );
+          await field(master, 'Кандидат').fill(candidate.candidateId);
+          await button(master, 'Запросить сведения о проверке').click();
+          await expect(keeper.getByText(next.deviceId, { exact: true })).toBeVisible(timeout);
+          const challengeId = await keeper
+            .getByText('Подписанный запрос', { exact: true })
+            .locator('+ dd')
+            .innerText();
+          const pending = next.inspectOwnerLink();
+          expect(pending.events).toHaveLength(1);
+          expect(pending.links).toMatchObject([
+            { status: 'WAITING', candidate_id: candidate.candidateId },
+          ]);
+          const mark = masterFrames.length;
+          await field(master, 'Я сверил обе установки и разрешаю проверку этой версии').check();
+          await button(master, 'Подтвердить историю экспорта').click();
+          const confirmation = keeper.getByText(/История подтверждена\. Квитанция/u);
+          await expect(confirmation).toBeVisible(timeout);
+          const verified = recipient.getByText(/История создания подтверждена/u);
+          await expect(verified).toBeVisible(timeout);
+          const results = masterFrames
+            .slice(mark)
+            .map((raw) => JSON.parse(raw) as JsonObject)
+            .filter((frame) => frame['messageType'] === 'command.result');
+          expect(results).toMatchObject([
+            {
+              receipt: {
+                result: {
+                  stage: 'IMPORT_SOURCE_CONFIRMED',
+                  exportReceiptId: selected.receiptId,
+                  challengeId,
+                },
+              },
+            },
+          ]);
+          await expect(confirmation).toContainText(
+            wireText(results[0]!['receipt'] as JsonObject, 'receiptId'),
+          );
+          const signed = next.inspectOwnerLink();
+          expect(signed.events).toEqual([
+            ...pending.events,
+            { command_id: expect.any(String), revision: 2 },
+          ]);
+          expect(signed.controllers).toEqual([]);
+          expect(signed.offers).toEqual([]);
+          await recipient.reload();
+          await expect(verified).toBeVisible(timeout);
+          expect(next.inspectOwnerLink()).toEqual(signed);
+          expect(next.inspectGmImport().candidates).toEqual([candidate]);
+          expect(next.inspect().copies).toEqual([]);
+          expect(host.archiveFingerprints()).toEqual(immutable);
+          await assertSurfacePrivacy(master, masterFrames.slice(mark), privateEvidence);
+          await assertSurfacePrivacy(recipient, frames, [
+            ...privateEvidence,
+            ...archive.privateMarkers,
+            firstArchive,
+          ]);
+        } catch (error) {
+          nextFailure = error;
+          throw error;
+        } finally {
+          await disposeNetworkResources(cleanup, nextFailure);
+        }
       }
       await click(master, 'APP-010::CTA::003');
       await expect(summary).toContainText(firstArchive);

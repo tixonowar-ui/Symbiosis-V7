@@ -10,7 +10,7 @@ import {
 } from '@shared/campaign-lobby-presentation.js';
 import { initialCampaignTimeValue, type InitialCampaignTimeInput } from '@shared/campaign-lobby.js';
 import { campaignLobbyGmProjectionValue } from '@shared/campaign-lobby-presentation.js';
-import { useEffect, useState, type ReactElement } from 'react';
+import { useEffect, useState, type ReactElement, type ReactNode } from 'react';
 import { readHostDelivery } from '../ply/host-seat-client.js';
 import type { JsonObject } from '@shared/wire-protocol.js';
 import type {
@@ -326,6 +326,174 @@ function CoreSheet({ core }: { readonly core: AdmissionMechanicalCore }): ReactE
     </>
   );
 }
+type Sheet = AdmissionMechanicalSheetV1;
+type ReviewEntry = Sheet['inventoryReview']['entries'][number];
+
+function ItemDescription({
+  entry,
+  items,
+}: {
+  readonly entry: ReviewEntry;
+  readonly items: readonly ItemLabel[];
+}) {
+  return (
+    <>
+      {itemName(entry.item, items)} × {entry.quantity}, качество {entry.qualityLabel}. В рюкзаке.
+      {entry.item.kind === 'CUSTOM_ITEM' ? (
+        <p>
+          {entry.item.description}
+          {entry.item.statBonusOrNull === null
+            ? ''
+            : `, ${STAT_LABELS[entry.item.statBonusOrNull.statCode]} +${entry.item.statBonusOrNull.positiveIntegerBonus}`}
+        </p>
+      ) : null}
+      {entry.weaponProfileOrNull === null ? null : (
+        <WeaponProfile profile={entry.weaponProfileOrNull} />
+      )}
+    </>
+  );
+}
+
+// The validated wire diff uses array offsets. Match semantic identities before rendering
+// so deleting the first stack or skill never labels the last one as removed.
+function compareEntries<T extends object>(
+  before: readonly T[],
+  after: readonly T[],
+  key: (entry: T) => string,
+  describe: (entry: T) => string,
+  render: (entry: T) => ReactNode,
+  visible: (entry: T) => unknown = (entry) => entry,
+) {
+  const prior = new Map(before.map((entry) => [key(entry), entry] as const));
+  const next = new Map(after.map((entry) => [key(entry), entry] as const));
+  const rows: ChangeRow[] = [];
+  for (const id of new Set([...prior.keys(), ...next.keys()])) {
+    const a = prior.get(id),
+      b = next.get(id);
+    if (a === undefined && b !== undefined)
+      rows.push([describe(b) + ' · Добавлено', '—', render(b)]);
+    else if (a !== undefined && b === undefined)
+      rows.push([describe(a) + ' · Удалено', render(a), '—']);
+    else if (a !== undefined && b !== undefined && !admissionJsonEqual(visible(a), visible(b)))
+      rows.push([describe(a), render(a), render(b)]);
+  }
+  return rows;
+}
+
+type ChangeRow = readonly [string, ReactNode, ReactNode];
+
+function AdmissionChanges({
+  before,
+  after,
+  items,
+  groups,
+}: {
+  readonly before: Sheet;
+  readonly after: Sheet;
+  readonly items: readonly ItemLabel[];
+  readonly groups: readonly AdmissionGroupLabel[];
+}) {
+  const rows: ChangeRow[] = [];
+  const compare = (label: string, read: (sheet: Sheet) => string | number | null) => {
+    const a = read(before),
+      b = read(after);
+    if (a !== b) rows.push([label, a ?? 'Не назначена', b ?? 'Не назначена']);
+  };
+  compare('Масса, кг', (s) => s.identity.massKg);
+  compare('Утверждение массы', (s) =>
+    s.massReview.decision === 'APPROVED' ? 'Одобрена' : 'Ожидает мастера',
+  );
+  compare('Стартовые деньги', (s) => s.moneyReview.amountOrNull ?? 'Ожидают определения мастером');
+  compare('Текущие ОЗ', (s) => s.runtime.currentHp);
+  compare('Максимум ОЗ', (s) => s.runtime.maxHp);
+  for (const stat of STATS) {
+    const name = STAT_LABELS[stat];
+    compare(name + ' · правка мастера', (s) => s.stats.permanentGmAdjustments[stat]);
+    compare(name + ' · рюкзак', (s) => s.stats.backpackItemAdjustments[stat]);
+    compare(name + ' · для навыков', (s) => s.stats.skillStageStats[stat]);
+    compare(
+      name + ' · до ограничений',
+      (s) => s.stats.statProof.find((p) => p.statCode === stat)!.beforeLimits,
+    );
+    compare(name + ' · итог', (s) => s.stats.effectiveStats[stat]);
+  }
+  compare('Максимальная постоянная мудрость', (s) => s.trainingSlotLedger.maxPermanentWisdom);
+  compare('Выдано обучающих слотов', (s) => s.trainingSlotLedger.everIssued);
+  compare('Всего слотов навыков', (s) => s.skills.maxSlots);
+  compare('Занято слотов навыков', (s) => s.skills.usedSlots);
+  compare('Свободно слотов навыков', (s) => s.skills.remainingSlots);
+  const skills = (name: string, a: Sheet['skills']['entries'], b: Sheet['skills']['entries']) =>
+    compareEntries(
+      a,
+      b,
+      (skill) => skill.source + ':' + skill.skillKey,
+      (skill) => name + ' · ' + skill.label,
+      (skill) => `Бонус +${skill.bonus}, слотов ${skill.slotCost}`,
+    );
+  rows.push(...skills('Навык', before.skills.entries, after.skills.entries));
+  rows.push(
+    ...skills(
+      'Навык советника',
+      before.advisorOrNull?.skills ?? [],
+      after.advisorOrNull?.skills ?? [],
+    ),
+  );
+  compare(
+    'Грубость · постоянное приобретение',
+    (s) => s.permanentGrants.map((g) => `${g.bonusBefore} → ${g.bonusAfter}`).join(', ') || 'Нет',
+  );
+  compare('Имущество', (s) =>
+    s.inventoryReview.status === 'FINAL' ? 'Подтверждено' : 'Ожидает мастера',
+  );
+  compare('Неразрешённые позиции', (s) => s.inventoryReview.unresolvedSourceEntryIds.length);
+  rows.push(
+    ...compareEntries(
+      before.inventoryReview.entries,
+      after.inventoryReview.entries,
+      (entry) => entry.reviewItemId,
+      (entry) => 'Предмет · ' + itemName(entry.item, items),
+      (entry) => <ItemDescription entry={entry} items={items} />,
+      // Reissuing a receipt is not a change to the player's weapon.
+      ({ item, quantity, qualityLabel, weaponProfileOrNull }) => ({
+        item,
+        quantity,
+        qualityLabel,
+        weaponProfileOrNull,
+      }),
+    ),
+  );
+  if (!admissionJsonEqual(before.groupAssignmentOrNull, after.groupAssignmentOrNull)) {
+    rows.push([
+      'Группа',
+      <AdmissionGroupName assignment={before.groupAssignmentOrNull} groups={groups} />,
+      <AdmissionGroupName assignment={after.groupAssignmentOrNull} groups={groups} />,
+    ]);
+  }
+  compare('Локация', (s) => s.locationAssignmentOrNull?.location ?? null);
+  compare('Часть локации', (s) => s.locationAssignmentOrNull?.subLocationOrNull ?? null);
+  if (!rows.length) return null;
+  return (
+    <table aria-label="Что изменилось">
+      <thead>
+        <tr>
+          <th scope="col">Показатель</th>
+          <th scope="col">До</th>
+          <th scope="col">После</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map(([name, previous, current], index) => (
+          <tr key={index}>
+            <th scope="row">{name}</th>
+            <td>{previous}</td>
+            <td>{current}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
 export function AdmissionSheet({
   sheet,
   items,
@@ -352,19 +520,7 @@ export function AdmissionSheet({
       <ul>
         {s.inventoryReview.entries.map((entry, index) => (
           <li key={index}>
-            {itemName(entry.item, items)} × {entry.quantity}; качество: {entry.qualityLabel}. В
-            рюкзаке.
-            {entry.item.kind === 'CUSTOM_ITEM' ? (
-              <p>
-                {entry.item.description}
-                {entry.item.statBonusOrNull === null
-                  ? ''
-                  : `; ${STAT_LABELS[entry.item.statBonusOrNull.statCode]} +${entry.item.statBonusOrNull.positiveIntegerBonus}`}
-              </p>
-            ) : null}
-            {entry.weaponProfileOrNull === null ? null : (
-              <WeaponProfile profile={entry.weaponProfileOrNull} />
-            )}
+            <ItemDescription entry={entry} items={items} />
           </li>
         ))}
       </ul>
@@ -416,6 +572,7 @@ export function AdmissionDiff({
           <li key={index}>{blocker.message}</li>
         ))}
       </ul>
+      <AdmissionChanges before={d.beforeSheet} after={d.afterSheet} items={items} groups={groups} />
       <details>
         <summary>
           {d.reviewCopyIdOrNull === null
@@ -758,7 +915,7 @@ export function AdmissionGmFields({ formId, projection, onEdit }: Props): ReactE
       )}
       <p>
         {p.editable
-          ? 'Правки относятся только к кампанийной копии. Локальный источник неизменяем.'
+          ? 'Правки относятся только к кампанийной копии. Исходный лист неизменяем.'
           : 'Решение зафиксировано. Доступен просмотр.'}
       </p>
       {dirty ? (
@@ -781,8 +938,8 @@ export function AdmissionGmFields({ formId, projection, onEdit }: Props): ReactE
                 registryVersion: 'Версия реестра',
                 catalogVersion: 'Версия каталога',
                 builtAgainstTuple: 'Совместимость',
-                sourceUuid: 'UUID локального источника',
-                sourceSnapshotId: 'Снимок FINAL',
+                sourceUuid: 'UUID источника',
+                sourceSnapshotId: 'Снимок источника',
                 sourceChecksum: 'Контрольная сумма источника',
                 metadataRevision: 'Ревизия метаданных',
                 finalSnapshotVersion: 'Версия FINAL',
