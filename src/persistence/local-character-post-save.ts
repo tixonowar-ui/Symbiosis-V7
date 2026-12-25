@@ -822,8 +822,11 @@ export function updatePostSavePresentation(
 // carries the extra binding; existing PLAYER_LOCAL receipts remain unchanged.
 const finishedArchive = (scope: PostSaveScope): boolean =>
   scope.entityKind === 'COMPLETED_CAMPAIGN_COPY' && Object.hasOwn(scope.sourceBinding, 'archiveId');
-const ARCHIVE_EXPORT_PURPOSE = 'SYMBIOSIS_FINISHED_CHARACTER_EXPORT_V1';
-function archiveCommandBody(scope: PostSaveScope, command: Omit<StoredPostSaveCommand, 'effects'>) {
+export const ARCHIVE_EXPORT_PURPOSE = 'SYMBIOSIS_FINISHED_CHARACTER_EXPORT_V1';
+export function archiveCommandBody(
+  scope: PostSaveScope,
+  command: Omit<StoredPostSaveCommand, 'effects'>,
+) {
   const { commandId, receiptId, commandKind, request, receipt } = command;
   return { scope, commandId, receiptId, commandKind, request, receipt };
 }

@@ -14504,7 +14504,9 @@ export function connectProjection(
             (pending.input.kind !== 'READ' && message.view !== null) ||
             (message.view &&
               (message.view.sourceDeviceId !==
-                pending.source.projection['activeLocalOwnerIdOrNull'] ||
+                pending.source.projection[
+                  finishedExport(pending.source) ? 'hostDeviceId' : 'activeLocalOwnerIdOrNull'
+                ] ||
                 pending.input.kind !== 'READ' ||
                 !!pending.input.selection !== !!preview ||
                 (preview &&
@@ -17326,7 +17328,8 @@ export function connectProjection(
       HOST_OWNER_BIND_FINALS,
       ...GM_ONLY_WORKFLOW_IDS,
       POST_SAVE_COMMAND_IDS.EXPORT,
-    ];
+      'UI-CMD-IMPORT-SOURCE-PROVE',
+    ] satisfies WorkflowCommandId[];
     const gmResume: CampaignLocalContextResumeV3Message | null =
       gmLocalContextId === null
         ? null
@@ -17679,7 +17682,11 @@ export function connectProjection(
         terminal ||
         !lastSnapshot ||
         lastSnapshot.formId !== 'APP-010' ||
-        lastSnapshot.projection['ownerContext'] !== 'PLAYER_LOCAL' ||
+        (lastSnapshot.projection['ownerContext'] !== 'PLAYER_LOCAL' &&
+          (!finishedExport(lastSnapshot) ||
+            lastSnapshot.projection['gmLocalContextId'] !== gmLocalContextId ||
+            lastSnapshot.projection['hostDeviceId'] !== deviceId ||
+            (hostDelivery !== null && !keyedMenuMatches(lastSnapshot)))) ||
         socket?.readyState !== WebSocket.OPEN ||
         pendingSource !== null ||
         commandPending() ||
@@ -17720,7 +17727,7 @@ export function connectProjection(
                 protocolVersion: 1,
                 commandKind: 'workflow-command',
                 workflowCommandId: 'UI-CMD-IMPORT-SOURCE-PROVE',
-                role: 'player',
+                role: finishedExport(source) ? 'gm' : 'player',
                 commandId: id,
                 expectedRevisions: revisions,
                 payload: {

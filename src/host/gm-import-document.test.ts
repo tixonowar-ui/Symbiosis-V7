@@ -4,6 +4,7 @@ import type {
   AdmissionMechanicalSheetV1,
   AdmissionReviewDraft,
 } from '@shared/campaign-admission.js';
+import { completeAdmissionReviewInputs } from '@shared/campaign-admission-codec.js';
 import { GM_IMPORT_CHECK_KEYS, gmImportReportValue } from '@shared/gm-import-report.js';
 import type { JsonObject } from '@shared/wire-protocol.js';
 import {
@@ -22,9 +23,15 @@ import {
   deriveAdmissionSourceProperties,
   initialAdmissionInventoryReview,
 } from './campaign-admission-inventory.js';
-import { deriveAdmissionFullCopyDiff } from './campaign-admission-proposal.js';
+import { archivedStartingSkills } from './campaign-admission-mechanics.js';
+import {
+  deriveAdmissionFullCopyDiff,
+  deriveImportedFullCopyDiff,
+} from './campaign-admission-proposal.js';
+import { initialInputs } from './campaign-admission-review.js';
 import {
   admissionStagedWeaponDecision,
+  admissionUnresolvedWeapons,
   deriveAdmissionWeaponResolution,
 } from './campaign-admission-weapon.js';
 import { commitCreationFinalization } from './creation-finalization.js';
@@ -299,6 +306,184 @@ function completedFile(
     body['mechanicsSnapshot'] = createCompletedCampaignMechanicsSnapshot(local, sheet, baseline);
   });
 }
+
+/** Pure admission boundary. The real archive proof is checked separately by the host. */
+function archivedReview(sheet: AdmissionMechanicalSheetV1) {
+  const text = completedFile(sheet) + '\n';
+  const exportDocument = JSON.parse(text) as JsonObject;
+  const descriptor = {
+    ...source.candidate.descriptor,
+    sourceUuid: exportDocument['sourceUuid'] as string,
+    sourceSnapshotId: exportDocument['sourceSnapshotId'] as string,
+    sourceChecksum: (exportDocument['provenance'] as JsonObject)['sourceChecksum'] as string,
+    exportChecksum: exportDocument['checksum'] as string,
+    exportBytesSha256: postSaveSha256(text),
+  };
+  const archived = {
+    candidate: { descriptor, exportDocument },
+    checkpoint: source.checkpoint,
+    completedSheet: sheet,
+  };
+  const properties = deriveAdmissionSourceProperties(archived);
+  const identities = properties.map(({ sourceEntryId }) => ({
+    reviewItemId: randomUUID(),
+    sourceEntryIdOrNull: sourceEntryId,
+  }));
+  const inputs = initialInputs(archived, identities);
+  const draft = completeAdmissionReviewInputs({
+    ...inputs,
+    groupAssignmentOrNull: { kind: 'START' },
+    locationAssignmentOrNull: { location: 'Пристань', subLocationOrNull: null },
+  });
+  const campaignCharacterIdOrNull = randomUUID();
+  const publish = (next: AdmissionReviewDraft) =>
+    deriveImportedFullCopyDiff(
+      { source: archived, campaignCharacterIdOrNull, identities, decisions: [], draft: next },
+      baseline,
+      canonicalFiveStartingPositionsCatalog(),
+    );
+  return { archived, properties, identities, inputs, draft, publish };
+}
+
+describe('admission from a completed campaign sheet', () => {
+  it('keeps the approved source separate from new decisions, addresses and assignments', () => {
+    const sheet = approvedSheet(source);
+    const saved = structuredClone(sheet);
+    const { archived, properties, identities, inputs, draft, publish } = archivedReview(sheet);
+    expect(deriveAdmissionSourceProperties(archived)).toEqual(properties);
+    expect(properties).toHaveLength(2);
+    expect(inputs).toMatchObject({
+      statAdjustments: sheet.stats.permanentGmAdjustments,
+      massReview: { massKg: sheet.identity.massKg, decision: 'PENDING_MASTER_APPROVAL' },
+      moneyReview: { status: 'PENDING', amountOrNull: null },
+      inventoryReview: {
+        status: 'PENDING',
+        unresolvedSourceEntryIds: properties.map((p) => p.sourceEntryId),
+      },
+      weaponDecisionRefs: [],
+      groupAssignmentOrNull: null,
+      locationAssignmentOrNull: null,
+    });
+    expect(admissionUnresolvedWeapons(properties, inputs.inventoryReview, [])).toEqual({
+      requestIds: [],
+      reviewItemIds: [],
+    });
+    const prior = deriveAdmissionSourceProperties(source).find(
+      (p) => p.weaponRequestOrNull !== null,
+    )!;
+    expect(() =>
+      deriveAdmissionWeaponResolution(
+        archived,
+        canonicalWeaponProfileCatalog(),
+        identities,
+        inputs,
+        {
+          weaponReviewInput: { kind: 'VALIDATED_REQUEST', ...prior.weaponRequestOrNull! },
+          decision: 'APPROVE',
+          overrideProfileOrNull: null,
+          reasonOrNull: null,
+        },
+      ),
+    ).toThrow(/unknown or changed validated source request/);
+    const pending = publish(draft);
+    expect(pending.sourceUuid).toBe(archived.candidate.descriptor.sourceUuid);
+    expect(pending.sourceSnapshotChecksum).toBe(archived.candidate.descriptor.sourceChecksum);
+    expect(pending.blockers.map((b) => b.kind)).toContain('MASS_PENDING');
+    expect(pending.beforeSheet).toEqual({
+      ...sheet,
+      inventoryReview: {
+        ...sheet.inventoryReview,
+        entries: sheet.inventoryReview.entries.map((entry, i) => ({
+          ...entry,
+          ...identities[i],
+          weaponDecisionReceiptIdOrNull: null,
+        })),
+      },
+      groupAssignmentOrNull: null,
+      locationAssignmentOrNull: null,
+    });
+    const retained = publish({
+      ...draft,
+      massReview: sheet.massReview,
+      moneyReview: sheet.moneyReview,
+      inventoryReview: { ...draft.inventoryReview, status: 'FINAL', unresolvedSourceEntryIds: [] },
+    });
+    expect(retained.blockers).toEqual([]);
+    expect(retained.changes.map((c) => c.section)).toEqual(['GROUP_LOCATION', 'GROUP_LOCATION']);
+    expect(retained.afterSheet.inventoryReview).toEqual(retained.beforeSheet.inventoryReview);
+    const changed = publish({
+      ...draft,
+      statAdjustments: { ...draft.statAdjustments, W: 0 },
+      massReview: sheet.massReview,
+      moneyReview: { status: 'FINAL', amountOrNull: 0 },
+      inventoryReview: { entries: [], status: 'FINAL', unresolvedSourceEntryIds: [] },
+    });
+    expect(changed.beforeSheet).toEqual(pending.beforeSheet);
+    expect(changed.afterSheet.trainingSlotLedger).toEqual(sheet.trainingSlotLedger);
+    expect(changed.afterSheet.stats.backpackItemAdjustments.S).toBe(0);
+    expect(changed.afterSheet.stats.permanentGmAdjustments.S).toBe(1);
+    expect(changed.changes).toContainEqual({
+      section: 'MONEY',
+      fieldPath: '/moneyReview/amountOrNull',
+      beforeValue: 42,
+      afterValue: 0,
+    });
+    const wire = JSON.stringify([inputs, pending, retained, changed]);
+    expect(wire).not.toContain('Лагерь');
+    for (const entry of sheet.inventoryReview.entries)
+      for (const id of [
+        entry.reviewItemId,
+        entry.sourceEntryIdOrNull,
+        entry.weaponDecisionReceiptIdOrNull,
+      ])
+        if (id !== null) expect(wire).not.toContain(id);
+    expect(sheet).toEqual(saved);
+  });
+
+  it('keeps a zero balance and no property, and rejects a missing or misbound archive sheet', () => {
+    const sheet = approvedSheet(source, true);
+    const { archived, properties, identities, draft, publish } = archivedReview(sheet);
+    expect(properties).toEqual([]);
+    expect(publish(draft).beforeSheet).toMatchObject({
+      moneyReview: { status: 'FINAL', amountOrNull: 0 },
+      inventoryReview: { status: 'FINAL', entries: [], unresolvedSourceEntryIds: [] },
+    });
+    expect(() => initialInputs({ ...source, candidate: archived.candidate }, identities)).toThrow(
+      /completed source sheet/,
+    );
+    expect(() => initialInputs({ ...source, completedSheet: sheet }, identities)).toThrow(
+      /completed source sheet/,
+    );
+    const alteredReview = archivedReview({
+      ...sheet,
+      runtime: {
+        ...sheet.runtime,
+        maxHp: sheet.runtime.maxHp + 1,
+        currentHp: sheet.runtime.currentHp + 1,
+      },
+    });
+    expect(() => alteredReview.publish(alteredReview.draft)).toThrow(/archived mechanics/);
+  });
+
+  it('recovers the paid GROSS selection without charging for the permanent grant', () => {
+    const gross = {
+      skillKey: 'GROSS',
+      source: 'SELECTED' as const,
+      label: baseline.skillCatalog.skillLabels.find((s) => s.skillId === 'GROSS')!.skillLabel,
+      bonus: 4,
+      slotCost: 1,
+    };
+    expect(archivedStartingSkills([gross]).entries).toEqual([
+      { skillKey: 'GROSS', targetBonus: 1 },
+    ]);
+    expect(
+      archivedStartingSkills([{ ...gross, source: 'SYMBIONT_PERMANENT', slotCost: 0 }]).entries,
+    ).toEqual([]);
+    expect(() => archivedStartingSkills([{ ...gross, bonus: 6, slotCost: 6 }])).toThrow(
+      /archived skill cost/,
+    );
+  });
+});
 
 interface PropertyFixture {
   armorBundle: { qualityRecommendation: { rawFace: number; label: string } };

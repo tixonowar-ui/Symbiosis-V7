@@ -592,6 +592,42 @@ describe('post-save controls and exact browser download', () => {
     expect(onExport).toHaveBeenCalledOnce();
     expect(onVariant).not.toHaveBeenCalled();
   });
+  it('scopes the GM confirmation panel to a real archive visit with a negotiated action', () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    mountedClients.push({ container, root });
+    const present = (real: boolean, enabled: boolean) =>
+      act(() =>
+        root.render(
+          <PostSaveFields
+            formId="APP-010"
+            projection={{
+              ownerContext: 'GM_ARCHIVE_EXPORT',
+              sourceKind: 'COMPLETED_CAMPAIGN_COPY',
+              postSaveScopeId: 'scope',
+              ...(real ? { archiveId: 'archive' } : {}),
+              provenance: {},
+              metadata: { name: 'Архив' },
+            }}
+            availableActionKeys={enabled ? ['APP-010::CTA::006'] : []}
+            onMetadata={vi.fn()}
+            onVariant={vi.fn()}
+            onExport={vi.fn()}
+            onSelectLibrary={vi.fn()}
+            onSourceConfirmation={vi.fn()}
+          />,
+        ),
+      );
+    const panel = () => container.querySelector('[aria-label="Подтверждение источника"]');
+    present(false, true);
+    expect(panel()).toBeNull();
+    present(true, true);
+    expect(panel()).not.toBeNull();
+    expect(container.querySelector('[data-atlas-action-key="APP-010::CTA::006"]')).toBeNull();
+    present(true, false);
+    expect(panel()).toBeNull();
+  });
   it('downloads the exact UTF-8 bytes without requiring secure-context crypto or reserializing JSON', async () => {
     const createObjectURL = vi.fn((_blob: Blob) => 'blob:export'),
       revokeObjectURL = vi.fn();

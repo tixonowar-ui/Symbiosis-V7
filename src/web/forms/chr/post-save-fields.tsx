@@ -451,7 +451,13 @@ export function MetadataFields({
     </section>
   );
 }
-function ImportConfirmation({ send }: { readonly send: SourceConfirmationAction }): ReactElement {
+function ImportConfirmation({
+  send,
+  archive,
+}: {
+  readonly send: SourceConfirmationAction;
+  readonly archive: boolean;
+}): ReactElement {
   const [view, setView] = useState<ImportSourceView | null>(null);
   const [selected, setSelected] = useState('');
   const [address, setAddress] = useState('');
@@ -637,9 +643,11 @@ function ImportConfirmation({ send }: { readonly send: SourceConfirmationAction 
                       <dd>{preview.challengeSignature}</dd>
                     </dl>
                     <p>
-                      Этому хосту будет передана закрытая история создания выбранной версии для
-                      проверки. Она может содержать прежние имена и портреты. Исходный файл
-                      останется без изменений.
+                      {archive
+                        ? 'Этому хосту будут переданы подтверждение завершения кампании и закрытая история создания и изменений выбранной копии.'
+                        : 'Этому хосту будет передана закрытая история создания выбранной версии для проверки.'}{' '}
+                      Она может содержать прежние имена и портреты. Исходный файл останется без
+                      изменений.
                     </p>
                     <label>
                       <input
@@ -651,6 +659,7 @@ function ImportConfirmation({ send }: { readonly send: SourceConfirmationAction 
                     </label>
                     <button
                       type="button"
+                      data-atlas-action-key="APP-010::CTA::006"
                       disabled={!confirmed}
                       onClick={() => void submit({ kind: 'PROVE', preview })}
                     >
@@ -868,7 +877,8 @@ export function PostSaveFields({
         <SavedVersionFacts projection={p} />
       </>
     );
-  if (formId === 'APP-010')
+  if (formId === 'APP-010') {
+    const archive = p['ownerContext'] === 'GM_ARCHIVE_EXPORT' && typeof p['archiveId'] === 'string';
     return (
       <section aria-label="Вариант и экспорт">
         <h2>{text(object(p['metadata'])['name'])}</h2>
@@ -900,10 +910,15 @@ export function PostSaveFields({
         ) : null}
         {actions.includes('APP-010::CTA::006') &&
         onSourceConfirmation &&
-        p['ownerContext'] === 'PLAYER_LOCAL' ? (
-          <ImportConfirmation key={text(p['postSaveScopeId'])} send={onSourceConfirmation} />
+        (p['ownerContext'] === 'PLAYER_LOCAL' || archive) ? (
+          <ImportConfirmation
+            key={text(p['postSaveScopeId'])}
+            send={onSourceConfirmation}
+            archive={archive}
+          />
         ) : null}
       </section>
     );
+  }
   return null;
 }

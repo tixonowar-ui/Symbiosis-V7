@@ -40,6 +40,31 @@ function fail(detail: string): never {
 export function deriveAdmissionSourceProperties(
   source: ValidatedFinalAdmissionReviewSource,
 ): readonly AdmissionSourceProperty[] {
+  const id = (kind: 'ARMOR' | 'WEAPON' | 'POSITION' | 'ARCHIVE', sourceKey: string): string =>
+    postSaveSha256(
+      canonicalPostSaveJson({
+        sourceUuid: source.candidate.descriptor.sourceUuid,
+        sourceSnapshotId: source.candidate.descriptor.sourceSnapshotId,
+        kind,
+        sourceKey,
+      }),
+    );
+  // The signed order distinguishes identical stacks. Prior item IDs and decisions belong
+  // to the old campaign, and an approved profile is no longer a pending weapon request.
+  if (source.completedSheet !== undefined)
+    return Object.freeze(
+      source.completedSheet.inventoryReview.entries.map(
+        ({ item, quantity, qualityLabel, weaponProfileOrNull }, index) =>
+          Object.freeze({
+            sourceEntryId: id('ARCHIVE', String(index)),
+            item,
+            quantity,
+            qualityLabel,
+            weaponProfileOrNull,
+            weaponRequestOrNull: null,
+          }),
+      ),
+    );
   const checkpoint = source.checkpoint;
   collectStartingPropertyReceiptRefs(checkpoint);
   const armor = checkpoint.armorBundleStage?.qualityRollRecordOrNull;
@@ -56,15 +81,6 @@ export function deriveAdmissionSourceProperties(
     positionsStage == null
   )
     fail('complete verified FINAL starting property is required');
-  const id = (kind: 'ARMOR' | 'WEAPON' | 'POSITION', sourceKey: string): string =>
-    postSaveSha256(
-      canonicalPostSaveJson({
-        sourceUuid: source.candidate.descriptor.sourceUuid,
-        sourceSnapshotId: source.candidate.descriptor.sourceSnapshotId,
-        kind,
-        sourceKey,
-      }),
-    );
   const entries: AdmissionSourceProperty[] = armor.armorPieces.map((piece, index) =>
     Object.freeze({
       sourceEntryId: id('ARMOR', String(index)),

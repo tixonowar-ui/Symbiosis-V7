@@ -552,7 +552,8 @@ export function createCampaignCreationRuntime(d: Dependencies) {
               id === 'UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW' ||
               id === HOST_OWNER_PROFILE_CREATE ||
               id === 'UI-CMD-CHAR-IMPORT-COMMIT' ||
-              (id === 'UI-CMD-CHAR-EXPORT' && d.maxWitnessBytes !== undefined) ||
+              ((id === 'UI-CMD-CHAR-EXPORT' || id === 'UI-CMD-IMPORT-SOURCE-PROVE') &&
+                d.maxWitnessBytes !== undefined) ||
               id === 'UI-CMD-CAMPAIGN-FINISH' ||
               id === 'UI-CMD-IMPORT-OWNER-OFFER' ||
               id === 'UI-CMD-IMPORT-OWNER-REVOKE' ||
@@ -1357,6 +1358,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
     negotiate,
     isBrowsing: archive.isBrowsing,
     recoverArchive: archive.recover,
+    activeArchiveSource: archive.activeSource,
     resetArchive: archive.reset,
     snapshot,
     receipt(c: CampaignConnection, id: string) {

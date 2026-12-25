@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { AdmissionMechanicalSheetV1 } from '@shared/campaign-admission.js';
 import type { JsonObject } from '@shared/wire-protocol.js';
 import type { PostSaveMetadata } from '@shared/local-character-post-save.js';
 import {
@@ -51,6 +52,8 @@ export interface ValidatedFinalAdmissionCandidate {
 export interface ValidatedFinalAdmissionReviewSource {
   readonly candidate: ValidatedFinalAdmissionCandidate;
   readonly checkpoint: DurableCreationWizardCheckpoint;
+  /** Only a verified archive supplies this sheet. The checkpoint remains the original creation. */
+  readonly completedSheet?: AdmissionMechanicalSheetV1;
 }
 export interface PreparedOwnedFinalAdmissionCandidate extends ValidatedFinalAdmissionCandidate {
   /** Private Node-to-Node evidence: never a projection, readback, or diagnostic payload. */

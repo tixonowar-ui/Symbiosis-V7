@@ -27,8 +27,14 @@ import {
   createGmImportStore,
   acceptImportProof,
   decideImportOwner,
+  readImportChallenge,
   readImportRecipient,
 } from '../../src/persistence/gm-character-import.js';
+import {
+  pendingImportSourceRequest,
+  readImportSource,
+  sendImportSource,
+} from '../../src/host/import-source-peer.js';
 import {
   prepareImportProof,
   createImportSourceChallenge,
@@ -1271,62 +1277,14 @@ async function prepareFinalForImport(
     randomUUID,
   );
   const { documentText, descriptor } = selectedSourceExport(d, head, exportCommandId);
-  const { db, campaignId, gmLocalContextId } = h,
-    ownerDeviceId = loadDeviceId(db);
-  const { masterProfileId, masterAuthorityRevision } = readLocalGmProfile(db, ownerDeviceId)!;
-  const { revisions } = readCampaignCreationCursor(db, gmLocalContextId);
-  const store = createGmImportStore(
-    db,
-    () => ({
-      ownerDeviceId,
-      campaignId,
-      gmLocalContextId,
-      masterProfileId,
-      masterAuthorityRevision,
-      revisions,
-      parentEntryIdOrNull,
-    }),
-    () => new Date().toISOString(),
-  );
-  const panel = store.openPanel(randomUUID())!,
-    picker = store.beginImport(randomUUID(), panel.revision)!;
-  const documentChecksum = descriptor.exportChecksum;
-  const { candidateId } = store.commit(
-    {
-      origin: picker.origin!,
-      commandId: randomUUID(),
-      // The confirmed picker is followed by FILE and the CHR-044 review.
-      expectedRevisions: {
-        ...revisions,
-        projectionRevision: revisions.projectionRevision + picker.revision + 2,
-      },
-      sourceUuid,
-      documentChecksum,
-      documentText,
-    },
-    () => ({ sourceUuid, documentChecksum }),
-    picker.revision,
-  );
-  const challenge = createImportSourceChallenge(
-    db,
-    campaignId,
-    candidateId,
+  const { db, campaignId } = h;
+  const { candidateId, challenge, store, manage } = challengeExport(
+    h,
+    parentEntryIdOrNull,
+    author.db,
+    sourceUuid,
     documentText,
-    importHostPeer(author.db),
-  );
-  const manage = (revision: number, body: unknown) => ({
-    commandId: randomUUID(),
-    candidateId,
-    revision,
-    expectedRevisions: revisions,
-    requestSha256: postSaveSha256(canonicalPostSaveJson(body)),
-  });
-  store.manage(
-    manage(0, challenge),
-    () => ({ kind: 'CHALLENGE', challenge }),
-    () => {
-      throw new Error('proof missing');
-    },
+    descriptor.exportChecksum,
   );
   const proof = prepareImportProof(
     d,
@@ -1354,6 +1312,72 @@ async function prepareFinalForImport(
     offer: (address: ImportRecipientAddress, revision: 2 | 4) =>
       store.manage(manage(revision, address), () => ({ kind: 'OFFER', address }), verify),
   };
+}
+function challengeExport(
+  h: Awaited<ReturnType<typeof host>>,
+  parentEntryIdOrNull: string,
+  source: Database.Database,
+  sourceUuid: string,
+  documentText: string,
+  documentChecksum: string,
+) {
+  const { db, campaignId, gmLocalContextId } = h,
+    ownerDeviceId = loadDeviceId(db);
+  const { masterProfileId, masterAuthorityRevision } = readLocalGmProfile(db, ownerDeviceId)!;
+  const { revisions } = readCampaignCreationCursor(db, gmLocalContextId);
+  const store = createGmImportStore(
+    db,
+    () => ({
+      ownerDeviceId,
+      campaignId,
+      gmLocalContextId,
+      masterProfileId,
+      masterAuthorityRevision,
+      revisions,
+      parentEntryIdOrNull,
+    }),
+    () => new Date().toISOString(),
+  );
+  const panel = store.openPanel(randomUUID())!,
+    picker = store.beginImport(randomUUID(), panel.revision)!;
+  const { candidateId } = store.commit(
+    {
+      origin: picker.origin!,
+      commandId: randomUUID(),
+      // The confirmed picker is followed by FILE and the CHR-044 review.
+      expectedRevisions: {
+        ...revisions,
+        projectionRevision: revisions.projectionRevision + picker.revision + 2,
+      },
+      sourceUuid,
+      documentChecksum,
+      documentText,
+    },
+    () => ({ sourceUuid, documentChecksum }),
+    picker.revision,
+  );
+  const challenge = createImportSourceChallenge(
+    db,
+    campaignId,
+    candidateId,
+    documentText,
+    importHostPeer(source),
+  );
+  const manage = (revision: number, body: unknown) => ({
+    commandId: randomUUID(),
+    candidateId,
+    revision,
+    expectedRevisions: revisions,
+    requestSha256: postSaveSha256(canonicalPostSaveJson(body)),
+  });
+  store.manage(
+    manage(0, challenge),
+    () => ({ kind: 'CHALLENGE', challenge }),
+    () => {
+      throw new Error('proof missing');
+    },
+  );
+  return { candidateId, challenge, store, manage };
 }
 async function offerFinalToRegisteredPlayer(
   h: Awaited<ReturnType<typeof host>>,
@@ -4505,6 +4529,183 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
   };
 }
 
+/** The receiving campaign and the custodian have independent installations and journals.
+ * Reopen a copy of the signed archive so both fault injections leave the original intact. */
+async function checkArchiveConsent(
+  h: Awaited<ReturnType<typeof host>>,
+  snapshot: Buffer,
+  exportCommandId: string,
+  exportReceiptId: string,
+  copyId: string,
+  documentText: string,
+  checksum: string,
+) {
+  const open = (bytes: Buffer) => {
+    const database = new Database(bytes);
+    configurePersistenceDatabase(database);
+    cleaners.push(() => {
+      if (database.open) database.close();
+      return Promise.resolve();
+    });
+    const gm = gmClient({ ...h, db: database });
+    gm.archiveAllowed.mockReturnValue(true);
+    gm.c.executableReview = [
+      ...(gm.c.executableReview ?? []),
+      'UI-CMD-CHAR-EXPORT',
+      'UI-CMD-IMPORT-SOURCE-PROVE',
+    ];
+    expect(gm.campaign.recoverArchive(gm.c, [exportCommandId], randomUUID())).not.toBeNull();
+    const current = () => gm.campaign.activeArchiveSource(gm.c);
+    const local: LocalPostSaveDependencies = {
+      database,
+      baseline,
+      symbiontCatalog: player.setup.catalog,
+      loadCheckpoint: () => {
+        throw new Error('Custodian has no local FINAL');
+      },
+      resumeForm: () => {
+        throw new Error('Custodian has no wizard');
+      },
+    };
+    const peer = {
+      local,
+      config,
+      archive: current().dependencies,
+      active: () => current().head,
+      targetLocalOwnerId: null,
+      signal: new AbortController().signal,
+    };
+    return { database, gm, peer };
+  };
+  const receiver = await host();
+  const { database, peer } = open(snapshot);
+  const { campaignId, port } = receiver;
+  const { candidateId, challenge } = challengeExport(
+    receiver,
+    randomUUID(),
+    database,
+    copyId,
+    documentText,
+    checksum,
+  );
+  const link = () => readImportChallenge(receiver.db, campaignId, candidateId);
+  const postSaveScopeId = peer.active().scope.scopeId;
+  const expectedRevisions = postSaveRevisions(peer.active());
+  const selection = {
+    address: campaignQrPayload('127.0.0.1', port, campaignId),
+    hostFingerprint: importHostPeer(receiver.db).keyFingerprintSha256,
+    candidateId,
+    exportCommandId,
+    exportReceiptId,
+  };
+  const { preview } = await readImportSource(peer, postSaveScopeId, expectedRevisions, selection);
+  expect(preview?.challengeId).toBe(challenge.challengeId);
+  const commandId = randomUUID();
+  const request = {
+    messageType: 'command.request',
+    protocolVersion: 1,
+    commandKind: 'workflow-command',
+    workflowCommandId: 'UI-CMD-IMPORT-SOURCE-PROVE',
+    role: 'gm',
+    commandId,
+    expectedRevisions,
+    payload: { confirmed: true, postSaveScopeId, preview: { ...preview! } },
+  } as const;
+  const pristine = database.serialize();
+  await expect(sendImportSource(peer, { ...request, role: 'player' })).rejects.toThrow();
+  await expect(
+    sendImportSource({ ...peer, targetLocalOwnerId: randomUUID() }, request),
+  ).rejects.toThrow();
+  await expect(
+    sendImportSource(peer, {
+      ...request,
+      payload: { ...request.payload, confirmed: false },
+    }),
+  ).rejects.toThrow();
+  expect(database.serialize().equals(pristine)).toBe(true);
+  expect(link().accepting).toBe(true);
+  // Damage before the first transfer must not create even a pending consent.
+  const damagedSource = open(pristine);
+  const changed = canonicalPostSaveJson({ commandId: exportCommandId, receiptId: randomUUID() });
+  expect(
+    damagedSource.database
+      .prepare(
+        'UPDATE local_character_post_save_command SET receipt_json=?, receipt_sha256=? WHERE command_id=?',
+      )
+      .run(changed, postSaveSha256(changed), exportCommandId).changes,
+  ).toBe(1);
+  const beforeRefusal = damagedSource.database.serialize();
+  const waiting = link();
+  await expect(sendImportSource(damagedSource.peer, request)).rejects.toThrow();
+  expect(damagedSource.database.serialize().equals(beforeRefusal)).toBe(true);
+  expect(link()).toEqual(waiting);
+  database.exec(`CREATE TRIGGER lose_archive_ack BEFORE INSERT ON local_character_post_save_command
+    WHEN NEW.command_kind='ARCHIVE_IMPORT_SOURCE_ACK'
+    BEGIN SELECT RAISE(ABORT,'lost archive ack'); END`);
+  await expect(sendImportSource(peer, request)).rejects.toThrow('lost archive ack');
+  database.exec('DROP TRIGGER lose_archive_ack');
+  const accepted = link();
+  expect(accepted.accepting).toBe(false);
+  expect(accepted.acceptedCommandIdOrNull).not.toBe(commandId);
+  const restored = open(database.serialize());
+  const db = restored.database;
+  expect(pendingImportSourceRequest(restored.peer, request)).toBe(true);
+  const retry = () => sendImportSource(restored.peer, request);
+  const receipt = await retry();
+  expect(receipt.replayed).toBe(true);
+  expect(pendingImportSourceRequest(restored.peer, request)).toBe(false);
+  const keys = db
+    .prepare('SELECT command_id, receipt_id FROM local_character_post_save_command')
+    .all();
+  expect(keys).toHaveLength(3);
+  expect(JSON.stringify(keys)).not.toContain(receipt.receipt.receiptId);
+  expect(db.prepare('SELECT 1 FROM import_source_consent').get()).toBeUndefined();
+  const completed = db.serialize();
+  expect(await retry()).toEqual(receipt);
+  expect(link()).toEqual(accepted);
+  restored.gm.archiveAllowed.mockReturnValueOnce(false);
+  await expect(retry()).rejects.toThrow();
+  await expect(
+    sendImportSource(restored.peer, {
+      ...request,
+      payload: { ...request.payload, preview: { ...preview!, exportReceiptId: randomUUID() } },
+    }),
+  ).rejects.toThrow();
+  expect(db.serialize().equals(completed)).toBe(true);
+  const rejectDamaged = async () => {
+    const damaged = db.serialize();
+    await expect(retry()).rejects.toThrow();
+    expect(db.serialize().equals(damaged)).toBe(true);
+    expect(link()).toEqual(accepted);
+  };
+  db.exec('SAVEPOINT missing_edit');
+  expect(
+    db
+      .prepare(
+        `DELETE FROM master_admission_event WHERE sequence=(
+       SELECT sequence FROM master_admission_event WHERE campaign_id=?
+       AND json_extract(record_json,'$.operation.operation.kind')='EDIT' LIMIT 1
+     ) AND campaign_id=?`,
+      )
+      .run(h.campaignId, h.campaignId).changes,
+  ).toBe(1);
+  await rejectDamaged();
+  db.exec('ROLLBACK TO missing_edit; RELEASE missing_edit');
+  for (const id of [commandId, exportCommandId]) {
+    db.exec('SAVEPOINT corrupt_receipt');
+    const receiptJson = canonicalPostSaveJson({ commandId: id, receiptId: randomUUID() });
+    expect(
+      db
+        .prepare(
+          'UPDATE local_character_post_save_command SET receipt_json=?, receipt_sha256=? WHERE command_id=?',
+        )
+        .run(receiptJson, postSaveSha256(receiptJson), id).changes,
+    ).toBe(1);
+    await rejectDamaged();
+    db.exec('ROLLBACK TO corrupt_receipt; RELEASE corrupt_receipt');
+  }
+}
+
 /** Both admission paths must export through the same offline MENU and GM command handler. */
 async function checkFinishedExport(
   h: Awaited<ReturnType<typeof host>>,
@@ -4767,6 +4968,18 @@ async function checkFinishedExport(
     db.prepare('SELECT command_id, receipt_id FROM local_character_post_save_command').all(),
   ).toEqual([{ command_id: request.commandId, receipt_id: result.receipt.receiptId }]);
   expect(unchanged()).toEqual(saved);
+  if (Object.hasOwn(JSON.parse(copy.payload_json) as JsonObject, 'ownerProvenance')) {
+    await checkArchiveConsent(
+      h,
+      committed,
+      request.commandId,
+      result.receipt.receiptId,
+      copyId,
+      text,
+      file.checksum,
+    );
+    expect(db.serialize().equals(committed)).toBe(true);
+  }
   gm.archiveAllowed.mockReturnValueOnce(false);
   await noWrite(request, 'command.refusal');
   // A recomputed storage digest cannot authorize a different download on replay.

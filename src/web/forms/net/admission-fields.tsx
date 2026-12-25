@@ -417,7 +417,11 @@ export function AdmissionDiff({
         ))}
       </ul>
       <details>
-        <summary>До — неизменяемый локальный лист</summary>
+        <summary>
+          {d.reviewCopyIdOrNull === null
+            ? 'До — исходный лист из файла'
+            : 'До — неизменяемый локальный лист'}
+        </summary>
         <AdmissionSheet sheet={d.beforeSheet} items={items} groups={groups} />
       </details>
       <details open>

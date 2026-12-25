@@ -205,6 +205,7 @@ describe('strict post-save projections CHR-026/039/040 and APP-009/010', () => {
       expectedPostSaveActions('APP-010', decoded.value, [
         'UI-CMD-CHAR-VARIANT-CREATE',
         'UI-CMD-CHAR-EXPORT',
+        'UI-CMD-IMPORT-SOURCE-PROVE',
       ]),
     ).toEqual(['APP-010::CTA::005']);
     expect(() => postSavePayload('APP-010', decoded.value, 'VARIANT_CREATE')).toThrow();
@@ -421,6 +422,16 @@ describe('post-save terminal proof', () => {
       'APP-010::CTA::003',
       'APP-010::CTA::005',
     ]);
+    expect(
+      expectedPostSaveActions('APP-010', decoded.value, ['UI-CMD-IMPORT-SOURCE-PROVE']),
+    ).toEqual([]);
+    expect(
+      expectedPostSaveActions('APP-010', decoded.value, [
+        'UI-CMD-CHAR-EXPORT',
+        'UI-CMD-CHAR-VARIANT-CREATE',
+        'UI-CMD-IMPORT-SOURCE-PROVE',
+      ]),
+    ).toEqual(['APP-010::CTA::003', 'APP-010::CTA::005', 'APP-010::CTA::006']);
     expect(postSaveDestinationMatches(target, download(bytes), preview)).toBe(true);
     const afterMenuChange = (counter: number) => ({
       ...target,

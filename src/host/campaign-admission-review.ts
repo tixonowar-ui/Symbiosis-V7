@@ -23,6 +23,7 @@ import {
 } from './campaign-admission-inventory.js';
 import {
   admissionSourceMechanicsInput,
+  archivedStartingSkills,
   deriveAdmissionMechanicalCores,
 } from './campaign-admission-mechanics.js';
 import {
@@ -44,15 +45,22 @@ export function initialInputs(
   identities: readonly AdmissionReviewItemIdentity[],
 ): AdmissionReviewInputs {
   const mechanics = admissionSourceMechanicsInput(source);
+  const completed = source.completedSheet;
   return {
-    statAdjustments: { S: 0, D: 0, M: 0, Z: 0, I: 0, W: 0, C: 0 },
-    startingSkills: {
-      entries: mechanics.learnedSkills
-        .filter((entry) => entry.source === 'SELECTED')
-        .map((entry) => ({ skillKey: entry.skillKey, targetBonus: entry.bonus })),
-    },
+    statAdjustments: completed
+      ? { ...completed.stats.permanentGmAdjustments }
+      : { S: 0, D: 0, M: 0, Z: 0, I: 0, W: 0, C: 0 },
+    startingSkills: completed
+      ? archivedStartingSkills(completed.skills.entries)
+      : {
+          entries: mechanics.learnedSkills
+            .filter((entry) => entry.source === 'SELECTED')
+            .map((entry) => ({ skillKey: entry.skillKey, targetBonus: entry.bonus })),
+        },
     massReview: {
-      massKg: source.checkpoint.finalizationStage!.finalMechanicsSnapshotOrNull!.identity.massKg,
+      massKg:
+        completed?.identity.massKg ??
+        source.checkpoint.finalizationStage!.finalMechanicsSnapshotOrNull!.identity.massKg,
       decision: 'PENDING_MASTER_APPROVAL',
     },
     inventoryReview: initialAdmissionInventoryReview(

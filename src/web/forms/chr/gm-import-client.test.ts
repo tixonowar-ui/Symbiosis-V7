@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { GM_IMPORT_CHECKS } from '@shared/gm-import-report.js';
-import { GM_LINK_COMMANDS } from '@shared/gm-import.js';
+import { GM_LINK_COMMANDS, gmImportActions, gmImportProjectionValue } from '@shared/gm-import.js';
 import { reconnectFingerprint } from '@shared/reconnect-fingerprint.js';
 import type { CommandReceipt, JsonObject, RevisionVector } from '@shared/wire-protocol.js';
 import type { FormActionIntentV2Message } from '@shared/wire-v2-protocol.js';
@@ -197,6 +197,34 @@ describe('GM character import browser confirmation', () => {
       linkDestinationMatches(step(1, { ...challenge, source: host }), initial, ack, false, ask),
     ).toBe(false);
     const verified = { ...challenge, verified: true };
+    const archive = { sourceKind: 'COMPLETED_CAMPAIGN_COPY' };
+    const waiting = step(0, archive);
+    const pending = step(1, { ...archive, ...challenge });
+    const archiveRequest = linkRequest(waiting, key, source, uuid(40));
+    const archiveReceipt = acknowledgement(archiveRequest, 1);
+    for (const snapshot of [waiting, pending]) {
+      expect(gmImportActions(gmImportProjectionValue(snapshot.projection))).toEqual([
+        'CHR-045::CTA::003',
+        key,
+        'CHR-045::CTA::007',
+      ]);
+    }
+    expect(linkDestinationMatches(pending, waiting, archiveReceipt, false, archiveRequest)).toBe(
+      true,
+    );
+    expect(linkDestinationMatches(recorded, waiting, archiveReceipt, false, archiveRequest)).toBe(
+      false,
+    );
+    expect(() =>
+      gmImportProjectionValue(
+        step(1, { ...archive, ...challenge, recipients: [address] }).projection,
+      ),
+    ).toThrow();
+    const approved = step(2, { ...archive, ...verified, recipients: [address] }, offer);
+    expect(gmImportActions(gmImportProjectionValue(approved.projection))).toEqual([
+      'CHR-045::CTA::003',
+      offer,
+    ]);
     const ready = step(2, { ...verified, recipients: [address] }, offer);
     const send = linkRequest(ready, offer, address, uuid(28));
     const sent = acknowledgement(send, 3);

@@ -4,13 +4,15 @@ import { expect, test, type Browser, type Page, type WebSocketRoute } from '@pla
 import { GM_IMPORT_CHECK_KEYS, gmImportReportValue } from '../../src/shared/gm-import-report.js';
 import { wireCodecPrimitives } from '../../src/shared/wire-codec.js';
 import type { JsonObject } from '../../src/shared/wire-protocol.js';
-import { connectOrdinaryPlayer } from '../fixtures/local-seat-browser.js';
+import { admitToPausedLobby, connectOrdinaryPlayer } from '../fixtures/local-seat-browser.js';
 import {
   atlasControl,
   createNetworkCampaign,
   createNetworkCampaignFromMenu,
   loseFirstExportReply,
   networkForm,
+  openFinishFromPanel,
+  watchAdmissionWire,
 } from '../fixtures/network-admission-browser.js';
 import {
   createHostLocalBrowserScenario,
@@ -74,15 +76,217 @@ async function downloadFromAuthor(
   return { file, bytes, sourceDeviceId: source.deviceId };
 }
 
-async function publishImportedAdmission(master: Page, reply: { timeout: number }) {
+async function prepareSource(
+  browser: Browser,
+  resources: (() => Promise<unknown>)[],
+  finished: boolean,
+  watch?: (page: Page) => void,
+) {
+  if (!finished) {
+    const author = await createNetworkBrowserProcess(1);
+    resources.unshift(() => author.close());
+    const context = await browser.newContext();
+    resources.unshift(() => context.close());
+    const source = await context.newPage();
+    watch?.(source);
+    const { bytes, file } = await downloadFromAuthor(source, author);
+    return { author, source, bytes, file, archive: null };
+  }
+  // The keeper, original player and new campaign all have distinct installations.
+  const scenario = await createNetworkBrowserScenario(browser, 1);
+  resources.unshift(() => scenario.close());
+  const { gm: author, masterPage: source, player, playerPage } = scenario;
+  const timeout = { timeout: author.operationTimeoutMs };
+  const original = player.inspectOwnerBinding().originalsSha256;
+  const library = author.inspectOwnerBinding().originalsSha256;
+  const receipts: { commandId: string; receiptId: string }[] = [];
+  const approvals: JsonObject[] = [];
+  const location = 'Стоянка в завершённой кампании';
+  const review = watchAdmissionWire(source);
+  const proposals = watchAdmissionWire(playerPage);
+  watch?.(source);
+  for (const page of [source, playerPage]) page.setDefaultTimeout(timeout.timeout);
+  source.on('websocket', (socket) => {
+    if (new URL(socket.url()).pathname !== '/state') return;
+    socket.on('framereceived', ({ payload }) => {
+      const frame = JSON.parse(String(payload)) as JsonObject;
+      const receipt = frame['receipt'] as JsonObject | undefined;
+      const result = receipt?.['result'] as JsonObject | undefined;
+      if (receipt && result?.['variant'] === 'EXPORT')
+        receipts.push({
+          commandId: wireText(receipt, 'commandId'),
+          receiptId: wireText(receipt, 'receiptId'),
+        });
+    });
+    socket.on('framesent', ({ payload }) => {
+      const frame = JSON.parse(String(payload)) as JsonObject;
+      if (frame['workflowCommandId'] === 'UI-CMD-IMPORT-SOURCE-PROVE') approvals.push(frame);
+    });
+  });
+  await createNetworkCampaign(source, author.baseURL);
+  await connectOrdinaryPlayer(scenario);
+  await admitToPausedLobby(scenario, [location], review, proposals);
+  await atlasControl(source, 'NET-016::CTA::001').click();
+  await openFinishFromPanel(source);
+  await source.getByLabel('Пароль мастера', { exact: true }).fill('Network-test-master-secret');
+  await atlasControl(source, 'CMP-013::CTA::002').click();
+  await atlasControl(source, 'CMP-012::CTA::002').click();
+  await expect(atlasControl(source, 'APP-011::CTA::006')).toBeEnabled(timeout);
+  const saved = author.inspect();
+  expect(saved.copies).toMatchObject([
+    { lifecycle_state: 'ARCHIVED', source_uuid: player.sourceIds[0] },
+  ]);
+  const copyId = saved.copies[0]?.['campaign_character_id'];
+  if (typeof copyId !== 'string') throw new Error('Missing archived source copy');
+  const immutable = author.archiveFingerprints();
+  const archives = source.getByRole('combobox', { name: 'Архив кампании', exact: true });
+  await archives.selectOption({ index: 1 });
+  const archiveId = await archives.inputValue();
+  await atlasControl(source, 'APP-011::CTA::008').click();
+  await source.getByRole('combobox', { name: 'Копия персонажа', exact: true }).selectOption(copyId);
+  await atlasControl(source, 'CMP-012::CTA::001').click();
+  await expect(networkForm(source, 'APP-010')).toBeVisible(timeout);
+  const download = async () => {
+    const pending = source.waitForEvent('download', timeout);
+    await source
+      .getByRole('button', { name: 'Экспортировать версионированный файл', exact: true })
+      .click();
+    const path = await (await pending).path();
+    if (!path) throw new Error('Missing keeper download');
+    return readFile(path);
+  };
+  const bytes = await download();
+  const file = JSON.parse(bytes.toString('utf8')) as JsonObject;
+  expect(file).toMatchObject({
+    sourceKind: 'COMPLETED_CAMPAIGN_COPY',
+    ownerContext: 'GM_ARCHIVE_EXPORT',
+    sourceUuid: copyId,
+    mechanicsSnapshot: {
+      kind: 'COMPLETED_CAMPAIGN_COPY',
+      final: { moneyReview: { status: 'FINAL', amountOrNull: 42 } },
+    },
+  });
+  // Equal bytes do not identify a receipt. Exercise an explicit choice of the older one.
+  expect((await download()).equals(bytes)).toBe(true);
+  expect(receipts).toHaveLength(2);
+  expect(receipts[0]!.receiptId).not.toBe(receipts[1]!.receiptId);
+  expect(receipts[0]!.commandId).not.toBe(receipts[1]!.commandId);
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const archive = {
+    approvals,
+    selected: receipts[0]!,
+    privateMarkers: [
+      archiveId,
+      location,
+      player.sourceIds[0]!,
+      ...receipts.map((r) => r.receiptId),
+    ],
+    verifyUnchanged() {
+      expect(author.archiveFingerprints()).toEqual(immutable);
+      expect(author.inspectOwnerBinding().originalsSha256).toBe(library);
+      expect(player.inspectOwnerBinding().originalsSha256).toBe(original);
+      expect(createHash('sha256').update(bytes).digest('hex')).toBe(digest);
+    },
+  };
+  return { author, source, bytes, file, archive };
+}
+
+const privateEvidence = [
+  'canonicalWitnessText',
+  'privateKeyPkcs8Base64',
+  'previousStepSha256',
+  'unchangedSinceFinish',
+  'historySha256',
+  'copyPayloadSha256',
+  'exportSignature',
+];
+
+async function confirmSource(
+  prepared: Awaited<ReturnType<typeof prepareSource>>,
+  master: Page,
+  host: Awaited<ReturnType<typeof createNetworkBrowserProcess>>,
+  record: { candidateId: string; sourceUuid: string; fileSha256: string },
+) {
+  const { archive, source, file } = prepared;
+  const timeout = { timeout: host.operationTimeoutMs };
+  const field = (page: Page, label: string) => page.getByLabel(label, { exact: true });
+  const button = (label: string) => source.getByRole('button', { name: label, exact: true });
+  await expect(
+    master.getByText(
+      archive ? /Ожидается подтверждение хранителя архива/u : /Ожидается подтверждение автора/u,
+    ),
+  ).toBeVisible(timeout);
+  const receipts = field(source, 'Квитанция экспорта');
+  if (archive) {
+    expect(record.sourceUuid).toBe(file['sourceUuid']);
+    await expect(receipts.locator('option')).toHaveCount(3, timeout);
+    await receipts.selectOption(archive.selected.commandId);
+    await expect(receipts.locator('option:checked')).toContainText(archive.selected.receiptId);
+    await expect(source.getByText(record.fileSha256, { exact: true })).toBeVisible(timeout);
+  } else await receipts.selectOption({ index: 1 });
+  await field(source, 'Адрес хоста').fill(host.baseURL);
+  await field(source, 'Отпечаток хоста').fill(await field(master, 'Отпечаток хоста').inputValue());
+  await field(source, 'Кандидат').fill(record.candidateId);
+  await button('Запросить сведения о проверке').click();
+  await expect(source.getByText(host.deviceId, { exact: true })).toBeVisible(timeout);
+  const confirmation = button('Подтвердить историю экспорта');
+  if (archive) {
+    await expect(confirmation).toBeDisabled();
+    await expect(atlasControl(master, 'CHR-045::CTA::005')).toHaveCount(0);
+    await expect(master.getByRole('combobox', { name: 'Получатель', exact: true })).toHaveCount(0);
+    expect(archive.approvals).toEqual([]);
+    expect(host.inspect().copies).toEqual([]);
+    expect(host.inspectOwnerLink()).toMatchObject({
+      links: [
+        {
+          candidate_id: record.candidateId,
+          reserved_source_uuid: record.sourceUuid,
+          status: 'WAITING',
+          owner_claim_receipt_id: null,
+          campaign_character_id: null,
+        },
+      ],
+      offers: [],
+      controllers: [],
+    });
+  }
+  await field(source, 'Я сверил обе установки и разрешаю проверку этой версии').check();
+  await confirmation.click();
+  await expect(source.getByText(/История подтверждена\. Квитанция/u)).toBeVisible(timeout);
+  await expect(master.getByText(/История создания подтверждена/u)).toBeVisible(timeout);
+  if (archive) {
+    expect(archive.approvals).toMatchObject([
+      {
+        role: 'gm',
+        payload: {
+          confirmed: true,
+          preview: {
+            candidateId: record.candidateId,
+            exportCommandId: archive.selected.commandId,
+            exportReceiptId: archive.selected.receiptId,
+            hostDeviceId: host.deviceId,
+          },
+        },
+      },
+    ]);
+    archive.verifyUnchanged();
+  }
+}
+
+async function publishImportedAdmission(
+  master: Page,
+  reply: { timeout: number },
+  sheetName: string,
+  finished: boolean,
+) {
   const action = (page: Page, key: string) => atlasControl(page, key).click();
   const label = (page: Page, name: string) => page.getByLabel(name, { exact: true });
   const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
-  await button(master, 'Проверить лист — ' + name).click();
+  await button(master, 'Проверить лист — ' + sheetName).click();
   await action(master, 'NET-018::CTA::002');
   await label(master, 'Масса одобрена').check();
   await label(master, 'Деньги определены').check();
-  await label(master, 'Сумма стартовых денег').fill('42');
+  await label(master, 'Сумма стартовых денег').fill(finished ? '0' : '42');
   await label(master, 'Состав имущества подтверждён').check();
   const unresolved = button(master, 'Исходные неопределённые позиции разобраны');
   if (await unresolved.count()) await unresolved.click();
@@ -108,7 +312,24 @@ async function publishImportedAdmission(master: Page, reply: { timeout: number }
   await action(master, 'NET-021::CTA::005');
 }
 
-async function importAdmissionScenario(browser: Browser, accept: boolean) {
+async function checkArchiveDiff(owner: Page) {
+  const region = owner.getByRole('region', { name: 'Допуск импортированной копии' });
+  const before = region
+    .locator('details')
+    .filter({ has: owner.getByText('До — исходный лист из файла', { exact: true }) });
+  const after = region
+    .locator('details')
+    .filter({ has: owner.getByText('После — полный кампанийный лист', { exact: true }) });
+  await before.locator('summary').first().click();
+  const balance = 'h4:text-is("Стартовые деньги") + p';
+  await expect(before.locator(balance)).toBeVisible();
+  await expect(before.locator(balance)).toHaveText('42.');
+  await expect(after.locator(balance)).toHaveText('0.');
+  await expect(before).not.toContainText('Лагерь');
+  await expect(after).toContainText('Лагерь');
+}
+
+async function importAdmissionScenario(browser: Browser, accept: boolean, finished = false) {
   const resources: (() => Promise<unknown>)[] = [];
   let failure: unknown;
   const errors: string[] = [];
@@ -154,13 +375,11 @@ async function importAdmissionScenario(browser: Browser, accept: boolean) {
   const label = (page: Page, name: string) => page.getByLabel(name, { exact: true });
   const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
   try {
-    const author = await createNetworkBrowserProcess(1);
-    resources.unshift(() => author.close());
-    const sourceContext = await browser.newContext();
-    resources.unshift(() => sourceContext.close());
-    const source = await sourceContext.newPage();
-    watch(source, sourceFrames);
-    const { bytes, file } = await downloadFromAuthor(source, author);
+    const prepared = await prepareSource(browser, resources, finished, (page) =>
+      watch(page, sourceFrames),
+    );
+    const { author, source, bytes, file, archive } = prepared;
+    const sheetName = wireText(file['metadata'] as JsonObject, 'name');
     const scenario = await createNetworkBrowserScenario(browser, 0);
     resources.unshift(() => scenario.close());
     const { gm, player, masterPage: master, playerPage: owner } = scenario;
@@ -306,29 +525,19 @@ async function importAdmissionScenario(browser: Browser, accept: boolean) {
       expect(restored).toEqual([interrupted]);
       expect(gm.inspectOwnerLink()).toEqual(signed);
     }
-    await expect(master.getByText(/Ожидается подтверждение автора/u)).toBeVisible(reply);
+    await expect(networkForm(owner, 'NET-028')).toHaveCount(0);
+    await confirmSource(prepared, master, gm, record);
+    if (archive) {
+      await assertSurfacePrivacy(source, sourceFrames, privateEvidence);
+      await assertSurfacePrivacy(master, gmFrames, [...privateEvidence, ...archive.privateMarkers]);
+    }
     expect(sent).toHaveLength(2);
     expect(new Set(sent).size).toBe(2);
-    await expect(networkForm(owner, 'NET-028')).toHaveCount(0);
-    await label(source, 'Квитанция экспорта').selectOption({ index: 1 });
-    await label(source, 'Адрес хоста').fill(gm.baseURL);
-    await label(source, 'Отпечаток хоста').fill(
-      await label(master, 'Отпечаток хоста').inputValue(),
-    );
-    await label(source, 'Кандидат').fill(record.candidateId);
-    await button(source, 'Запросить сведения о проверке').click();
-    await expect(source.getByText(gm.deviceId, { exact: true })).toBeVisible(reply);
-    await label(source, 'Я сверил обе установки и разрешаю проверку этой версии').check();
-    await button(source, 'Подтвердить историю экспорта').click();
-    await expect(source.getByText(/История подтверждена\. Квитанция/u)).toBeVisible(reply);
-    await expect(master.getByText(/История создания подтверждена/u)).toBeVisible(reply);
     // Keep an unrelated menu open on CLAIM. On DECLINE let two more seats
     // register the very same label after proof, while the GM stays on CHR-045.
     let other: Page | undefined;
     const otherFrames: string[] = [];
     if (!accept) {
-      observer.setDefaultTimeout(reply.timeout);
-      await connectOrdinaryPlayer({ ...scenario, playerPage: observer });
       const guest = await createNetworkBrowserProcess(0);
       resources.unshift(() => guest.close());
       expect(new Set([author.deviceId, gm.deviceId, player.deviceId, guest.deviceId]).size).toBe(4);
@@ -336,10 +545,15 @@ async function importAdmissionScenario(browser: Browser, accept: boolean) {
       resources.unshift(() => guestContext.close());
       other = await guestContext.newPage();
       watch(other, otherFrames);
-      other.setDefaultTimeout(reply.timeout);
-      await connectOrdinaryPlayer({ ...scenario, player: guest, playerPage: other });
       const seats = new Set([seat]);
-      for (const peer of [observer, other]) {
+      // Starting another host can consume the whole idle RPC window. Keep
+      // each registration next to its own OPEN, before connecting the next seat.
+      for (const [peer, installation] of [
+        [observer, player],
+        [other, guest],
+      ] as const) {
+        peer.setDefaultTimeout(reply.timeout);
+        await connectOrdinaryPlayer({ ...scenario, player: installation, playerPage: peer });
         await label(peer, 'Метка места для сверки с мастером').fill(mark);
         await action(peer, 'NET-003::CTA::006');
         await expect(peer.getByText('Место предложено мастеру', { exact: true })).toBeVisible(
@@ -365,7 +579,7 @@ async function importAdmissionScenario(browser: Browser, accept: boolean) {
       await selector.selectOption(await option.getAttribute('value'));
       await action(master, 'CHR-045::CTA::005');
       await expect(networkForm(owner, 'NET-028')).toBeVisible(reply);
-      await expect(owner.getByText(name, { exact: true })).toBeVisible();
+      await expect(owner.getByText(sheetName, { exact: true })).toBeVisible();
     };
     await offer();
     if (other) {
@@ -373,7 +587,7 @@ async function importAdmissionScenario(browser: Browser, accept: boolean) {
         await expect(networkForm(peer, 'NET-003')).toBeVisible();
         await expect(networkForm(peer, 'NET-028')).toHaveCount(0);
         await assertPlayerPrivacy(peer, peer === observer ? observerFrames : otherFrames, [
-          name,
+          sheetName,
           record.sourceUuid,
           record.candidateId,
           record.receiptId,
@@ -388,7 +602,7 @@ async function importAdmissionScenario(browser: Browser, accept: boolean) {
       await assertPlayerPrivacy(
         owner,
         [],
-        [record.candidateId, name, wireText(file, 'sourceUuid')],
+        [record.candidateId, sheetName, wireText(file, 'sourceUuid')],
       );
       await offer();
       expect(gm.inspectOwnerLink().offers).toHaveLength(2);
@@ -419,7 +633,7 @@ async function importAdmissionScenario(browser: Browser, accept: boolean) {
       await action(master, 'GM-002::CTA::006');
       await upload(master, 'same-source.json', bytes);
       await expect(atlasControl(master, 'CHR-044::CTA::001')).toBeVisible();
-      await assertPlayerPrivacy(owner, [], [record.candidateId, name, record.sourceUuid]);
+      await assertPlayerPrivacy(owner, [], [record.candidateId, sheetName, record.sourceUuid]);
     } else {
       await expect(owner.getByText(/Владение подтверждено/u)).toBeVisible(reply);
       await expect(master.getByText(/Игрок подтвердил владение/u)).toBeVisible(reply);
@@ -444,8 +658,9 @@ async function importAdmissionScenario(browser: Browser, accept: boolean) {
       await action(master, 'CMP-007::CTA::006');
       await action(master, 'CMP-006::CTA::002');
       await expect(networkForm(master, 'NET-017')).toBeVisible(reply);
-      await publishImportedAdmission(master, reply);
+      await publishImportedAdmission(master, reply, sheetName, finished);
       await expect(networkForm(owner, 'NET-027')).toBeVisible(reply);
+      if (archive) await checkArchiveDiff(owner);
       await expect(
         owner.getByRole('region', { name: 'Допуск импортированной копии' }),
       ).toContainText('Лагерь');
@@ -493,28 +708,34 @@ async function importAdmissionScenario(browser: Browser, accept: boolean) {
     expect(player.inspect().sources).toEqual([]);
     if (other)
       await assertPlayerPrivacy(other, otherFrames, [
-        name,
+        sheetName,
         record.sourceUuid,
         record.candidateId,
         record.receiptId,
         'NET-028::CTA::',
+        ...privateEvidence,
+        ...(archive?.privateMarkers ?? []),
       ]);
     await assertPlayerPrivacy(observer, observerFrames, [
-      name,
+      sheetName,
       ...(accept ? [mark] : []),
       record.sourceUuid,
       record.candidateId,
       record.receiptId,
+      ...privateEvidence,
+      ...(archive?.privateMarkers ?? []),
     ]);
     await assertPlayerPrivacy(owner, playerFrames, [
       'pendingCandidates',
       'completedCandidates',
       'importedReviews',
       'gmLocalContextId',
-      'canonicalWitnessText',
-      'privateKeyPkcs8Base64',
+      'masterAuthorityRevision',
+      ...privateEvidence,
       'sourceProvenanceAndNaturalRolls',
+      ...(archive?.privateMarkers ?? []),
     ]);
+    archive?.verifyUnchanged();
     expect(
       [...gmFrames, ...sourceFrames].some(
         (frame) =>
@@ -537,6 +758,12 @@ test('Remote import binds a proven external FINAL to one claimant and restores t
 }) => {
   test.setTimeout(300_000);
   await importAdmissionScenario(browser, true);
+});
+test('QA-IMPORT-ARCHIVE remote admits a finished copy and restores the lobby after restart', async ({
+  browser,
+}) => {
+  test.setTimeout(600_000);
+  await importAdmissionScenario(browser, true, true);
 });
 test('Remote import decline returns to the player menu and frees only the unclaimed source', async ({
   browser,
@@ -651,8 +878,8 @@ async function observeSharedScreen(page: Page) {
   await page.addInitScript(`
     new MutationObserver(() => {
       const visible = (s) => document.querySelector(s);
-      const gm = visible('[data-atlas-form-id^="GM-"],[data-atlas-form-id^="CHR-04"],[data-atlas-form-id="NET-017"],[data-atlas-form-id="NET-018"],[data-atlas-form-id="NET-021"]');
-      const owner = visible('[data-atlas-form-id="NET-028"],[data-atlas-form-id="NET-027"],[data-atlas-form-id="NET-007"],[data-atlas-form-id="NET-006"]');
+      const gm = visible('[data-atlas-form-id^="GM-"],[data-atlas-form-id^="CHR-04"],[data-atlas-form-id="NET-017"],[data-atlas-form-id="NET-018"],[data-atlas-form-id="NET-019"],[data-atlas-form-id="NET-020"],[data-atlas-form-id="NET-021"],[data-atlas-form-id="NET-022"],[data-atlas-form-id="APP-010"],[data-atlas-form-id="CMP-012"]');
+      const owner = visible('[data-atlas-form-id="NET-028"],[data-atlas-form-id="NET-027"],[data-atlas-form-id="NET-007"],[data-atlas-form-id="NET-006"],[data-atlas-form-id="PLY-001"]');
       const curtain = visible('[data-atlas-form-id="PLY-030"]');
       if ((gm && owner) || (curtain && (gm || owner))) console.error('overlapping local roles');
     }).observe(document, { subtree: true, childList: true, attributes: true });
@@ -660,7 +887,7 @@ async function observeSharedScreen(page: Page) {
   return errors;
 }
 
-async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
+async function localImportScenario(browser: Browser, outcome: LocalOutcome, finished = false) {
   const resources: (() => Promise<unknown>)[] = [];
   let failure: unknown;
   const click = (page: Page, key: string) => atlasControl(page, key).click();
@@ -668,12 +895,15 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
   const button = (page: Page, label: string) =>
     page.getByRole('button', { name: label, exact: true });
   try {
-    const author = await createNetworkBrowserProcess(1);
-    resources.unshift(() => author.close());
-    const authorContext = await browser.newContext();
-    resources.unshift(() => authorContext.close());
-    const source = await authorContext.newPage();
-    const { bytes } = await downloadFromAuthor(source, author);
+    const sourceFrames: string[] = [];
+    const prepared = await prepareSource(browser, resources, finished, (page) => {
+      page.on('websocket', (socket) => {
+        if (new URL(socket.url()).pathname === '/state')
+          socket.on('framereceived', ({ payload }) => sourceFrames.push(String(payload)));
+      });
+    });
+    const { author, source, bytes, file, archive } = prepared;
+    const sheetName = wireText(file['metadata'] as JsonObject, 'name');
     const original = author.inspectOwnerBinding().originalsSha256;
     const scenario = await createHostLocalBrowserScenario(browser, 0);
     resources.unshift(() => scenario.close());
@@ -720,6 +950,7 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
     await expect(field(master, 'Идентификатор кандидата')).toBeVisible(timeout);
     const record = host.inspectGmImport().candidates[0]!;
     expect(record.fileSha256).toBe(createHash('sha256').update(bytes).digest('hex'));
+    await expect(atlasControl(master, 'CHR-045::CTA::005')).toHaveCount(0);
     await button(source, 'Обновить квитанции').click();
     await expect(field(source, 'Идентификатор источника')).toHaveValue(author.deviceId, timeout);
     await field(master, 'Идентификатор источника').fill(author.deviceId);
@@ -728,33 +959,28 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
     );
     await field(master, 'Я сверил обе установки и отпечатки ключей').check();
     await click(master, 'CHR-045::CTA::008');
-    await expect(master.getByText(/Ожидается подтверждение автора/u)).toBeVisible(timeout);
-    await field(source, 'Квитанция экспорта').selectOption({ index: 1 });
-    await field(source, 'Адрес хоста').fill(host.baseURL);
-    await field(source, 'Отпечаток хоста').fill(
-      await field(master, 'Отпечаток хоста').inputValue(),
-    );
-    await field(source, 'Кандидат').fill(record.candidateId);
-    await button(source, 'Запросить сведения о проверке').click();
-    await expect(source.getByText(host.deviceId, { exact: true })).toBeVisible(timeout);
-    await field(source, 'Я сверил обе установки и разрешаю проверку этой версии').check();
-    await button(source, 'Подтвердить историю экспорта').click();
-    await expect(master.getByText(/История создания подтверждена/u)).toBeVisible(timeout);
+    await confirmSource(prepared, master, host, record);
+    await assertSurfacePrivacy(source, sourceFrames, privateEvidence);
+    await assertSurfacePrivacy(master, masterFrames, [
+      ...privateEvidence,
+      ...(archive?.privateMarkers ?? []),
+    ]);
 
     const forbidden = [
       'pendingCandidates',
       'importedReviews',
       'gmLocalContextId',
       'masterAuthorityRevision',
-      'canonicalWitnessText',
+      ...privateEvidence,
       'privateKey',
       'Network-test-master-secret',
       'APP-004',
       'UI-CMD-CHAR-IMPORT-COMMIT',
       'ownerLink',
       record.receiptId,
+      ...(archive?.privateMarkers ?? []),
     ];
-    const privateSheet = [record.candidateId, record.sourceUuid, name, 'localImport'];
+    const privateSheet = [record.candidateId, record.sourceUuid, sheetName, 'localImport'];
     const offer = async () => {
       const select = master.getByRole('combobox', { name: 'Получатель', exact: true });
       const row = select.locator('option').filter({ hasText: profile });
@@ -773,7 +999,7 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
     const receive = async () => {
       await click(owner, 'PLY-030::CTA::001');
       await screen(owner, 'NET-028');
-      await expect(owner.getByText(name, { exact: true })).toBeVisible();
+      await expect(owner.getByText(sheetName, { exact: true })).toBeVisible();
       await assertPlayerPrivacy(owner, wire.frames, forbidden);
       expect(host.inspect().requests).toEqual([]);
       expect(host.inspect().copies).toEqual([]);
@@ -893,14 +1119,14 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       expect(host.inspectOwnerLink()).toEqual(link);
       const reason = 'Состав группы пока не согласован';
       if (outcome === 'gm-reject') {
-        await button(master, 'Проверить лист — ' + name).click();
+        await button(master, 'Проверить лист — ' + sheetName).click();
         await click(master, 'NET-018::CTA::004');
         await click(master, 'NET-021::CTA::002');
         await field(master, 'Причина окончательного отказа').fill(reason);
         await button(master, 'Сохранить причину').click();
         await click(master, 'NET-022::CTA::003');
         await click(master, 'NET-022::CTA::001');
-      } else await publishImportedAdmission(master, timeout);
+      } else await publishImportedAdmission(master, timeout, sheetName, finished);
       await click(master, 'NET-021::CTA::001');
       const selector = master.getByRole('combobox', {
         name: 'Получатель импорта на этом компьютере',
@@ -946,6 +1172,7 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
         expect(host.inspectOwnerLink()).toEqual(rejected);
       } else {
         await screen(owner, 'NET-027');
+        if (archive) await checkArchiveDiff(owner);
         await expect(
           owner.getByRole('region', { name: 'Допуск импортированной копии' }),
         ).toContainText('Лагерь');
@@ -1108,6 +1335,16 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
         ownerContext: 'GM_ARCHIVE_EXPORT',
         mechanicsSnapshot: { kind: 'COMPLETED_CAMPAIGN_COPY' },
       });
+      if (archive) {
+        expect(exported['sourceUuid']).not.toBe(file['sourceUuid']);
+        expect(exported['mechanicsSnapshot']).toMatchObject({
+          kind: 'COMPLETED_CAMPAIGN_COPY',
+          final: { moneyReview: { status: 'FINAL', amountOrNull: 0 } },
+        });
+        expect((exported['mechanicsSnapshot'] as JsonObject)['creation']).toEqual(
+          (file['mechanicsSnapshot'] as JsonObject)['creation'],
+        );
+      }
       await click(master, 'APP-010::CTA::003');
       await expect(summary).toContainText(firstArchive);
       await owner.reload();
@@ -1225,6 +1462,7 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       await assertPlayerPrivacy(master, replies, [firstArchive, secondArchive, secondCampaignId]);
       expect(host.archiveFingerprints()).toEqual(damaged);
     }
+    archive?.verifyUnchanged();
     expect([...gmErrors, ...ownerErrors, ...wire.failures]).toEqual([]);
   } catch (error) {
     failure = error;
@@ -1246,6 +1484,13 @@ test('Host-local imported owner recovers a lost CLAIM receipt, checks the diff a
 }) => {
   test.setTimeout(900_000);
   await localImportScenario(browser, 'accept');
+});
+
+test('QA-IMPORT-ARCHIVE host-local recovers the claim and admits a finished copy on a shared installation', async ({
+  browser,
+}) => {
+  test.setTimeout(1_200_000);
+  await localImportScenario(browser, 'accept', true);
 });
 
 test('Host-local imported owner can cancel interrupted delivery, then DECLINE a fresh offer without opening a player library', async ({
@@ -1516,7 +1761,7 @@ async function expectImportRefresh(
     expect(updated[key]).toEqual(before[key]);
 }
 
-async function assertPlayerPrivacy(
+async function assertSurfacePrivacy(
   page: Page,
   frames: readonly string[],
   forbidden: readonly string[],
@@ -1547,9 +1792,17 @@ async function assertPlayerPrivacy(
   for (const [index, surface] of surfaces.entries()) {
     expect(
       forbidden.some((value) => surface.includes(value)),
-      `private GM data on player surface ${index}`,
+      `private data on browser surface ${index}`,
     ).toBe(false);
   }
+}
+
+async function assertPlayerPrivacy(
+  page: Page,
+  frames: readonly string[],
+  forbidden: readonly string[],
+) {
+  await assertSurfacePrivacy(page, frames, forbidden);
   await expect(
     page.locator(
       '[data-atlas-form-id="GM-002"], [data-atlas-form-id^="CHR-04"] input[type=file], [data-atlas-action-key^="CHR-045::"]',

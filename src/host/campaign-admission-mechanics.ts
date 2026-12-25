@@ -26,7 +26,10 @@ import type {
   CreationFinalMechanics,
   CreationFinalMechanicsInput,
 } from '../domain/rules/creation-finalization/types.js';
-import { calculateStartSkillSlots } from '../domain/rules/skill-stage/skills.js';
+import {
+  calculateSkillSlotCost,
+  calculateStartSkillSlots,
+} from '../domain/rules/skill-stage/skills.js';
 import {
   calculateTrogrSuppressionBonus,
   resolveAdvisorIwRolls,
@@ -42,6 +45,18 @@ function fail(detail: string): never {
 export function admissionSourceMechanicsInput(
   source: ValidatedFinalAdmissionReviewSource,
 ): CreationFinalMechanicsInput {
+  const completed = source.completedSheet;
+  if (
+    source.candidate.exportDocument['sourceKind'] !==
+      (completed ? 'COMPLETED_CAMPAIGN_COPY' : 'LOCAL_FINAL') ||
+    (completed &&
+      (completed.massReview.decision !== 'APPROVED' ||
+        completed.massReview.massKg !== completed.identity.massKg ||
+        completed.inventoryReview.status !== 'FINAL' ||
+        completed.inventoryReview.unresolvedSourceEntryIds.length !== 0 ||
+        completed.moneyReview.status !== 'FINAL'))
+  )
+    fail('completed source sheet is missing, unexpected or unfinished');
   const checkpoint = source.checkpoint;
   const final = checkpoint.finalizationStage;
   const snapshot = final?.finalMechanicsSnapshotOrNull;
@@ -80,13 +95,42 @@ export function admissionSourceMechanicsInput(
   });
 }
 
+/** A permanent Trogr grant can raise GROSS without increasing the paid selection.
+ * The registry's strictly increasing cost function identifies that selection uniquely. */
+export function archivedStartingSkills(
+  entries: readonly AdmissionSheetSkill[],
+): AdmissionReviewDraft['startingSkills'] {
+  return {
+    entries: entries
+      .filter((entry) => entry.source === 'SELECTED')
+      .map(({ skillKey, bonus, slotCost }) => {
+        let low = 1;
+        let high = bonus;
+        while (low <= high) {
+          const targetBonus = low + Math.floor((high - low) / 2);
+          const cost = calculateSkillSlotCost(targetBonus);
+          if (cost === slotCost) return { skillKey, targetBonus };
+          if (cost < slotCost) low = targetBonus + 1;
+          else high = targetBonus - 1;
+        }
+        return fail('archived skill cost does not match a paid selection');
+      }),
+  };
+}
+
 /** Q-CHAR-019 counts physical instances, including every instance of a stack. */
 export function admissionBackpackAdjustments(
   inventory: AdmissionReviewDraft['inventoryReview'],
 ): AdmissionStats {
   admissionInventoryReviewValue(inventory, '$.inventoryReview');
+  return backpackAdjustments(inventory.entries);
+}
+
+function backpackAdjustments(
+  entries: AdmissionReviewDraft['inventoryReview']['entries'],
+): AdmissionStats {
   const result = { ...zero() };
-  for (const entry of inventory.entries) {
+  for (const entry of entries) {
     if (!Number.isSafeInteger(entry.quantity) || entry.quantity < 1)
       fail('invalid inventory quantity');
     if (entry.item.kind !== 'CUSTOM_ITEM' || entry.item.statBonusOrNull === null) continue;
@@ -310,7 +354,7 @@ export function deriveAdmissionMechanicalCores(
   admissionStatsValue(draft.statAdjustments);
   admissionStartingSkillsValue(draft.startingSkills, '$.startingSkills');
   admissionMassReviewValue(draft.massReview, '$.massReview');
-  admissionInventoryReviewValue(draft.inventoryReview, '$.inventoryReview');
+  const backpack = admissionBackpackAdjustments(draft.inventoryReview);
   const input = admissionSourceMechanicsInput(source);
   const original = deriveCreationFinalMechanics(baseline.catalog, input);
   if (
@@ -320,35 +364,58 @@ export function deriveAdmissionMechanicalCores(
     )
   )
     fail('source mechanics differ from verified FINAL');
-  const backpackItemAdjustments = admissionBackpackAdjustments(draft.inventoryReview);
-  const after = deriveAdmissionMechanics(baseline.catalog, {
-    source: input,
-    permanentGmAdjustments: draft.statAdjustments,
-    backpackItemAdjustments,
-    selectedSkills: draft.startingSkills.entries,
-  });
+  const completed = source.completedSheet;
+  // CORE-081 preserves the highest permanent wisdom, including prior GM corrections.
+  // The starting pool and free grants still come from the original FINAL.
+  const admissionInput = completed
+    ? { ...input, trainingSlotLedger: completed.trainingSlotLedger }
+    : input;
   const maxSlots = calculateStartSkillSlots(original.skillStageStats);
-  return Object.freeze({
-    before: core(
-      source,
-      baseline,
-      input,
-      original,
-      zero(),
-      zero(),
-      source.checkpoint.finalizationStage!.finalMechanicsSnapshotOrNull!.identity.massKg,
-      maxSlots,
-    ),
-    after: core(
-      source,
-      baseline,
-      input,
-      after.mechanics,
-      Object.freeze({ ...draft.statAdjustments }),
+  const reviewed = (
+    permanentGmAdjustments: AdmissionStats,
+    backpackItemAdjustments: AdmissionStats,
+    skills: AdmissionReviewDraft['startingSkills'],
+    massKg: number,
+  ) => {
+    const { mechanics } = deriveAdmissionMechanics(baseline.catalog, {
+      source: admissionInput,
+      permanentGmAdjustments,
       backpackItemAdjustments,
-      draft.massReview.massKg,
+      selectedSkills: skills.entries,
+    });
+    return core(
+      source,
+      baseline,
+      input,
+      mechanics,
+      Object.freeze({ ...permanentGmAdjustments }),
+      backpackItemAdjustments,
+      massKg,
       maxSlots,
-    ),
+    );
+  };
+  const before = completed
+    ? reviewed(
+        completed.stats.permanentGmAdjustments,
+        backpackAdjustments(completed.inventoryReview.entries),
+        archivedStartingSkills(completed.skills.entries),
+        completed.identity.massKg,
+      )
+    : core(
+        source,
+        baseline,
+        input,
+        original,
+        zero(),
+        zero(),
+        source.checkpoint.finalizationStage!.finalMechanicsSnapshotOrNull!.identity.massKg,
+        maxSlots,
+      );
+  if (completed && !isDeepStrictEqual({ ...completed, ...before }, completed))
+    fail('archived mechanics differ from creation and verified campaign changes');
+  return Object.freeze({
+    before,
+    after: reviewed(draft.statAdjustments, backpack, draft.startingSkills, draft.massReview.massKg),
   });
 }
 
