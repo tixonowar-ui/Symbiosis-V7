@@ -93,6 +93,67 @@ describe('NET-027 public changes', () => {
         if (id !== null) expect(root.innerHTML).not.toContain(id);
     },
   );
+  it('distinguishes an override that retains the original weapon values', () => {
+    const sheet = original.afterSheet;
+    const entries = sheet.inventoryReview.entries.map((entry) =>
+      entry.weaponProfileOrNull === null
+        ? entry
+        : {
+            ...entry,
+            weaponProfileOrNull: {
+              ...entry.weaponProfileOrNull,
+              statSource: 'MASTER_OVERRIDE' as const,
+            },
+          },
+    );
+    const afterSheet = { ...sheet, inventoryReview: { ...sheet.inventoryReview, entries } };
+    const diff = admissionFullCopyDiffValue({
+      ...original,
+      afterSheet,
+      changes: admissionMechanicalChanges(original.beforeSheet, afterSheet),
+    });
+    const root = document.createElement('div');
+    root.innerHTML = renderToStaticMarkup(
+      <AdmissionDiff diff={diff} items={publication.itemLabels} groups={[]} />,
+    );
+    const change = [...root.querySelectorAll('table[aria-label="Что изменилось"] tbody tr')].find(
+      (row) => row.querySelector('th')?.textContent === 'Предмет · Лёгкий арбалет',
+    );
+    const cells = change!.querySelectorAll('td');
+    expect(cells[0]!.textContent).toContain('Проверенная формула игрока');
+    expect(cells[1]!.textContent).toContain('Решение мастера');
+  });
+  it('uses the registry label for the permanent Trogr grant on both sheets', () => {
+    const withGrant = (sheet: typeof original.beforeSheet) => ({
+      ...sheet,
+      permanentGrants: [{ kind: 'TROGR_GROSS', bonusBefore: 0, bonusAfter: 3 }] as const,
+      skills: {
+        ...sheet.skills,
+        entries: [
+          ...sheet.skills.entries,
+          {
+            skillKey: 'GROSS',
+            label: 'Владение грубым оружием',
+            source: 'SYMBIONT_PERMANENT',
+            bonus: 3,
+            slotCost: 0,
+          } as const,
+        ],
+      },
+    });
+    const beforeSheet = withGrant(original.beforeSheet);
+    const afterSheet = withGrant(original.afterSheet);
+    const diff = admissionFullCopyDiffValue({
+      ...original,
+      beforeSheet,
+      afterSheet,
+      changes: admissionMechanicalChanges(beforeSheet, afterSheet),
+    });
+    const html = renderToStaticMarkup(
+      <AdmissionDiff diff={diff} items={publication.itemLabels} groups={[]} />,
+    );
+    expect(html.match(/Владение грубым оружием · 0 → 3/gu)).toHaveLength(2);
+  });
   it('rejects a stale change list before showing either sheet', () => {
     const changed = { ...changedProposal(), changes: original.changes };
     expect(() =>

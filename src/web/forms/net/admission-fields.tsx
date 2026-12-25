@@ -62,6 +62,8 @@ import {
 } from '@shared/campaign-admission-import.js';
 
 const STATS = ['S', 'D', 'M', 'Z', 'I', 'W', 'C'] as const;
+// Character registry SKL-007 (GROSS), the only permanent grant in sheet v1.
+const GROSS_SKILL_LABEL = 'Владение грубым оружием';
 // Character registry Stats, imported as generated/spec/character/stats.json.
 const STAT_LABELS = {
   S: 'Сила',
@@ -120,6 +122,16 @@ export function WeaponProfile({
         {profile.name} — {profile.variantLabel}
       </h4>
       <dl>
+        <dt>Источник параметров</dt>
+        <dd>
+          {
+            {
+              TEMPLATE_FIXED: 'Шаблон оружия',
+              PLAYER_FORMULA_VALIDATED: 'Проверенная формула игрока',
+              MASTER_OVERRIDE: 'Решение мастера',
+            }[profile.statSource]
+          }
+        </dd>
         <dt>Урон</dt>
         <dd>
           {profile.damageDefinition.effectiveTemplateExpression}
@@ -291,7 +303,7 @@ function CoreSheet({ core }: { readonly core: AdmissionMechanicalCore }): ReactE
       <h4>Постоянные приобретения</h4>
       <p>
         {s.permanentGrants
-          .map((grant) => `Грубость: ${grant.bonusBefore} → ${grant.bonusAfter}`)
+          .map((grant) => `${GROSS_SKILL_LABEL} · ${grant.bonusBefore} → ${grant.bonusAfter}`)
           .join('; ') || 'Нет.'}
       </p>
       <h4>Обучающие слоты</h4>
@@ -412,6 +424,10 @@ function AdmissionChanges({
     compare(name + ' · рюкзак', (s) => s.stats.backpackItemAdjustments[stat]);
     compare(name + ' · для навыков', (s) => s.stats.skillStageStats[stat]);
     compare(
+      name + ' · применённый штраф',
+      (s) => s.stats.statProof.find((p) => p.statCode === stat)!.appliedNegativeDelta,
+    );
+    compare(
       name + ' · до ограничений',
       (s) => s.stats.statProof.find((p) => p.statCode === stat)!.beforeLimits,
     );
@@ -439,7 +455,7 @@ function AdmissionChanges({
     ),
   );
   compare(
-    'Грубость · постоянное приобретение',
+    GROSS_SKILL_LABEL + ' · постоянное приобретение',
     (s) => s.permanentGrants.map((g) => `${g.bonusBefore} → ${g.bonusAfter}`).join(', ') || 'Нет',
   );
   compare('Имущество', (s) =>
