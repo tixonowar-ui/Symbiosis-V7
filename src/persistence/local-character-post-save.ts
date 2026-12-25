@@ -8,6 +8,8 @@ import type Database from 'better-sqlite3';
 import type { JsonObject } from '@shared/wire-protocol.js';
 import type { IdentityDraftValues } from '@shared/wire-v3-protocol.js';
 import { loadDeviceId } from './device-identity.js';
+import { checkImportSeal, sealImport } from './gm-character-import.js';
+import { networkApplicationStorage as network } from './network-local-application.js';
 import { CAMPAIGN_CREATION_TABLES } from './migrations/0007-campaign-creation.js';
 import { NETWORK_INSTALLATION_IDENTITY_TABLES } from './migrations/0008-network-installation-identity.js';
 import { LOCAL_NETWORK_TAB_TABLES } from './migrations/0009-device-admission.js';
@@ -367,6 +369,13 @@ export function readPostSaveHead(db: Database.Database, scope: PostSaveScope): P
   };
   if (sha256(headPreimage(head)) !== row['head_sha256'])
     return fail('post-save head checksum differs');
+  if (
+    finishedArchive(storedScope) &&
+    (!isDeepStrictEqual(revisionsOf(head), storedScope.baseRevisions) ||
+      !isDeepStrictEqual(head.presentation, { formId: 'APP-010' }) ||
+      head.metadataRevision !== storedScope.sourceBinding['metadataRevision'])
+  )
+    return fail('archive presentation differs from the signed source');
   return head;
 }
 const writeHead = (db: Database.Database, head: PostSaveHead): void => {
@@ -720,8 +729,11 @@ export function createPostSaveHead(
   return transaction(db, () => {
     const checked = scopeAt(scope);
     assertScopeOwner(db, checked);
+    const before = finishedArchive(checked) ? network.changes(db) : null;
     const sourceBefore = sourceRows(db, checked);
     sync(validateSource);
+    if (before !== null && before !== network.changes(db))
+      return fail('archive validation wrote data');
     assertSourceUnchanged(db, checked, sourceBefore);
     jsonText(presentation);
     const prior = readPostSaveHead(db, checked);
@@ -740,6 +752,8 @@ export function createPostSaveHead(
       presentation: structuredClone(presentation),
     };
     writeHead(db, head);
+    if (before !== null && network.changes(db) !== before + 1)
+      return fail('archive head changed other data');
     assertSourceUnchanged(db, checked, sourceBefore);
     return readPostSaveHead(db, checked)!;
   });
@@ -804,6 +818,68 @@ export function updatePostSavePresentation(
   });
 }
 
+// The #156 fixture has no signed Finish or archive ID. Only a real archive
+// carries the extra binding; existing PLAYER_LOCAL receipts remain unchanged.
+const finishedArchive = (scope: PostSaveScope): boolean =>
+  scope.entityKind === 'COMPLETED_CAMPAIGN_COPY' && Object.hasOwn(scope.sourceBinding, 'archiveId');
+const ARCHIVE_EXPORT_PURPOSE = 'SYMBIOSIS_FINISHED_CHARACTER_EXPORT_V1';
+function archiveCommandBody(scope: PostSaveScope, command: Omit<StoredPostSaveCommand, 'effects'>) {
+  const { commandId, receiptId, commandKind, request, receipt } = command;
+  return { scope, commandId, receiptId, commandKind, request, receipt };
+}
+function checkArchiveCommand(
+  db: Database.Database,
+  scope: PostSaveScope,
+  command: StoredPostSaveCommand,
+) {
+  if (scope.ownerContext === 'GM_ARCHIVE_EXPORT') {
+    const payload = objectAt(command.request['payload'], 'archive request');
+    if (payload['sourceBindingHash'] !== sha256(JSON.stringify(scope.sourceBinding)))
+      return fail('archive request refers to a different source');
+  }
+  if (!finishedArchive(scope)) {
+    if (Object.hasOwn(command.effects, 'archiveSeal')) return fail('unbound archive export');
+    return;
+  }
+  const { commandId, receiptId } = command;
+  if (
+    command.commandKind !== 'UI-CMD-CHAR-EXPORT' ||
+    command.scopeId !== scope.scopeId ||
+    commandId === receiptId ||
+    command.request['commandId'] !== commandId ||
+    command.receipt['commandId'] !== commandId ||
+    command.receipt['receiptId'] !== receiptId ||
+    !isDeepStrictEqual(command.receipt['revisions'], scope.baseRevisions)
+  )
+    return fail('archive command binding differs');
+  const effects = network.object(command.effects, ['archiveSeal']);
+  const seal = network.object(effects['archiveSeal'], ['signature']);
+  checkImportSeal(
+    db,
+    scope.ownerDeviceId,
+    ARCHIVE_EXPORT_PURPOSE,
+    archiveCommandBody(scope, command),
+    network.text(seal['signature']),
+  );
+  // The post-save PK and UNIQUE columns are independent. Check the opposite
+  // columns as well as the campaign, Finish, admission and network journals.
+  for (const id of [commandId, receiptId]) {
+    if (npcIdentityInUse(db, id) || campaignEnemyIdentityInUse(db, id))
+      return fail('archive export ID already in use');
+    network.assertUnusedInCampaignJournals(db, id);
+    if (
+      db
+        .prepare(
+          `SELECT 1 FROM local_character_post_save_command WHERE command_id<>? AND (command_id=? OR receipt_id=?)
+       UNION ALL SELECT 1 FROM local_character_post_save_head WHERE scope_id=?
+       UNION ALL SELECT 1 FROM local_character_checkpoint WHERE checkpoint_id=? LIMIT 1`,
+        )
+        .get(commandId, id, id, id, id)
+    )
+      return fail('archive export ID already in use');
+  }
+}
+
 function readCommandRow(db: Database.Database, commandId: string): StoredPostSaveCommand | null {
   const row = db
     .prepare('SELECT * FROM local_character_post_save_command WHERE command_id = ?')
@@ -831,6 +907,7 @@ export function readPostSaveCommand(
   const command = readCommandRow(db, commandId);
   if (command !== null && command.scopeId !== scope.scopeId)
     return fail('command belongs to another scope');
+  if (command !== null) checkArchiveCommand(db, scope, command);
   return command;
 }
 
@@ -845,6 +922,7 @@ export function readPostSaveCommandById(
   if (command === null) return null;
   const head = readPostSaveHeadById(db, command.scopeId, ownerDeviceId);
   if (head === null) return fail('post-save command has no scope');
+  checkArchiveCommand(db, head.scope, command);
   return { command, head };
 }
 const assertUnusedId = (db: Database.Database, id: string): void => {
@@ -913,6 +991,7 @@ export function commitPostSaveCommand(
   input: PostSaveCommandInput,
   validateSource: () => void,
   apply: (writer: PostSaveCommandWriter, next: PostSaveHead) => JsonObject,
+  verifyStored?: (command: StoredPostSaveCommand, head: PostSaveHead) => void,
 ): {
   readonly replayed: boolean;
   readonly command: StoredPostSaveCommand;
@@ -923,6 +1002,29 @@ export function commitPostSaveCommand(
       return fail('transaction callback must be synchronous');
     const head = readPostSaveHead(db, input.scope);
     if (head === null) return fail('missing post-save head');
+    const archive = finishedArchive(head.scope);
+    if (
+      archive &&
+      (input.commandKind !== 'UI-CMD-CHAR-EXPORT' ||
+        typeof verifyStored !== 'function' ||
+        !isDeepStrictEqual(revisionsOf(head), head.scope.baseRevisions) ||
+        !isDeepStrictEqual(revisionsOf(head), input.expectedRevisions))
+    )
+      return fail('invalid archive export context');
+    const before = archive ? network.changes(db) : null;
+    const verified = (command: StoredPostSaveCommand, current: PostSaveHead, replayed: boolean) => {
+      if (archive) {
+        network.guarded(
+          db,
+          (saved) => verifyStored!(saved.command, saved.head),
+          { command, head: current },
+          replayed ? 'REPLAY' : 'APPLY',
+        );
+        if (network.changes(db) !== before! + (replayed ? 0 : 2))
+          return fail('archive export changed other data');
+      }
+      return { replayed, command, head: current };
+    };
     const sourceBefore = sourceRows(db, input.scope);
     sync(validateSource);
     assertSourceUnchanged(db, input.scope, sourceBefore);
@@ -934,7 +1036,7 @@ export function commitPostSaveCommand(
         !isDeepStrictEqual(prior.request, input.request)
       )
         return fail('command ID reused with a different request');
-      return { replayed: true, command: prior, head };
+      return verified(prior, head, true);
     }
     if (!isDeepStrictEqual(revisionsAt(input.expectedRevisions), revisionsOf(head)))
       return fail('stale post-save revisions');
@@ -962,6 +1064,10 @@ export function commitPostSaveCommand(
       return fail('command revision impact differs from its post-save scope');
     assertUnusedId(db, input.commandId);
     assertUnusedId(db, input.receiptId);
+    if (archive) {
+      network.assertUnused(db, input.commandId);
+      network.assertUnused(db, input.receiptId);
+    }
     let next: PostSaveHead = { ...head, ...nextRevisions(head, input.impact) };
     const effects: Record<string, JsonObject> = {};
     let active = true;
@@ -1099,6 +1205,20 @@ export function commitPostSaveCommand(
     if (input.commandKind === 'UI-CMD-CHAR-VARIANT-CREATE' && effects['variant'] === undefined)
       return fail('variant command did not create its character');
     const requestJson = jsonText(input.request);
+    if (archive) {
+      if (Object.keys(effects).length !== 0) return fail('unexpected archive export effect');
+      const body = archiveCommandBody(head.scope, {
+        commandId: input.commandId,
+        receiptId: input.receiptId,
+        scopeId: head.scope.scopeId,
+        commandKind: input.commandKind,
+        request: input.request,
+        receipt,
+      });
+      effects['archiveSeal'] = {
+        signature: sealImport(db, head.scope.ownerDeviceId, ARCHIVE_EXPORT_PURPOSE, body),
+      };
+    }
     const effectsJson = jsonText(effects);
     db.prepare(
       `INSERT INTO local_character_post_save_command
@@ -1127,11 +1247,7 @@ export function commitPostSaveCommand(
     assertSourceUnchanged(db, input.scope, sourceBefore);
     if (!isDeepStrictEqual(storedHead, next)) return fail('post-save head changed during commit');
     if (effects['metadata'] !== undefined) readLocalMetadataHistory(db, input.scope.entityId);
-    return {
-      replayed: false,
-      command: readPostSaveCommand(db, input.commandId, input.scope)!,
-      head: storedHead,
-    };
+    return verified(readPostSaveCommand(db, input.commandId, input.scope)!, storedHead, false);
   });
 }
 

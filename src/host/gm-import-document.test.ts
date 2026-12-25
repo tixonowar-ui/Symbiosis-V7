@@ -1,4 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
+import type {
+  AdmissionMechanicalSheetV1,
+  AdmissionReviewDraft,
+} from '@shared/campaign-admission.js';
 import { GM_IMPORT_CHECK_KEYS, gmImportReportValue } from '@shared/gm-import-report.js';
 import type { JsonObject } from '@shared/wire-protocol.js';
 import {
@@ -6,16 +11,38 @@ import {
   creationFinalSaveRequest,
   creationPropertySummaryRequest,
 } from '../../tests/fixtures/creation-finalization-stage.js';
-import { bootstrapDeviceIdentity, openPersistenceDatabase } from '../persistence/index.js';
+import {
+  bootstrapDeviceIdentity,
+  loadDeviceId,
+  openPersistenceDatabase,
+} from '../persistence/index.js';
 import { seedLegacyArchive } from '../../tests/fixtures/legacy-archive.js';
 import { BASELINE_LINEAGE_SEALS } from './baseline-lineage-seals.js';
+import {
+  deriveAdmissionSourceProperties,
+  initialAdmissionInventoryReview,
+} from './campaign-admission-inventory.js';
+import { deriveAdmissionFullCopyDiff } from './campaign-admission-proposal.js';
+import {
+  admissionStagedWeaponDecision,
+  deriveAdmissionWeaponResolution,
+} from './campaign-admission-weapon.js';
 import { commitCreationFinalization } from './creation-finalization.js';
+import { loadCreationWizardCheckpoint } from './creation-set-decide.js';
+import {
+  prepareOwnedFinalAdmissionCandidate,
+  validateFinalAdmissionReviewSource,
+  type ValidatedFinalAdmissionReviewSource,
+} from './device-admission-candidate.js';
+import { canonicalFiveStartingPositionsCatalog } from './five-starting-positions-catalog.js';
 import { validateGmImportBytes, validateGmImportDocument } from './gm-import-document.js';
 import {
   commitArchivedCharacterExport,
   createArchivedCharacterExportContext,
+  createCompletedCampaignMechanicsSnapshot,
   projectArchivedCharacterExport,
   validateArchivedLocalExportDocument,
+  validateCharacterExportProjection,
 } from './local-character-archive-export.js';
 import {
   canonicalPostSaveJson,
@@ -25,11 +52,15 @@ import {
   resolveStoredLocalCharacterExportBaseline,
   type LocalCharacterExportBaseline,
 } from './local-character-export.js';
+import { loadNetworkApplicationConfig } from './network-application-config.js';
+import { canonicalWeaponProfileCatalog } from './weapon-profile-catalog.js';
 
 let baseline: LocalCharacterExportBaseline,
   localText: string,
   historicalText: string,
-  archiveText: string;
+  archiveText: string,
+  source: ValidatedFinalAdmissionReviewSource,
+  historicalSource: ValidatedFinalAdmissionReviewSource;
 const available = () => false;
 function archivedDownload(document: JsonObject): string {
   const database = openPersistenceDatabase(':memory:');
@@ -119,14 +150,43 @@ beforeAll(async () => {
         },
         source,
       ).contentText;
-    localText = exportAt(baseline);
-    historicalText = exportAt(
-      resolveStoredLocalCharacterExportBaseline(
-        baseline,
-        BASELINE_LINEAGE_SEALS.historicalBaselineVersion,
-      ),
+    const historical = resolveStoredLocalCharacterExportBaseline(
+      baseline,
+      BASELINE_LINEAGE_SEALS.historicalBaselineVersion,
     );
+    localText = exportAt(baseline);
+    historicalText = exportAt(historical);
     archiveText = archivedDownload(JSON.parse(localText) as JsonObject);
+
+    // Admission replays the original identity at revision zero, including the owner's metadata.
+    const { database, catalog } = p.setup;
+    const owner = loadDeviceId(database);
+    const { maxWitnessBytes } = (await loadNetworkApplicationConfig(process.cwd())).transfer;
+    const candidateAt = (stored: LocalCharacterExportBaseline) => {
+      const candidate = prepareOwnedFinalAdmissionCandidate(
+        {
+          database,
+          symbiontCatalog: catalog,
+          baseline: stored,
+          loadCheckpoint: (id) =>
+            loadCreationWizardCheckpoint(database, id, catalog.skillStage, catalog),
+          resumeForm: (checkpoint) => checkpoint.nextStageEnvelope.formId,
+        },
+        owner,
+        final.localCharacter.localCharacterId,
+        { maxWitnessBytes },
+      );
+      return validateFinalAdmissionReviewSource(
+        candidate.canonicalWitnessText,
+        owner,
+        candidate.descriptor,
+        candidate.exportDocument,
+        baseline,
+        { maxWitnessBytes },
+      );
+    };
+    source = candidateAt(baseline);
+    historicalSource = candidateAt(historical);
   } finally {
     p.setup.database.close();
   }
@@ -137,6 +197,107 @@ function altered(file: string, change: (body: Record<string, unknown>) => void):
   delete body['checksum'];
   change(body);
   return canonicalPostSaveJson({ ...body, checksum: postSaveSha256(canonicalPostSaveJson(body)) });
+}
+
+function approvedSheet(
+  source: ValidatedFinalAdmissionReviewSource,
+  empty = false,
+): AdmissionMechanicalSheetV1 {
+  const properties = deriveAdmissionSourceProperties(source);
+  const identities = properties.map((p) => ({
+    reviewItemId: randomUUID(),
+    sourceEntryIdOrNull: p.sourceEntryId,
+  }));
+  const inventoryReview = initialAdmissionInventoryReview(properties, identities);
+  const weapon = properties.find((p) => p.weaponRequestOrNull !== null)!;
+  const weaponReviewInput = { kind: 'VALIDATED_REQUEST' as const, ...weapon.weaponRequestOrNull! };
+  const reviewCopyId = randomUUID();
+  const decision = admissionStagedWeaponDecision(
+    randomUUID(),
+    deriveAdmissionWeaponResolution(
+      source,
+      canonicalWeaponProfileCatalog(),
+      identities,
+      { inventoryReview },
+      {
+        weaponReviewInput,
+        decision: 'APPROVE',
+        overrideProfileOrNull: null,
+        reasonOrNull: null,
+      },
+    ),
+  );
+  const granted = { reviewItemId: randomUUID(), sourceEntryIdOrNull: null };
+  const draft: AdmissionReviewDraft = {
+    statAdjustments: { S: 1, D: 0, M: 0, Z: 0, I: 0, W: 2, C: 0 },
+    startingSkills: { entries: [] },
+    massReview: {
+      decision: 'APPROVED',
+      massKg:
+        source.checkpoint.finalizationStage!.finalMechanicsSnapshotOrNull!.identity.massKg + 1,
+    },
+    moneyReview: { status: 'FINAL', amountOrNull: empty ? 0 : 42 },
+    weaponDecisionRefs: [{ ...weaponReviewInput, decisionReceiptId: decision.receiptId }],
+    groupAssignment: { kind: 'START' },
+    locationAssignment: { location: 'Лагерь', subLocationOrNull: null },
+    inventoryReview: {
+      status: 'FINAL',
+      unresolvedSourceEntryIds: [],
+      entries: empty
+        ? []
+        : [
+            {
+              ...inventoryReview.entries.find(
+                (e) => e.sourceEntryIdOrNull === weapon.sourceEntryId,
+              )!,
+              weaponDecisionReceiptIdOrNull: decision.receiptId,
+            },
+            {
+              ...granted,
+              item: {
+                kind: 'CUSTOM_ITEM',
+                name: 'Предмет',
+                description: '',
+                statBonusOrNull: { statCode: 'S', positiveIntegerBonus: 3 },
+              },
+              quantity: 2,
+              qualityLabel: 'Обычное',
+              weaponDecisionReceiptIdOrNull: null,
+            },
+          ],
+    },
+  };
+  const diff = deriveAdmissionFullCopyDiff(
+    {
+      source,
+      reviewCopyId,
+      campaignCharacterIdOrNull: randomUUID(),
+      identities: empty ? identities : [...identities, granted],
+      decisions: [{ ...decision, reviewCopyId }],
+      draft,
+    },
+    baseline,
+    canonicalFiveStartingPositionsCatalog(),
+  );
+  expect(diff.blockers).toEqual([]);
+  expect(diff.afterSheet.skills.maxSlots).toBe(diff.beforeSheet.skills.maxSlots);
+  expect(diff.afterSheet.stats.skillStageStats.W).toBe(
+    diff.beforeSheet.stats.skillStageStats.W + 2,
+  );
+  expect(diff.afterSheet.stats.skillStageStats.S).toBe(
+    diff.beforeSheet.stats.skillStageStats.S + 1,
+  );
+  return diff.afterSheet;
+}
+
+/** Reuse the GM export envelope. Only the nested mechanics change under ADR 0103. */
+function completedFile(
+  sheet: AdmissionMechanicalSheetV1,
+  local = source.candidate.exportDocument,
+): string {
+  return altered(archivedDownload(local), (body) => {
+    body['mechanicsSnapshot'] = createCompletedCampaignMechanicsSnapshot(local, sheet, baseline);
+  });
 }
 
 interface PropertyFixture {
@@ -154,9 +315,15 @@ interface PropertyFixture {
 }
 
 function expectRejectedProperty(file: string, change: (property: PropertyFixture) => void) {
-  const changed = altered(file, (body) =>
-    change((body['mechanicsSnapshot'] as { property: PropertyFixture }).property),
-  );
+  const changed = altered(file, (body) => {
+    const snapshot = body['mechanicsSnapshot'] as
+      { property: PropertyFixture } | { creation: { property: PropertyFixture } };
+    change(('creation' in snapshot ? snapshot.creation : snapshot).property);
+  });
+  expectRejectedSchema(changed);
+}
+
+function expectRejectedSchema(changed: string) {
   const result = validateGmImportDocument(changed, baseline, available);
   expect(result).toMatchObject({
     validationStatus: 'INCOMPATIBLE',
@@ -164,6 +331,241 @@ function expectRejectedProperty(file: string, change: (property: PropertyFixture
   });
   expect(result).not.toHaveProperty('document');
 }
+
+describe('completed campaign mechanics in GM export v1', () => {
+  it('preserves the approved copy separately from the original creation and physical rolls', () => {
+    const sheet = approvedSheet(source);
+    const file = completedFile(sheet);
+    const doc = JSON.parse(file) as JsonObject;
+    validateCharacterExportProjection(doc, baseline, 'COMPLETED_CAMPAIGN_COPY');
+    expect(validateGmImportDocument(file, baseline, available)).toMatchObject({
+      validationStatus: 'COMPATIBLE',
+      document: doc,
+      sourceUuid: 'old-copy',
+    });
+    const {
+      inventoryReview,
+      massReview,
+      moneyReview,
+      groupAssignmentOrNull,
+      locationAssignmentOrNull,
+      ...core
+    } = sheet;
+    expect(groupAssignmentOrNull).toEqual({ kind: 'START' });
+    expect(locationAssignmentOrNull?.location).toBe('Лагерь');
+    expect(core.stats.permanentGmAdjustments.S).toBe(1);
+    expect(core.stats.backpackItemAdjustments.S).toBe(6);
+    expect(inventoryReview.entries[0]!.weaponProfileOrNull).not.toBeNull();
+    expect(doc['mechanicsSnapshot']).toEqual({
+      kind: 'COMPLETED_CAMPAIGN_COPY',
+      creation: source.candidate.exportDocument['mechanicsSnapshot'],
+      final: {
+        core,
+        massReview,
+        moneyReview,
+        inventoryReview: {
+          status: 'FINAL',
+          entries: inventoryReview.entries.map(
+            ({ item, quantity, qualityLabel, weaponProfileOrNull, equipmentState }) => ({
+              item,
+              quantity,
+              qualityLabel,
+              weaponProfileOrNull,
+              equipmentState,
+            }),
+          ),
+        },
+      },
+    });
+    expect(doc['creationRandomReceipts']).toEqual(
+      source.candidate.exportDocument['creationRandomReceipts'],
+    );
+    expect(file).not.toMatch(
+      /Лагерь|groupAssignmentOrNull|locationAssignmentOrNull|reviewItemId|sourceEntryIdOrNull|weaponDecisionReceiptIdOrNull|unresolvedSourceEntryIds|instanceId|profileId|privateReplayWitness/,
+    );
+    for (const entry of inventoryReview.entries)
+      for (const id of [
+        entry.reviewItemId,
+        entry.sourceEntryIdOrNull,
+        entry.weaponDecisionReceiptIdOrNull,
+      ])
+        if (id !== null) expect(file).not.toContain(id);
+    expect(() => validateArchivedLocalExportDocument(doc, baseline)).toThrow();
+    expect(() => createCompletedCampaignMechanicsSnapshot(doc, sheet, baseline)).toThrow();
+    expectRejectedSchema(
+      altered(canonicalPostSaveJson(source.candidate.exportDocument), (body) => {
+        body['mechanicsSnapshot'] = doc['mechanicsSnapshot'];
+      }),
+    );
+    expectRejectedProperty(file, (p) => {
+      p.moneyRecommendation.wealthRecommendation.label += ' другое';
+    });
+  });
+
+  it('retains the original historical baseline with approved zero money and an empty inventory', () => {
+    const file = completedFile(
+      approvedSheet(historicalSource, true),
+      historicalSource.candidate.exportDocument,
+    );
+    const doc = JSON.parse(file) as JsonObject;
+    const stored = resolveStoredLocalCharacterExportBaseline(
+      baseline,
+      BASELINE_LINEAGE_SEALS.historicalBaselineVersion,
+    );
+    validateCharacterExportProjection(doc, stored, 'COMPLETED_CAMPAIGN_COPY');
+    expect(() =>
+      validateCharacterExportProjection(doc, baseline, 'COMPLETED_CAMPAIGN_COPY'),
+    ).toThrow();
+    expect(validateGmImportDocument(file, baseline, available)).toMatchObject({
+      validationStatus: 'COMPATIBLE',
+      baselineVersion: stored.baselineVersion,
+      document: {
+        mechanicsSnapshot: {
+          final: {
+            moneyReview: { status: 'FINAL', amountOrNull: 0 },
+            inventoryReview: { status: 'FINAL', entries: [] },
+          },
+        },
+      },
+    });
+  });
+
+  it('refuses unfinished decisions before discarding private review links', () => {
+    const sheet = approvedSheet(source);
+    const incomplete: AdmissionMechanicalSheetV1[] = [
+      { ...sheet, massReview: { ...sheet.massReview, decision: 'PENDING_MASTER_APPROVAL' } },
+      { ...sheet, moneyReview: { status: 'PENDING', amountOrNull: null } },
+      { ...sheet, inventoryReview: { ...sheet.inventoryReview, status: 'PENDING' } },
+      {
+        ...sheet,
+        inventoryReview: {
+          ...sheet.inventoryReview,
+          unresolvedSourceEntryIds: [sheet.inventoryReview.entries[0]!.sourceEntryIdOrNull!],
+        },
+      },
+    ];
+    for (const changed of incomplete)
+      expect(() =>
+        createCompletedCampaignMechanicsSnapshot(
+          source.candidate.exportDocument,
+          changed,
+          baseline,
+        ),
+      ).toThrow();
+    expect(() =>
+      createCompletedCampaignMechanicsSnapshot(
+        { ...source.candidate.exportDocument, checksum: '0'.repeat(64) },
+        sheet,
+        baseline,
+      ),
+    ).toThrow();
+  });
+
+  it('rejects recomputed checksums over private, recursive or inconsistent mechanics', () => {
+    const file = completedFile(approvedSheet(source));
+    type Snapshot = {
+      kind: string;
+      creation: {
+        skillStageStats: { S: number };
+        property: { propertyRollReceipts: { rollReceiptId: string }[] };
+      };
+      final: {
+        core: {
+          identity: { name: string };
+          runtime: { currentHp: number };
+          skills: { maxSlots: number; remainingSlots: number };
+          stats: { acceptedBase: { S: number }; permanentGmAdjustments: { S: number } };
+        };
+        massReview: { massKg: number };
+        moneyReview: { amountOrNull: number };
+        inventoryReview: {
+          status: string;
+          entries: {
+            item: Record<string, unknown>;
+            quantity: number;
+            qualityLabel: string;
+            weaponProfileOrNull: Record<string, unknown> | null;
+          }[];
+        };
+      };
+    };
+    const mutations: ((s: Snapshot) => void)[] = [
+      (s) => {
+        s.kind = 'LOCAL_FINAL';
+      },
+      (s) => {
+        Object.assign(s, { creation: structuredClone(s) });
+      },
+      (s) => {
+        s.creation.property.propertyRollReceipts[0]!.rollReceiptId = 'foreign';
+      },
+      (s) => {
+        s.creation.skillStageStats.S += 1;
+      },
+      (s) => {
+        s.final.core.stats.acceptedBase.S += 1;
+      },
+      (s) => {
+        s.final.core.stats.permanentGmAdjustments.S += 1;
+      },
+      (s) => {
+        // This would fit the corrected Wisdom and the internal sheet totals, but not the original pool.
+        s.final.core.skills.maxSlots += 1;
+        s.final.core.skills.remainingSlots += 1;
+      },
+      (s) => {
+        Object.assign(s.final, { groupAssignmentOrNull: { kind: 'START' } });
+      },
+      (s) => {
+        Object.assign(s.final.core, { privateReplayWitness: 'private' });
+      },
+      (s) => {
+        s.final.core.identity.name += ' другой';
+      },
+      (s) => {
+        s.final.core.runtime.currentHp = 0;
+      },
+      (s) => {
+        s.final.massReview.massKg += 1;
+      },
+      (s) => {
+        s.final.moneyReview.amountOrNull = -1;
+      },
+      (s) => {
+        s.final.inventoryReview.status = 'PENDING';
+      },
+      (s) => {
+        Object.assign(s.final.inventoryReview.entries[0]!, { reviewItemId: randomUUID() });
+      },
+      (s) => {
+        s.final.inventoryReview.entries[0]!.weaponProfileOrNull = null;
+      },
+      (s) => {
+        s.final.inventoryReview.entries[0]!.weaponProfileOrNull!['weaponTypeId'] = 'ITM-WPN-003';
+      },
+      (s) => {
+        s.final.inventoryReview.entries[0]!.weaponProfileOrNull!['profileId'] = randomUUID();
+      },
+      (s) => {
+        s.final.inventoryReview.entries[0]!.qualityLabel = 'Неизвестно';
+      },
+      (s) => {
+        s.final.inventoryReview.entries[0]!.quantity = 0;
+      },
+      (s) => {
+        s.final.inventoryReview.entries[1]!.quantity += 1;
+      },
+      (s) => {
+        s.final.inventoryReview.entries[1]!.item['description'] = 'CORE-173';
+      },
+      (s) => {
+        s.final.inventoryReview.entries[1]!.item = { kind: 'CATALOG', itemTypeId: 'RES-MAG-001' };
+      },
+    ];
+    for (const mutate of mutations)
+      expectRejectedSchema(altered(file, (body) => mutate(body['mechanicsSnapshot'] as Snapshot)));
+  });
+});
 
 describe('read-only GM import compatibility', () => {
   it('accepts both real v1 downloads and keeps the original baseline and source identity', () => {

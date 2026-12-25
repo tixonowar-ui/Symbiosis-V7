@@ -1,6 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import { createConnection, createServer } from 'node:net';
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import type { JsonObject } from '../../src/shared/wire-protocol.js';
 import {
@@ -33,9 +31,12 @@ import {
 } from '../fixtures/creation-finalization-stage.js';
 import {
   atlasControl,
+  campaignPort,
+  connectToCampaign,
   createNetworkCampaign,
   createNetworkCampaignFromMenu,
   networkForm,
+  openFinishFromPanel,
 } from '../fixtures/network-admission-browser.js';
 import { createHostLocalBrowserScenario } from '../fixtures/network-application-e2e.js';
 
@@ -260,14 +261,8 @@ async function observeFinish(page: Page, loseCommit: boolean) {
 }
 
 async function openFinish(page: Page) {
-  for (const action of [
-    'CMP-006::CTA::001',
-    'CMP-007::CTA::004',
-    'GM-001::CTA::001',
-    'GM-002::CTA::004',
-  ])
-    await atlasControl(page, action).click();
-  await expect(password(page)).toBeVisible();
+  await atlasControl(page, 'CMP-006::CTA::001').click();
+  await openFinishFromPanel(page);
 }
 
 async function recoverAfterArchiveExit(
@@ -432,29 +427,6 @@ async function recoverAfterArchiveExit(
 }
 
 // A healthy shell still accepts TCP after Finish. Only a separate campaign port proves release.
-async function campaignPort() {
-  const reservation = createServer((connection) => connection.destroy());
-  reservation.listen({ host: '127.0.0.1', port: 0, exclusive: true });
-  await once(reservation, 'listening');
-  try {
-    const address = reservation.address();
-    if (!address || typeof address === 'string') throw new Error('Missing campaign TCP port');
-    return address.port;
-  } finally {
-    reservation.close();
-    await once(reservation, 'close');
-  }
-}
-
-async function connectToCampaign(port: number) {
-  const connection = createConnection({ port, host: '127.0.0.1' });
-  try {
-    await once(connection, 'connect');
-  } finally {
-    connection.destroy();
-  }
-}
-
 async function observeArchive(page: Page) {
   const replies: JsonObject[] = [];
   const reads: JsonObject[] = [];

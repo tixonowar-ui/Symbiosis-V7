@@ -2711,6 +2711,7 @@ function NpcContent({
 export function App(): ReactElement {
   const [state, setState] = useState<WebClientState>({ kind: 'connecting' });
   const [archiveId, setArchiveId] = useState('');
+  const [archiveCharacterId, setArchiveCharacterId] = useState('');
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [npcControls, setNpcControls] = useState<NpcControlPresentation | null>(null);
   const [npcInputBuffer, setNpcInputBuffer] = useState<NpcInputBufferState | null>(null);
@@ -2796,6 +2797,7 @@ export function App(): ReactElement {
             importTarget.current = null;
             selectedHostFinals.current = null;
             setArchiveId('');
+            setArchiveCharacterId('');
             setCampaignDraft(null);
             setNetworkDraft(null);
             setGmRequestDraft(null);
@@ -2813,6 +2815,7 @@ export function App(): ReactElement {
         projectionVisible = confirmedSnapshot(next) !== null;
         // Even equal revisions in two archives do not identify the same visit.
         setArchiveId('');
+        setArchiveCharacterId('');
         if (
           next.kind === 'awaiting-snapshot' ||
           (next.kind === 'ready' && next.snapshot.formId === 'APP-003')
@@ -2906,6 +2909,7 @@ export function App(): ReactElement {
   )?.filter(
     (actionKey) =>
       (!isArchiveSelectionAction(actionKey) || archiveId !== '') &&
+      (actionKey !== 'CMP-012::CTA::001' || archiveCharacterId !== '') &&
       actionKey !== 'CHR-043::CTA::001' &&
       actionKey !== 'GM-002::CTA::007' &&
       !Object.hasOwn(GM_LINK_COMMANDS, actionKey) &&
@@ -3914,6 +3918,8 @@ export function App(): ReactElement {
                     projection={snapshot.projection}
                     archiveId={archiveId}
                     onSelect={setArchiveId}
+                    characterId={archiveCharacterId}
+                    onSelectCharacter={setArchiveCharacterId}
                   />
                 ) : snapshot.formId === 'CMP-012' ? (
                   <CampaignArchiveConfirmationFields projection={snapshot.projection} />
@@ -4085,9 +4091,11 @@ export function App(): ReactElement {
                     ? { recipientLabel: recipientLabel.current?.value.trim() }
                     : isCampaignLifecycleForm(snapshot.formId)
                       ? takeLifecycleInputs()
-                      : isArchiveSelectionAction(selection.actionKey)
-                        ? { archiveId }
-                        : undefined,
+                      : selection.actionKey === 'CMP-012::CTA::001'
+                        ? { archiveCharacterId }
+                        : isArchiveSelectionAction(selection.actionKey)
+                          ? { archiveId }
+                          : undefined,
                 );
                 setActionNotice(result.ok ? null : `Переход не отправлен: ${result.detail}.`);
               }}

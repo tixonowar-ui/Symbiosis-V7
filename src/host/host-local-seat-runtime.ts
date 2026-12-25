@@ -1,4 +1,4 @@
-import { campaignArchiveViewValue } from '@shared/campaign-archive.js';
+import { campaignArchiveViewValue, archiveViewActions } from '@shared/campaign-archive.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -140,6 +140,10 @@ export interface HostSeatClient {
   readonly send: (message: LocalNetworkHostMessage) => void;
   readonly revoke: (scope: 'CONNECTION' | 'HANDOFF') => void;
   readonly characterContextId: () => string | null;
+  readonly recoverArchive?: (
+    ids: readonly string[],
+    requestId: string,
+  ) => { target: Snapshot; receipt: CommandReceipt } | null;
   readonly replayReceipts: (
     role: 'GM' | 'CANDIDATE',
     ids: readonly string[],
@@ -1087,6 +1091,10 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       }
       const archive =
         base.formId === 'CMP-012' && p['mode'] === 'BROWSE' ? campaignArchiveViewValue(p) : null;
+      const exporting =
+        base.formId === 'APP-010' &&
+        p['ownerContext'] === 'GM_ARCHIVE_EXPORT' &&
+        typeof p['archiveId'] === 'string';
       if (
         view.projectionRole !== 'gm' ||
         view.presentation.layers.length !== 0 ||
@@ -1094,12 +1102,24 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
           ? current.cursor.kind !== 'MENU' ||
             !c.campaign.archiveAllowed?.() ||
             view.presentation.assignment.reason !== 'FORM_ACTION' ||
-            !isDeepStrictEqual(base.availableActionKeys, ['CMP-012::CTA::002', 'CMP-012::CTA::003'])
-          : base.formId !== current.cursor.formId) ||
-        !isDeepStrictEqual(view.revisions, current.cursor.revisions) ||
+            !isDeepStrictEqual(base.availableActionKeys, archiveViewActions(archive))
+          : exporting
+            ? current.cursor.kind !== 'MENU' ||
+              !c.campaign.archiveAllowed?.() ||
+              !c.campaign.executableReview?.includes('UI-CMD-CHAR-EXPORT') ||
+              !isDeepStrictEqual(base.availableActionKeys, [
+                'APP-010::CTA::003',
+                'APP-010::CTA::005',
+              ])
+            : base.formId !== current.cursor.formId) ||
+        !isDeepStrictEqual(
+          exporting ? p['menuRevisions'] : view.revisions,
+          current.cursor.revisions,
+        ) ||
         (archive ? archive.contextId : p['gmLocalContextId']) !== grant.gmContextId ||
         p['hostDeviceId'] !== current.cursor.ownerDeviceId ||
-        p['masterAuthorityRevision'] !== current.masterAuthorityRevision ||
+        (exporting ? p['masterAuthorityRevisionOrNull'] : p['masterAuthorityRevision']) !==
+          current.masterAuthorityRevision ||
         (current.cursor.kind === 'DRAFT' && p['campaignDraftId'] !== current.cursor.targetId)
       )
         return null;
@@ -1579,7 +1599,11 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         (!menu && !d.confirmsNativeGm?.(c, origin.gmContextId))
       )
         denied();
-      const checked = decorate(c, native) ?? denied();
+      const exported =
+        cursor.kind === 'MENU' && capabilities.includes('UI-CMD-CHAR-EXPORT')
+          ? c.recoverArchive?.(m.unacknowledgedCommandIds, m.reconnectRequestId)
+          : null;
+      const checked = decorate(c, exported?.target ?? native) ?? denied();
       const base = checked.presentation.base;
       const atManagementEntry =
         checked.presentation.layers.length === 0 &&
@@ -1588,7 +1612,9 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       const view = atManagementEntry
         ? manage(c, s, origin, m.reconnectRequestId, 'RECONNECT')
         : checked;
-      const receipts = c.replayReceipts('GM', m.unacknowledgedCommandIds);
+      const receipts = exported
+        ? [exported.receipt]
+        : c.replayReceipts('GM', m.unacknowledgedCommandIds);
       // Preparing B can await native projection work. Other sockets retain their
       // current delivery until the release and both campaign identities still match.
       revoke(c);

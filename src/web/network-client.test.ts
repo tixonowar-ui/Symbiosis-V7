@@ -3039,7 +3039,7 @@ describe('NET-017 actual GM client transport family', () => {
       ),
     ).toThrow();
   });
-  it('resumes the own GM ticket with Finish, import, creation, preliminary review and final admission capabilities, without player fields', async () => {
+  it('resumes the own GM ticket with Finish, archive export, import, creation, preliminary review and final admission capabilities, without player fields', async () => {
     const f = await gmStart();
     expect(sent(f.socket)).toMatchObject({
       messageType: 'campaign.local-context.resume',
@@ -3068,6 +3068,7 @@ describe('NET-017 actual GM client transport family', () => {
         'UI-CMD-CAMPAIGN-PAUSE-SET',
         'UI-CMD-CLIENT-DISCONNECT',
         ...GM_CAPS.slice(7),
+        'UI-CMD-CHAR-EXPORT',
       ],
     });
     expect(window.sessionStorage.getItem(GM_CONTEXT_STORAGE_KEY)).toBe(CONTEXT);

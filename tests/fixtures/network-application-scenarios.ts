@@ -1,8 +1,11 @@
 import {
+  archiveCopyNavigationId,
   archiveNavigationId,
   archiveReadRequest,
   campaignArchiveViewValue,
 } from '@shared/campaign-archive.js';
+import { admissionMechanicalSheetValue } from '@shared/campaign-admission-sheet.js';
+import { validateGmImportBytes } from '../../src/host/gm-import-document.js';
 import { createFixtureHostedCampaign } from './hosted-campaign-birth.js';
 import { confirmedHostedContext, finishedGmRoute } from '../../src/host/server.js';
 import { GM_IMPORT_COMMAND } from '../../src/host/gm-import-application.js';
@@ -1343,6 +1346,8 @@ async function prepareFinalForImport(
   return {
     candidateId,
     sourceUuid,
+    documentText,
+    authorDatabase: author.db,
     authorDeviceId: loadDeviceId(author.db),
     revoke: (offerId: string) =>
       store.manage(manage(3, offerId), () => ({ kind: 'REVOKE', offerId }), verify),
@@ -1999,11 +2004,8 @@ const transportCases = () => {
         await visitGmPanel(gm, 'CMP-006', 'CMP-006::CTA::001');
         await visitGmPanel(gm, 'CMP-007', 'CMP-007::CTA::004');
       }
-      const { candidateId, sourceUuid, revoke, offerAgain } = await offerFinalToRegisteredPlayer(
-        h,
-        address,
-        separate || !!ordinary,
-      );
+      const { candidateId, sourceUuid, revoke, offerAgain, authorDatabase, documentText } =
+        await offerFinalToRegisteredPlayer(h, address, separate || !!ordinary);
       expect(importRecipientCurrentValue(readImportRecipient(h.db, address))).toMatchObject({
         candidateId,
         sourceUuid,
@@ -2963,10 +2965,49 @@ const transportCases = () => {
       expect(copies()).toEqual(terminal);
       expect(h.db.prepare('SELECT * FROM master_admission_controller').all()).toHaveLength(1);
       expect(h.db.prepare('SELECT * FROM hosted_device_request').all()).toEqual([]);
+      const signature = h.db
+        .prepare<[string], { signature: string }>(
+          'SELECT signature FROM master_admission_event WHERE command_id=?',
+        )
+        .get(publish.commandId)!.signature;
       h.db
         .prepare('UPDATE master_admission_event SET signature=? WHERE command_id=?')
         .run('0'.repeat(88), publish.commandId);
       await expect(view()).rejects.toThrow();
+      if (outcome === 'ACTIVE') {
+        h.db
+          .prepare('UPDATE master_admission_event SET signature=? WHERE command_id=?')
+          .run(signature, publish.commandId);
+        await nav('NET-021', 'NET-021::CTA::001');
+        await gm.nav(false);
+        gm.c.executableReview = [
+          ...workflows,
+          ...CAMPAIGN_LIFECYCLE_WORKFLOW_IDS,
+          GM_IMPORT_COMMAND,
+          ...Object.values(GM_LINK_COMMANDS),
+          CAMPAIGN_FINISH,
+        ];
+        await visitGmPanel(gm, 'CMP-006', 'CMP-006::CTA::001');
+        await visitGmPanel(gm, 'CMP-007', 'CMP-007::CTA::004');
+        await visitGmPanel(gm, 'GM-001', 'GM-001::CTA::001');
+        await visitGmPanel(gm, 'GM-002', 'GM-002::CTA::004');
+        const dialog = campaignFinishProjectionValue(
+          (await gm.runtime.project(gm.c)).layers?.at(-1)?.roleFilteredPayload,
+        );
+        expect(dialog.finalCheckpointPreview.activeCopyCount).toBe(1);
+        await gm.send(campaignFinishRequest(dialog, randomUUID(), 'Valid fixture secret'));
+        const result = gm.sent[0];
+        if (result?.messageType !== 'command.result')
+          throw new Error('Missing imported Finish receipt');
+        const archive = campaignArchiveConfirmationValue(result.receipt.result);
+        await checkFinishedExport(
+          h,
+          gm,
+          archive,
+          authorDatabase,
+          JSON.parse(documentText) as JsonObject,
+        );
+      }
     },
   };
   it.each(importOutcomes)(
@@ -4344,6 +4385,7 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
     conflictingOperationPending,
     gmScheduler,
     database: h.db,
+    maxWitnessBytes: config.transfer.maxWitnessBytes,
     projectRoot: process.cwd(),
     baseline,
     bind: h.bind,
@@ -4463,6 +4505,285 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
   };
 }
 
+/** Both admission paths must export through the same offline MENU and GM command handler. */
+async function checkFinishedExport(
+  h: Awaited<ReturnType<typeof host>>,
+  gm: ReturnType<typeof gmClient>,
+  archive: ReturnType<typeof campaignArchiveConfirmationValue>,
+  author: Database.Database,
+  original: JsonObject,
+) {
+  const { db, campaignId } = h;
+  const { archiveId, finalCheckpointHash } = archive;
+  const sourceSnapshotId = 'sha256:' + finalCheckpointHash;
+  const copy = db
+    .prepare<
+      [string],
+      { campaign_character_id: string; source_uuid: string; payload_json: string }
+    >("SELECT * FROM campaign_character_copy WHERE campaign_id=? AND lifecycle_state='ARCHIVED'")
+    .get(campaignId)!;
+  const copyId = copy.campaign_character_id;
+  expect(copy.source_uuid).toBe(original['sourceUuid']);
+  expect(copyId).not.toBe(copy.source_uuid);
+  const sheet = admissionMechanicalSheetValue(
+    (JSON.parse(copy.payload_json) as JsonObject)['sheet'],
+  );
+  expect(sheet.moneyReview).toEqual({ status: 'FINAL', amountOrNull: 42 });
+  expect(sheet.massReview).toEqual({ decision: 'APPROVED', massKg: sheet.identity.massKg });
+  expect(sheet.inventoryReview.status).toBe('FINAL');
+  expect(sheet.inventoryReview.entries.some((e) => e.weaponProfileOrNull !== null)).toBe(true);
+  expect(h.runtime.heldNetworkConfiguration(campaignId)).toBeNull();
+  const unchanged = () => ({
+    characters: author.prepare('SELECT * FROM local_character').all(),
+    originals: author.prepare('SELECT * FROM local_character_checkpoint').all(),
+    metadata: author.prepare('SELECT * FROM local_character_metadata_revision').all(),
+    library: db.prepare('SELECT * FROM local_character').all(),
+    cursor: db.prepare('SELECT * FROM local_character_post_save_cursor').all(),
+    campaigns: db.prepare('SELECT * FROM campaign').all(),
+    copies: db.prepare('SELECT * FROM campaign_character_copy').all(),
+    checkpoints: db.prepare('SELECT * FROM campaign_checkpoint').all(),
+    finish: db.prepare('SELECT * FROM campaign_finish').all(),
+  });
+  const saved = unchanged();
+  expect(saved.originals.length).toBeGreaterThan(0);
+  const projection = (session = gm) => {
+    const message = session.sent.at(-1);
+    if (message?.messageType !== 'projection.snapshot' || message.protocolVersion !== 2)
+      throw new Error('Missing GM archive destination');
+    return message;
+  };
+  gm.archiveAllowed.mockReturnValue(true);
+  gm.c.executableReview = [...(gm.c.executableReview ?? []), 'UI-CMD-CHAR-EXPORT'];
+  await gm.send({
+    messageType: 'navigation.form-action',
+    protocolVersion: 2,
+    navigationRequestId: archiveMenuPrefix(archiveId) + randomUUID(),
+    sourceFormId: 'CMP-012',
+    actionKey: 'CMP-012::CTA::002',
+    expectedProjectionRevision: archive.projectionRevision,
+  });
+  expect(projection().presentation.base.formId).toBe('APP-011');
+  const menu = await gm.campaign.project(gm.c);
+  await gm.campaignFrame({
+    messageType: 'navigation.form-action',
+    protocolVersion: 2,
+    sourceFormId: 'APP-011',
+    actionKey: 'APP-011::CTA::008',
+    expectedProjectionRevision: menu.revisions.projectionRevision,
+    navigationRequestId: archiveNavigationId('browse', archiveId, randomUUID()),
+  });
+  const view = campaignArchiveViewValue(projection().presentation.base.roleFilteredPayload);
+  expect(view.characters).toEqual([{ campaignCharacterId: copyId, name: sheet.identity.name }]);
+  const select = (archive: string, id: string) =>
+    ({
+      messageType: 'navigation.form-action',
+      protocolVersion: 2,
+      sourceFormId: 'CMP-012',
+      actionKey: 'CMP-012::CTA::001',
+      expectedProjectionRevision: view.projectionRevision,
+      navigationRequestId: archiveCopyNavigationId('export-copy', archive, id, randomUUID()),
+    }) as const;
+  const noWrite = async (request: LocalNetworkClientMessage, messageType: string) => {
+    const bytes = db.serialize();
+    const changes = () => db.prepare('SELECT total_changes() AS n').get();
+    const prior = changes();
+    await gm.campaignFrame(request);
+    expect(gm.sent).toMatchObject([{ messageType }]);
+    expect(JSON.stringify(gm.sent)).not.toMatch(/contentText|downloadOrNull|canonicalWitnessText/);
+    expect(changes()).toEqual(prior);
+    expect(db.serialize().equals(bytes)).toBe(true);
+  };
+  await noWrite(select(archiveId, randomUUID()), 'navigation.form-action.refusal');
+  await noWrite(select(randomUUID(), copyId), 'navigation.form-action.refusal');
+  await gm.campaignFrame(select(archiveId, copyId));
+  const target = projection();
+  const preview = target.presentation.base.roleFilteredPayload;
+  expect(target.presentation.base.formId).toBe('APP-010');
+  expect(preview).toMatchObject({
+    sourceKind: 'COMPLETED_CAMPAIGN_COPY',
+    ownerContext: 'GM_ARCHIVE_EXPORT',
+    sourceUuid: copyId,
+    sourceSnapshotId,
+    masterAuthorityRevisionOrNull: view.masterAuthorityRevision,
+    localMetadataRevision: original['metadataRevision'],
+    metadata: original['metadata'],
+    originFormId: 'CMP-012',
+    returnFormId: 'CMP-012',
+  });
+  const request = {
+    messageType: 'command.request',
+    protocolVersion: 1,
+    role: 'gm',
+    commandKind: 'workflow-command',
+    workflowCommandId: 'UI-CMD-CHAR-EXPORT',
+    commandId: randomUUID(),
+    expectedRevisions: target.revisions,
+    payload: {
+      stage: 'LOCAL_CHARACTER_POST_SAVE',
+      variant: 'EXPORT',
+      sourceFormId: 'APP-010',
+      postSaveScopeId: preview['postSaveScopeId'] as string,
+      sourceEntityId: copyId,
+      sourceBindingHash: preview['sourceBindingHash'] as string,
+      expectedMetadataRevisionOrNull: preview['localMetadataRevision'] as number,
+    },
+  } as const;
+  await noWrite({ ...request, role: 'player' }, 'command.refusal');
+  await noWrite(
+    { ...request, payload: { ...request.payload, sourceEntityId: randomUUID() } },
+    'command.refusal',
+  );
+  await noWrite({ ...request, commandId: archive.commandId }, 'command.refusal');
+  await noWrite(
+    {
+      ...request,
+      expectedRevisions: {
+        ...target.revisions,
+        projectionRevision: target.revisions.projectionRevision + 1,
+      },
+    },
+    'command.refusal',
+  );
+  gm.archiveAllowed.mockReturnValueOnce(false);
+  await noWrite(request, 'command.refusal');
+  gm.conflictingOperationPending.mockReturnValueOnce(true);
+  await noWrite(request, 'command.refusal');
+  const profile = db
+    .prepare<[], { record_json: string; record_sha256: string }>('SELECT * FROM local_gm_profile')
+    .get()!;
+  const revise = db.prepare('UPDATE local_gm_profile SET record_json=?,record_sha256=?');
+  const stale = canonicalPostSaveJson({
+    ...(JSON.parse(profile.record_json) as JsonObject),
+    masterAuthorityRevision: view.masterAuthorityRevision + 1,
+  });
+  expect(revise.run(stale, postSaveSha256(stale)).changes).toBe(1);
+  await noWrite(request, 'command.refusal');
+  revise.run(profile.record_json, profile.record_sha256);
+  const checkpoint = db.prepare(
+    'UPDATE campaign_finish SET final_checkpoint_hash=? WHERE archive_id=?',
+  );
+  expect(checkpoint.run('0'.repeat(64), archiveId).changes).toBe(1);
+  await noWrite(request, 'command.refusal');
+  checkpoint.run(finalCheckpointHash, archiveId);
+
+  await gm.campaignFrame(request);
+  const result = gm.sent[0];
+  if (result?.messageType !== 'command.result') throw new Error('Missing archived export receipt');
+  const download = result.receipt.result['downloadOrNull'] as JsonObject;
+  const text = download['contentText'] as string;
+  const file = validateGmImportBytes(Buffer.from(text), baseline, (id) => id === copy.source_uuid);
+  if (file.validationStatus !== 'COMPATIBLE') throw new Error('Incompatible archived file');
+  expect(text).toBe(canonicalPostSaveJson(file.document) + '\n');
+  expect(download['bytesSha256']).toBe(postSaveSha256(text));
+  expect(file.checksum).toBe(preview['checksum']);
+  const {
+    groupAssignmentOrNull,
+    locationAssignmentOrNull,
+    massReview,
+    moneyReview,
+    inventoryReview,
+    ...core
+  } = sheet;
+  expect(groupAssignmentOrNull).not.toBeNull();
+  expect(locationAssignmentOrNull?.location).toBe('Лагерь');
+  expect(file.document).toEqual({
+    ...original,
+    sourceKind: 'COMPLETED_CAMPAIGN_COPY',
+    ownerContext: 'GM_ARCHIVE_EXPORT',
+    sourceUuid: copyId,
+    sourceSnapshotId,
+    checksum: file.checksum,
+    provenance: {
+      ...(original['provenance'] as JsonObject),
+      sourceUuid: copyId,
+      sourceSnapshotId,
+      sourceChecksum: finalCheckpointHash,
+    },
+    mechanicsSnapshot: {
+      kind: 'COMPLETED_CAMPAIGN_COPY',
+      creation: original['mechanicsSnapshot'],
+      final: {
+        core,
+        massReview,
+        moneyReview,
+        inventoryReview: {
+          status: 'FINAL',
+          entries: inventoryReview.entries.map(
+            ({ item, quantity, qualityLabel, weaponProfileOrNull, equipmentState }) => ({
+              item,
+              quantity,
+              qualityLabel,
+              weaponProfileOrNull,
+              equipmentState,
+            }),
+          ),
+        },
+      },
+    },
+  });
+  expect(text).not.toMatch(
+    /canonicalWitnessText|controllerBindingOrNull|ownerProvenance|reviewItemId|profileId|instanceId|Лагерь/,
+  );
+  expect(projection().presentation.base).toEqual(target.presentation.base);
+  const committed = db.serialize();
+  await gm.campaignFrame(request);
+  const replay = { ...result, messageType: 'command.replay', lifecycleState: 'IDEMPOTENT_REPLAY' };
+  expect(gm.sent[0]).toEqual(replay);
+  expect(db.serialize().equals(committed)).toBe(true);
+
+  // Rebuild the GM connection and its in-memory visits from a separate SQLite handle.
+  const reopened = new Database(committed);
+  configurePersistenceDatabase(reopened);
+  cleaners.push(() => {
+    if (reopened.open) reopened.close();
+    return Promise.resolve();
+  });
+  const restored = gmClient({ ...h, db: reopened });
+  restored.archiveAllowed.mockReturnValue(true);
+  restored.c.gmLocalContextId = null;
+  const beforeRecovery = reopened.serialize();
+  await restored.campaignFrame({
+    messageType: 'campaign.local-context.resume',
+    protocolVersion: 3,
+    gmLocalContextId: h.gmLocalContextId,
+    reconnectRequestId: randomUUID(),
+    knownRevisions: target.revisions,
+    supportedWorkflowCommandIds: ['UI-CMD-CAMPAIGN-CREATE', 'UI-CMD-CHAR-EXPORT'],
+    unacknowledgedCommandIds: [request.commandId],
+  });
+  expect(restored.sent[0]).toEqual(replay);
+  expect(projection(restored).presentation.base).toEqual(target.presentation.base);
+  await restored.campaignFrame({
+    messageType: 'navigation.form-action',
+    protocolVersion: 2,
+    sourceFormId: 'APP-010',
+    actionKey: 'APP-010::CTA::003',
+    expectedProjectionRevision: target.revisions.projectionRevision,
+    navigationRequestId: archiveCopyNavigationId('return-copy', archiveId, copyId, randomUUID()),
+  });
+  expect(projection(restored).presentation.base.roleFilteredPayload).toEqual(view);
+  expect(reopened.serialize().equals(beforeRecovery)).toBe(true);
+  expect(
+    db.prepare('SELECT command_id, receipt_id FROM local_character_post_save_command').all(),
+  ).toEqual([{ command_id: request.commandId, receipt_id: result.receipt.receiptId }]);
+  expect(unchanged()).toEqual(saved);
+  gm.archiveAllowed.mockReturnValueOnce(false);
+  await noWrite(request, 'command.refusal');
+  // A recomputed storage digest cannot authorize a different download on replay.
+  const changed = JSON.stringify({
+    ...result.receipt,
+    result: { ...result.receipt.result, downloadOrNull: { ...download, fileName: 'other.json' } },
+  });
+  expect(
+    db
+      .prepare(
+        'UPDATE local_character_post_save_command SET receipt_json=?, receipt_sha256=? WHERE command_id=?',
+      )
+      .run(changed, postSaveSha256(changed), request.commandId).changes,
+  ).toBe(1);
+  await noWrite(request, 'command.refusal');
+}
+
 type AdmissionScenario =
   'ACCEPT' | 'ACCEPT_WITH_BLOCKERS' | 'DECLINE' | 'REJECT' | 'MIXED' | 'TWO_ACTIVE';
 type SubmittedSite = {
@@ -4482,6 +4803,7 @@ function createAdmissionScenario(
     requestId: string;
   const twoSources = scenario === 'MIXED' || scenario === 'TWO_ACTIVE';
   let sourceRows: unknown;
+  let submittedFinal: JsonObject | undefined;
   function approvedInputs(inputs: ReturnType<typeof admissionReviewInputsValue>) {
     return {
       ...inputs,
@@ -4561,6 +4883,7 @@ function createAdmissionScenario(
       twoSources ? 2 : 1,
     );
     requestId = submitted.batch.requestId;
+    submittedFinal = submitted.batch.candidates[0]?.exportDocument;
     sourceRows = p.db.prepare('SELECT * FROM local_character').all();
   });
   beforeEach(async () => {
@@ -6589,6 +6912,8 @@ function createAdmissionScenario(
                     lifecycleState: 'IDEMPOTENT_REPLAY',
                   });
                   expect(h.db.serialize().equals(stored)).toBe(true);
+                  if (!submittedFinal) throw new Error('Missing submitted local FINAL');
+                  await checkFinishedExport(h, gm, archive, p.db, submittedFinal);
                 }, 60000);
                 it('pauses and resumes the same PEACE scene through CMP-016 and replays Pause after Resume', async () => {
                   const view = await gm.runtime.project(gm.c),

@@ -76,11 +76,15 @@ export function CampaignArchiveFields({
   projection,
   archiveId,
   onSelect,
+  characterId,
+  onSelectCharacter,
 }: {
   readonly formId: string;
   readonly projection: JsonObject;
   readonly archiveId: string;
   readonly onSelect: (archiveId: string) => void;
+  readonly characterId: string;
+  readonly onSelectCharacter: (id: string) => void;
 }) {
   const archive = formId === 'CMP-012' ? campaignArchiveViewValue(projection) : null;
   const library = projection['campaignLibraryState'] as JsonObject;
@@ -109,6 +113,29 @@ export function CampaignArchiveFields({
         </select>
       </label>
       {archive && <ArchiveSummary archive={archive} />}
+      {archive?.characters && (
+        <label>
+          Копия персонажа
+          <select
+            aria-label="Копия персонажа"
+            style={{ display: 'block', maxWidth: '100%' }}
+            value={characterId}
+            onChange={(event) => {
+              const id = event.currentTarget.value;
+              onSelectCharacter(
+                archive.characters?.some((row) => row.campaignCharacterId === id) ? id : '',
+              );
+            }}
+          >
+            <option value="">Выберите копию для экспорта</option>
+            {archive.characters.map((row) => (
+              <option key={row.campaignCharacterId} value={row.campaignCharacterId}>
+                {row.name} · {row.campaignCharacterId}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
     </>
   );
 }

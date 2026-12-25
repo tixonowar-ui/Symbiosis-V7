@@ -46,9 +46,17 @@ function rotateRight(word: number, bits: number): number {
   return (word >>> bits) | (word << (32 - bits));
 }
 
+export function canonicalReconnectJson(value: unknown): string {
+  return canonicalJson(value, new Set());
+}
+
 /** Hash canonical UTF-8 without retaining the source payload as a reconnect diagnostic. */
 export function reconnectFingerprint(value: unknown): string {
-  const bytes = new TextEncoder().encode(canonicalJson(value, new Set()));
+  return fingerprintText(canonicalReconnectJson(value));
+}
+
+export function fingerprintText(text: string): string {
+  const bytes = new TextEncoder().encode(text);
   const state: [number, number, number, number, number, number, number, number] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
   ];

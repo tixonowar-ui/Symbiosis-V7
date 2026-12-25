@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import { createConnection, createServer } from 'node:net';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { campaignPeaceSceneValue } from '../../src/shared/campaign-lobby.js';
 import type { OrdinarySeatControlV3Message } from '../../src/shared/ordinary-seat.js';
@@ -26,6 +28,36 @@ export const atlasControl = (page: Page, key: string) =>
   page.locator(`[data-atlas-action-key="${key}"]`);
 export const networkForm = (page: Page, id: string) => page.locator(`[data-atlas-form-id="${id}"]`);
 const action = (page: Page, key: string) => atlasControl(page, key).click();
+
+export async function campaignPort() {
+  const reservation = createServer((connection) => connection.destroy());
+  reservation.listen({ host: '127.0.0.1', port: 0, exclusive: true });
+  await once(reservation, 'listening');
+  try {
+    const address = reservation.address();
+    if (!address || typeof address === 'string') throw new Error('Missing campaign TCP port');
+    return address.port;
+  } finally {
+    reservation.close();
+    await once(reservation, 'close');
+  }
+}
+
+export async function connectToCampaign(port: number) {
+  const connection = createConnection({ port, host: '127.0.0.1' });
+  try {
+    await once(connection, 'connect');
+  } finally {
+    connection.destroy();
+  }
+}
+
+export async function openFinishFromPanel(page: Page) {
+  await action(page, 'CMP-007::CTA::004');
+  await action(page, 'GM-001::CTA::001');
+  await action(page, 'GM-002::CTA::004');
+  await expect(page.getByLabel('Пароль мастера', { exact: true })).toBeVisible();
+}
 
 export async function createNetworkCampaign(page: Page, baseURL: string, artwork?: Buffer) {
   await page.goto(baseURL);

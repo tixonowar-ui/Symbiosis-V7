@@ -1,4 +1,9 @@
 import type { ActionKey, FormId } from '@generated/types/atlas.js';
+import {
+  canonicalReconnectJson,
+  fingerprintText,
+  reconnectFingerprint,
+} from '@shared/reconnect-fingerprint.js';
 import { LOCAL_CHARACTER_PORTRAIT_ASSET_KEYS } from '@generated/types/local-character-portraits.js';
 import type {
   CommandReceipt,
@@ -449,6 +454,15 @@ export function decodePostSaveProjection(
     const player = role === 'player';
     decoded = decodeProjection(value, path, {
       ...common,
+      ...(!player && Object.hasOwn(value, 'archiveId')
+        ? {
+            archiveId: isNonEmptyString,
+            campaignId: isNonEmptyString,
+            gmLocalContextId: isNonEmptyString,
+            hostDeviceId: isNonEmptyString,
+            menuRevisions: revisions,
+          }
+        : {}),
       ownerContext: (v) => v === (player ? 'PLAYER_LOCAL' : 'GM_ARCHIVE_EXPORT'),
       sourceKind: (v) => v === (player ? 'LOCAL_FINAL' : 'COMPLETED_CAMPAIGN_COPY'),
       originFormId: (v) => (player ? v === 'APP-004' || v === 'CHR-040' : v === 'CMP-012'),
@@ -558,7 +572,11 @@ export function expectedPostSaveActions(
       ];
     case 'APP-010':
       if (p['ownerContext'] === 'GM_ARCHIVE_EXPORT')
-        return can('EXPORT') ? ['APP-010::CTA::005'] : [];
+        return can('EXPORT')
+          ? p['archiveId'] !== undefined
+            ? ['APP-010::CTA::003', 'APP-010::CTA::005']
+            : ['APP-010::CTA::005']
+          : [];
       return [
         ...(p['ownerContext'] === 'PLAYER_LOCAL' && can('VARIANT_CREATE')
           ? ['APP-010::CTA::004' as const]
@@ -725,6 +743,53 @@ export function decodePostSaveTerminal(
   return { ok: true, value: receipt as CommandReceipt<PostSaveCommandResult> };
 }
 
+// A replay may follow a lost response. Match the bytes against the original
+// preview even when no download receipt reached this browser before reconnect.
+function finishedDownloadMatches(
+  p: JsonObject,
+  r: PostSaveCommandResult,
+  preview: string,
+): boolean {
+  const file = r.downloadOrNull;
+  if (
+    !file ||
+    r.variant !== 'EXPORT' ||
+    p['ownerContext'] !== 'GM_ARCHIVE_EXPORT' ||
+    typeof p['archiveId'] !== 'string' ||
+    preview !== reconnectFingerprint(p) ||
+    file.fileName !== `character-${r.sourceEntityId}.json` ||
+    fingerprintText(file.contentText) !== file.bytesSha256
+  )
+    return false;
+  try {
+    const parsed: unknown = JSON.parse(file.contentText);
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      canonicalReconnectJson(parsed) + '\n' !== file.contentText
+    )
+      return false;
+    const { checksum, ...body } = parsed as JsonObject;
+    return (
+      checksum === p['checksum'] &&
+      checksum === reconnectFingerprint(body) &&
+      body['metadataRevision'] === p['localMetadataRevision'] &&
+      [
+        'ownerContext',
+        'sourceKind',
+        'sourceSnapshotId',
+        'sourceUuid',
+        'schemaVersion',
+        'baselineVersion',
+        'metadata',
+        'provenance',
+      ].every((key) => canonicalReconnectJson(body[key]) === canonicalReconnectJson(p[key]))
+    );
+  } catch {
+    return false;
+  }
+}
 export function postSaveDestinationMatches(
   snapshot: {
     readonly formId: string;
@@ -733,9 +798,12 @@ export function postSaveDestinationMatches(
     readonly layers: readonly { readonly formId: string; readonly projection: JsonObject }[];
   },
   receipt: CommandReceipt<PostSaveCommandResult>,
+  preview: string | null = null,
 ): boolean {
   const r = receipt.result,
     p = snapshot.projection;
+  if (preview === null ? p['archiveId'] !== undefined : !finishedDownloadMatches(p, r, preview))
+    return false;
   if (snapshot.formId !== r.nextFormId || !sameRevisions(snapshot.revisions, r.targetRevisions))
     return false;
   if (r.variant === 'RESTORE')

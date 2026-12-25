@@ -1463,6 +1463,20 @@ function readRequestRecord(
   if (row['closed'] !== (close === null ? 0 : 1) || !s.checkedEqual(row, expected)) return s.fail();
   return { request: expected, submit };
 }
+/** A finished archive has no current technical connection. Its caller verifies
+ * the Finish seal (including this exact SUBMIT) in the same read transaction. */
+export function readArchivedSubmissionInTransaction(
+  db: Database.Database,
+  scope: GmRequestReviewScope,
+  requestId: string,
+): HostedDeviceRequest {
+  if (!db.inTransaction || !s.at(db, 'campaign_finish', 'campaign_id', scope.campaignId))
+    return s.fail('UNAVAILABLE');
+  const principal = requestPrincipal(db, scope, requestId);
+  const { request } = readRequestRecord(db, principal, requestId);
+  if (request.closureOrNull !== null) return s.fail();
+  return request;
+}
 function command(
   db: Database.Database,
   p: HostedNetworkPrincipal,

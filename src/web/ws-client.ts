@@ -434,6 +434,9 @@ import type {
 import {
   ARCHIVE_READ_TRANSITION,
   archiveNavigationId,
+  archiveCopyNavigationId,
+  selectedArchiveCopy,
+  archiveViewActions,
   archiveReadRequest,
   archiveSelection,
   campaignArchiveRowsValue,
@@ -5227,7 +5230,9 @@ function decodeNativeSnapshot(
         return unrecognized('$.campaignArchive', null);
       const actions = exactSymbiontActionKeys(
         base.availableActionKeys,
-        browse ? ['CMP-012::CTA::002', 'CMP-012::CTA::003'] : ['CMP-012::CTA::002'],
+        browse
+          ? archiveViewActions(campaignArchiveViewValue(base.roleFilteredPayload))
+          : ['CMP-012::CTA::002'],
         '$.availableActionKeys',
       );
       if (!actions.ok) return actions;
@@ -6927,6 +6932,7 @@ function selectedSourceFields(p: JsonObject, keys: readonly string[]): Record<st
 }
 function postSaveSource(snapshot: ConfirmedProjectionSnapshot) {
   return {
+    archiveFingerprint: finishedExport(snapshot) ? reconnectFingerprint(snapshot.projection) : null,
     projection: selectedSourceFields(snapshot.projection, [
       'resumeFormId',
       'lastCompleteCheckpointId',
@@ -7035,6 +7041,47 @@ function browsing(s: ConfirmedProjectionSnapshot) {
 function browsingAction(action: string | undefined) {
   return action === 'APP-011::CTA::003' || action === 'APP-011::CTA::008';
 }
+function finishedExport(s: ConfirmedProjectionSnapshot) {
+  return (
+    s.formId === 'APP-010' &&
+    s.projection['ownerContext'] === 'GM_ARCHIVE_EXPORT' &&
+    typeof s.projection['archiveId'] === 'string'
+  );
+}
+function copyVisitMatches(
+  source: ConfirmedProjectionSnapshot,
+  next: ConfirmedProjectionSnapshot,
+  request: FormActionIntentV2Message,
+) {
+  const entering = browsing(source),
+    archive = entering ? source : next,
+    exported = entering ? next : source;
+  if (
+    !browsing(archive) ||
+    !finishedExport(exported) ||
+    request.actionKey !== (entering ? 'CMP-012::CTA::001' : 'APP-010::CTA::003')
+  )
+    return false;
+  const view = campaignArchiveViewValue(archive.projection),
+    p = exported.projection;
+  const character = selectedArchiveCopy(
+    view,
+    entering ? 'export-copy' : 'return-copy',
+    request.navigationRequestId,
+  );
+  return (
+    view.archiveId === p['archiveId'] &&
+    view.campaignId === p['campaignId'] &&
+    view.contextId === p['gmLocalContextId'] &&
+    view.hostDeviceId === p['hostDeviceId'] &&
+    view.masterAuthorityRevision === p['masterAuthorityRevisionOrNull'] &&
+    sameJson({ ...archive.revisions }, p['menuRevisions']!) &&
+    character.campaignCharacterId === p['sourceUuid'] &&
+    p['sourceSnapshotId'] === 'sha256:' + view.finalCheckpointHash &&
+    isJsonObject(p['metadata']) &&
+    character.name === p['metadata']['name']
+  );
+}
 function offeredArchives(s: ConfirmedProjectionSnapshot) {
   const library = s.projection['campaignLibraryState'];
   return s.formId === 'APP-011' && isJsonObject(library) && library['status'] === 'ARCHIVE_ONLY'
@@ -7049,10 +7096,12 @@ function archiveVisitMatches(
   if (
     request.sourceFormId !== source.formId ||
     !source.availableActionKeys.includes(request.actionKey) ||
-    request.expectedProjectionRevision !== source.revisions.projectionRevision ||
-    !sameCampaignRevisions(source.revisions, next.revisions)
+    request.expectedProjectionRevision !== source.revisions.projectionRevision
   )
     return false;
+  if (finishedExport(source) || finishedExport(next))
+    return copyVisitMatches(source, next, request);
+  if (!sameCampaignRevisions(source.revisions, next.revisions)) return false;
   if (browsing(source)) {
     const view = campaignArchiveViewValue(source.projection);
     return (
@@ -7078,8 +7127,10 @@ function archiveVisitMatches(
 }
 
 function archiveMenuProof(source: ConfirmedProjectionSnapshot, allowDraft = false) {
-  const context = source.projection['contextId'];
-  const authority = source.projection['masterAuthorityRevision'];
+  const exporting = finishedExport(source);
+  const context = source.projection[exporting ? 'gmLocalContextId' : 'contextId'];
+  const authority =
+    source.projection[exporting ? 'masterAuthorityRevisionOrNull' : 'masterAuthorityRevision'];
   const holder = source.hostSeat;
   return (next: ConfirmedProjectionSnapshot) =>
     (next.formId === 'APP-011' ||
@@ -12024,10 +12075,12 @@ export function connectProjection(
   };
   const archiveVisible = () =>
     lastSnapshot !== null &&
-    (lastSnapshot.formId === 'CMP-012' || offeredArchives(lastSnapshot).length > 0);
+    (lastSnapshot.formId === 'CMP-012' ||
+      finishedExport(lastSnapshot) ||
+      offeredArchives(lastSnapshot).length > 0);
   const archiveSurface = () => {
     if (!lastSnapshot) return false;
-    if (lastSnapshot.formId === 'CMP-012') return true;
+    if (lastSnapshot.formId === 'CMP-012' || finishedExport(lastSnapshot)) return true;
     const library = lastSnapshot.projection['campaignLibraryState'];
     return (
       lastSnapshot.formId === 'APP-011' &&
@@ -12568,6 +12621,25 @@ export function connectProjection(
         suspendedGmImport = (next) => archive(next) || menu(next);
       }
     }
+    if (lastSnapshot && finishedExport(lastSnapshot)) {
+      const menu = archiveMenuProof(lastSnapshot);
+      const device = lastSnapshot.projection['hostDeviceId'];
+      const preview = pendingPostSave?.source.archiveFingerprint;
+      // Only a signed replay may restore APP-010. A disconnected preview alone
+      // returns to the same GM menu, without retaining its private fields.
+      suspendedGmImport = (next) =>
+        next.projection['hostDeviceId'] === device &&
+        (menu(next) ||
+          (preview != null &&
+            finishedExport(next) &&
+            preview === reconnectFingerprint(next.projection)));
+      if (pendingPostSave?.receipt?.result.downloadOrNull)
+        pendingPostSave = {
+          ...pendingPostSave,
+          downloadReceiptFingerprint: reconnectFingerprint(pendingPostSave.receipt),
+          receipt: null,
+        };
+    }
     pendingGmFile = null;
     nativeGmArtwork = null;
     hostReplayReceiptId = null;
@@ -12934,7 +13006,10 @@ export function connectProjection(
   const keyedMenuMatches = (next: ConfirmedProjectionSnapshot) => {
     const grant = hostDelivery;
     const context = next.projection[browsing(next) ? 'contextId' : 'gmLocalContextId'];
-    const authority = next.projection['masterAuthorityRevision'];
+    const authority =
+      next.projection[
+        finishedExport(next) ? 'masterAuthorityRevisionOrNull' : 'masterAuthorityRevision'
+      ];
     return (
       !!deviceId &&
       next.projection['hostDeviceId'] === deviceId &&
@@ -12948,7 +13023,11 @@ export function connectProjection(
     if (next.hostSeat || hostDelivery?.kind !== 'SETUP') return null;
     if (browsing(next) && keyedMenuMatches(next))
       return { contextId: campaignArchiveViewValue(next.projection).contextId };
-    if (isCampaignCreationForm(next.formId) && next.formId !== 'CMP-006' && keyedMenuMatches(next))
+    if (
+      (isCampaignCreationForm(next.formId) || finishedExport(next)) &&
+      next.formId !== 'CMP-006' &&
+      keyedMenuMatches(next)
+    )
       return { contextId: next.projection['gmLocalContextId'] as string };
     const scope = gmQueueScope(next);
     return scope &&
@@ -13528,6 +13607,7 @@ export function connectProjection(
               {
                 ...lastSnapshot,
                 formId: 'CMP-012',
+                availableActionKeys: archiveViewActions(next),
                 projection: next,
                 path,
                 revisions: message.revisions,
@@ -14995,6 +15075,7 @@ export function connectProjection(
           (base.formId === 'CMP-012' && base.roleFilteredPayload['mode'] === 'BROWSE') ||
           (assignment.reason === 'FORM_ACTION' &&
             (browsingAction(pendingFormAction?.actionKey) ||
+              pendingFormAction?.actionKey === 'CMP-012::CTA::001' ||
               (lastSnapshot &&
                 browsing(lastSnapshot) &&
                 pendingFormAction?.actionKey === 'CMP-012::CTA::002')))
@@ -15035,6 +15116,19 @@ export function connectProjection(
         // A system withdrawal can race the addressed result. It cannot consume
         // an outstanding command or replace its authenticated RESUME lookup.
         if (pendingImport() && !importProbe) return;
+        if (
+          base.formId === 'APP-010' &&
+          base.roleFilteredPayload['archiveId'] !== undefined &&
+          (!pendingPostSave?.source.archiveFingerprint ||
+            !pendingPostSave.receipt ||
+            (stagedCapabilities === null
+              ? assignment.reason !== 'COMMAND_DESTINATION' ||
+                assignment.correlationId !== pendingPostSave.proof.commandId
+              : assignment.reason !== 'RECONNECT' || assignment.correlationId !== requestId))
+        ) {
+          failUnexpected('$.archive', null, 'Не подтверждена квитанция выгрузки персонажа.');
+          return;
+        }
         const tagged =
           Object.hasOwn(base.roleFilteredPayload, 'hostSeatView') ||
           layers.some((l) => Object.hasOwn(l.roleFilteredPayload, 'hostSeatView'));
@@ -16487,7 +16581,11 @@ export function connectProjection(
           } else if (snapshot.ok && pendingPostSave !== null) {
             if (
               pendingPostSave.receipt === null ||
-              !postSaveDestinationMatches(snapshot.value, pendingPostSave.receipt)
+              !postSaveDestinationMatches(
+                snapshot.value,
+                pendingPostSave.receipt,
+                pendingPostSave.source.archiveFingerprint,
+              )
             )
               snapshot = unrecognized(
                 '$.presentation.base.roleFilteredPayload',
@@ -16745,7 +16843,11 @@ export function connectProjection(
             snapshot.ok &&
             (message.presentation.assignment.reason !== 'COMMAND_DESTINATION' ||
               message.presentation.assignment.correlationId !== pendingPostSave.proof.commandId ||
-              !postSaveDestinationMatches(snapshot.value, pendingPostSave.receipt))
+              !postSaveDestinationMatches(
+                snapshot.value,
+                pendingPostSave.receipt,
+                pendingPostSave.source.archiveFingerprint,
+              ))
           )
             snapshot = unrecognized(
               '$.presentation.base.roleFilteredPayload',
@@ -17173,7 +17275,12 @@ export function connectProjection(
                             ? [pendingRollCommit.request.commandId]
                             : [],
     } as const satisfies SessionReconnectV2Message;
-    const gmSupported = [HOST_SEAT_ACK, HOST_OWNER_BIND_FINALS, ...GM_ONLY_WORKFLOW_IDS];
+    const gmSupported = [
+      HOST_SEAT_ACK,
+      HOST_OWNER_BIND_FINALS,
+      ...GM_ONLY_WORKFLOW_IDS,
+      POST_SAVE_COMMAND_IDS.EXPORT,
+    ];
     const gmResume: CampaignLocalContextResumeV3Message | null =
       gmLocalContextId === null
         ? null
@@ -21653,7 +21760,11 @@ export function connectProjection(
           ? emptyReturn
           : null;
       // CREATE binds its operation to the composition journal, whose domain reader requires UUID.
+      const copyAction =
+        actionKey === 'CMP-012::CTA::001' ||
+        (actionKey === 'APP-010::CTA::003' && finishedExport(lastSnapshot));
       const requestId =
+        copyAction ||
         browsingAction(actionKey) ||
         actionKey === 'CMP-012::CTA::002' ||
         Object.hasOwn(GM_IMPORT_NAV_TARGETS, actionKey) ||
@@ -21670,23 +21781,43 @@ export function connectProjection(
         !offeredArchives(lastSnapshot).some((row) => row.archiveId === selectedArchive)
       )
         return { ok: false, detail: 'Выберите архив кампании.' };
-      const navigationRequestId = browsingAction(actionKey)
-        ? archiveNavigationId('browse', selectedArchive as string, requestId)
-        : actionKey === 'CMP-012::CTA::002' && browsing(lastSnapshot)
-          ? archiveNavigationId(
-              'browse-menu',
-              campaignArchiveViewValue(lastSnapshot.projection).archiveId,
-              requestId,
-            )
-          : actionKey === 'CMP-012::CTA::002'
-            ? archiveMenuPrefix(
-                campaignArchiveConfirmationValue(lastSnapshot.projection).archiveId,
-              ) + requestId
-            : actionKey === 'GM-002::CTA::007'
-              ? reopenPrefix(lifecycleInputs['selection']) + requestId
-              : actionKey === 'CHR-043::CTA::004' || actionKey === 'CHR-045::CTA::003'
-                ? gmImportReturnPrefix(lastSnapshot.projection['importId']) + requestId
-                : requestId;
+      const copyId =
+        actionKey === 'CMP-012::CTA::001'
+          ? lifecycleInputs['archiveCharacterId']
+          : lastSnapshot.projection['sourceUuid'];
+      if (
+        copyAction &&
+        (typeof copyId !== 'string' ||
+          (browsing(lastSnapshot) &&
+            !campaignArchiveViewValue(lastSnapshot.projection).characters?.some(
+              (row) => row.campaignCharacterId === copyId,
+            )))
+      )
+        return { ok: false, detail: 'Выберите копию персонажа.' };
+      const navigationRequestId = copyAction
+        ? archiveCopyNavigationId(
+            actionKey === 'CMP-012::CTA::001' ? 'export-copy' : 'return-copy',
+            lastSnapshot.projection['archiveId'] as string,
+            copyId as string,
+            requestId,
+          )
+        : browsingAction(actionKey)
+          ? archiveNavigationId('browse', selectedArchive as string, requestId)
+          : actionKey === 'CMP-012::CTA::002' && browsing(lastSnapshot)
+            ? archiveNavigationId(
+                'browse-menu',
+                campaignArchiveViewValue(lastSnapshot.projection).archiveId,
+                requestId,
+              )
+            : actionKey === 'CMP-012::CTA::002'
+              ? archiveMenuPrefix(
+                  campaignArchiveConfirmationValue(lastSnapshot.projection).archiveId,
+                ) + requestId
+              : actionKey === 'GM-002::CTA::007'
+                ? reopenPrefix(lifecycleInputs['selection']) + requestId
+                : actionKey === 'CHR-043::CTA::004' || actionKey === 'CHR-045::CTA::003'
+                  ? gmImportReturnPrefix(lastSnapshot.projection['importId']) + requestId
+                  : requestId;
       const request = {
         actionKey,
         expectedProjectionRevision:

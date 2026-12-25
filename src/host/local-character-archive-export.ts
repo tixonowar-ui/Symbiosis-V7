@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
+import type { readFinishedCampaignCharacterSource } from '../persistence/campaign-archive-character.js';
+import type { AdmissionMechanicalSheetV1 } from '@shared/campaign-admission.js';
 import type { JsonObject, CommandReceipt } from '@shared/wire-protocol.js';
 import type { PresentedBaseForm } from '@shared/wire-v2-protocol.js';
 import type {
@@ -18,6 +20,10 @@ import {
   type PostSaveHead,
   type PostSaveScope,
 } from '../persistence/index.js';
+import {
+  projectCompletedCampaignFinal,
+  validateCompletedCampaignFinal,
+} from './completed-campaign-mechanics.js';
 import { canonicalizeIdentityDraftValues } from './identity-draft.js';
 import {
   canonicalPostSaveJson,
@@ -36,6 +42,11 @@ export interface ArchivedCharacterExportDependencies {
   readonly baseline: LocalCharacterExportBaseline;
   /** Supplied by the host's sole-GM authority service, never by a client request or route. */
   readonly readAuthority: () => ArchivedCharacterExportAuthority | null;
+  readonly finished?: {
+    readonly archiveId: string;
+    readonly read: () => ReturnType<typeof readFinishedCampaignCharacterSource>;
+    readonly validateFile: (contentText: string) => void;
+  };
 }
 const fail = (message: string): never => {
   throw new Error(`archived character export: ${message}`);
@@ -258,7 +269,14 @@ const exportProvenance = (p: unknown): p is JsonObject & { readonly sourceChecks
     finalSnapshotVersion: integer,
   });
 
-/** Shared closed projection of the two documents produced by character export v1. */
+/** Read only after checking the closed snapshot shape. Both variants retain the same roll proof. */
+export function characterCreationMechanics(snapshot: JsonObject): JsonObject {
+  return snapshot['kind'] === 'COMPLETED_CAMPAIGN_COPY'
+    ? (snapshot['creation'] as JsonObject)
+    : snapshot;
+}
+
+/** Shared closed projection of the documents produced by character export v1. */
 export function validateCharacterExportProjection(
   value: unknown,
   baseline: LocalCharacterExportBaseline,
@@ -401,7 +419,14 @@ export function validateCharacterExportProjection(
               bytesBase64: text,
             }),
         }),
-      mechanicsSnapshot: mechanics,
+      mechanicsSnapshot: (snapshot) =>
+        mechanics(snapshot) ||
+        (sourceKind === 'COMPLETED_CAMPAIGN_COPY' &&
+          exact(snapshot, {
+            kind: one('COMPLETED_CAMPAIGN_COPY'),
+            creation: mechanics,
+            final: object,
+          })),
       creationRandomReceipts: (r) => rows(r, creationReceipt),
       provenance: exportProvenance,
       checksum: hash,
@@ -422,13 +447,17 @@ export function validateCharacterExportProjection(
     })
   )
     return fail('invalid completed metadata');
+  const snapshot = value['mechanicsSnapshot'] as JsonObject;
+  const creation = characterCreationMechanics(snapshot);
+  if (snapshot['kind'] === 'COMPLETED_CAMPAIGN_COPY')
+    validateCompletedCampaignFinal(snapshot['final'], creation, metadata.name, baseline);
   const receipts = value['creationRandomReceipts'] as readonly JsonObject[];
   if (
     new Set(receipts.map((r) => r['rollReceiptId'])).size !== receipts.length ||
     new Set(receipts.map((r) => r['rollRequestId'])).size !== receipts.length
   )
     return fail('duplicate completed physical receipt');
-  const refs = ((value['mechanicsSnapshot'] as JsonObject)['property'] as JsonObject)[
+  const refs = (creation['property'] as JsonObject)[
     'propertyRollReceipts'
   ] as readonly JsonObject[];
   for (const ref of refs)
@@ -466,10 +495,10 @@ export function matchesCharacterExportProvenance(
 }
 
 /** The archive marker specifically embeds a local FINAL, even when it will be exported by a GM. */
-export function validateArchivedLocalExportDocument(
+function checkedArchivedLocalExport(
   value: unknown,
   currentBaseline: LocalCharacterExportBaseline,
-): JsonObject {
+): { document: JsonObject; baseline: LocalCharacterExportBaseline } {
   canonicalPostSaveJson(value);
   if (!object(value) || !text(value['baselineVersion'])) return fail('missing baseline version');
   const baseline = resolveStoredLocalCharacterExportBaseline(
@@ -482,7 +511,29 @@ export function validateArchivedLocalExportDocument(
     return fail('completed export checksum differs');
   if (!matchesCharacterExportProvenance(value, baseline))
     return fail('completed export provenance differs');
-  return structuredClone(value);
+  return { document: structuredClone(value), baseline };
+}
+
+export function validateArchivedLocalExportDocument(
+  value: unknown,
+  currentBaseline: LocalCharacterExportBaseline,
+): JsonObject {
+  return checkedArchivedLocalExport(value, currentBaseline).document;
+}
+
+export function createCompletedCampaignMechanicsSnapshot(
+  exportDocument: JsonObject,
+  sheet: AdmissionMechanicalSheetV1,
+  baseline: LocalCharacterExportBaseline,
+): JsonObject {
+  const stored = checkedArchivedLocalExport(exportDocument, baseline);
+  const creation = stored.document['mechanicsSnapshot'] as JsonObject;
+  const metadata = stored.document['metadata'] as unknown as PostSaveMetadata;
+  return {
+    kind: 'COMPLETED_CAMPAIGN_COPY',
+    creation,
+    final: projectCompletedCampaignFinal(sheet, creation, metadata.name, stored.baseline),
+  };
 }
 
 const revisions = (head: PostSaveHead) => ({
@@ -506,6 +557,18 @@ const scopeUuid = (binding: JsonObject): string => {
   const h = bytes.toString('hex');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 };
+function fixtureDocument(payloadJson: string, baseline: LocalCharacterExportBaseline) {
+  const marker = JSON.parse(payloadJson) as unknown;
+  if (
+    !exact(marker, {
+      kind: one('COMPLETED_CHARACTER_EXPORT_SNAPSHOT'),
+      schemaVersion: one(1),
+      exportDocument: object,
+    })
+  )
+    return fail('unrecognized archived copy payload');
+  return validateArchivedLocalExportDocument(marker['exportDocument'], baseline);
+}
 function source(d: ArchivedCharacterExportDependencies) {
   const authority = d.readAuthority();
   if (
@@ -517,28 +580,34 @@ function source(d: ArchivedCharacterExportDependencies) {
   )
     return fail('no current sole-GM archive authority');
   const trusted = authority as unknown as ArchivedCharacterExportAuthority;
-  const stored = readArchivedCampaignCharacterSource(
-    d.database,
-    trusted.campaignId,
-    trusted.campaignCharacterId,
-  );
-  const marker = JSON.parse(stored.payloadJson) as unknown;
-  if (
-    !exact(marker, {
-      kind: one('COMPLETED_CHARACTER_EXPORT_SNAPSHOT'),
-      schemaVersion: one(1),
-      exportDocument: object,
-    })
-  )
-    return fail('unrecognized archived copy payload');
-  const document = validateArchivedLocalExportDocument(marker['exportDocument'], d.baseline);
+  const finished = d.finished?.read();
+  const stored =
+    finished ??
+    readArchivedCampaignCharacterSource(
+      d.database,
+      trusted.campaignId,
+      trusted.campaignCharacterId,
+    );
+  const document = finished
+    ? finished.exportDocument
+    : fixtureDocument(stored.payloadJson, d.baseline);
   if (document['sourceUuid'] !== stored.sourceUuid)
     return fail('copy source UUID differs from export provenance');
   const snapshotSha256 = postSaveSha256(stored.checkpoint.snapshotJson);
+  if (
+    finished &&
+    (finished.finalCheckpointHash !== snapshotSha256 ||
+      finished.archiveId !== d.finished?.archiveId ||
+      finished.masterAuthorityRevision !== trusted.masterAuthorityRevision ||
+      finished.checkpoint.campaignId !== trusted.campaignId ||
+      finished.campaignCharacterId !== trusted.campaignCharacterId)
+  )
+    return fail('selected character or checkpoint differs');
   const ownerDeviceId = loadDeviceId(d.database);
   const metadataRevision = document['metadataRevision'] as number;
   const sourceBinding: JsonObject = {
     kind: 'COMPLETED_CAMPAIGN_COPY',
+    ...(d.finished ? { archiveId: d.finished.archiveId } : {}),
     ownerDeviceId,
     campaignId: trusted.campaignId,
     campaignCharacterId: trusted.campaignCharacterId,
@@ -574,6 +643,15 @@ function source(d: ArchivedCharacterExportDependencies) {
   const { checksum: _checksum, ...original } = document;
   const rebound = {
     ...original,
+    ...(finished
+      ? {
+          mechanicsSnapshot: createCompletedCampaignMechanicsSnapshot(
+            document,
+            finished.sheet,
+            d.baseline,
+          ),
+        }
+      : {}),
     sourceUuid: trusted.campaignCharacterId,
     sourceSnapshotId,
     sourceKind: 'COMPLETED_CAMPAIGN_COPY',
@@ -582,6 +660,7 @@ function source(d: ArchivedCharacterExportDependencies) {
   };
   const checksum = postSaveSha256(canonicalPostSaveJson(rebound));
   const contentText = `${canonicalPostSaveJson({ ...rebound, checksum })}\n`;
+  d.finished?.validateFile(contentText);
   return {
     scope,
     authority: trusted,
@@ -628,9 +707,14 @@ export function projectArchivedCharacterExport(
     formType: 'screen',
     routeTemplate: '/local/app-010',
     routeBindings: [],
-    availableActionKeys: ['APP-010::CTA::005'],
+    availableActionKeys: d.finished
+      ? ['APP-010::CTA::003', 'APP-010::CTA::005']
+      : ['APP-010::CTA::005'],
     roleFilteredPayload: {
       ...common(head),
+      ...(d.finished
+        ? { archiveId: d.finished.archiveId, campaignId: current.authority.campaignId }
+        : {}),
       ownerContext: 'GM_ARCHIVE_EXPORT',
       sourceKind: 'COMPLETED_CAMPAIGN_COPY',
       originFormId: 'CMP-012',
@@ -690,6 +774,51 @@ export function commitArchivedCharacterExport(
     p.sourceEntityId !== head.scope.entityId
   )
     return fail('unknown or foreign archive export scope');
+  // Both the initial result and a replay must describe this exact source. A valid
+  // journal entry alone cannot authorize a download after the visit is revoked.
+  const expectedReceipt = (current: ReturnType<typeof source>, next: PostSaveHead, id: string) => {
+    if (p.expectedMetadataRevisionOrNull !== current.metadataRevision)
+      return fail('archive metadata revision differs');
+    const occupied = new Set([
+      head.scope.entityId,
+      current.authority.campaignId,
+      current.document['sourceUuid'],
+      current.document['sourceSnapshotId'],
+      ...(current.document['creationRandomReceipts'] as readonly JsonObject[]).flatMap((r) => [
+        r['rollRequestId'],
+        r['rollReceiptId'],
+      ]),
+    ]);
+    if (occupied.has(request.commandId) || occupied.has(id))
+      return fail('export ID belongs to the source');
+    const result: PostSaveCommandResult = {
+      ...common(head),
+      stage: 'LOCAL_CHARACTER_POST_SAVE',
+      variant: 'EXPORT',
+      sourceFormId: 'APP-010',
+      sourceRevisions: { ...request.expectedRevisions },
+      nextFormId: 'APP-010',
+      targetEntityId: head.scope.entityId,
+      targetRevisions: { ...revisions(next) },
+      localMetadataRevision: current.metadataRevision,
+      createdVariantUuidOrNull: null,
+      restoredCheckpointOrNull: null,
+      downloadOrNull: {
+        fileName: `character-${head.scope.entityId}.json`,
+        mediaType: 'application/json',
+        contentText: current.contentText,
+        bytesSha256: current.bytesSha256,
+      },
+    };
+    const receipt: CommandReceipt<PostSaveCommandResult> = {
+      commandId: request.commandId,
+      receiptId: id,
+      revisions: revisions(next),
+      result,
+    };
+    return receipt as unknown as JsonObject;
+  };
+  let checked: ReturnType<typeof source> | undefined;
   return commitPostSaveCommand(
     d.database,
     {
@@ -702,50 +831,18 @@ export function commitArchivedCharacterExport(
       impact: { stateChanged: false, projectionChanged: false, actorVisibilityChanged: false },
     },
     () => {
-      validatedSource(d, head);
+      checked = validatedSource(d, head);
     },
-    (_writer, next) => {
-      const current = validatedSource(d, head);
-      if (p.expectedMetadataRevisionOrNull !== current.metadataRevision)
-        return fail('archive metadata revision differs');
-      const occupied = new Set([
-        head.scope.entityId,
-        current.authority.campaignId,
-        current.document['sourceUuid'],
-        current.document['sourceSnapshotId'],
-        ...(current.document['creationRandomReceipts'] as readonly JsonObject[]).flatMap((r) => [
-          r['rollRequestId'],
-          r['rollReceiptId'],
-        ]),
-      ]);
-      if (occupied.has(request.commandId) || occupied.has(receiptId))
-        return fail('export ID belongs to the source');
-      const result: PostSaveCommandResult = {
-        ...common(head),
-        stage: 'LOCAL_CHARACTER_POST_SAVE',
-        variant: 'EXPORT',
-        sourceFormId: 'APP-010',
-        sourceRevisions: { ...request.expectedRevisions },
-        nextFormId: 'APP-010',
-        targetEntityId: head.scope.entityId,
-        targetRevisions: { ...revisions(next) },
-        localMetadataRevision: current.metadataRevision,
-        createdVariantUuidOrNull: null,
-        restoredCheckpointOrNull: null,
-        downloadOrNull: {
-          fileName: `character-${head.scope.entityId}.json`,
-          mediaType: 'application/json',
-          contentText: current.contentText,
-          bytesSha256: current.bytesSha256,
-        },
-      };
-      const receipt: CommandReceipt<PostSaveCommandResult> = {
-        commandId: request.commandId,
-        receiptId,
-        revisions: revisions(next),
-        result,
-      };
-      return receipt as unknown as JsonObject;
-    },
+    (_writer, next) => expectedReceipt(validatedSource(d, head), next, receiptId),
+    d.finished
+      ? (stored, next) => {
+          if (
+            !checked ||
+            !isDeepStrictEqual(request.expectedRevisions, revisions(next)) ||
+            !isDeepStrictEqual(stored.receipt, expectedReceipt(checked, next, stored.receiptId))
+          )
+            return fail('stored archive receipt differs');
+        }
+      : undefined,
   );
 }
