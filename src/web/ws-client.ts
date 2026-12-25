@@ -330,6 +330,8 @@ import {
   postSavePayload,
   decodePostSaveTerminal,
   postSaveDestinationMatches,
+  archivePreview,
+  archivePreviewMatches,
   postSaveReceiptUnchanged,
   postSaveTerminalProof,
   type SourceConfirmationAction,
@@ -6932,7 +6934,7 @@ function selectedSourceFields(p: JsonObject, keys: readonly string[]): Record<st
 }
 function postSaveSource(snapshot: ConfirmedProjectionSnapshot) {
   return {
-    archiveFingerprint: finishedExport(snapshot) ? reconnectFingerprint(snapshot.projection) : null,
+    archiveFingerprint: finishedExport(snapshot) ? archivePreview(snapshot.projection) : null,
     projection: selectedSourceFields(snapshot.projection, [
       'resumeFormId',
       'lastCompleteCheckpointId',
@@ -7070,6 +7072,7 @@ function copyVisitMatches(
     request.navigationRequestId,
   );
   return (
+    sameArchiveHolder(archive.hostSeat, exported.hostSeat, view.contextId) &&
     view.archiveId === p['archiveId'] &&
     view.campaignId === p['campaignId'] &&
     view.contextId === p['gmLocalContextId'] &&
@@ -7126,6 +7129,21 @@ function archiveVisitMatches(
   );
 }
 
+function sameArchiveHolder(
+  holder: ConfirmedProjectionSnapshot['hostSeat'],
+  other: ConfirmedProjectionSnapshot['hostSeat'],
+  context: JsonValue | undefined,
+) {
+  return holder?.hostSeatView === 'ACTIVE'
+    ? other?.hostSeatView === 'ACTIVE' &&
+        holder.target.kind === 'GM' &&
+        other.target.kind === 'GM' &&
+        holder.contextId === context &&
+        other.contextId === context &&
+        holder.receiptId === other.receiptId &&
+        holder.revision === other.revision
+    : !holder && !other;
+}
 function archiveMenuProof(source: ConfirmedProjectionSnapshot, allowDraft = false) {
   const exporting = finishedExport(source);
   const context = source.projection[exporting ? 'gmLocalContextId' : 'contextId'];
@@ -7139,15 +7157,7 @@ function archiveMenuProof(source: ConfirmedProjectionSnapshot, allowDraft = fals
         next.projection['routeIdentityKind'] === 'CAMPAIGN_DRAFT')) &&
     next.projection['gmLocalContextId'] === context &&
     next.projection['masterAuthorityRevision'] === authority &&
-    (holder?.hostSeatView === 'ACTIVE'
-      ? next.hostSeat?.hostSeatView === 'ACTIVE' &&
-        holder.target.kind === 'GM' &&
-        next.hostSeat.target.kind === 'GM' &&
-        holder.contextId === context &&
-        next.hostSeat.contextId === context &&
-        holder.receiptId === next.hostSeat.receiptId &&
-        holder.revision === next.hostSeat.revision
-      : !holder && !next.hostSeat);
+    sameArchiveHolder(holder, next.hostSeat, context);
 }
 
 /** A second archive may already be visible when the first reply is recovered.
@@ -12625,6 +12635,8 @@ export function connectProjection(
       const menu = archiveMenuProof(lastSnapshot);
       const device = lastSnapshot.projection['hostDeviceId'];
       const preview = pendingPostSave?.source.archiveFingerprint;
+      const holder = lastSnapshot.hostSeat;
+      const context = lastSnapshot.projection['gmLocalContextId'];
       // Only a signed replay may restore APP-010. A disconnected preview alone
       // returns to the same GM menu, without retaining its private fields.
       suspendedGmImport = (next) =>
@@ -12632,14 +12644,20 @@ export function connectProjection(
         (menu(next) ||
           (preview != null &&
             finishedExport(next) &&
-            preview === reconnectFingerprint(next.projection)));
-      if (pendingPostSave?.receipt?.result.downloadOrNull)
-        pendingPostSave = {
-          ...pendingPostSave,
-          downloadReceiptFingerprint: reconnectFingerprint(pendingPostSave.receipt),
-          receipt: null,
-        };
+            sameArchiveHolder(holder, next.hostSeat, context) &&
+            archivePreviewMatches(next.projection, preview, true)));
     }
+    // A replay can itself lose the connection before its paired destination.
+    // In that case the first disconnect has already withdrawn lastSnapshot.
+    if (
+      pendingPostSave?.source.archiveFingerprint &&
+      pendingPostSave.receipt?.result.downloadOrNull
+    )
+      pendingPostSave = {
+        ...pendingPostSave,
+        downloadReceiptFingerprint: reconnectFingerprint(pendingPostSave.receipt),
+        receipt: null,
+      };
     pendingGmFile = null;
     nativeGmArtwork = null;
     hostReplayReceiptId = null;
@@ -13905,6 +13923,14 @@ export function connectProjection(
             if (expectingCapabilities && hostDelivery !== null) keyedCreateReplay = true;
             pendingCampaignCreate = { ...pendingCampaignCreate, receipt: receipt.value };
           } else if (pendingPostSave !== null) {
+            if (
+              expectingCapabilities &&
+              pendingPostSave.source.archiveFingerprint &&
+              message.messageType !== 'command.replay'
+            ) {
+              failUnexpected('$.archive', null, 'Не подтверждён повтор выгрузки персонажа.');
+              return;
+            }
             const receipt = decodePostSaveTerminal(
               message,
               pendingPostSave.proof,
@@ -14145,6 +14171,25 @@ export function connectProjection(
             pendingPostSave.receipt === null &&
             pendingPostSave.downloadReceiptFingerprint === undefined &&
             message.commandId === pendingPostSave.proof.commandId;
+          if (matchesPostSave && pendingPostSave?.source.archiveFingerprint) {
+            pendingPostSave = null;
+            // Only a missing command on a fresh socket can fall back to a
+            // verified menu. An active refusal revokes the private preview.
+            if (
+              expectingCapabilities &&
+              suspendedGmImport &&
+              lastSnapshot === null &&
+              message.refusal.code === 'GUARD_REJECTED' &&
+              message.lastLifecycleState === null
+            )
+              return;
+            failUnexpected(
+              '$.archive',
+              null,
+              'Не удалось проверить архив кампаний. Обновите страницу для повторного входа в меню.',
+            );
+            return;
+          }
           const matchesCheckpoint =
             pendingCheckpoint !== null &&
             pendingCheckpoint.receipt === null &&
@@ -16585,6 +16630,7 @@ export function connectProjection(
                 snapshot.value,
                 pendingPostSave.receipt,
                 pendingPostSave.source.archiveFingerprint,
+                true,
               )
             )
               snapshot = unrecognized(

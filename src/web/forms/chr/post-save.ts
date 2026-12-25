@@ -743,12 +743,40 @@ export function decodePostSaveTerminal(
   return { ok: true, value: receipt as CommandReceipt<PostSaveCommandResult> };
 }
 
+export function archivePreview(p: JsonObject) {
+  return {
+    fingerprint: reconnectFingerprint(p),
+    menuRevision: (p['menuRevisions'] as JsonObject)['projectionRevision'] as number,
+  };
+}
+export function archivePreviewMatches(
+  p: JsonObject,
+  preview: ReturnType<typeof archivePreview>,
+  reconnect: boolean,
+) {
+  if (p['archiveId'] === undefined) return false;
+  if (!reconnect) return preview.fingerprint === reconnectFingerprint(p);
+  // Another tab can open and cancel a draft before this socket reconnects.
+  // Only the menu projection counter can advance independently of the copy.
+  const menu = p['menuRevisions'] as JsonObject;
+  return (
+    typeof menu['projectionRevision'] === 'number' &&
+    menu['projectionRevision'] >= preview.menuRevision &&
+    preview.fingerprint ===
+      reconnectFingerprint({
+        ...p,
+        menuRevisions: { ...menu, projectionRevision: preview.menuRevision },
+      })
+  );
+}
+
 // A replay may follow a lost response. Match the bytes against the original
 // preview even when no download receipt reached this browser before reconnect.
 function finishedDownloadMatches(
   p: JsonObject,
   r: PostSaveCommandResult,
-  preview: string,
+  preview: ReturnType<typeof archivePreview>,
+  reconnect: boolean,
 ): boolean {
   const file = r.downloadOrNull;
   if (
@@ -756,7 +784,7 @@ function finishedDownloadMatches(
     r.variant !== 'EXPORT' ||
     p['ownerContext'] !== 'GM_ARCHIVE_EXPORT' ||
     typeof p['archiveId'] !== 'string' ||
-    preview !== reconnectFingerprint(p) ||
+    !archivePreviewMatches(p, preview, reconnect) ||
     file.fileName !== `character-${r.sourceEntityId}.json` ||
     fingerprintText(file.contentText) !== file.bytesSha256
   )
@@ -798,11 +826,16 @@ export function postSaveDestinationMatches(
     readonly layers: readonly { readonly formId: string; readonly projection: JsonObject }[];
   },
   receipt: CommandReceipt<PostSaveCommandResult>,
-  preview: string | null = null,
+  preview: ReturnType<typeof archivePreview> | null = null,
+  reconnect = false,
 ): boolean {
   const r = receipt.result,
     p = snapshot.projection;
-  if (preview === null ? p['archiveId'] !== undefined : !finishedDownloadMatches(p, r, preview))
+  if (
+    preview === null
+      ? p['archiveId'] !== undefined
+      : !finishedDownloadMatches(p, r, preview, reconnect)
+  )
     return false;
   if (snapshot.formId !== r.nextFormId || !sameRevisions(snapshot.revisions, r.targetRevisions))
     return false;

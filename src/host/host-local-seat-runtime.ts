@@ -143,7 +143,7 @@ export interface HostSeatClient {
   readonly recoverArchive?: (
     ids: readonly string[],
     requestId: string,
-  ) => { target: Snapshot; receipt: CommandReceipt } | null;
+  ) => Promise<{ target: Snapshot; receipt: CommandReceipt } | null>;
   readonly replayReceipts: (
     role: 'GM' | 'CANDIDATE',
     ids: readonly string[],
@@ -1600,9 +1600,17 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       )
         denied();
       const exported =
-        cursor.kind === 'MENU' && capabilities.includes('UI-CMD-CHAR-EXPORT')
-          ? c.recoverArchive?.(m.unacknowledgedCommandIds, m.reconnectRequestId)
+        cursor.kind === 'MENU' &&
+        m.unacknowledgedCommandIds.length === 1 &&
+        capabilities.includes('UI-CMD-CHAR-EXPORT')
+          ? await c.recoverArchive?.(m.unacknowledgedCommandIds, m.reconnectRequestId)
           : null;
+      if (
+        menu &&
+        (nativeMenuCampaign(c, s, m.gmLocalContextId) !== target ||
+          !isDeepStrictEqual(cursor, readCampaignCreationCursor(db, m.gmLocalContextId)))
+      )
+        denied();
       const checked = decorate(c, exported?.target ?? native) ?? denied();
       const base = checked.presentation.base;
       const atManagementEntry =
@@ -2110,7 +2118,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         return;
       }
     }
-    const view = await destination(c, s, m.requestId, 'RECONNECT', m.unacknowledgedCommandIds);
+    let view = await destination(c, s, m.requestId, 'RECONNECT', m.unacknowledgedCommandIds);
     const historical = deliverySource(view).terminalResultReadOnly;
     const executable = c
       .capabilities(state?.pending ? null : role)
@@ -2125,6 +2133,31 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     if (b.proof && state?.activeProof === b.proof && state.active) {
       const now = authority(c);
       const ids = m.pendingImport ? [] : m.unacknowledgedCommandIds;
+      // The first campaign can release the shared GM directly to the menu.
+      // This holder still needs the original seat proof on the export replay.
+      if (
+        !historical &&
+        now.role === 'GM' &&
+        now.released?.cursor.kind === 'MENU' &&
+        view.presentation.base.formId === 'APP-011' &&
+        ids.length === 1 &&
+        executable.includes('UI-CMD-CHAR-EXPORT')
+      ) {
+        const exported = await c.recoverArchive?.(ids, m.requestId);
+        if (!b.proof || b.proof !== state?.activeProof || !isDeepStrictEqual(now, authority(c)))
+          return denied();
+        if (exported) {
+          view = decorate(c, exported.target) ?? denied();
+          c.send({
+            protocolVersion: 1,
+            messageType: 'command.replay',
+            lifecycleState: 'IDEMPOTENT_REPLAY',
+            receipt: exported.receipt,
+          });
+          publish(view, executable);
+          return;
+        }
+      }
       if (
         ids.length &&
         !(

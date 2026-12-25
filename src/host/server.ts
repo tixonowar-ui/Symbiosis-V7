@@ -7984,7 +7984,9 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
       supports: (id) => supported.includes(id),
       characterContextId: () => connection.current?.contextId ?? null,
       recoverArchive: (ids, requestId) =>
-        campaignCreation.recoverArchive(connection.campaign, ids, requestId),
+        gmScheduler.wire(connection.campaign, () =>
+          Promise.resolve(campaignCreation.recoverArchive(connection.campaign, ids, requestId)),
+        ),
       replayReceipts(role, ids) {
         const grant = authority();
         if (!trustedTransport() || grant.role !== role) return [];

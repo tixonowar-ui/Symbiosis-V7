@@ -8,15 +8,14 @@ import {
 } from '../../src/host/local-character-export.js';
 import { admissionMechanicalSheetValue } from '../../src/shared/campaign-admission-sheet.js';
 import { campaignArchiveViewValue } from '../../src/shared/campaign-archive.js';
-import type { PostSaveCommandResult } from '../../src/shared/local-character-post-save.js';
-import type { CommandReceipt, JsonObject } from '../../src/shared/wire-protocol.js';
-import type { ProjectionSnapshotV2Message } from '../../src/shared/wire-v2-protocol.js';
+import type { JsonObject } from '../../src/shared/wire-protocol.js';
 import { admitToPausedLobby, connectOrdinaryPlayer } from '../fixtures/local-seat-browser.js';
 import {
   atlasControl,
   campaignPort,
   connectToCampaign,
   createNetworkCampaignFromMenu,
+  loseFirstExportReply,
   networkForm,
   openFinishFromPanel,
   watchAdmissionWire,
@@ -24,47 +23,6 @@ import {
 import { createNetworkBrowserScenario } from '../fixtures/network-application-e2e.js';
 
 test.use({ channel: 'chrome' });
-
-type ExportReceipt = CommandReceipt<PostSaveCommandResult>;
-
-async function loseFirstExportReply(page: Page) {
-  const commands: JsonObject[] = [];
-  const resumes: string[][] = [];
-  const projections: ProjectionSnapshotV2Message[] = [];
-  const replays: ExportReceipt[] = [];
-  let committed: ExportReceipt | undefined;
-  await page.routeWebSocket('**/state', (route) => {
-    const server = route.connectToServer();
-    let interrupted = false;
-    route.onMessage((raw) => {
-      const frame = JSON.parse(String(raw)) as JsonObject;
-      if (frame['workflowCommandId'] === 'UI-CMD-CHAR-EXPORT') commands.push(frame);
-      if (frame['messageType'] === 'campaign.local-context.resume')
-        resumes.push(frame['unacknowledgedCommandIds'] as string[]);
-      server.send(raw);
-    });
-    server.onMessage((raw) => {
-      if (interrupted) return;
-      const frame = JSON.parse(String(raw)) as JsonObject;
-      if (frame['messageType'] === 'projection.snapshot')
-        projections.push(frame as unknown as ProjectionSnapshotV2Message);
-      if (frame['messageType'] === 'command.result' || frame['messageType'] === 'command.replay') {
-        const receipt = frame['receipt'] as unknown as ExportReceipt;
-        if (receipt.result.variant === 'EXPORT') {
-          if (frame['messageType'] === 'command.replay') replays.push(receipt);
-          else if (!committed) {
-            // SQLite committed before the browser lost the result and destination.
-            committed = receipt;
-            interrupted = true;
-            return;
-          }
-        }
-      }
-      route.send(raw);
-    });
-  });
-  return { commands, resumes, projections, replays, committed: () => committed };
-}
 
 async function storage(page: Page) {
   return page.evaluate(() =>
@@ -206,11 +164,37 @@ test('GM retrieves one finished copy export after a lost reply and offline resta
     const reconnect = master.getByRole('button', { name: 'Переподключиться', exact: true });
     await expect(reconnect).toBeVisible(timeout);
     await expect(networkForm(master, 'APP-010')).toHaveCount(0);
+    // Lose the second connection after the host replay but before the matching
+    // screen. Neither the partial response nor a menu change grants a download.
+    wire.dropAfterReplay();
+    await reconnect.click();
+    await expect.poll(() => wire.replays.length, timeout).toBe(1);
+    await gm.restart();
+    await expect(reconnect).toBeVisible(timeout);
+    await expect(networkForm(master, 'APP-010')).toHaveCount(0);
+    expect(downloads).toHaveLength(0);
+    const opening = master.waitForEvent('popup', timeout);
+    expect(gm.archiveFingerprints()).toEqual(unchanged);
+    await master.evaluate("void window.open('about:blank', '_blank')");
+    const sibling = await opening;
+    await sibling.goto(gm.baseURL);
+    await atlasControl(sibling, 'APP-011::CTA::006').click();
+    await atlasControl(sibling, 'CMP-001::CTA::002').click();
+    await expect(atlasControl(sibling, 'APP-011::CTA::006')).toBeEnabled(timeout);
+    await sibling.close();
+    const afterDraft = gm.archiveFingerprints();
+    expect(afterDraft['campaign_creation_cursor']).not.toEqual(
+      unchanged['campaign_creation_cursor'],
+    );
+    expect(afterDraft).toEqual({
+      ...unchanged,
+      campaign_creation_cursor: afterDraft['campaign_creation_cursor'],
+    });
     await reconnect.click();
     await expect(exportButton).toBeEnabled(timeout);
     await expect.poll(() => downloads.length, timeout).toBe(1);
     expect(wire.resumes.at(-1)).toEqual([receipt.commandId]);
-    expect(wire.replays).toEqual([receipt]);
+    expect(wire.replays).toEqual([receipt, receipt]);
     expect(wire.commands).toHaveLength(1);
     const restored = wire.projections.at(-1)!.presentation.base;
     expect(restored.formId).toBe('APP-010');
@@ -284,7 +268,7 @@ test('GM retrieves one finished copy export after a lost reply and offline resta
     await expect(atlasControl(master, 'APP-011::CTA::006')).toBeEnabled(timeout);
     await expect(connectToCampaign(port)).rejects.toMatchObject({ code: 'ECONNREFUSED' });
     expect(downloads).toHaveLength(1);
-    expect(gm.archiveFingerprints()).toEqual(unchanged);
+    expect(gm.archiveFingerprints()).toEqual(afterDraft);
     expect(gm.inspectOwnerBinding().originalsSha256).toBe(gmLibrary);
     expect(player.inspectOwnerBinding().originalsSha256).toBe(originals);
     expect(playerFrames.length).toBeGreaterThan(0);
@@ -301,6 +285,41 @@ test('GM retrieves one finished copy export after a lost reply and offline resta
       await owner.content(),
       await owner.locator('body').ariaSnapshot(),
       await storage(owner),
+      await storage(master),
+    ])
+      expect(privateMarkers.some((marker) => surface.includes(marker))).toBe(false);
+    // If the request did not reach the host there is no receipt to download.
+    // Return to the verified menu and require a fresh selection.
+    const reopen = async () => {
+      await archives.selectOption(archiveId);
+      await atlasControl(master, 'APP-011::CTA::008').click();
+      await copies.selectOption(copyId);
+      await atlasControl(master, 'CMP-012::CTA::001').click();
+      await expect(exportButton).toBeEnabled(timeout);
+    };
+    await reopen();
+    wire.dropNextCommand();
+    await exportButton.click();
+    await reconnect.click(timeout);
+    await expect(atlasControl(master, 'APP-011::CTA::006')).toBeEnabled(timeout);
+    expect(wire.resumes.at(-1)).toEqual([wire.commands.at(-1)!['commandId']]);
+    expect(wire.commands).toHaveLength(2);
+    expect(downloads).toHaveLength(1);
+    await reopen();
+    gm.damageArchiveCheckpoint(browse.campaignId);
+    const damaged = gm.archiveFingerprints();
+    await exportButton.click();
+    await expect(master.getByRole('alert')).toContainText(
+      'Не удалось проверить архив кампаний',
+      timeout,
+    );
+    await expect(networkForm(master, 'APP-010')).toHaveCount(0);
+    await expect(exportButton).toHaveCount(0);
+    expect(downloads).toHaveLength(1);
+    expect(gm.archiveFingerprints()).toEqual(damaged);
+    for (const surface of [
+      await master.content(),
+      await master.locator('body').ariaSnapshot(),
       await storage(master),
     ])
       expect(privateMarkers.some((marker) => surface.includes(marker))).toBe(false);

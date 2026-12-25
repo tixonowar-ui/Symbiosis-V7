@@ -9,6 +9,7 @@ import {
   atlasControl,
   createNetworkCampaign,
   createNetworkCampaignFromMenu,
+  loseFirstExportReply,
   networkForm,
 } from '../fixtures/network-admission-browser.js';
 import {
@@ -1060,6 +1061,7 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       await click(master, 'CMP-012::CTA::002');
       await screen(master, 'APP-011');
       await host.restart();
+      const archiveWire = await loseFirstExportReply(master, masterFrames);
       await master.reload();
       await screen(master, 'APP-011');
       const archiveChoice = master.getByRole('combobox', { name: 'Архив кампании', exact: true });
@@ -1083,10 +1085,20 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
         .selectOption(copyId);
       await click(master, 'CMP-012::CTA::001');
       await screen(master, 'APP-010');
-      const archiveDownload = master.waitForEvent('download');
       await master
         .getByRole('button', { name: 'Экспортировать версионированный файл', exact: true })
         .click();
+      await expect.poll(() => archiveWire.committed()?.commandId, timeout).toBeTruthy();
+      await host.restart();
+      const resumeExport = button(master, 'Переподключиться');
+      await expect(resumeExport).toBeVisible(timeout);
+      await expect(networkForm(master, 'APP-010')).toHaveCount(0);
+      const archiveDownload = master.waitForEvent('download', timeout);
+      await resumeExport.click();
+      await screen(master, 'APP-010');
+      expect(archiveWire.resumes.at(-1)).toEqual([archiveWire.committed()!.commandId]);
+      expect(archiveWire.replays).toEqual([archiveWire.committed()]);
+      expect(archiveWire.commands).toHaveLength(1);
       const exportPath = await (await archiveDownload).path();
       if (!exportPath) throw new Error('Missing archived import download');
       const exported = JSON.parse(await readFile(exportPath, 'utf8')) as JsonObject;

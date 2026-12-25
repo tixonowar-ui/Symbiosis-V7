@@ -388,7 +388,10 @@ describe('post-save terminal proof', () => {
       gmLocalContextId: 'gm',
       menuRevisions: version,
     };
-    const preview = hash(canonicalPostSaveJson(projection));
+    const preview = {
+      fingerprint: hash(canonicalPostSaveJson(projection)),
+      menuRevision: version.projectionRevision,
+    };
     const target = { formId: 'APP-010', layers: [], projection, revisions: version };
     const bytes = canonicalPostSaveJson({ ...body, checksum }) + '\n';
     const download = (
@@ -419,6 +422,17 @@ describe('post-save terminal proof', () => {
       'APP-010::CTA::005',
     ]);
     expect(postSaveDestinationMatches(target, download(bytes), preview)).toBe(true);
+    const afterMenuChange = (counter: number) => ({
+      ...target,
+      projection: { ...projection, menuRevisions: { ...version, projectionRevision: counter } },
+    });
+    expect(postSaveDestinationMatches(afterMenuChange(17), download(bytes), preview)).toBe(false);
+    expect(postSaveDestinationMatches(afterMenuChange(17), download(bytes), preview, true)).toBe(
+      true,
+    );
+    expect(postSaveDestinationMatches(afterMenuChange(14), download(bytes), preview, true)).toBe(
+      false,
+    );
     expect(postSaveDestinationMatches(target, download(bytes))).toBe(false);
     expect(postSaveDestinationMatches(target, download(bytes, hash('other')), preview)).toBe(false);
     expect(postSaveDestinationMatches(target, download(bytes.trim()), preview)).toBe(false);
