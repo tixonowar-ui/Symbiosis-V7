@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { expect, test, type Browser, type Page, type WebSocketRoute } from '@playwright/test';
+import {
+  expect,
+  test,
+  type Browser,
+  type Download,
+  type Page,
+  type WebSocketRoute,
+} from '@playwright/test';
 import { GM_IMPORT_CHECK_KEYS, gmImportReportValue } from '../../src/shared/gm-import-report.js';
 import { wireCodecPrimitives } from '../../src/shared/wire-codec.js';
 import type { JsonObject } from '../../src/shared/wire-protocol.js';
@@ -1322,21 +1329,27 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome, fini
         .selectOption(copyId);
       await click(master, 'CMP-012::CTA::001');
       await screen(master, 'APP-010');
+      const archiveDownloads: Download[] = [];
+      master.on('download', (file) => archiveDownloads.push(file));
       await master
         .getByRole('button', { name: 'Экспортировать версионированный файл', exact: true })
         .click();
       await expect.poll(() => archiveWire.committed()?.commandId, timeout).toBeTruthy();
-      await host.restart();
-      const resumeExport = button(master, 'Переподключиться');
-      await expect(resumeExport).toBeVisible(timeout);
-      await expect(networkForm(master, 'APP-010')).toHaveCount(0);
-      const archiveDownload = master.waitForEvent('download', timeout);
-      await resumeExport.click();
+      // This GM holds a shared seat. Its automatic RESUME can remove the
+      // reconnect button as soon as the new host starts listening.
+      const previousPid = host.pid;
+      await host.restart(async () => {
+        await expect(button(master, 'Переподключиться')).toBeVisible(timeout);
+        await expect(networkForm(master, 'APP-010')).toHaveCount(0);
+        expect(archiveDownloads).toHaveLength(0);
+      });
+      expect(host.pid).not.toBe(previousPid);
       await screen(master, 'APP-010');
+      await expect.poll(() => archiveDownloads.length, timeout).toBe(1);
       expect(archiveWire.resumes.at(-1)).toEqual([archiveWire.committed()!.commandId]);
       expect(archiveWire.replays).toEqual([archiveWire.committed()]);
       expect(archiveWire.commands).toHaveLength(1);
-      const exportPath = await (await archiveDownload).path();
+      const exportPath = await archiveDownloads[0]!.path();
       if (!exportPath) throw new Error('Missing archived import download');
       const exportedBytes = await readFile(exportPath);
       const exported = JSON.parse(exportedBytes.toString('utf8')) as JsonObject;
@@ -1500,6 +1513,7 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome, fini
       }
       await click(master, 'APP-010::CTA::003');
       await expect(summary).toContainText(firstArchive);
+      expect(archiveDownloads).toHaveLength(1);
       await owner.reload();
       await screen(owner, 'APP-003');
       await assertPlayerPrivacy(owner, wire.frames.slice(beforeFinish), [
