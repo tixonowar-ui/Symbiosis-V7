@@ -5,6 +5,8 @@ import {
   readImportedClaims,
 } from './gm-character-import.js';
 import { advanceRevisions, commitCampaignCheckpoint, loadCampaignCheckpoint } from './store.js';
+import { CampaignArchiveIntegrityError, readCampaignArchiveLibrary } from './campaign-archive.js';
+import { commitCampaignLifecycleCommand } from './campaign-lifecycle.js';
 import {
   commitCampaignFinish,
   readCampaignFinish,
@@ -77,6 +79,7 @@ import {
   readHostedDeviceRequest,
   readHostedConnectionAttempt,
   readHostedPausedCampaignIds,
+  readHostedCampaignStartup,
   readHostedDeviceRequestCurrent,
   readGmDeviceRequestQueue,
   readGmRequestReviewSource,
@@ -618,50 +621,78 @@ describe('CMP-013 terminal checkpoint and immutable archive', () => {
   const unexpected = (): never => {
     throw new Error('Empty campaign has no proposals');
   };
-  const rules = { verifyInitial: unexpected, reduce: unexpected, buildProposal: unexpected };
+  const rules = {
+    verifyInitial: unexpected,
+    reduce: unexpected,
+    buildProposal: unexpected,
+    lifecycle: { validateSettings: allow, validateVerifier: allow },
+  };
   const allocate = () => ({
     completedAt,
     archiveId: randomUUID(),
     checkpointId: randomUUID(),
     receiptId: randomUUID(),
   });
-  function prepare(file = ':memory:') {
-    const gmLocalContextId = randomUUID(),
-      masterProfileId = randomUUID();
-    const p = setup(file, false, undefined, { gmLocalContextId, masterProfileId });
+  function prepare(
+    file = ':memory:',
+    previous?: { db: Database.Database; menu: ReturnType<typeof returnFinishedCampaignToMenu> },
+  ) {
+    const gmLocalContextId = previous?.menu.gmLocalContextId ?? randomUUID(),
+      masterProfileId = previous?.menu.masterProfileId ?? randomUUID();
+    const p = setup(file, false, previous && { db: previous.db, draftId: randomUUID() }, {
+      gmLocalContextId,
+      masterProfileId,
+    });
     const { db } = p;
     const scope = { ...gmScope(p), gmLocalContextId };
     initializeNetworkInstallation(db);
     const oldConnection = connect(p);
     const command = randomUUID();
-    const navigation = commitGmRequestReviewNavigation(
-      db,
-      scope,
-      {
-        messageType: 'navigation.form-action',
-        protocolVersion: 2,
-        navigationRequestId: randomUUID(),
-        sourceFormId: 'CMP-006',
-        actionKey: 'CMP-006::CTA::001',
-        expectedProjectionRevision: 0,
-      },
-      allow,
-      allow,
-    );
-    const parent = commitGmRequestReviewNavigation(
-      db,
-      scope,
-      {
-        messageType: 'navigation.form-action',
-        protocolVersion: 2,
-        navigationRequestId: command,
-        sourceFormId: 'CMP-007',
-        actionKey: 'CMP-007::CTA::004',
-        expectedProjectionRevision: navigation.current.projectionRevision,
-      },
-      allow,
-      allow,
-    );
+    const navigate = (
+      actionKey: Parameters<typeof commitGmRequestReviewNavigation>[2]['actionKey'],
+      navigationRequestId = randomUUID(),
+    ) => {
+      const cursor = readCampaignCreationCursor(db, gmLocalContextId);
+      return commitGmRequestReviewNavigation(
+        db,
+        scope,
+        {
+          messageType: 'navigation.form-action',
+          protocolVersion: 2,
+          navigationRequestId,
+          sourceFormId: cursor.formId,
+          actionKey,
+          expectedProjectionRevision: cursor.revisions.projectionRevision,
+        },
+        allow,
+        allow,
+      );
+    };
+    navigate('CMP-006::CTA::001');
+    if (previous) {
+      navigate('CMP-007::CTA::003');
+      commitCampaignLifecycleCommand(
+        db,
+        scope,
+        {
+          workflowCommandId: 'UI-CMD-CAMPAIGN-SETTINGS-SET',
+          commandId: randomUUID(),
+          campaignId: scope.campaignId,
+          expectedSettingsRevision: 0,
+          title: 'Edited before Finish',
+          descriptionOrNull: 'Private description',
+          defaultFutureRollMode: 'MANUAL',
+          network: { hostAddress: '127.0.0.1', hostPort: 30111, networkInterface: 'loopback' },
+        },
+        { receiptId: randomUUID(), checkpointId: randomUUID(), committedAt: completedAt },
+        null,
+        allow,
+        rules,
+        allow,
+      );
+      navigate('CMP-008::CTA::009');
+    }
+    const parent = navigate('CMP-007::CTA::004', command);
     const revisions = vector(parent.current);
     const child = createGmImportStore(
       db,
@@ -774,6 +805,34 @@ describe('CMP-013 terminal checkpoint and immutable archive', () => {
     expect(lookup(request.commandId)).toBeNull();
     expect(hasVisit(scope.gmLocalContextId)).toBe(false);
     const menu = returnFinishedCampaignToMenu(reopened, scope, receipt.archiveId, allow);
+    const menuBytes = reopened.serialize();
+    const archive = () =>
+      readCampaignArchiveLibrary(
+        reopened,
+        scope.ownerDeviceId,
+        scope.gmLocalContextId,
+        allow,
+        allow,
+      );
+    const expected = {
+      masterAuthorityRevision: 0,
+      archives: [
+        {
+          archiveId: ids.archiveId,
+          campaignId: scope.campaignId,
+          title: 'Published',
+          completedAt,
+          campaignRevision: saved.stateRevision,
+          finalCheckpointHash: sha(saved.snapshotJson),
+          archivedCopyCount: 0,
+          totalCopyCount: 0,
+          history: [],
+        },
+      ],
+    };
+    expect(archive()).toEqual(expected);
+    expect(archive()).toEqual(expected);
+    expect(reopened.serialize().equals(menuBytes)).toBe(true);
     expect(lookup(request.commandId)).toMatchObject({ scope, receipt, request });
     expect(lookup(randomUUID())).toBeNull();
     expect(hasVisit(scope.gmLocalContextId)).toBe(true);
@@ -791,6 +850,238 @@ describe('CMP-013 terminal checkpoint and immutable archive', () => {
     expect(() => returnFinishedCampaignToMenu(reopened, scope, receipt.archiveId, allow)).toThrow();
     expect(reopened.prepare('SELECT * FROM campaign_finish').all()).toEqual(bytes);
     expect(loadCampaignCheckpoint(reopened, scope.campaignId)).toEqual(saved);
+  });
+  it.each([true, 30, false] as const)('checks the active empty MENU on schema %s', (schema) => {
+    const db = open(':memory:', schema),
+      ownerDeviceId = bootstrapDeviceIdentity(db),
+      masterProfileId = randomUUID(),
+      gmLocalContextId = randomUUID();
+    ensureLocalGmProfile(db, { ownerDeviceId, masterProfileId }, allow);
+    createLocalGmContext(db, { ownerDeviceId, masterProfileId, gmLocalContextId }, allow);
+    const before = db.serialize();
+    expect(
+      readCampaignArchiveLibrary(db, ownerDeviceId, gmLocalContextId, unexpected, unexpected),
+    ).toEqual({ masterAuthorityRevision: 0, archives: [] });
+    expect(() =>
+      readCampaignArchiveLibrary(db, randomUUID(), gmLocalContextId, allow, allow),
+    ).toThrow('FOREIGN_OWNER');
+    expect(db.serialize().equals(before)).toBe(true);
+    createLocalGmContext(
+      db,
+      { ownerDeviceId, masterProfileId, gmLocalContextId: randomUUID() },
+      allow,
+    );
+    expect(() =>
+      readCampaignArchiveLibrary(db, ownerDeviceId, gmLocalContextId, allow, allow),
+    ).toThrow('FOREIGN_OWNER');
+  });
+  it('orders equal timestamps by signed visits, shows final metadata and refuses an older coherent menu', () => {
+    const { db, scope, commit } = prepare();
+    const { ownerDeviceId, gmLocalContextId } = scope;
+    const library = () =>
+      readCampaignArchiveLibrary(db, ownerDeviceId, gmLocalContextId, allow, allow);
+    const first = commit().receipt;
+    expect(library).toThrow('UNAVAILABLE');
+    const menu = returnFinishedCampaignToMenu(db, scope, first.archiveId, allow);
+    const cursor = readCampaignCreationCursor(db, gmLocalContextId);
+    const second = prepare(':memory:', { db, menu });
+    const last = second.commit().receipt;
+    expect(last.completedAt).toBe(first.completedAt);
+    returnFinishedCampaignToMenu(db, second.scope, last.archiveId, allow);
+    const before = db.serialize();
+    const otherDevice = bootstrapDeviceIdentity(open());
+    expect(otherDevice).not.toBe(ownerDeviceId);
+    expect(() =>
+      readCampaignArchiveLibrary(db, otherDevice, gmLocalContextId, unexpected, unexpected),
+    ).toThrow('FOREIGN_OWNER');
+    expect(library().archives).toEqual([
+      {
+        archiveId: last.archiveId,
+        campaignId: second.scope.campaignId,
+        title: 'Edited before Finish',
+        completedAt,
+        campaignRevision: 2,
+        finalCheckpointHash: last.finalCheckpointHash,
+        archivedCopyCount: 0,
+        totalCopyCount: 0,
+        history: [{ kind: 'SETTINGS', campaignRevision: 1 }],
+      },
+      expect.objectContaining({ archiveId: first.archiveId, title: 'Published', history: [] }),
+    ]);
+    expect(db.serialize().equals(before)).toBe(true);
+    expect(() =>
+      db.transaction(() => {
+        db.exec("UPDATE campaign_lifecycle_event SET kind='PASSWORD'");
+        expect(library).toThrow(CampaignArchiveIntegrityError);
+        throw new Error('restore both archives');
+      })(),
+    ).toThrow('restore both archives');
+    expect(db.serialize().equals(before)).toBe(true);
+    // The signed second visit must not disappear behind the first one even
+    // when the committed draft is its last link to this menu.
+    expect(() =>
+      db.transaction(() => {
+        const id = second.scope.campaignId;
+        db.prepare('DELETE FROM campaign_finish WHERE campaign_id=?').run(id);
+        db.prepare('DELETE FROM campaign_private_owner WHERE campaign_id=?').run(id);
+        db.prepare('DELETE FROM campaign_creation_command WHERE campaign_id=?').run(id);
+        expect(library).toThrow(CampaignArchiveIntegrityError);
+        expect(() => readHostedPausedCampaignIds(db, allow)).toThrow(CampaignArchiveIntegrityError);
+        expect(readHostedCampaignStartup(db, allow)).toEqual({
+          campaignIds: [],
+          archiveUnavailable: true,
+        });
+        throw new Error('restore archive links');
+      })(),
+    ).toThrow('restore archive links');
+    expect(db.serialize().equals(before)).toBe(true);
+    db.prepare('UPDATE local_gm_context SET record_json=?,record_sha256=?').run(
+      canonical(menu),
+      sha(canonical(menu)),
+    );
+    db.prepare('UPDATE campaign_creation_cursor SET record_json=?,record_sha256=?').run(
+      canonical(cursor),
+      sha(canonical(cursor)),
+    );
+    expect(readCampaignCreationCursor(db, gmLocalContextId)).toEqual(cursor);
+    expect(library).toThrow(CampaignArchiveIntegrityError);
+  });
+  const missingTerminalMarkers = `DELETE FROM campaign_finish;
+    UPDATE campaign SET lifecycle_state='PAUSED';
+    UPDATE campaign_checkpoint SET snapshot_json=replace(snapshot_json,
+      '"lifecycleState":"IMMUTABLE_ARCHIVE"','"lifecycleState":"PAUSED"')`;
+  it('does not publish an unexplained final revision even before leaving confirmation', () => {
+    const { db, commit } = prepare();
+    commit();
+    db.exec(missingTerminalMarkers);
+    const before = db.serialize();
+    expect(readHostedCampaignStartup(db, allow)).toEqual({
+      campaignIds: [],
+      archiveUnavailable: true,
+    });
+    expect(db.serialize().equals(before)).toBe(true);
+  });
+  it('rejects a released campaign even when its checkpoint is rewound to creation', () => {
+    const { db, scope, commit } = prepare();
+    const { ownerDeviceId, gmLocalContextId } = scope;
+    returnFinishedCampaignToMenu(db, scope, commit().receipt.archiveId, allow);
+    db.exec(missingTerminalMarkers);
+    db.exec(`UPDATE campaign SET stateRevision=0, projectionRevision=0, actorVisibilityRevision=0;
+             UPDATE campaign_checkpoint SET stateRevision=0, projectionRevision=0, actorVisibilityRevision=0`);
+    const before = db.serialize();
+    expect(() =>
+      readCampaignArchiveLibrary(db, ownerDeviceId, gmLocalContextId, allow, allow),
+    ).toThrow(CampaignArchiveIntegrityError);
+    expect(readHostedCampaignStartup(db, allow)).toEqual({
+      campaignIds: [],
+      archiveUnavailable: true,
+    });
+    expect(db.serialize().equals(before)).toBe(true);
+  });
+  it('never falls back to the first archive after the later visit loses its receipt and context indexes', () => {
+    const { db, scope, commit } = prepare();
+    const { ownerDeviceId, gmLocalContextId } = scope;
+    const menu = returnFinishedCampaignToMenu(db, scope, commit().receipt.archiveId, allow);
+    const second = prepare(':memory:', { db, menu });
+    returnFinishedCampaignToMenu(db, second.scope, second.commit().receipt.archiveId, allow);
+    const other = randomUUID();
+    createLocalGmContext(
+      db,
+      { ownerDeviceId, masterProfileId: menu.masterProfileId, gmLocalContextId: other },
+      allow,
+    );
+    const active = canonical({ ownerDeviceId, gmLocalContextId });
+    db.prepare('UPDATE local_gm_active_context SET context_id=?,record_json=?,record_sha256=?').run(
+      gmLocalContextId,
+      active,
+      sha(active),
+    );
+    const id = second.scope.campaignId;
+    db.prepare('DELETE FROM campaign_finish WHERE campaign_id=?').run(id);
+    db.prepare('UPDATE campaign_private_owner SET context_id=? WHERE campaign_id=?').run(other, id);
+    db.prepare(
+      'UPDATE campaign_draft SET context_id=? WHERE draft_id IN (SELECT draft_id FROM campaign_creation_command WHERE campaign_id=?)',
+    ).run(other, id);
+    const before = db.serialize();
+    expect(() =>
+      readCampaignArchiveLibrary(db, ownerDeviceId, gmLocalContextId, allow, allow),
+    ).toThrow(CampaignArchiveIntegrityError);
+    expect(db.serialize().equals(before)).toBe(true);
+  });
+  it('denies a damaged archive, changed origin or rejected baseline without disclosing partial data', () => {
+    const { db, scope, commit } = prepare();
+    const { ownerDeviceId, gmLocalContextId } = scope;
+    const menu = returnFinishedCampaignToMenu(db, scope, commit().receipt.archiveId, allow);
+    const baseline = vi.fn((version: string) => {
+      if (version !== 'baseline') throw new Error('Unsupported baseline');
+    });
+    const library = () =>
+      readCampaignArchiveLibrary(db, ownerDeviceId, gmLocalContextId, allow, baseline);
+    const before = db.serialize();
+    expect(library().archives).toHaveLength(1);
+    expect(baseline).toHaveBeenCalledOnce();
+    expect(() =>
+      readCampaignArchiveLibrary(db, ownerDeviceId, gmLocalContextId, unexpected, allow),
+    ).toThrow(CampaignArchiveIntegrityError);
+    expect(() =>
+      readCampaignArchiveLibrary(db, ownerDeviceId, gmLocalContextId, allow, unexpected),
+    ).toThrow(CampaignArchiveIntegrityError);
+    expect(() =>
+      readCampaignArchiveLibrary(db, ownerDeviceId, gmLocalContextId, allow, () => {
+        db.exec('DELETE FROM local_gm_active_context');
+      }),
+    ).toThrow(CampaignArchiveIntegrityError);
+    expect(db.serialize().equals(before)).toBe(true);
+    for (const damage of [
+      'DELETE FROM campaign_finish',
+      'DELETE FROM campaign_private_owner',
+      'DELETE FROM gm_import_head',
+      "UPDATE campaign_creation_command SET journal_sha256=printf('%064d',0)",
+      "UPDATE campaign_finish SET final_checkpoint_hash=printf('%064d',0)",
+      "UPDATE campaign SET lifecycle_state='PAUSED'",
+      "DELETE FROM campaign_finish; UPDATE campaign SET lifecycle_state='PAUSED'",
+      missingTerminalMarkers,
+      'UPDATE campaign_checkpoint SET stateRevision=stateRevision+1',
+    ]) {
+      expect(() =>
+        db.transaction(() => {
+          db.exec(damage);
+          expect(library).toThrow(CampaignArchiveIntegrityError);
+          expect(() => readHostedPausedCampaignIds(db, allow)).toThrow(
+            CampaignArchiveIntegrityError,
+          );
+          expect(readHostedCampaignStartup(db, allow)).toEqual({
+            campaignIds: [],
+            archiveUnavailable: true,
+          });
+          throw new Error('restore archive');
+        })(),
+      ).toThrow('restore archive');
+      expect(db.serialize().equals(before)).toBe(true);
+    }
+    expect(
+      readHostedCampaignStartup(db, () => {
+        db.exec('DELETE FROM local_gm_active_context');
+      }),
+    ).toEqual({ campaignIds: [], archiveUnavailable: true });
+    expect(db.serialize().equals(before)).toBe(true);
+    const other = randomUUID();
+    createLocalGmContext(
+      db,
+      { ownerDeviceId, masterProfileId: menu.masterProfileId, gmLocalContextId: other },
+      allow,
+    );
+    expect(library).toThrow('FOREIGN_OWNER');
+    expect(readCampaignArchiveLibrary(db, ownerDeviceId, other, allow, allow).archives).toEqual([]);
+    const active = canonical({ ownerDeviceId, gmLocalContextId });
+    db.prepare('UPDATE local_gm_active_context SET context_id=?,record_json=?,record_sha256=?').run(
+      gmLocalContextId,
+      active,
+      sha(active),
+    );
+    db.prepare('UPDATE campaign_private_owner SET context_id=?').run(other);
+    db.prepare('UPDATE campaign_draft SET context_id=?').run(other);
+    expect(library).toThrow(CampaignArchiveIntegrityError);
   });
   it('rejects stale inputs, duplicate IDs and a changed authority without writing a checkpoint or a release', () => {
     const { db, scope, ids, request, commit, before } = prepare();

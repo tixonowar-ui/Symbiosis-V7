@@ -2,7 +2,7 @@ import type { AdmissionPublicationRules } from '../persistence/campaign-admissio
 import type { Server } from 'node:http';
 import type Database from 'better-sqlite3';
 import { readHostedCurrentPausedCampaign } from '../persistence/current-paused-campaign.js';
-import { readHostedPausedCampaignIds } from '../persistence/network-device-request.js';
+import { readHostedCampaignStartup } from '../persistence/network-device-request.js';
 import { validateMasterSecretVerifier } from './campaign-secret.js';
 import { loadNetworkInstallation } from './network-installation.js';
 import type { CampaignBindManager, CampaignBindRecovery } from './campaign-bind.js';
@@ -227,8 +227,9 @@ export function createCampaignNetworkRuntime(d: {
     if (closed) return Promise.reject(new CampaignNetworkRuntimeError('CLOSED'));
     if (startPromise !== undefined) return startPromise;
     startPromise = (async () => {
-      const ids = readHostedPausedCampaignIds(d.database, validateOwner);
-      for (const id of ids) await publishCampaign(id);
+      const scan = readHostedCampaignStartup(d.database, validateOwner);
+      if (scan.archiveUnavailable) report('SOURCE_UNAVAILABLE');
+      for (const id of scan.campaignIds) await publishCampaign(id);
       await ensureResponders();
     })();
     return startPromise;

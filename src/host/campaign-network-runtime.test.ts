@@ -747,6 +747,65 @@ describe('actual saved-campaign network coordinator', () => {
     ).toEqual([borrowed.campaignId]);
   });
 
+  it('isolates archive damage while recovering and discovering live campaigns', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'coordinator-archive-'));
+    directories.push(directory);
+    const path = join(directory, 'host.sqlite'),
+      first = await host({ path }),
+      neighbor = await first.save('BORROWED_SHELL'),
+      terminal = await first.save('OWNED_RESERVATION');
+    first.db
+      .prepare("UPDATE campaign SET lifecycle_state='IMMUTABLE_ARCHIVE' WHERE campaign_id=?")
+      .run(terminal.campaignId);
+    const shellPort = first.shellPort;
+    await first.close();
+    const fresh = await host({ path, shellPort }),
+      before = fresh.db.serialize(),
+      recover = vi.spyOn(fresh.bind, 'recover');
+    await fresh.runtime.start();
+    await fresh.runtime.start();
+    expect(fresh.runtime.diagnostics()).toContain('SOURCE_UNAVAILABLE');
+    expect(recover.mock.calls.map(([id]) => id)).toEqual([neighbor.campaignId]);
+    expect(fresh.bind.endpointForCampaign(neighbor.campaignId)).toMatchObject({ port: shellPort });
+    expect(fresh.bind.endpointForCampaign(terminal.campaignId)).toBeNull();
+    expect(await portOccupied(terminal.port)).toBe(false);
+    const listing = JSON.parse((await locator(shellPort)).text) as {
+      campaigns: { campaignId: string }[];
+    };
+    expect(listing.campaigns.map((row) => row.campaignId)).toEqual([neighbor.campaignId]);
+    expect(fresh.db.serialize().equals(before)).toBe(true);
+    const next = await fresh.save('OWNED_RESERVATION');
+    const afterCreate = fresh.db.serialize();
+    expect(await fresh.runtime.publishCampaign(next.campaignId)).toMatchObject({
+      status: 'RESERVED',
+    });
+    const discovered = await fresh.runtime.discover();
+    expect(discovered.offers.map((offer) => offer.campaign.campaignId).sort()).toEqual(
+      [neighbor.campaignId, next.campaignId].sort(),
+    );
+    expect(fresh.bind.endpointForCampaign(terminal.campaignId)).toBeNull();
+    expect(fresh.db.serialize().equals(afterCreate)).toBe(true);
+  });
+
+  it('never masks invalid live ownership with an archive diagnostic', async () => {
+    const h = await host(),
+      terminal = await h.save('OWNED_RESERVATION'),
+      live = await h.save('BORROWED_SHELL');
+    h.db
+      .prepare("UPDATE campaign SET lifecycle_state='IMMUTABLE_ARCHIVE' WHERE campaign_id=?")
+      .run(terminal.campaignId);
+    h.db
+      .prepare('UPDATE campaign_private_owner SET record_sha256=? WHERE campaign_id=?')
+      .run('0'.repeat(64), live.campaignId);
+    const before = h.db.serialize();
+    await expect(h.runtime.start()).rejects.toThrow();
+    expect(JSON.parse((await locator(h.shellPort)).text)).toEqual({
+      protocolVersion: 3,
+      campaigns: [],
+    });
+    expect(h.db.serialize().equals(before)).toBe(true);
+  });
+
   it('refuses a corrupt saved owner proof at startup instead of silently dropping the campaign or repairing SQLite', async () => {
     const h = await host(),
       saved = await h.save('BORROWED_SHELL');

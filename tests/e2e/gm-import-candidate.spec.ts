@@ -1062,6 +1062,27 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       await host.restart();
       await master.reload();
       await screen(master, 'APP-011');
+      const archiveChoice = master.getByRole('combobox', { name: 'Архив кампании', exact: true });
+      const summary = master.getByRole('region', { name: 'Сведения об архиве', exact: true });
+      const immutable = host.archiveFingerprints();
+      await expect(archiveChoice).toHaveValue('');
+      await expect(archiveChoice.locator('option')).toHaveCount(2);
+      const firstArchive = await archiveChoice.locator('option').nth(1).getAttribute('value');
+      if (!firstArchive) throw new Error('No finished archive for the acknowledged GM');
+      await archiveChoice.selectOption(firstArchive);
+      await click(master, 'APP-011::CTA::008');
+      await screen(master, 'CMP-012');
+      await expect(summary).toContainText(firstArchive);
+      await expect(summary).toContainText('1 из 1');
+      await owner.reload();
+      await screen(owner, 'APP-003');
+      await assertPlayerPrivacy(owner, wire.frames.slice(beforeFinish), [
+        ...forbidden,
+        firstArchive,
+      ]);
+      await click(master, 'CMP-012::CTA::002');
+      await screen(master, 'APP-011');
+      expect(host.archiveFingerprints()).toEqual(immutable);
       await click(master, 'APP-011::CTA::001');
       await screen(master, 'APP-001');
       await expect(atlasControl(master, 'APP-001::CTA::001')).toHaveCount(0);
@@ -1076,6 +1097,10 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       await createNetworkCampaignFromMenu(master, host.baseURL, newSecret);
       await master.reload();
       await screen(master, 'CMP-006');
+      const live = host.inspect().campaigns.filter((row) => row['lifecycle_state'] === 'PAUSED');
+      expect(live).toHaveLength(1);
+      const secondCampaignId = live[0]?.['campaign_id'];
+      if (typeof secondCampaignId !== 'string') throw new Error('Missing second campaign');
       await expect(networkForm(master, 'PLY-029')).toHaveCount(0);
       expect(host.inspectOwnerBinding()).toEqual(ownerBaseline);
       // This campaign has never taken over the shared seat. Its native GM can
@@ -1097,6 +1122,23 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       await screen(master, 'APP-011');
       await master.reload();
       await screen(master, 'APP-011');
+      // The released native GM can browse the earlier seat's archive only after
+      // the new signed menu has been confirmed on this installation.
+      const afterSecond = host.archiveFingerprints();
+      await expect(archiveChoice.locator('option')).toHaveCount(3);
+      const secondArchive = await archiveChoice.locator('option').nth(1).getAttribute('value');
+      if (!secondArchive || secondArchive === firstArchive)
+        throw new Error('Incorrect archive order');
+      await archiveChoice.selectOption(secondArchive);
+      await click(master, 'APP-011::CTA::003');
+      await screen(master, 'CMP-012');
+      await expect(summary).toContainText(secondArchive);
+      await archiveChoice.selectOption(firstArchive);
+      await click(master, 'CMP-012::CTA::003');
+      await expect(summary).toContainText(firstArchive);
+      await click(master, 'CMP-012::CTA::002');
+      await screen(master, 'APP-011');
+      expect(host.archiveFingerprints()).toEqual(afterSecond);
       await click(master, 'APP-011::CTA::001');
       await screen(master, 'APP-001');
       await expect(atlasControl(master, 'APP-001::CTA::001')).toHaveCount(0);
@@ -1106,6 +1148,8 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       await screen(owner, 'APP-003');
       await assertPlayerPrivacy(owner, wire.frames.slice(beforeFinish), [
         ...forbidden,
+        firstArchive,
+        secondArchive,
         ...privateSheet,
         newSecret,
         'CMP-013',
@@ -1115,6 +1159,33 @@ async function localImportScenario(browser: Browser, outcome: LocalOutcome) {
       ]);
       expect(masterFrames.join('')).not.toContain(secret);
       expect(masterFrames.join('')).not.toContain(newSecret);
+
+      // The earlier seat release is still valid. It cannot replace a damaged
+      // later visit when the native GM tries to switch back to that archive.
+      await expect(atlasControl(master, 'APP-011::CTA::006')).toBeEnabled(timeout);
+      await archiveChoice.selectOption(secondArchive);
+      await click(master, 'APP-011::CTA::003');
+      await screen(master, 'CMP-012');
+      await expect(summary).toContainText(secondArchive);
+      await archiveChoice.selectOption(firstArchive);
+      const mark = masterFrames.length;
+      host.damageArchiveCheckpoint(secondCampaignId);
+      const damaged = host.archiveFingerprints();
+      await click(master, 'CMP-012::CTA::003');
+      await expect(master.locator('[data-client-state="host-refusal"]')).toContainText(
+        'Не удалось подтвердить права мастера или целостность архива',
+      );
+      await expect(summary).toHaveCount(0);
+      await expect(archiveChoice).toHaveCount(0);
+      const replies = masterFrames.slice(mark);
+      expect(replies.map((frame) => JSON.parse(frame) as JsonObject)).toContainEqual(
+        expect.objectContaining({
+          messageType: 'protocol.refusal',
+          refusal: { code: 'UNRECOGNIZED', path: '$.hostSeatContext', value: null },
+        }),
+      );
+      await assertPlayerPrivacy(master, replies, [firstArchive, secondArchive, secondCampaignId]);
+      expect(host.archiveFingerprints()).toEqual(damaged);
     }
     expect([...gmErrors, ...ownerErrors, ...wire.failures]).toEqual([]);
   } catch (error) {

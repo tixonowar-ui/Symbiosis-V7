@@ -1,3 +1,4 @@
+import { campaignArchiveViewValue } from '@shared/campaign-archive.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -290,16 +291,22 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       const { gmContextId, campaignId } = native;
       if (c.campaign.gmLocalContextId === gmContextId && currentOrigin(native))
         return { role: 'GM', gmContextId, campaignId };
-      const released = releasedGm(state);
-      if (released && nativeMenuCampaign(c, state, gmContextId) === campaignId)
-        return { role: 'GM', gmContextId, campaignId, released };
+      // The earlier seat release and the native GM's later visit are separate
+      // proofs. Losing either must fence this socket before message dispatch.
+      try {
+        const released = releasedGm(state);
+        if (released && nativeMenuCampaign(c, state, gmContextId) === campaignId)
+          return { role: 'GM', gmContextId, campaignId, released };
+      } catch {
+        return { role: 'WAITING' };
+      }
     }
     const k = binding?.proof;
     if (!c.trusted() || !state || !k || k !== state.activeProof || !state.active)
       return { role: 'WAITING' };
     const t = state.active;
     if (!currentOrigin(t.origin)) {
-      const released = releasedGm(state);
+      const released = verifiedReleaseGrant(state);
       if (!released) return { role: 'WAITING' };
       return {
         role: 'GM',
@@ -344,6 +351,16 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
   }
   // The menu and its drafts belong to the GM installation, not to the archived
   // campaign. Never treat this exception as authority to switch seats or read art.
+  function verifiedReleaseGrant(s: HostLocalSeatHandoff) {
+    // Transport routing asks for a grant before the guarded message handler.
+    // A damaged release must fence the socket here. Explicit recovery still
+    // checks the original evidence with releasedGm and reports its refusal.
+    try {
+      return releasedGm(s);
+    } catch {
+      return null;
+    }
+  }
   function releasedGm(s: HostLocalSeatHandoff) {
     if (s.active?.kind !== 'GM' || !s.activeProof || s.pending || s.setupOrNull) return null;
     const device = owner();
@@ -1068,12 +1085,19 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         b.last = deliverySource(view);
         return view;
       }
+      const archive =
+        base.formId === 'CMP-012' && p['mode'] === 'BROWSE' ? campaignArchiveViewValue(p) : null;
       if (
         view.projectionRole !== 'gm' ||
         view.presentation.layers.length !== 0 ||
-        base.formId !== current.cursor.formId ||
+        (archive
+          ? current.cursor.kind !== 'MENU' ||
+            !c.campaign.archiveAllowed?.() ||
+            view.presentation.assignment.reason !== 'FORM_ACTION' ||
+            !isDeepStrictEqual(base.availableActionKeys, ['CMP-012::CTA::002', 'CMP-012::CTA::003'])
+          : base.formId !== current.cursor.formId) ||
         !isDeepStrictEqual(view.revisions, current.cursor.revisions) ||
-        p['gmLocalContextId'] !== grant.gmContextId ||
+        (archive ? archive.contextId : p['gmLocalContextId']) !== grant.gmContextId ||
         p['hostDeviceId'] !== current.cursor.ownerDeviceId ||
         p['masterAuthorityRevision'] !== current.masterAuthorityRevision ||
         (current.cursor.kind === 'DRAFT' && p['campaignDraftId'] !== current.cursor.targetId)

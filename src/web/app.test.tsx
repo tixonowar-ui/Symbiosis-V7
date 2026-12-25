@@ -5636,25 +5636,29 @@ describe('APP-001 web entry', () => {
     expect(container.querySelector('fieldset')?.hasAttribute('disabled')).toBe(true);
   });
 
-  it('refuses a decoded v1 host message that the reconnect did not request', async () => {
-    const { container, socket } = await connectClient();
-    open(socket);
-    const unexpected = {
-      messageType: 'read.result',
-      protocolVersion: WIRE_PROTOCOL_VERSION,
-      requestId: 'unexpected-read',
-      result: {},
-      revisions: REVISIONS,
-    } as const satisfies HostToClientMessage;
+  it.each(['read.result', 'read.refusal'] as const)(
+    'refuses a decoded v1 host message that the reconnect did not request (%s)',
+    async (messageType) => {
+      const { container, socket } = await connectClient();
+      open(socket);
+      const unexpected = {
+        protocolVersion: WIRE_PROTOCOL_VERSION,
+        requestId: 'unexpected-read',
+        revisions: REVISIONS,
+        ...(messageType === 'read.result'
+          ? { messageType, result: {} }
+          : { messageType, refusal: { code: 'UNRECOGNIZED', path: '$.transition', value: null } }),
+      } as const satisfies HostToClientMessage;
 
-    deliver(socket, checkedHostTextV1(unexpected));
+      deliver(socket, checkedHostTextV1(unexpected));
 
-    expect(container.querySelector('[data-client-state="protocol-error"]')).not.toBeNull();
-    expect(decodedClientMessageV1(socket, 1)).toMatchObject({
-      messageType: 'protocol.refusal',
-      refusal: { code: 'UNRECOGNIZED', path: '$.messageType', value: 'read.result' },
-    });
-  });
+      expect(container.querySelector('[data-client-state="protocol-error"]')).not.toBeNull();
+      expect(decodedClientMessageV1(socket, 1)).toMatchObject({
+        messageType: 'protocol.refusal',
+        refusal: { code: 'UNRECOGNIZED', path: '$.messageType', value: messageType },
+      });
+    },
+  );
 
   it.each(['CHR-005', 'CHR-006', 'CHR-007', 'CHR-008'] as const)(
     'sends the exact field-minimal ACCEPT_SET payload from %s',

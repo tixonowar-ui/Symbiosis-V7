@@ -1,3 +1,4 @@
+import { createCampaignArchiveReader } from './campaign-archive.js';
 import { isEnemyAuthoringForm } from '../shared/enemy-authoring.js';
 import { NPC_CONTROL_FORM_IDS } from '@shared/npc-presentation.js';
 import { isEnemyLibraryForm } from '@shared/enemy-library.js';
@@ -45,7 +46,6 @@ import {
   ensureLocalGmProfile,
   readLocalGmProfile,
   readActiveLocalGmContext,
-  readCampaignCreationLibraryState,
   readPausedCampaign,
   createLocalGmContext,
   readLocalGmContext,
@@ -97,8 +97,10 @@ export interface CampaignConnection {
   executableCreate: boolean;
   executableReview?: readonly WorkflowCommandCapabilityId[];
   readonly trusted: () => boolean;
+  readonly archiveAllowed?: () => boolean;
 }
 interface Dependencies {
+  readonly conflictingOperationPending?: (id: string) => boolean;
   readonly defaultSentientCatalogVersion?: string;
   readonly assertEnemyCatalogCurrent?: () => void;
   readonly gmScheduler?: CampaignGmScheduler;
@@ -182,10 +184,7 @@ const hops: Readonly<Record<string, CampaignDraftFormId>> = {
 /** No client role or device claim can replace the live connection proof. */
 export function createCampaignCreationRuntime(d: Dependencies) {
   const db = d.database;
-  const navJournal = new Map<
-    string,
-    { request: FormActionIntentV2Message; contextId: string; snapshot: HostToClientV2Message }
-  >();
+  const navJournal = new Map<string, { request: FormActionIntentV2Message; contextId: string }>();
   const baselineReady = new Map<string, boolean>();
   const lastBind = new Map<string, { host: string; preflight: CampaignBindPreflight }>();
   const bindView = (draft: StoredCampaignDraft): CampaignBindPreflight => {
@@ -237,29 +236,15 @@ export function createCampaignCreationRuntime(d: Dependencies) {
     hostDeviceId: ctx.ownerDeviceId,
     masterAuthorityRevision: 0,
   });
-  const menuPayload = (ctx: LocalGmContext): CampaignCreationProjection => {
-    const { draftCount, pausedCampaignCount } = readCampaignCreationLibraryState(
-      db,
-      ctx.gmLocalContextId,
-    );
-    return {
-      ...common(ctx),
-      campaignLibraryState: {
-        status:
-          draftCount > 0
-            ? 'DRAFT_AVAILABLE'
-            : pausedCampaignCount > 0
-              ? 'HOST_RECOVERABLE'
-              : 'NO_CAMPAIGNS',
-        draftCount,
-        pausedCampaignCount,
-      },
-      masterAuthorityState: {
-        status: 'CONFIRMED_LOCAL',
-        masterProfileId: ctx.masterProfileId,
-        revision: 0,
-      },
-    } as CampaignCreationProjection;
+  const archive = createCampaignArchiveReader(
+    db,
+    context,
+    assertStoredBaseline,
+    d.conflictingOperationPending ?? (() => true),
+  );
+  const menuBase = (c: CampaignConnection, ctx: LocalGmContext) => {
+    const { payload, available } = archive.menu(c, ctx);
+    return base('APP-011', payload, available);
   };
   const artChecksum = (draft: StoredCampaignDraft): string | null =>
     draft.values.metadata.art === null
@@ -370,7 +355,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
     let payload: JsonObject;
     let available = actions[cursor.formId] ?? [];
     if (cursor.kind === 'MENU') {
-      payload = menuPayload(ctx);
+      ({ payload, available } = archive.menu(c, ctx));
     } else if (
       cursor.kind === 'ADMISSION' ||
       (cursor.kind === 'QUEUE' &&
@@ -604,14 +589,18 @@ export function createCampaignCreationRuntime(d: Dependencies) {
       },
     };
   };
-  const launchSnapshot = (ctx: LocalGmContext, id: string): HostToClientV2Message => ({
+  const launchSnapshot = (
+    c: CampaignConnection,
+    ctx: LocalGmContext,
+    id: string,
+  ): HostToClientV2Message => ({
     messageType: 'projection.snapshot',
     protocolVersion: 2,
     projectionRole: 'gm',
     revisions: vector(ctx),
     presentation: {
       assignment: { reason: 'FORM_ACTION', correlationId: id },
-      base: base('APP-011', menuPayload(ctx), actions['APP-011'] ?? []),
+      base: menuBase(c, ctx),
       layers: [],
     },
   });
@@ -619,7 +608,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
     m: FormActionIntentV2Message,
     revisions: RevisionVector,
     stale = false,
-  ): HostToClientV2Message => ({
+  ): Extract<HostToClientV2Message, { messageType: 'navigation.form-action.refusal' }> => ({
     messageType: 'navigation.form-action.refusal',
     protocolVersion: 2,
     navigationRequestId: m.navigationRequestId,
@@ -640,6 +629,24 @@ export function createCampaignCreationRuntime(d: Dependencies) {
     shell: CampaignShell,
     send: (message: CampaignHostMessage) => void,
   ): Promise<void> {
+    const known = navJournal.get(m.navigationRequestId);
+    const entry = m.actionKey === 'APP-011::CTA::003' || m.actionKey === 'APP-011::CTA::008';
+    const exit =
+      m.actionKey === 'CMP-012::CTA::002' && m.navigationRequestId.startsWith('browse-menu/');
+    if (known && !isDeepStrictEqual(known.request, m)) {
+      const refusal = navRefusal(
+        m,
+        c.gmLocalContextId === null ? shell.revisions : currentVector(c),
+      );
+      send(
+        /^(?:browse|browse-menu)\//u.test(m.navigationRequestId)
+          ? { ...refusal, refusal: { code: 'IDEMPOTENCY_CONFLICT', detail: 'PAYLOAD_MISMATCH' } }
+          : refusal,
+      );
+      return;
+    }
+    if (!entry && !exit && /^(?:browse|browse-menu)\//u.test(m.navigationRequestId))
+      return unavailable();
     if (m.sourceFormId === 'APP-001' && m.actionKey === 'APP-001::CTA::002') {
       if (
         !c.trusted() ||
@@ -650,16 +657,11 @@ export function createCampaignCreationRuntime(d: Dependencies) {
         send(navRefusal(m, shell.revisions));
         return;
       }
-      const existing = navJournal.get(m.navigationRequestId);
-      if (existing !== undefined) {
-        if (!isDeepStrictEqual(existing.request, m)) {
-          send(navRefusal(m, shell.revisions));
-          return;
-        }
-        c.gmLocalContextId = existing.contextId;
+      if (known !== undefined) {
+        c.gmLocalContextId = known.contextId;
         const resumed = context(c);
         shell.enter();
-        send(launchSnapshot(resumed, m.navigationRequestId));
+        send(launchSnapshot(c, resumed, m.navigationRequestId));
         return;
       }
       const ownerDeviceId = loadDeviceId(db);
@@ -681,23 +683,43 @@ export function createCampaignCreationRuntime(d: Dependencies) {
       c.gmLocalContextId = ctx.gmLocalContextId;
       c.executableCreate = false;
       shell.enter();
-      const target = launchSnapshot(ctx, m.navigationRequestId);
+      const target = launchSnapshot(c, ctx, m.navigationRequestId);
       navJournal.set(m.navigationRequestId, {
         request: m,
         contextId: ctx.gmLocalContextId,
-        snapshot: target,
       });
       send(target);
       return;
     }
     const ctx = context(c),
       cursor = readCampaignCreationCursor(db, ctx.gmLocalContextId);
-    const known = navJournal.get(m.navigationRequestId);
+    if (known && known.contextId !== ctx.gmLocalContextId) return unavailable();
+    if (exit) {
+      if (cursor.kind !== 'MENU') return unavailable();
+      archive.leave(c, m, cursor.revisions, !!known);
+      navJournal.set(m.navigationRequestId, { request: m, contextId: ctx.gmLocalContextId });
+      send(launchSnapshot(c, ctx, m.navigationRequestId));
+      return;
+    }
+    if (entry) {
+      if (cursor.kind !== 'MENU') return unavailable();
+      const target = archive.enter(c, m, cursor.revisions, !!known);
+      navJournal.set(m.navigationRequestId, { request: m, contextId: ctx.gmLocalContextId });
+      send({
+        messageType: 'projection.snapshot',
+        protocolVersion: 2,
+        projectionRole: 'gm',
+        revisions: cursor.revisions,
+        presentation: {
+          base: target,
+          layers: [],
+          assignment: { reason: 'FORM_ACTION', correlationId: m.navigationRequestId },
+        },
+      });
+      return;
+    }
+    if (archive.isBrowsing(c)) return unavailable();
     if (known !== undefined) {
-      if (known.contextId !== ctx.gmLocalContextId || !isDeepStrictEqual(known.request, m)) {
-        send(navRefusal(m, cursor.revisions));
-        return;
-      }
       send(await snapshot(c, m.navigationRequestId, 'FORM_ACTION'));
       return;
     }
@@ -727,6 +749,7 @@ export function createCampaignCreationRuntime(d: Dependencies) {
     if (cursor.kind === 'MENU') {
       if (m.actionKey === 'APP-011::CTA::001') {
         const after = shell.advance();
+        archive.reset(c);
         c.gmLocalContextId = null;
         c.executableCreate = false;
         shell.exit();
@@ -743,6 +766,12 @@ export function createCampaignCreationRuntime(d: Dependencies) {
         });
         return;
       }
+      if (
+        m.actionKey !== 'APP-011::CTA::006' ||
+        !menuBase(c, ctx).availableActionKeys.includes(m.actionKey)
+      )
+        return unavailable();
+      archive.reset(c);
       createCampaignDraft(
         db,
         {
@@ -812,7 +841,6 @@ export function createCampaignCreationRuntime(d: Dependencies) {
     navJournal.set(m.navigationRequestId, {
       request: m,
       contextId: ctx.gmLocalContextId,
-      snapshot: target,
     });
     send(target);
   }
@@ -1095,7 +1123,25 @@ export function createCampaignCreationRuntime(d: Dependencies) {
         return false;
       try {
         trust(c);
+        if (message.messageType === 'read.request') {
+          const result = archive.read(c, message);
+          send({
+            messageType: 'read.result',
+            protocolVersion: 1,
+            requestId: message.requestId,
+            result,
+            revisions: vector(result),
+          });
+          return true;
+        }
+        if (
+          archive.isBrowsing(c) &&
+          !resume &&
+          (message.messageType !== 'navigation.form-action' || launch)
+        )
+          unavailable();
         if (resume) {
+          archive.reset(c);
           if (c.gmLocalContextId === null && shell.formId !== null) unavailable();
           if (c.gmLocalContextId !== null && c.gmLocalContextId !== message.gmLocalContextId)
             unavailable();
@@ -1193,6 +1239,14 @@ export function createCampaignCreationRuntime(d: Dependencies) {
               })()
             : shell.revisions;
         if (message.messageType === 'navigation.form-action') send(navRefusal(message, revisions));
+        else if (message.messageType === 'read.request')
+          send({
+            messageType: 'read.refusal',
+            protocolVersion: 1,
+            requestId: message.requestId,
+            revisions,
+            refusal: { code: 'UNRECOGNIZED', path: '$.transition', value: null },
+          });
         else if (campaignWrite && c.trusted()) {
           let refusal: CampaignDraftRefusal = { code: 'DRAFT_UNAVAILABLE' };
           try {
@@ -1239,6 +1293,8 @@ export function createCampaignCreationRuntime(d: Dependencies) {
   let frames = Promise.resolve();
   return {
     negotiate,
+    isBrowsing: archive.isBrowsing,
+    resetArchive: archive.reset,
     snapshot,
     receipt(c: CampaignConnection, id: string) {
       return commandAt(context(c), id)?.receipt ?? null;

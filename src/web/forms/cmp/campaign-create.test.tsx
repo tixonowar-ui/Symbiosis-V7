@@ -16,6 +16,7 @@ import type {
   CampaignDraftResultV3Message,
 } from '@shared/campaign-creation.js';
 import { ADMISSION_GM_WORKFLOW_IDS } from '@shared/campaign-admission-presentation.js';
+import type { CampaignArchiveView } from '@shared/campaign-archive.js';
 import { CAMPAIGN_LIFECYCLE_WORKFLOW_IDS } from '@shared/campaign-lifecycle.js';
 import { NPC_WORKFLOW_COMMAND_IDS } from '@shared/npc-command.js';
 import { HOST_OWNER_PROFILE_CREATE, HOST_SEAT_ACK } from '@shared/host-seat.js';
@@ -456,6 +457,397 @@ describe('campaign projection contract', () => {
     ).toBe(true);
     expect(campaignDraftResultMatches({ ...result, changed: false }, request, p)).toBe(false);
   });
+});
+
+describe('APP-011 and CMP-012 archive browser', () => {
+  const first = {
+    archiveId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+    campaignId: CAMPAIGN,
+    title: 'Два одинаковых названия',
+    completedAt: '2026-12-23T12:00:00.000Z',
+    finalCheckpointHash: 'a'.repeat(64),
+  };
+  const second = {
+    ...first,
+    archiveId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+    campaignId: '11111111-1111-4111-8111-111111111111',
+    finalCheckpointHash: 'b'.repeat(64),
+  };
+  const library = {
+    status: 'ARCHIVE_ONLY',
+    draftCount: 0,
+    pausedCampaignCount: 0,
+    archives: [first, second],
+  };
+  const revisions = { ...ZERO, projectionRevision: 7 };
+  const view: CampaignArchiveView = {
+    ...second,
+    ...revisions,
+    contextId: CONTEXT,
+    hostDeviceId: DEVICE,
+    masterAuthorityRevision: common.masterAuthorityRevision,
+    mode: 'BROWSE',
+    formId: 'CMP-012',
+    readOnly: true,
+    archives: library.archives,
+    campaignRevision: 6,
+    archivedCopyCount: 1,
+    totalCopyCount: 2,
+    history: [
+      { kind: 'PAUSE', campaignRevision: 2 },
+      { kind: 'PASSWORD', campaignRevision: 4 },
+    ],
+  };
+  const control = (key: string) =>
+    document.querySelector<HTMLButtonElement>(`[data-atlas-action-key="${key}"]`);
+  const choice = () =>
+    document.querySelector<HTMLSelectElement>('select[aria-label="Архив кампании"]');
+  function choose(id: string) {
+    const select = choice()!;
+    act(() => {
+      select.value = id;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  }
+  async function renderMenu(
+    campaignLibraryState: JsonObject = library,
+    capabilities: readonly string[] = CAPABILITIES,
+  ) {
+    stubTransport();
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    document.body.append(container);
+    roots.push({ root, container });
+    await act(async () => {
+      root.render(<App />);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const socket = Socket.instances.at(-1)!;
+    act(() =>
+      reconnect(socket, 'APP-011', { ...menu, campaignLibraryState }, revisions, [
+        ...capabilities,
+        ...CAMPAIGN_LIFECYCLE_WORKFLOW_IDS,
+        'UI-CMD-CAMPAIGN-FINISH',
+      ]),
+    );
+    return socket;
+  }
+
+  it('rejects empty, ambiguous, mixed and private lists without reflecting archive rows', () => {
+    for (const campaignLibraryState of [
+      { ...library, archives: [] },
+      { ...library, archives: [first, { ...second, archiveId: first.archiveId }] },
+      { ...library, archives: [first, { ...second, campaignId: first.campaignId }] },
+      { ...library, archives: [{ ...first, archiveId: CONTEXT }] },
+      { ...library, archives: [{ ...first, campaignId: DEVICE }] },
+      { ...library, archives: [{ ...first, finalCheckpointHash: null }] },
+      { ...library, archives: [{ ...first, effectiveVerifier: 'private' }] },
+      { ...library, draftCount: 1 },
+      { ...library, pausedCampaignCount: 1 },
+      { ...library, status: 'NO_CAMPAIGNS' },
+      { status: 'ARCHIVE_UNAVAILABLE', archives: [first] },
+    ])
+      expect(decodeCampaignProjection({ ...menu, campaignLibraryState }, '$', 'APP-011')).toEqual({
+        ok: false,
+        refusal: { code: 'UNRECOGNIZED', path: '$', value: null },
+      });
+  });
+
+  it('shows a verification failure and only a safe exit for a corrupt archive', async () => {
+    await renderMenu({ status: 'ARCHIVE_UNAVAILABLE' });
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      'Не удалось проверить архив кампаний',
+    );
+    expect(choice()).toBeNull();
+    expect(document.querySelectorAll('[data-atlas-action-key]')).toHaveLength(1);
+    expect(control('APP-011::CTA::001')).not.toBeNull();
+  });
+
+  it('forgets the menu selection and removes private options on disconnect', async () => {
+    const socket = await renderMenu();
+    choose(second.archiveId);
+    expect(control('APP-011::CTA::008')).not.toBeNull();
+    act(() => socket.serverClose());
+    expect(choice()).toBeNull();
+    expect(document.body.textContent).toContain('Для доступа к архиву переподключитесь');
+    expect(document.body.innerHTML).not.toContain(second.archiveId);
+    expect(document.body.textContent).not.toContain(second.title);
+    expect(JSON.stringify(sessionStorage)).not.toContain(second.archiveId);
+  });
+
+  it.each(['offline', 'pagehide'])(
+    'withdraws private choices on %s without the host profile creation capability',
+    async (event) => {
+      const socket = await renderMenu();
+      expect(choice()).not.toBeNull();
+      act(() => {
+        window.dispatchEvent(new Event(event));
+      });
+      expect(choice()).toBeNull();
+      expect(document.body.innerHTML).not.toContain(first.archiveId);
+      expect(socket.readyState).toBe(Socket.CLOSED);
+      act(() =>
+        socket.message(
+          snapshot('APP-011', { ...menu, campaignLibraryState: library }, revisions, CONTEXT),
+        ),
+      );
+      expect(choice()).toBeNull();
+    },
+  );
+  it('withdraws the offered list when the host refuses creation from APP-011', async () => {
+    const socket = await renderMenu();
+    choose(first.archiveId);
+    act(() => control('APP-011::CTA::006')!.click());
+    const frame = lastFrame<{ navigationRequestId: string }>(socket);
+    expect(frame).toMatchObject({ actionKey: 'APP-011::CTA::006' });
+    act(() =>
+      socket.message({
+        messageType: 'navigation.form-action.refusal',
+        protocolVersion: 2,
+        navigationRequestId: frame.navigationRequestId,
+        presentationUnchanged: true,
+        revisions,
+        refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+      }),
+    );
+    expect(choice()).toBeNull();
+    expect(document.body.innerHTML).not.toContain(first.archiveId);
+    expect(document.body.textContent).toContain('Не удалось проверить архив кампаний');
+  });
+  it('allows a new exit after the previous APP-011 transition was interrupted', async () => {
+    const unavailable = { status: 'ARCHIVE_UNAVAILABLE' };
+    const socket = await renderMenu(unavailable, HOST_GM_CAPABILITIES);
+    act(() => control('APP-011::CTA::001')!.click());
+    const prior = lastFrame<{ navigationRequestId: string }>(socket);
+    expect(prior).toMatchObject({ actionKey: 'APP-011::CTA::001' });
+    act(() => {
+      window.dispatchEvent(new Event('offline'));
+    });
+    const button = [...document.querySelectorAll('button')].find(
+      (item) => item.textContent === 'Переподключиться',
+    );
+    act(() => button!.click());
+    const fresh = Socket.instances.at(-1)!;
+    expect(fresh).not.toBe(socket);
+    act(() =>
+      reconnect(
+        fresh,
+        'APP-011',
+        { ...menu, campaignLibraryState: unavailable },
+        revisions,
+        HOST_GM_CAPABILITIES,
+      ),
+    );
+    act(() => control('APP-011::CTA::001')!.click());
+    const next = lastFrame<{ navigationRequestId: string }>(fresh);
+    expect(next).toMatchObject({ actionKey: 'APP-011::CTA::001' });
+    expect(next.navigationRequestId).not.toEqual(prior.navigationRequestId);
+  });
+  it('discards a pending browse on offline and accepts a new explicit choice after resume', async () => {
+    const socket = await renderMenu(library, HOST_GM_CAPABILITIES);
+    choose(second.archiveId);
+    act(() => control('APP-011::CTA::008')!.click());
+    const before = lastFrame<{ navigationRequestId: string }>(socket);
+    expect(before.navigationRequestId).toContain(second.archiveId);
+    act(() => {
+      window.dispatchEvent(new Event('offline'));
+    });
+    expect(choice()).toBeNull();
+    const button = [...document.querySelectorAll('button')].find(
+      (item) => item.textContent === 'Переподключиться',
+    );
+    expect(button).toBeDefined();
+    act(() => button!.click());
+    const restored = Socket.instances.at(-1)!;
+    expect(restored).not.toBe(socket);
+    act(() =>
+      reconnect(
+        restored,
+        'APP-011',
+        { ...menu, campaignLibraryState: library },
+        revisions,
+        HOST_GM_CAPABILITIES,
+      ),
+    );
+    expect(choice()?.value).toBe('');
+    expect(restored.sent.join('')).not.toContain(before.navigationRequestId);
+    choose(first.archiveId);
+    act(() => control('APP-011::CTA::003')!.click());
+    expect(lastFrame<{ navigationRequestId: string }>(restored).navigationRequestId).toContain(
+      first.archiveId,
+    );
+  });
+
+  it.each([
+    'unsolicited',
+    'other choice',
+    'wrong read id',
+    'foreign context',
+    'wrong revision',
+    'refusal',
+    'disconnect',
+  ])('withdraws archive data on %s', async (failure) => {
+    const socket = await renderMenu();
+    if (failure !== 'unsolicited') {
+      choose(second.archiveId);
+      act(() => control('APP-011::CTA::003')!.click());
+    }
+    const target = failure === 'other choice' ? { ...view, ...first } : view;
+    act(() =>
+      socket.message({
+        messageType: 'projection.snapshot',
+        protocolVersion: 2,
+        projectionRole: 'gm',
+        revisions,
+        presentation: {
+          assignment: {
+            reason: 'FORM_ACTION',
+            correlationId:
+              failure === 'unsolicited'
+                ? 'browse/' + second.archiveId + '/' + CONTEXT
+                : lastFrame<{ navigationRequestId: string }>(socket).navigationRequestId,
+          },
+          layers: [],
+          base: {
+            formId: 'CMP-012',
+            formType: 'screen',
+            routeTemplate: presentedFormDefinition('CMP-012')!.route,
+            routeBindings: [{ parameterIndex: 0, source: 'inherited', value: target.campaignId }],
+            availableActionKeys: ['CMP-012::CTA::002', 'CMP-012::CTA::003'],
+            roleFilteredPayload: target,
+          },
+        },
+      }),
+    );
+    if (failure !== 'unsolicited' && failure !== 'other choice') {
+      expect(document.body.textContent).toContain(second.finalCheckpointHash);
+      choose(first.archiveId);
+      act(() => control('CMP-012::CTA::003')!.click());
+      const { requestId } = lastFrame<{ requestId: string }>(socket);
+      expect(requestId).toBeTruthy();
+      if (failure === 'disconnect') act(() => socket.serverClose());
+      else
+        act(() =>
+          socket.message({
+            protocolVersion: 1,
+            requestId: failure === 'wrong read id' ? CONTEXT : requestId,
+            revisions: failure === 'wrong revision' ? ZERO : revisions,
+            ...(failure === 'refusal'
+              ? {
+                  messageType: 'read.refusal',
+                  refusal: { code: 'UNRECOGNIZED', path: '$.transition', value: null },
+                }
+              : {
+                  messageType: 'read.result',
+                  result: {
+                    ...view,
+                    ...first,
+                    contextId:
+                      failure === 'foreign context'
+                        ? 'cccccccc-cccd-4ccc-8ccc-cccccccccccc'
+                        : CONTEXT,
+                  },
+                }),
+          }),
+        );
+    }
+    expect(choice()).toBeNull();
+    for (const row of library.archives) {
+      expect(document.body.textContent).not.toContain(row.title);
+      expect(document.body.innerHTML).not.toContain(row.finalCheckpointHash);
+      expect(JSON.stringify(sessionStorage)).not.toContain(row.archiveId);
+    }
+  });
+  it.each(['APP-011::CTA::003', 'APP-011::CTA::008'])(
+    'opens the chosen entry via %s and reads another without reviving the campaign',
+    async (key) => {
+      const socket = await renderMenu();
+      expect(choice()?.value).toBe('');
+      expect(control('APP-011::CTA::003')).toBeNull();
+      expect(control('APP-011::CTA::008')).toBeNull();
+      expect(control('APP-011::CTA::006')).not.toBeNull();
+      choose(second.archiveId);
+      expect(choice()?.selectedOptions[0]?.textContent).toContain(second.archiveId);
+      act(() => control(key)!.click());
+      const nav = lastFrame<{ navigationRequestId: string }>(socket);
+      expect(nav).toMatchObject({
+        messageType: 'navigation.form-action',
+        sourceFormId: 'APP-011',
+        actionKey: key,
+        expectedProjectionRevision: revisions.projectionRevision,
+      });
+      expect(nav.navigationRequestId.split('/').slice(0, 2)).toEqual(['browse', second.archiveId]);
+      act(() =>
+        socket.message({
+          messageType: 'projection.snapshot',
+          protocolVersion: 2,
+          projectionRole: 'gm',
+          revisions,
+          presentation: {
+            assignment: { reason: 'FORM_ACTION', correlationId: nav.navigationRequestId },
+            layers: [],
+            base: {
+              formId: 'CMP-012',
+              formType: 'screen',
+              routeTemplate: presentedFormDefinition('CMP-012')!.route,
+              routeBindings: [{ parameterIndex: 0, source: 'inherited', value: second.campaignId }],
+              availableActionKeys: ['CMP-012::CTA::002', 'CMP-012::CTA::003'],
+              roleFilteredPayload: view,
+            },
+          },
+        }),
+      );
+      const summary = () =>
+        document.querySelector('[aria-label="Сведения об архиве"]')?.textContent;
+      for (const value of Object.values(second)) expect(summary()).toContain(value);
+      expect(summary()).toContain('1 из 2');
+      expect(summary()).toContain('только для чтения');
+      expect(document.body.textContent).not.toContain(CONTEXT);
+      expect(document.body.textContent).not.toContain(DEVICE);
+      expect(document.querySelector('input, textarea')).toBeNull();
+      expect(Array.from(document.querySelectorAll('ol li'), (li) => li.textContent)).toEqual([
+        'Версия 2 — Кампания поставлена на паузу',
+        'Версия 4 — Изменён пароль мастера',
+      ]);
+      expect(choice()?.value).toBe('');
+      expect(control('CMP-012::CTA::001')).toBeNull();
+      expect(control('CMP-012::CTA::002')).not.toBeNull();
+      expect(control('CMP-012::CTA::003')).toBeNull();
+      choose(first.archiveId);
+      expect(summary()).toContain(second.finalCheckpointHash);
+      act(() => control('CMP-012::CTA::003')!.click());
+      const read = lastFrame<{ requestId: string }>(socket);
+      expect(read).toMatchObject({
+        messageType: 'read.request',
+        protocolVersion: 1,
+        commandKind: 'read-only-command',
+        role: 'gm',
+        knownRevisions: revisions,
+        parameters: { sourceArchiveId: second.archiveId, archiveId: first.archiveId },
+      });
+      act(() =>
+        socket.message({
+          messageType: 'read.result',
+          protocolVersion: 1,
+          requestId: read.requestId,
+          revisions,
+          result: { ...view, ...first, history: [] },
+        }),
+      );
+      expect(summary()).toContain(first.finalCheckpointHash);
+      expect(document.body.textContent).not.toContain(second.finalCheckpointHash);
+      expect(document.body.textContent).not.toContain('Изменён пароль мастера');
+      expect(choice()?.value).toBe('');
+      choose(second.archiveId);
+      act(() => control('CMP-012::CTA::002')!.click());
+      const back = lastFrame<{ navigationRequestId: string }>(socket);
+      expect(back.navigationRequestId.split('/').slice(0, 2)).toEqual([
+        'browse-menu',
+        first.archiveId,
+      ]);
+      expect(socket.sent.join('')).not.toContain('command.request');
+    },
+  );
 });
 
 describe('campaign draft transport', () => {

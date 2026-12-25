@@ -1,4 +1,5 @@
 import type { ActionKey } from '@generated/types/atlas.js';
+import { campaignArchiveRowsValue } from '@shared/campaign-archive.js';
 import type {
   CommandReceipt,
   DecodeResult,
@@ -162,6 +163,42 @@ const failed = <T>(path: string): DecodeResult<T> => ({
   refusal: { code: 'UNRECOGNIZED', path, value: null },
 });
 
+function campaignLibrary(value: unknown, menu: unknown): boolean {
+  if (!record(value) || !record(menu)) return false;
+  if (value['status'] === 'ARCHIVE_UNAVAILABLE')
+    return object(value, { status: (s) => s === 'ARCHIVE_UNAVAILABLE' });
+  if (value['status'] === 'ARCHIVE_ONLY')
+    return object(value, {
+      status: (s) => s === 'ARCHIVE_ONLY',
+      draftCount: (v) => v === 0,
+      pausedCampaignCount: (v) => v === 0,
+      archives: (rows) => {
+        try {
+          // A list entry must also be a valid choice for the CMP-012 reader.
+          const localIds = new Set([menu['gmLocalContextId'], menu['hostDeviceId']]);
+          return (
+            localIds.size === 2 &&
+            campaignArchiveRowsValue(rows).every(
+              (row) => !localIds.has(row.campaignId) && !localIds.has(row.archiveId),
+            )
+          );
+        } catch {
+          return false;
+        }
+      },
+    });
+  const drafts = value['draftCount'];
+  const paused = value['pausedCampaignCount'];
+  return object(value, {
+    status: (s) =>
+      (s === 'NO_CAMPAIGNS' && drafts === 0 && paused === 0) ||
+      (s === 'DRAFT_AVAILABLE' && integer(drafts) && drafts > 0) ||
+      (s === 'HOST_RECOVERABLE' && integer(paused) && paused > 0),
+    draftCount: integer,
+    pausedCampaignCount: integer,
+  });
+}
+
 /** Refusals contain a field address, never untrusted values that might contain a secret. */
 export function decodeCampaignProjection(
   value: unknown,
@@ -173,13 +210,7 @@ export function decodeCampaignProjection(
     case 'APP-011':
       valid = object(value, {
         ...common,
-        campaignLibraryState: (v) =>
-          object(v, {
-            status: (s) =>
-              ['NO_CAMPAIGNS', 'DRAFT_AVAILABLE', 'HOST_RECOVERABLE'].includes(s as string),
-            draftCount: integer,
-            pausedCampaignCount: integer,
-          }),
+        campaignLibraryState: (v) => campaignLibrary(v, value),
         masterAuthorityState: (v) =>
           object(v, {
             status: (s) => s === 'CONFIRMED_LOCAL',
@@ -187,17 +218,10 @@ export function decodeCampaignProjection(
             revision: integer,
           }),
       });
-      if (valid && record(value)) {
-        const library = value['campaignLibraryState'] as ObjectValue;
+      if (valid && record(value))
         valid =
           (value['masterAuthorityState'] as ObjectValue)['revision'] ===
-            value['masterAuthorityRevision'] &&
-          (library['status'] === 'NO_CAMPAIGNS'
-            ? library['draftCount'] === 0 && library['pausedCampaignCount'] === 0
-            : library['status'] === 'DRAFT_AVAILABLE'
-              ? (library['draftCount'] as number) > 0
-              : (library['pausedCampaignCount'] as number) > 0);
-      }
+          value['masterAuthorityRevision'];
       break;
     case 'CMP-001':
       valid = object(value, {
@@ -369,8 +393,13 @@ export function expectedCampaignActions(
 ): readonly ActionKey[] {
   const p = projection;
   switch (formId) {
-    case 'APP-011':
+    case 'APP-011': {
+      const library = p['campaignLibraryState'] as ObjectValue;
+      if (library['status'] === 'ARCHIVE_UNAVAILABLE') return ['APP-011::CTA::001'];
+      if (library['status'] === 'ARCHIVE_ONLY')
+        return ['APP-011::CTA::001', 'APP-011::CTA::003', 'APP-011::CTA::006', 'APP-011::CTA::008'];
       return ['APP-011::CTA::001', 'APP-011::CTA::006'];
+    }
     case 'CMP-001':
       return text(p['title']) && p['title'].trim().length > 0
         ? ['CMP-001::CTA::001', 'CMP-001::CTA::002']

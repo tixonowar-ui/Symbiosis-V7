@@ -1,3 +1,4 @@
+import { CampaignArchiveIntegrityError } from './network-local-application.js';
 import { verifiedCampaignFinish } from './campaign-finish.js';
 import { IMPORT_OWNER_IDENTITIES } from './migrations/0028-import-owner-link.js';
 import { MASTER_IMPORT_IDENTITIES } from './migrations/0029-master-import-admission.js';
@@ -1840,23 +1841,29 @@ export function readCampaignCreationLibraryState(
       'SELECT campaign_id FROM campaign_private_owner WHERE context_id=? ORDER BY campaign_id',
     )
     .all(gmLocalContextId) as Row[];
-  const draftCount = drafts.filter(
-    (row) => readCampaignDraft(db, gmLocalContextId, text(row['draft_id'])).status === 'DRAFT',
-  ).length;
+  // Finish authenticates the committed draft as part of the archive history.
+  // Classify its failure before inspecting any independent live draft.
   let pausedCampaignCount = 0;
   for (const row of campaigns) {
     const campaignId = text(row['campaign_id']);
-    if (
-      verifiedCampaignFinish(db, {
-        ownerDeviceId: context.ownerDeviceId,
-        gmLocalContextId,
-        campaignId,
-      }) !== null
-    )
-      continue;
+    try {
+      if (
+        verifiedCampaignFinish(db, {
+          ownerDeviceId: context.ownerDeviceId,
+          gmLocalContextId,
+          campaignId,
+        }) !== null
+      )
+        continue;
+    } catch {
+      throw new CampaignArchiveIntegrityError();
+    }
     readPausedCampaign(db, gmLocalContextId, campaignId);
     pausedCampaignCount++;
   }
+  const draftCount = drafts.filter(
+    (row) => readCampaignDraft(db, gmLocalContextId, text(row['draft_id'])).status === 'DRAFT',
+  ).length;
   return { draftCount, pausedCampaignCount };
 }
 /** CMP-012::CTA::002 leaves the immutable receipt and the final campaign queue intact. */

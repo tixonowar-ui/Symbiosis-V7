@@ -6,6 +6,7 @@ import type {
   CampaignHostValues,
 } from '@shared/campaign-creation.js';
 import { CHARACTER_ART_ACCEPT, characterArtFromFile } from '../../character-art.js';
+import { isCampaignArchiveScreen } from './campaign-archive-fields.js';
 import { CampaignQr } from './campaign-qr.js';
 import {
   campaignEditFromProjection,
@@ -277,6 +278,7 @@ export function CampaignCreationFields({
   let content: ReactElement;
   switch (formId) {
     case 'APP-011': {
+      if (isCampaignArchiveScreen(formId, p)) return null;
       const library = object(p['campaignLibraryState']);
       return (
         <section aria-label="Кампании этого хоста">
