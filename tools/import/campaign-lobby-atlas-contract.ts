@@ -18,7 +18,7 @@ const OBJECT_SEALS = [
     target: 'forms',
     key: 'id',
     id: 'NET-006',
-    sha256: '4f06122b59cba4cea86c88b3e70b26b928a461ba665acfd507bae16e05d21341',
+    sha256: '0e1e34ef12749f4dd3bf7c10cb603308b3b171064b9c168747cba9fb53463d07',
   },
   {
     target: 'forms',
@@ -42,7 +42,7 @@ const OBJECT_SEALS = [
     target: 'forms',
     key: 'id',
     id: 'PLY-001',
-    sha256: '85ab67627d8b1e2f8da1dc1133337673e017e01deab5e70a6fce6578fcd0d412',
+    sha256: '81691e117a9d854f2b038e79106614c4c704fd11ca05a3cdc32f12d0cc30c663',
   },
   {
     target: 'forms',
@@ -78,7 +78,7 @@ const OBJECT_SEALS = [
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-004',
-    sha256: '5d122d3ef6da66c0e910b14268d085a8e7d99f788db52916e02c6d7ee9e5c5e2',
+    sha256: '4d57a69972952bfefea3aa0871d92901c0dbc88c254acecc3489387696b514de',
   },
   {
     target: 'coverageRequirements',
@@ -90,19 +90,19 @@ const OBJECT_SEALS = [
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-009',
-    sha256: '89085b7446e73c138cba5d43a5ebed63e5e5de2e82f4fb38ddc5601d7094fdff',
+    sha256: 'aef540196b165aa0937bf63b4b3d74b1f375ab3f8558843018bcfd238a897123',
   },
   {
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-055',
-    sha256: '744ce4616caf774e119c2a44e45480bf59905b8e751784fe388639106e755810',
+    sha256: '782d22889366a3ae5dcd4a5d4bf35cb37233e832add3e42e25df77c775aaf4ea',
   },
   {
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-FORM-NET-006',
-    sha256: '4d21f8fcaa2efbc654e668a688783495d00182a679723f9b68add4cf1fde1f8f',
+    sha256: 'c321145e2f25253a55ccba797f2c769e436c5269d304f5f75a012501a14dd777',
   },
   {
     target: 'qaScenarios',
@@ -120,7 +120,7 @@ const OBJECT_SEALS = [
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-FORM-PLY-001',
-    sha256: 'bc290e3dfcf49f0f1bdee593a1ad272235dafc084edef880abd233fa71c2803c',
+    sha256: 'ea8b816aa4642644c04b82434c309fb07829223efa6224b8644a3055692073a6',
   },
   {
     target: 'qaScenarios',
@@ -186,17 +186,17 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'counts',
-    sha256: '44ed533c5ac2ecae38461e962220c7b55ec1bca6852b46272e2874e2f257459e',
+    sha256: '62175eb162ec6b6ecf72f6384650e889fedbdc52744ab177a38a610d1950e758',
   },
   {
     key: 'transitions',
-    sha256: 'b16f80aecae94680c1f0325eef633fad44aaafbb70af1495743abc9fbfd32098',
+    sha256: 'd71b81c384d83892559d698dc1ca103ca5c05b54f301c4feba4e6964dc023019',
   },
 ] as const;
 const MARKDOWN_SECTIONS = [
   {
     prefix: '### NET-006 —',
-    sha256: '11f9614d3616cd7f3040ed956d879415b3423bf02ff0c237ce53e32d82b387d1',
+    sha256: '38ba6dd399642f8beca069ea5b706a40b4b2262bad95621e6e93c94e65bcd0a7',
   },
   {
     prefix: '### NET-016 —',
@@ -212,7 +212,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### PLY-001 —',
-    sha256: '3875b197c9be67b0daafe1334fbdee24df5d07d598e7dd193e3b9ce1fe12ee21',
+    sha256: '7d4a5cef4bc4925ee5c7cc47133d19a7b7db3d0142ecc28fe47c9ee3f517b734',
   },
   {
     prefix: '### GRP-001 —',
@@ -238,7 +238,7 @@ const MARKDOWN_SECTIONS = [
 const MARKDOWN_LINES = [
   {
     prefix: '| REQ-004 | Подключение игрока к кампании |',
-    sha256: '96b67c1bdc692484c75deb46450b428048ed7c0c7dd85de7c93f27f38117a809',
+    sha256: 'bb1b92c8c57af4faaaaf46e1ed42ae6275efcf1bce47d2c1caea4edcf5d9e5a9',
   },
   {
     prefix: '| REQ-007 | Создание/host/preflight/start кампании без выбора правил |',
@@ -247,16 +247,16 @@ const MARKDOWN_LINES = [
   {
     prefix:
       '| REQ-009 | 0–3 local players, вход из активной мирной/боевой сцены и отдельная GM-tab только на host |',
-    sha256: '35d9a900652d5237b3ca2d9b2d105b4665b45b70a95aaf09b84a49103aee167e',
+    sha256: '2a82847e8f09ce00a391e3813e08c8b4c3ac45b3a8225797bd04cbf97e10bd6f',
   },
   {
     prefix:
       '| REQ-055 | Самостоятельная обязательная ветвь: Host/port/QR, capacity, permitted campaign settings и disconnect client |',
-    sha256: '8e038ed0dff631861f885341eccd9c4b2c41a95622d1d1e3a084487907420751',
+    sha256: '325acd058f3275b70b574e1cb55ecb44deca79d668df45d571a0822325aa785d',
   },
   {
     prefix: '| QA-FORM-NET-006 | NET-006 |',
-    sha256: '5de43e431a4163f23994ba73e23b1b23618d544789c2507252f9205c7d0ac695',
+    sha256: 'd39d7f524a37929f327f3e44a4f448c05f8e988170e205c4077f8d5da92fdc0b',
   },
   {
     prefix: '| QA-FORM-NET-016 | NET-016 |',
@@ -268,7 +268,7 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| QA-FORM-PLY-001 | PLY-001 |',
-    sha256: '63075f4598f05f4a18fbbf17fe760639add57ecc7626f39758ee1db0d8029ff4',
+    sha256: '9b86192fbba4ac1f3f78d22b70bfd4d58130111b6c3f798d4a8085b41154b99f',
   },
   {
     prefix: '| QA-FORM-GRP-001 | GRP-001 |',

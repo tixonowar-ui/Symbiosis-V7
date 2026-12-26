@@ -225,7 +225,7 @@ HTML, JSON и диагностику неудачных попыток, вклю
 ```
 artifacts/          READ-ONLY. Поставленные артефакты. Менять запрещено
   registries/       10 xlsx — реестры, манифест, отчёт аудита
-  atlas/            Atlas UI: JSON и Markdown amendment v1.27 в legacy-файлах v1.2
+  atlas/            Atlas UI: JSON и Markdown amendment v1.28 в legacy-файлах v1.2
   packs/            Runtime Pack v1.2 (zip) — заморожен побайтово
   symbiont-media/   2 xlsx — 23 арта и 23 дерева; импорт по SpeciesKey работает
   CHECKSUMS.sha256  единственный файл, который туда пишет инструмент

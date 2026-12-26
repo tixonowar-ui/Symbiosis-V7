@@ -49,9 +49,15 @@ const SECTION_SHA256 = {
 
 export function assertHostLocalHandoffDeclaration(
   value: JsonValue | undefined,
-  version: JsonValue | undefined = '1.27',
+  version: JsonValue | undefined = '1.28',
 ): JsonObject {
-  if (version !== '1.24' && version !== '1.25' && version !== '1.26' && version !== '1.27')
+  if (
+    version !== '1.24' &&
+    version !== '1.25' &&
+    version !== '1.26' &&
+    version !== '1.27' &&
+    version !== '1.28'
+  )
     fail(WHERE, 'host-local handoff is absent from this release');
   const declaration = asObject(value, WHERE, GLOBAL);
   if (!isDeepStrictEqual(Object.keys(declaration).sort(), Object.keys(SECTION_SHA256).sort()))
@@ -307,6 +313,7 @@ export function assertAdr0096HostLocalMarkdown(markdown: string, root: JsonObjec
         b19: 'bd80a1bec032f22471716ee9ec60b7d22efefb1d43b374358e6f95731d412d1d',
         b20: 'fcd9a708cf9dc47007682e0c01699e8f223e993b35db9ea0c63409844a09eacb',
         b21: 'ba051c0e319df39d629bc9acb3fca49f80fed270bffddc9e371a46deb5216790',
+        b23: '6e64feb284ee071e855d3ade234228c9f57a835be1c0306cad01bf4e347a1107',
       })
   )
     fail(

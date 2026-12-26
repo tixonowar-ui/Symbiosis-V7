@@ -16,6 +16,31 @@ const GLOBAL = 'importedOwnerClaim';
 const JOURNEY = 'J-GM-IMPORT-ADMISSION';
 const CLAIM = 'UI-CMD-IMPORTED-OWNER-CLAIM';
 const ACK = 'UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK';
+// B22 kept the B21 import graph. B23 shares several of its forms with replica custody.
+const B21_IMPORT_SEALS = {
+  forms: 'f2760749132bbd775788fcbb4f71faeab4e4edf74c14952358c1df9475a8059a',
+  transitions: '48f8c743afcc589dbdfa00e2f255cb415015bb51bc4f35014d67bf868ac78fe2',
+  coverage: 'c6af531758196a273f0c824e132891d225b358d1fc8acee6bec037b3aceccd55',
+  qa: '4f8942faa886194daf1da9fc276fb701c83e1453e02585313499af9a08d4857f',
+} as const;
+const IMPORT_OWNER_SEALS = {
+  '1.26': {
+    ...B21_IMPORT_SEALS,
+    markdown: '99febc08a30f9ff55c3c9cfffa9937a51a640b554edebfa59fadb84e4372d44b',
+  },
+  '1.27': {
+    ...B21_IMPORT_SEALS,
+    markdown: '6c936b85667265c1a403b7577da4b63cf51551c731c969adc42fab87093a0df1',
+  },
+  '1.28': {
+    forms: '60e7de2faf7ec945c9bdc84d1b8645dd889a24653432ef51cd9a4b9432d40a8b',
+    transitions: '8b8ad2d47f475dc74f100815aa7fbe1ddc4dd41ba3e295da76bc32241a3361ca',
+    coverage: '54c4125e2ffa096b35f27d26231c826678cb2970dce7dcc47d1ed02c042f0136',
+    qa: '0bd11c353448789514374c54089963ce12c9e9794f030e88fd4b68136ebb2ffc',
+    markdown: '69c639ec8c4929d5167eca23dad9ed0cb3e965b7afedf59aae9bc8b5f35b8c94',
+  },
+} as const;
+type ImportOwnerVersion = keyof typeof IMPORT_OWNER_SEALS;
 const FORMS = new Set([
   'APP-010',
   'GM-002',
@@ -77,9 +102,10 @@ export function assertImportOwnerDeclaration(value: JsonValue | undefined): Json
  * Equality of two mirrors alone would permit the same incorrect grant in both. */
 export function assertAdr0099ImportOwner(
   root: JsonObject,
-  expectedVersion: '1.26' | '1.27' = '1.27',
+  expectedVersion: ImportOwnerVersion = '1.28',
 ): void {
   equal(root['atlasVersion'], expectedVersion, 'atlasVersion');
+  const approved = IMPORT_OWNER_SEALS[expectedVersion];
   const contract = assertImportOwnerDeclaration(
     asObject(root['globalContracts'], WHERE, 'globalContracts')[GLOBAL],
   );
@@ -155,43 +181,29 @@ export function assertAdr0099ImportOwner(
   // index, keeping the order of every nested action, guard and transition.
   seal(
     [...FORMS].sort().map((id) => single(forms, 'id', id)),
-    'f2760749132bbd775788fcbb4f71faeab4e4edf74c14952358c1df9475a8059a',
+    approved.forms,
     'forms',
   );
-  seal(
-    transitions,
-    '48f8c743afcc589dbdfa00e2f255cb415015bb51bc4f35014d67bf868ac78fe2',
-    'transitions',
-  );
+  seal(transitions, approved.transitions, 'transitions');
   seal(
     commands,
     '8ef985deb96837d64e5e57392a07e88a5b10ae25a4b579bbc86a9988e85e6005',
     'workflowCommands',
   );
   seal(journey, '2f502e05a36cd07efd6f2ed61e646450ca317c7b952a230e4d5c31801447ae4b', JOURNEY);
-  seal(
-    requirements,
-    'c6af531758196a273f0c824e132891d225b358d1fc8acee6bec037b3aceccd55',
-    'coverageRequirements',
-  );
-  seal(
-    scenarios,
-    '4f8942faa886194daf1da9fc276fb701c83e1453e02585313499af9a08d4857f',
-    'qaScenarios',
-  );
+  seal(requirements, approved.coverage, 'coverageRequirements');
+  seal(scenarios, approved.qa, 'qaScenarios');
 }
 
 /** The approved text also contains auxiliary rows outside the global contract, including
  * both transition tables and the recovery scenarios. Preserve their exact delivered bytes. */
 export function assertAdr0099ImportOwnerMarkdown(
   md: string,
-  expectedVersion: '1.26' | '1.27' = '1.27',
+  expectedVersion: ImportOwnerVersion = '1.28',
 ): void {
   equal(
     createHash('sha256').update(md).digest('hex'),
-    expectedVersion === '1.26'
-      ? '99febc08a30f9ff55c3c9cfffa9937a51a640b554edebfa59fadb84e4372d44b'
-      : '6c936b85667265c1a403b7577da4b63cf51551c731c969adc42fab87093a0df1',
+    IMPORT_OWNER_SEALS[expectedVersion].markdown,
     'Atlas ' + expectedVersion + ' Markdown',
   );
 }

@@ -10035,6 +10035,10 @@
         {
           "actionKey": "CMP-008::CTA::009",
           "label": "Отменить изменения"
+        },
+        {
+          "actionKey": "CMP-008::CTA::010",
+          "label": "Подтвердить назначение установки"
         }
       ]
     },
@@ -10046,7 +10050,8 @@
       "Индикатор связи и ревизии",
       "Название, описание и режим будущих бросков: ввод, ошибки и подтверждённая ревизия настроек.",
       "Сеть следующего запуска: адрес, порт и интерфейс; действующий endpoint показан отдельно.",
-      "Сохранить настройки / отменить изменения; арт только для чтения."
+      "Сохранить настройки / отменить изменения; арт только для чтения.",
+      "Назначение сопряжённой установки для хранения, статус предложения и отдельное подтверждение мастера"
     ],
     "contexts": [
       "campaign"
@@ -10055,7 +10060,10 @@
     "id": "CMP-008",
     "qaScenarioIds": [
       "QA-FORM-CMP-008",
-      "QA-WORKFLOW-UI-CMD-CAMPAIGN-SETTINGS-SET"
+      "QA-WORKFLOW-UI-CMD-CAMPAIGN-SETTINGS-SET",
+      "QA-REPLICA-PAIR",
+      "QA-REPLICA-GENESIS",
+      "QA-REPLICA-BARRIER"
     ],
     "requiredFields": [
       "contextId",
@@ -10073,13 +10081,15 @@
       "campaignArtChecksumOrNull",
       "safeBoundary",
       "pendingOperationCount",
-      "commandId"
+      "commandId",
+      "Replica assignment only: current paired target selection, verified absence on both stores, complete version and receipt frontier, current authority epoch, signed confirmation and assignment receipt when committed"
     ],
     "roles": [
       "gm"
     ],
     "route": "/master/campaigns/:campaignId/campaign/cmp-008",
     "states": {
+      "REPLICA_ASSIGNMENT": "Точный адресат и версия показаны до подтверждения. Сохранение предложения не затрагивает черновик настроек.",
       "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
       "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
       "empty": "Показывается объяснимое отсутствие данных и только разрешённый следующий шаг.",
@@ -16603,6 +16613,10 @@
         {
           "actionKey": "NET-003::CTA::006",
           "label": "Предложить место для импорта"
+        },
+        {
+          "actionKey": "NET-003::CTA::007",
+          "label": "Передать устройство для локальных действий"
         }
       ]
     },
@@ -16824,6 +16838,10 @@
         {
           "actionKey": "NET-006::CTA::005",
           "label": "Передать устройство мастеру"
+        },
+        {
+          "actionKey": "NET-006::CTA::006",
+          "label": "Передать устройство для локальных действий"
         }
       ]
     },
@@ -17149,7 +17167,7 @@
     "states": {
       "IDEMPOTENT_RECEIPT": "Загружена точная квитанция. До подписанного возврата показать её через NET-014 без второго исполнения.",
       "LOCAL_UNCONFIRMED_REJECTED": "Нормативный снимок и объяснение отказа доступны в NET-015 до подписанного возврата. Частичное исполнение исключено.",
-      "REPLICA_WAIT": "При непроверенной реплике или конфликте нет resume и повторного исполнения. Только текущий мастер с проверенным снимком может открыть ограниченную диагностику.",
+      "REPLICA_WAIT": "При доказанном конфликте прервать все затронутые сеансы. Пока сама сверка не подтверждена, не возобновлять ожидающий контекст. Недоступность реплики сама по себе не блокирует действующего мастера. Не повторять команды. Только текущий мастер с проверенным снимком может открыть ограниченную диагностику.",
       "SERVER_CONFIRMED": "Подтверждённый сервером подписанный возврат без неразрешённых команд. Применяется исходная ветвь сцены или локального контекста.",
       "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
       "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
@@ -18600,6 +18618,79 @@
     "title": "Привязка импортированного мастером кандидата",
     "type": "screen"
   },
+  "NET-029": {
+    "actions": {
+      "ctaAvailabilityByAction": [
+        {
+          "actionKey": "NET-029::CTA::001",
+          "label": "Согласиться на хранение"
+        },
+        {
+          "actionKey": "NET-029::CTA::002",
+          "label": "Отказаться от хранения"
+        },
+        {
+          "actionKey": "NET-029::CTA::003",
+          "label": "Завершить локальные действия"
+        }
+      ]
+    },
+    "components": [
+      "Назначение и последствия хранения",
+      "Решение на этой установке",
+      "Статус решения и подтверждения записи",
+      "Возврат через завесу"
+    ],
+    "contexts": [
+      "network",
+      "private-device-context"
+    ],
+    "domain": "Подключение и полномочия",
+    "id": "NET-029",
+    "qaScenarioIds": [
+      "QA-FORM-NET-029",
+      "QA-CHANGE-NET-029",
+      "QA-REPLICA-DECISION",
+      "QA-REPLICA-CATCHUP"
+    ],
+    "requiredFields": [
+      "contextId",
+      "stateRevision",
+      "projectionRevision",
+      "signed return address",
+      "priorProjectionErased=true",
+      "replicaContextAckId",
+      "state=NO_OFFER|OFFER|DECLINED|ACCEPTED|STORED|UNVERIFIED",
+      "OFFER only: signed assignment reference, safe campaign and device labels, exact version number, storage purpose and scope",
+      "Decision only: commandId, decision=ACCEPT|DECLINE",
+      "Confirmed decision only: own decisionReceiptId",
+      "STORED only: verified local storage acknowledgement for the assigned version"
+    ],
+    "roles": [
+      "player"
+    ],
+    "route": "/player/campaigns/:campaignId/network/net-029",
+    "states": {
+      "ACCEPTED": "Согласие сохранено, подтверждение записи ещё не получено.",
+      "DECLINED": "Отказ сохранён, копия не выдаётся.",
+      "NO_OFFER": "Нет доступного назначения. Возможен возврат.",
+      "OFFER": "Точное предложение, требуется отдельное решение.",
+      "STORED": "Копия сохранена и перечитана, подтверждена именно эта версия.",
+      "UNVERIFIED": "Недостаточно данных. Повторно проверить состояние при восстановлении связи.",
+      "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
+      "connectionLost": "Закрыть форму, очистить проекцию и ждать проверки адресного входа.",
+      "empty": "Показывается объяснимое отсутствие данных и только разрешённый следующий шаг.",
+      "loading": "Данные ещё не готовы; mutation CTA отсутствуют.",
+      "ready": "Показана подтверждённая сервером либо локальным хранилищем ревизия.",
+      "reconnecting": "Сверять прежнюю квитанцию без повторной выдачи данных.",
+      "restored": "Показана серверная подтверждённая ревизия без повторного броска или расхода.",
+      "submitting": "Одна команда отправлена; повтор с тем же commandId идемпотентен.",
+      "success": "Показан подтверждённый результат и новая stateRevision.",
+      "validationError": "Состояние не меняется; ошибка связана с полем и объяснена без внутренних Rule ID игроку."
+    },
+    "title": "Хранение копии кампании на этой установке",
+    "type": "screen"
+  },
   "NPC-001": {
     "actions": {
       "ctaAvailabilityByAction": [
@@ -19914,6 +20005,10 @@
         {
           "actionKey": "PLY-001::CTA::018",
           "label": "Открыть монитор заражённых Чумного доктора"
+        },
+        {
+          "actionKey": "PLY-001::CTA::019",
+          "label": "Передать устройство для локальных действий"
         }
       ]
     },
@@ -21903,6 +21998,18 @@
         {
           "actionKey": "PLY-030::CTA::008",
           "label": "Отменить передачу до подтверждения"
+        },
+        {
+          "actionKey": "PLY-030::CTA::009",
+          "label": "Подтвердить получение установки"
+        },
+        {
+          "actionKey": "PLY-030::CTA::010",
+          "label": "Вернуть устройство без открытия"
+        },
+        {
+          "actionKey": "PLY-030::CTA::011",
+          "label": "Подтвердить возврат устройства"
         }
       ]
     },
@@ -21947,7 +22054,8 @@
       "QA-LOCAL-OWNER-REENTRY-LIFETIME",
       "QA-LOCAL-OWNER-REENTRY-CONFLICT",
       "QA-LOCAL-OWNER-REENTRY-PRIVACY",
-      "QA-IMPORT-HANDOFF"
+      "QA-IMPORT-HANDOFF",
+      "QA-REPLICA-PRIVACY"
     ],
     "requiredFields": [
       "handoffId",
@@ -21968,7 +22076,8 @@
       "SELECTOR_CURTAIN input: current signedReturnContext, exact targetLocalOwnerId + targetProfileLabel, priorProjectionErased and localOwnerIdOrNull=null. selectorHandoffReceiptId is returned only by explicit selector ACK.",
       "TARGET_CURTAIN input: current signed addressed profile after purge. Only a committed grant handoff has pendingContinuationId; fresh empty owner has none. Target ACK yields its own receipt; cancel before bind or Later before target ACK never yields a target receipt. Empty is checked only on initial ::013 entry. A resumed provisional profile needs a verified current CMP-009::CTA::004 same-campaign pre-SUBMIT return and can retain its own FINAL. A preselected 1..3 owner-safe batch follows its separate signed ::003 path. EXISTING_OWNER_LIBRARY has neither a selector receipt nor a pendingContinuationId; verify the new campaign/GM address and current membership before ACK.",
       "PENDING_NEUTRAL_RESUME input: retained pendingContinuationId plus target label/ID. SIGNED_GM_RETURN uses the current signed return only; ordinary tab switch, forced prompt and imported claim keep their original inputs.",
-      "HOST_LOCAL_HANDOFF input before ACK: current signed case, safe source, erased private context, exact address and actual conditional witnesses from hostLocalHandoff.address. The command creates handoffReceiptId only on commit. The curtain shows targetProfileLabel and targetLocalOwnerId, or GM designation and opaque addressed confirmation only."
+      "HOST_LOCAL_HANDOFF input before ACK: current signed case, safe source, erased private context, exact address and actual conditional witnesses from hostLocalHandoff.address. The command creates handoffReceiptId only on commit. The curtain shows targetProfileLabel and targetLocalOwnerId, or GM designation and opaque addressed confirmation only.",
+      "REPLICA_CONTEXT only: instead of handoff fields use signed curtainId, direction=ENTER|RETURN, neutral target label, signed return address, priorProjectionErased=true, stateRevision, projectionRevision, commandId, exact replicaContextAckId only after explicit ACK"
     ],
     "roles": [
       "player",
@@ -21979,6 +22088,7 @@
       "PENDING_NEUTRAL_RESUME": "same installation/device; trusted safe current boundary; exact retained pendingContinuationId and targetLocalOwnerId with targetProfileLabel; fresh signed HOST_LOCAL_CANDIDATE target; no target projection before new ACK",
       "PRIVACY_HANDOFF": "Предыдущая проекция уже удалена; новая ещё не сериализована в UI.",
       "RECONNECT_RESTORED": "Незавершённый handoff восстановлен без выдачи чужой проекции.",
+      "REPLICA_CONTEXT": "До ACK показать только нейтрального адресата и направление. Не показывать кампанию, наличие предложения и прежние сведения. Вход не означает согласия на хранение.",
       "RETURN_TO_INITIATOR": "После ответа та же curtain очищает target projection и возвращает сохранённый контекст инициатора.",
       "SELECTOR_CURTAIN": "neutral curtain; all private projections erased; address exact targetProfileLabel + targetLocalOwnerId; no FINAL/candidate metadata",
       "SIGNED_GM_RETURN": "safe current server-signed return to original GM context; selector and player payload purged before GM ACK; pending-command ownership preserved",

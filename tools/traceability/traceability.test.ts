@@ -91,11 +91,11 @@ describe('catalog extraction', () => {
       lifecycles: 19,
       roles: 3,
       guardStates: 10,
-      forms: 376,
-      transitions: 1774,
-      journeys: 66,
-      requirements: 91,
-      qaScenarios: 2490,
+      forms: 377,
+      transitions: 1788,
+      journeys: 67,
+      requirements: 92,
+      qaScenarios: 2502,
     });
   });
 
@@ -103,8 +103,8 @@ describe('catalog extraction', () => {
     const model = buildCoverage(catalog, emptyScan(), emptyScan());
     expect(model.domains).toHaveLength(16);
     expect(model.types).toHaveLength(6);
-    expect(model.domains.reduce((sum, row) => sum + row.total, 0)).toBe(376);
-    expect(model.types.reduce((sum, row) => sum + row.total, 0)).toBe(376);
+    expect(model.domains.reduce((sum, row) => sum + row.total, 0)).toBe(377);
+    expect(model.types.reduce((sum, row) => sum + row.total, 0)).toBe(377);
   });
 });
 

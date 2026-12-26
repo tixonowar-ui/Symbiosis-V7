@@ -3,7 +3,7 @@
 
 // Atlas graphDigest: 693910e40ffca85b30d9eafd05c2bb7d59934da966c10afdafa5afe6e51fe7df
 
-/** Every screen form in the atlas. 376 of them. */
+/** Every screen form in the atlas. 377 of them. */
 export type FormId =
   | "APP-001"
   | "APP-002"
@@ -380,7 +380,8 @@ export type FormId =
   | "PLY-033"
   | "PLY-034"
   | "PLY-035"
-  | "GM-039";
+  | "GM-039"
+  | "NET-029";
 
 
 export type FormType =
@@ -399,7 +400,8 @@ export type FormStatus =
 export type FormOrigin =
   | "v1.1-addendum"
   | "v1.1-base-catalog"
-  | "v1.2-web";
+  | "v1.2-web"
+  | "v1.28-web";
 
 
 export type AtlasDomain =
@@ -519,6 +521,7 @@ export type JourneyId =
   | "J-POSTDEATH-NEW-HERO"
   | "J-PROGRESSION"
   | "J-RECONNECT"
+  | "J-REPLICA-CUSTODY"
   | "J-REST-CANCEL"
   | "J-REST-FUTURE-SCHEDULE"
   | "J-RUNTIME-CONTROLLED-ENTITIES"
@@ -623,7 +626,8 @@ export type RequirementId =
   | "REQ-088"
   | "REQ-089"
   | "REQ-090"
-  | "REQ-091";
+  | "REQ-091"
+  | "REQ-092";
 
 
 export type QaScenarioId =
@@ -1039,6 +1043,7 @@ export type QaScenarioId =
   | "QA-CHANGE-NET-025"
   | "QA-CHANGE-NET-027"
   | "QA-CHANGE-NET-028"
+  | "QA-CHANGE-NET-029"
   | "QA-CHANGE-NPC-002"
   | "QA-CHANGE-NPC-003"
   | "QA-CHANGE-NPC-004"
@@ -1466,6 +1471,7 @@ export type QaScenarioId =
   | "QA-FORM-NET-026"
   | "QA-FORM-NET-027"
   | "QA-FORM-NET-028"
+  | "QA-FORM-NET-029"
   | "QA-FORM-NPC-001"
   | "QA-FORM-NPC-002"
   | "QA-FORM-NPC-003"
@@ -2137,6 +2143,12 @@ export type QaScenarioId =
   | "QA-QNA-Q-SYM-113-ROW-342"
   | "QA-QNA-Q-SYMBIONT-XP-001-ROW-392"
   | "QA-REACH-001"
+  | "QA-REPLICA-BARRIER"
+  | "QA-REPLICA-CATCHUP"
+  | "QA-REPLICA-DECISION"
+  | "QA-REPLICA-GENESIS"
+  | "QA-REPLICA-PAIR"
+  | "QA-REPLICA-PRIVACY"
   | "QA-REQ-001"
   | "QA-REQ-002"
   | "QA-REQ-003"
@@ -2228,6 +2240,7 @@ export type QaScenarioId =
   | "QA-REQ-089"
   | "QA-REQ-090"
   | "QA-REQ-091"
+  | "QA-REQ-092"
   | "QA-REST-001"
   | "QA-ROLE-001"
   | "QA-ROLE-002"
@@ -3097,6 +3110,9 @@ export type QaScenarioId =
   | "QA-WORKFLOW-UI-CMD-PLAGUE-ASSISTANTS-DESTROY"
   | "QA-WORKFLOW-UI-CMD-PLAYER-WEAPON-REQUEST-SUBMIT"
   | "QA-WORKFLOW-UI-CMD-POSTDEATH-RETURN-WINDOW-DECIDE"
+  | "QA-WORKFLOW-UI-CMD-REPLICA-ASSIGN"
+  | "QA-WORKFLOW-UI-CMD-REPLICA-CONTEXT-ACK"
+  | "QA-WORKFLOW-UI-CMD-REPLICA-DECIDE"
   | "QA-WORKFLOW-UI-CMD-REST-CANCEL"
   | "QA-WORKFLOW-UI-CMD-REST-FUTURE-SCHEDULE-SAVE"
   | "QA-WORKFLOW-UI-CMD-REST-INTERRUPTION-RESOLVE"
@@ -3213,6 +3229,7 @@ export type ActionKey =
   | "NET-003::CTA::004"
   | "NET-003::CTA::005"
   | "NET-003::CTA::006"
+  | "NET-003::CTA::007"
   | "NET-004::CTA::001"
   | "NET-004::CTA::002"
   | "NET-004::CTA::003"
@@ -3225,6 +3242,7 @@ export type ActionKey =
   | "NET-006::CTA::003"
   | "NET-006::CTA::004"
   | "NET-006::CTA::005"
+  | "NET-006::CTA::006"
   | "NET-007::CTA::001"
   | "NET-007::CTA::002"
   | "NET-007::CTA::003"
@@ -3343,6 +3361,7 @@ export type ActionKey =
   | "CMP-008::CTA::007"
   | "CMP-008::CTA::008"
   | "CMP-008::CTA::009"
+  | "CMP-008::CTA::010"
   | "CMP-009::CTA::001"
   | "CMP-009::CTA::002"
   | "CMP-009::CTA::003"
@@ -3523,6 +3542,7 @@ export type ActionKey =
   | "PLY-001::CTA::016"
   | "PLY-001::CTA::017"
   | "PLY-001::CTA::018"
+  | "PLY-001::CTA::019"
   | "PLY-002::CTA::001"
   | "PLY-002::CTA::002"
   | "PLY-003::CTA::001"
@@ -3623,6 +3643,9 @@ export type ActionKey =
   | "PLY-030::CTA::006"
   | "PLY-030::CTA::007"
   | "PLY-030::CTA::008"
+  | "PLY-030::CTA::009"
+  | "PLY-030::CTA::010"
+  | "PLY-030::CTA::011"
   | "GRP-001::CTA::001"
   | "GRP-001::CTA::002"
   | "GRP-001::CTA::003"
@@ -4440,7 +4463,10 @@ export type ActionKey =
   | "PLY-035::CTA::004"
   | "GM-039::CTA::001"
   | "GM-039::CTA::002"
-  | "GM-039::CTA::003";
+  | "GM-039::CTA::003"
+  | "NET-029::CTA::001"
+  | "NET-029::CTA::002"
+  | "NET-029::CTA::003";
 
 
 export type TransitionKind =
@@ -4861,4 +4887,5 @@ export const FORM_IDS: readonly FormId[] = [
   "PLY-034",
   "PLY-035",
   "GM-039",
+  "NET-029",
 ];

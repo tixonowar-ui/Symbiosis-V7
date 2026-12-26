@@ -1,8 +1,8 @@
 /**
  * Web UI Screen Atlas v1.2 → generated/spec/atlas + generated/types/atlas.ts.
  *
- * The atlas is the UI contract (ADR 0003): 376 forms across 16 domains, 1774
- * transitions, 66 journeys, 91 requirements, 2490 QA scenarios. Nothing is
+ * The atlas is the UI contract (ADR 0003): 377 forms across 16 domains, 1788
+ * transitions, 67 journeys, 92 requirements, 2502 QA scenarios. Nothing is
  * inferred here — the importer reads what the artifact declares and refuses to
  * continue when the artifact disagrees with itself.
  */
@@ -16,6 +16,11 @@ import {
   assertCheckpointAuditDeclaration,
   assertCheckpointAuditMarkdown,
 } from './checkpoint-audit-atlas-contract.js';
+import {
+  assertReplicaCustodyAtlasContract,
+  assertReplicaCustodyDeclaration,
+  assertReplicaCustodyMarkdown,
+} from './replica-custody-atlas-contract.js';
 import {
   assertAdr0099ImportOwner,
   assertAdr0099ImportOwnerMarkdown,
@@ -110,11 +115,11 @@ import {
 const WHERE = 'atlas';
 const SCHEMA_URI = 'urn:symbiosis:v7:web-ui-screen-atlas:1.2';
 const SCHEMA_VERSION = '1.2.0';
-const ATLAS_VERSION = '1.27';
+const ATLAS_VERSION = '1.28';
 /** `counts.byOrigin` preserves the release that introduced each form. */
 const CURRENT_ATLAS_FORM_ORIGIN = 'v1.2-web';
-/** Atlas v1.27 has 1,320 `forms[*].actions.ctaAvailabilityByAction` rows and keys. */
-const EXPECTED_ACTION_KEY_COUNT = 1_320;
+/** Atlas v1.28 has 1,330 `forms[*].actions.ctaAvailabilityByAction` rows and keys. */
+const EXPECTED_ACTION_KEY_COUNT = 1_330;
 
 type SectionVerdict = { readonly output: string } | { readonly reason: string };
 
@@ -179,6 +184,7 @@ const GLOBAL_CONTRACT_VERDICTS = {
   existingOwnerLibraryReentry: output('generated/spec/atlas/global-contracts.json'),
   importedOwnerClaim: output('generated/spec/atlas/global-contracts.json'),
   checkpointAudit: output('generated/spec/atlas/global-contracts.json'),
+  replicaCustody: output('generated/spec/atlas/global-contracts.json'),
 } as const satisfies Readonly<Record<string, SectionVerdict>>;
 
 /**
@@ -644,11 +650,13 @@ export function extractGlobalContracts(globalContracts: JsonObject): JsonObject[
     existingOwnerLibraryReentry,
     importedOwnerClaim,
     checkpointAudit,
+    replicaCustody,
     ...otherContracts
   } = globalContracts;
   assertExistingOwnerLibraryDeclaration(existingOwnerLibraryReentry);
   assertImportOwnerDeclaration(importedOwnerClaim);
   assertCheckpointAuditDeclaration(checkpointAudit);
+  assertReplicaCustodyDeclaration(replicaCustody);
   assertHostLocalHandoffDeclaration(hostLocalHandoff);
   assertLocalOwnerBindingDeclaration(localOwnerBinding);
   assertContractValue(otherContracts, 'globalContracts');
@@ -891,7 +899,10 @@ export function assertAtlasCounts(root: JsonObject): ReturnType<typeof auditAtla
   forms.forEach((form, index) => {
     const id = formIds[index]!;
     const origin = asString(form['origin'], WHERE, `forms[${String(index)}].origin`);
-    (origin === CURRENT_ATLAS_FORM_ORIGIN ? currentFormIds : legacyOriginFormIds).push(id);
+    if ((origin === 'v1.28-web') !== (id === 'NET-029'))
+      fail(WHERE, 'changeControl origin v1.28-web is reserved for NET-029');
+    const current = origin === CURRENT_ATLAS_FORM_ORIGIN || origin === 'v1.28-web';
+    (current ? currentFormIds : legacyOriginFormIds).push(id);
   });
   assertSameStringSet(newFormIds, currentFormIds, 'changeControl.newFormIds');
   assertSameStringSet(legacyFormIds, legacyOriginFormIds, 'changeControl.legacyFormIds');
@@ -1711,18 +1722,18 @@ function adr0049CheckQnaChannels(
 
 /** ADR 0049 pins every new channel and every independent JSON mirror. */
 export function assertAdr0049MissingChannels(root: JsonObject): void {
-  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-25');
+  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-26');
   const forms = adr0049Rows(root['forms'], 'forms');
   const transitions = adr0049Rows(root['transitions'], 'transitions');
   const requirements = adr0049Rows(root['coverageRequirements'], 'coverageRequirements');
   const qaScenarios = adr0049Rows(root['qaScenarios'], 'qaScenarios');
   const counts = asObject(root['counts'], WHERE, 'counts');
-  expectCount(WHERE, 'ADR 0049 transitions', transitions.length, 1_774);
+  expectCount(WHERE, 'ADR 0049 transitions', transitions.length, 1_788);
   expectCount(
     WHERE,
     'ADR 0049 declared transitions',
     asNumber(counts['transitions'], WHERE, 'counts.transitions'),
-    1_774,
+    1_788,
   );
 
   for (const expected of ADR0049_ROUTES) {
@@ -1924,19 +1935,19 @@ export function assertAdr0049MissingChannels(root: JsonObject): void {
 
 /** ADR 0052 adds the separate future-minimum B-roll and every independent mirror. */
 export function assertAdr0052AdvisorIntelligenceFloor(root: JsonObject): void {
-  expectString(root['atlasVersion'], WHERE, 'atlasVersion', '1.27');
-  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-25');
+  expectString(root['atlasVersion'], WHERE, 'atlasVersion', '1.28');
+  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-26');
   const forms = adr0049Rows(root['forms'], 'forms');
   const transitions = adr0049Rows(root['transitions'], 'transitions');
   const requirements = adr0049Rows(root['coverageRequirements'], 'coverageRequirements');
   const qaScenarios = adr0049Rows(root['qaScenarios'], 'qaScenarios');
   const counts = asObject(root['counts'], WHERE, 'counts');
-  expectCount(WHERE, 'ADR 0052 transitions', transitions.length, 1_774);
+  expectCount(WHERE, 'ADR 0052 transitions', transitions.length, 1_788);
   expectCount(
     WHERE,
     'ADR 0052 declared transitions',
     asNumber(counts['transitions'], WHERE, 'counts.transitions'),
-    1_774,
+    1_788,
   );
 
   const advisor = adr0049Form(forms, 'CHR-041');
@@ -2568,6 +2579,7 @@ const ADR0069_CONTRACTS = [
           'Вернуться к «Выбор локального профиля и места»',
           'Вернуть устройство мастеру',
           'Предложить место для импорта',
+          'Передать устройство для локальных действий',
         ],
         executableOperationIds: [],
         workflowCommandIds: ['UI-CMD-IMPORT-RECIPIENT-REGISTER'],
@@ -2597,6 +2609,7 @@ const ADR0069_CONTRACTS = [
           'Готов',
           'Отменить готовность',
           'Передать устройство мастеру',
+          'Передать устройство для локальных действий',
         ],
         executableOperationIds: [],
         workflowCommandIds: ['UI-CMD-CAMPAIGN-READY-SET'],
@@ -2931,6 +2944,9 @@ const ADR0069_CONTRACTS = [
           'Подтвердить возврат устройства мастеру',
           'Продолжить передачу: [метка + идентификатор]',
           'Отменить передачу до подтверждения',
+          'Подтвердить получение установки',
+          'Вернуть устройство без открытия',
+          'Подтвердить возврат устройства',
         ],
         executableOperationIds: [],
         workflowCommandIds: ['UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK'],
@@ -2961,6 +2977,7 @@ const ADR0069_CONTRACTS = [
           'Вернуться к «Выбор локального профиля и места»',
           'Вернуть устройство мастеру',
           'Предложить место для импорта',
+          'Передать устройство для локальных действий',
         ],
         executableOperationIds: [],
         workflowCommandIds: ['UI-CMD-IMPORT-RECIPIENT-REGISTER'],
@@ -3154,6 +3171,9 @@ const ADR0069_CONTRACTS = [
           'Подтвердить возврат устройства мастеру',
           'Продолжить передачу: [метка + идентификатор]',
           'Отменить передачу до подтверждения',
+          'Подтвердить получение установки',
+          'Вернуть устройство без открытия',
+          'Подтвердить возврат устройства',
         ],
         executableOperationIds: [],
         workflowCommandIds: ['UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK'],
@@ -3182,6 +3202,7 @@ const ADR0069_CONTRACTS = [
           'Вернуться к «Выбор локального профиля и места»',
           'Вернуть устройство мастеру',
           'Предложить место для импорта',
+          'Передать устройство для локальных действий',
         ],
         executableOperationIds: [],
         workflowCommandIds: ['UI-CMD-IMPORT-RECIPIENT-REGISTER'],
@@ -3255,6 +3276,7 @@ const ADR0069_CONTRACTS = [
           'Готов',
           'Отменить готовность',
           'Передать устройство мастеру',
+          'Передать устройство для локальных действий',
         ],
         executableOperationIds: [],
         workflowCommandIds: ['UI-CMD-CAMPAIGN-READY-SET'],
@@ -4474,8 +4496,8 @@ function adr0069Row(root: JsonObject, target: string, id: string): JsonObject {
   );
 }
 export function assertAdr0069RequestReview(root: JsonObject): void {
-  expectString(root['atlasVersion'], WHERE, 'atlasVersion', '1.27');
-  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-25');
+  expectString(root['atlasVersion'], WHERE, 'atlasVersion', '1.28');
+  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-26');
   for (const expected of ADR0069_AUTHORITY_CONTRACTS) {
     const form = adr0069Row(root, 'forms', expected.id);
     for (const [key, value] of Object.entries(expected.fields))
@@ -4488,10 +4510,10 @@ export function assertAdr0069RequestReview(root: JsonObject): void {
   }
   const counts = asObject(root['counts'], WHERE, 'counts');
   for (const [key, count] of Object.entries({
-    forms: 376,
-    transitions: 1774,
-    workflowCommands: 123,
-    qaScenarios: 2490,
+    forms: 377,
+    transitions: 1788,
+    workflowCommands: 126,
+    qaScenarios: 2502,
   })) {
     adr0069Expect(counts[key], count, 'counts.' + key);
   }
@@ -4633,6 +4655,8 @@ export async function importAtlas(): Promise<AtlasImport> {
   assertAdr0099ImportOwnerMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'));
   assertCheckpointAuditAtlasContract(root);
   assertCheckpointAuditMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'));
+  assertReplicaCustodyAtlasContract(root);
+  assertReplicaCustodyMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'));
   assertAdr0097ExistingOwnerLibrary(root);
   assertAdr0097ExistingOwnerLibraryMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'), root);
   assertAdr0096HostLocalMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'), root);
@@ -4901,7 +4925,7 @@ function renderTypes(input: RenderInput): string {
     banner(input.source),
     `// Atlas graphDigest: ${input.graphDigest}`,
     '',
-    tsUnion('FormId', input.formIds, 'Every screen form in the atlas. 376 of them.'),
+    tsUnion('FormId', input.formIds, 'Every screen form in the atlas. 377 of them.'),
     '',
     tsUnion('FormType', field(input.forms, 'type')),
     '',

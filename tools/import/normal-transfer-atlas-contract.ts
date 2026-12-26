@@ -40,7 +40,7 @@ const OBJECT_SEALS = [
     target: 'forms',
     key: 'id',
     id: 'NET-010',
-    sha256: '3fcb541cac6a2e8ac3af5766fd13d74dc2945fbf622e651874f29400f8d33a7b',
+    sha256: '43128eeb3fb3dc95b485b1361e12fc7650bcc23d348b60395fd903a6cb264532',
   },
   {
     target: 'forms',
@@ -220,17 +220,17 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'counts',
-    sha256: '44ed533c5ac2ecae38461e962220c7b55ec1bca6852b46272e2874e2f257459e',
+    sha256: '62175eb162ec6b6ecf72f6384650e889fedbdc52744ab177a38a610d1950e758',
   },
   {
     key: 'transitions',
-    sha256: 'b16f80aecae94680c1f0325eef633fad44aaafbb70af1495743abc9fbfd32098',
+    sha256: 'd71b81c384d83892559d698dc1ca103ca5c05b54f301c4feba4e6964dc023019',
   },
   {
     // ADR 0092 / #284 changes only the intersecting SENTIENT PATCH witness.
     // ADR0094 / #288 changes only intersecting ENM017 PATCH/NEW-VERSION witnesses.
     key: 'registryCoverage',
-    sha256: 'ccc8f5051ef4f312f080c119c21ad309c87a4a48935393d3f0bec8ebf81f25df',
+    sha256: '890b8d4601129436319ee5866e53f87bb354b5c3693e7b85dbbeeda8d8ef1108',
   },
 ] as const;
 const MARKDOWN_SECTIONS = [
@@ -252,7 +252,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### NET-010 —',
-    sha256: 'ba7fcd3b9186f24e5305afb2b326bb7498c073af7c6ed260d09b80c3ffd863b4',
+    sha256: 'ea1df4bb361b560634a29d439ed13f9952b5bf126dcb041fc7b521329aaf9193',
   },
   {
     prefix: '### NET-024 —',

@@ -158,13 +158,13 @@ function auditGraph(root: JsonObject) {
   }
   // The generated forms-by-id object is key sorted. Preserve the order of every
   // nested array, including per-action guards and the two local route mirrors.
-  seal(forms, '558d09566efa05b426812ee22b9bd88c97e4571ea636eaa0dcff0323c2196e49', 'forms');
-  seal(edges, '05205421f62a0db4c6e5702c3d068e1617e3298831c0a47fe33d90ea28e0f4fe', 'transitions');
+  seal(forms, 'f4954ac4a2ef8a899fe2ae3f04ca5ec5e815287322e697d3de96107aa19bb98c', 'forms');
+  seal(edges, 'c4ed8965834f8f2e35aa6e42a61ab8134285a5fad01a07df062882ad7f5190d8', 'transitions');
   return { forms, edges };
 }
 
 export function assertCheckpointAuditAtlasContract(root: JsonObject): void {
-  equal(root['atlasVersion'], '1.27', 'atlasVersion');
+  equal(root['atlasVersion'], '1.28', 'atlasVersion');
   assertCheckpointAuditDeclaration(
     asObject(root['globalContracts'], WHERE, 'globalContracts')[GLOBAL],
   );
@@ -206,12 +206,12 @@ export function assertCheckpointAuditAtlasContract(root: JsonObject): void {
   seal(journeys, '71b600dbc3e842c8606cd014a890abff9d6d742480df273ed949d60644066073', 'journeys');
   seal(
     requirements,
-    '42837aa972903cba25895deea1a5bd28ea9eeb9307b9a05c8e36dc34d68cee3d',
+    '2ae599f9163819e87d8b5552603b73ab0469f5fdc9073fb61efd5d31cdbd4f61',
     'coverageRequirements',
   );
   seal(
     scenarios,
-    '36a67ad742a46b103dc2419671943e21728cb93fa3d03b1fd3fd9cc910c99edc',
+    '86b718cfad9b24f7c5c9240d8010621379ede542639a92531a868856008d9ad8',
     'qaScenarios',
   );
 }
@@ -221,8 +221,8 @@ export function assertCheckpointAuditMarkdown(md: string): void {
   // requirements and QA. A declaration-only check would miss stale examples.
   equal(
     createHash('sha256').update(md).digest('hex'),
-    '6c936b85667265c1a403b7577da4b63cf51551c731c969adc42fab87093a0df1',
-    'Atlas 1.27 Markdown',
+    '69c639ec8c4929d5167eca23dad9ed0cb3e965b7afedf59aae9bc8b5f35b8c94',
+    'Atlas 1.28 Markdown',
   );
 }
 

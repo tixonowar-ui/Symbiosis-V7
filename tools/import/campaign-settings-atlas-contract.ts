@@ -36,7 +36,7 @@ const OBJECT_SEALS = [
     target: 'forms',
     key: 'id',
     id: 'CMP-008',
-    sha256: '7270341d27e4acdc3d319ff5686903f852181fdf05e7c186db5fe4e382226134',
+    sha256: '96c1d139c7196c3fb029bc1170ded513c20bd732cf2169256e33f1718a51a180',
   },
   {
     target: 'journeys',
@@ -60,13 +60,13 @@ const OBJECT_SEALS = [
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-008',
-    sha256: '854a7776410333d99b257a6151bbd4785aa802e22d5fecef0f21f906c2509c39',
+    sha256: 'b53fb7bedfd9b861af63f9c61585eb5bc8cddd7bd7500bfeff1f2c784c17663c',
   },
   {
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-055',
-    sha256: '744ce4616caf774e119c2a44e45480bf59905b8e751784fe388639106e755810',
+    sha256: '782d22889366a3ae5dcd4a5d4bf35cb37233e832add3e42e25df77c775aaf4ea',
   },
   {
     target: 'qaScenarios',
@@ -90,7 +90,7 @@ const OBJECT_SEALS = [
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-FORM-CMP-008',
-    sha256: 'a8e9dfee0e8f14da5c11118d444817fa0e803874c4ff5d5b5c3d4a5b8e32f545',
+    sha256: 'bd6c27a1ce9e98278638a2d7e58e8d47e870eb0b3c5c5e49b5432608cdae158c',
   },
   {
     target: 'qaScenarios',
@@ -132,11 +132,11 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'counts',
-    sha256: '44ed533c5ac2ecae38461e962220c7b55ec1bca6852b46272e2874e2f257459e',
+    sha256: '62175eb162ec6b6ecf72f6384650e889fedbdc52744ab177a38a610d1950e758',
   },
   {
     key: 'transitions',
-    sha256: 'b16f80aecae94680c1f0325eef633fad44aaafbb70af1495743abc9fbfd32098',
+    sha256: 'd71b81c384d83892559d698dc1ca103ca5c05b54f301c4feba4e6964dc023019',
   },
 ] as const;
 const MARKDOWN_SECTIONS = [
@@ -154,7 +154,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### CMP-008 —',
-    sha256: '402e8139cb00fe06f4ecf3d86208f74e530436dafad511cf618eb1ce6a69d4e3',
+    sha256: '7337140a33148d616c7bdd8a8bd3be36c537a118fa7c47c3f2a0d899f3a3adcb',
   },
   {
     prefix: '### J-CAMPAIGN-LIFECYCLE —',
@@ -172,12 +172,12 @@ const MARKDOWN_SECTIONS = [
 const MARKDOWN_LINES = [
   {
     prefix: '| REQ-008 | Пауза, checkpoint, состав, завершение и immutable archive |',
-    sha256: '5b955a22741511b76529086f70edb5611cf559b3095135ef574e22e6d9a5dc11',
+    sha256: 'f9dd3b88b834c315c5746f43e95f854d9f92344d5e5abeb0ecf0c11ba9a78a5f',
   },
   {
     prefix:
       '| REQ-055 | Самостоятельная обязательная ветвь: Host/port/QR, capacity, permitted campaign settings и disconnect client |',
-    sha256: '8e038ed0dff631861f885341eccd9c4b2c41a95622d1d1e3a084487907420751',
+    sha256: '325acd058f3275b70b574e1cb55ecb44deca79d668df45d571a0822325aa785d',
   },
   {
     prefix: '| QA-FORM-NET-009 | NET-009 |',
@@ -193,7 +193,7 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| QA-FORM-CMP-008 | CMP-008 |',
-    sha256: '453ff3f2f989ec5c9301c920a2fad91f25104bd228af0fb5505db26409a989ae',
+    sha256: '9654f34b4a4bf35356872ac0c6bddda04f33e637eb6783a0629356d8251e546e',
   },
   {
     prefix: '| QA-REQ-007 | REQ-007 |',

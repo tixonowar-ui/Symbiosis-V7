@@ -1,5 +1,5 @@
 {
-  "atlasVersion": "1.27",
+  "atlasVersion": "1.28",
   "contentDigest": "ceace6ea95167e81b8cbbd86670930270b0b177e81db07e8e0fa437d21747a5c",
   "counts": {
     "activeRules": 699,
@@ -15,7 +15,7 @@
       "Мастерские операции": 39,
       "Настройки": 6,
       "Повседневная проекция игрока": 35,
-      "Подключение и полномочия": 28,
+      "Подключение и полномочия": 29,
       "Постоянные НПС": 17,
       "Приложение и локальные данные": 11,
       "Системные состояния": 29,
@@ -25,32 +25,33 @@
     "byOrigin": {
       "v1.1-addendum": 8,
       "v1.1-base-catalog": 347,
-      "v1.2-web": 21
+      "v1.2-web": 21,
+      "v1.28-web": 1
     },
     "byType": {
       "banner": 25,
       "component": 20,
       "dialog": 45,
       "overlay": 30,
-      "screen": 244,
+      "screen": 245,
       "specification": 12
     },
     "diagrams": 11,
     "excludedEffectTypes": 1,
-    "forms": 376,
-    "journeys": 66,
+    "forms": 377,
+    "journeys": 67,
     "legacyFormsPreserved": 355,
     "manualOnlyNodes": 15,
     "modeledEffectTypes": 66,
-    "newForms": 21,
+    "newForms": 22,
     "operations": 70,
-    "qaScenarios": 2490,
+    "qaScenarios": 2502,
     "qnaRows": 444,
     "qnaUniqueIds": 410,
-    "requirements": 91,
+    "requirements": 92,
     "tombstoneRules": 40,
-    "transitions": 1774,
-    "workflowCommands": 123
+    "transitions": 1788,
+    "workflowCommands": 126
   },
   "graphDigest": "693910e40ffca85b30d9eafd05c2bb7d59934da966c10afdafa5afe6e51fe7df",
   "guardStates": [

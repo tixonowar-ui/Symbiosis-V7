@@ -41,6 +41,7 @@ it.each([
   ['B19', 'B20'],
   ['B20', 'B21'],
   ['B21', 'B22'],
+  ['B22', 'B23'],
 ] as const)(
   'reopens actual %s FINAL/DRAFT, archive and export/candidate bytes under %s in a fresh Node process',
   async (sourceRelease, targetRelease) => {

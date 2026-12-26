@@ -52,8 +52,8 @@ export const SKIPPED_INDEX_PATHS = [
 const EXPECTED = {
   files: 131,
   arrayFiles: 115,
-  // ADR 0105 adds four transitions, eight QA rows and one global contract.
-  rows: 20_461,
+  // ADR 0107 adds 14 transitions, a journey, a requirement, 12 QA rows, three commands and a contract.
+  rows: 20_493,
   metadataFiles: 10,
   skippedIndexes: 6,
 } as const;

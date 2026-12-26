@@ -110,7 +110,7 @@ describe('NET connection and CHR-027 literal source contracts', () => {
     },
   );
 
-  it('omits NET-003 import registration even when the connected player advertises it', () => {
+  it('omits unsupported registration and custody actions advertised by a technical peer', () => {
     const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
     const revisions = { stateRevision: 1, projectionRevision: 1, actorVisibilityRevision: 0 };
     const campaignProof = { campaignId: id(1), checkpointSha256: 'a'.repeat(64), revisions };
@@ -145,7 +145,13 @@ describe('NET connection and CHR-027 literal source contracts', () => {
         shellExitOrNull: null,
       },
       contextId: id(6),
-      supported: [...NETWORK_WORKFLOW_COMMAND_IDS, 'UI-CMD-IMPORT-RECIPIENT-REGISTER'],
+      supported: [
+        ...NETWORK_WORKFLOW_COMMAND_IDS,
+        'UI-CMD-IMPORT-RECIPIENT-REGISTER',
+        'UI-CMD-REPLICA-ASSIGN',
+        'UI-CMD-REPLICA-CONTEXT-ACK',
+        'UI-CMD-REPLICA-DECIDE',
+      ],
       campaign: {
         ...campaignProof,
         title: 'Кампания',
@@ -165,6 +171,8 @@ describe('NET connection and CHR-027 literal source contracts', () => {
     expect(view.roleFilteredPayload['connectionState']).toBe('CONNECTED_TECHNICAL');
     expect(view.availableActionKeys).not.toContain('NET-003::CTA::006');
     expect(JSON.stringify(view)).not.toContain('UI-CMD-IMPORT-RECIPIENT-REGISTER');
+    expect(view.availableActionKeys).not.toContain('NET-003::CTA::007');
+    expect(JSON.stringify(view)).not.toMatch(/UI-CMD-REPLICA-|NET-029|REPLICA_CONTEXT/u);
   });
 
   it('rejects the source-only registration command before decoding any player payload', () => {
@@ -172,6 +180,14 @@ describe('NET connection and CHR-027 literal source contracts', () => {
     expect(NETWORK_WORKFLOW_COMMAND_IDS).not.toContain(command);
     expect(() => networkWorkflowPayloadValue(command, {})).toThrow('UNRECOGNIZED');
   });
+
+  it.each(['UI-CMD-REPLICA-ASSIGN', 'UI-CMD-REPLICA-CONTEXT-ACK', 'UI-CMD-REPLICA-DECIDE'])(
+    'does not execute source-only command %s through a player connection',
+    (command) => {
+      expect(NETWORK_WORKFLOW_COMMAND_IDS).not.toContain(command);
+      expect(() => networkWorkflowPayloadValue(command, {})).toThrow('UNRECOGNIZED');
+    },
+  );
 
   it('keeps technical connection, candidate selection and submission separate', () => {
     const lookup = (key: string) =>

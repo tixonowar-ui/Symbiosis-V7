@@ -76093,7 +76093,8 @@
       "Closed settings command payload: commandId, campaignId, expectedSettingsRevision, title, descriptionOrNull, defaultFutureRollMode=MANUAL|AUTO, network={hostAddress,hostPort,networkInterface}. GM identity is derived from the authenticated session, never supplied by the browser. Title/description/roll-mode validation reuses campaign creation; no new length limits or defaults. Art remains read-only by existing checksum or explicit absence. Capacity and password use their existing separate CMP-014/CMP-015 commands.",
       "Owner decision #208, 2026-11-02: hostAddress, hostPort and networkInterface configure the NEXT campaign listener launch only. Saving never rebinds the current listener or disconnects peers. Display the actual active endpoint separately from the saved next endpoint; if no listener is running, show that explicit absence. The next launch validates/binds the saved endpoint with the same campaignId and host identity. Occupied port or unavailable address/interface refuses launch explicitly, without fallback, replacement campaign or authority. Existing character/controller/reconnect bindings survive.",
       "Exact commandId/payload replay returns the original immutable receipt separately from the current projection. Foreign authority, stale revision, changed payload, invalid fields or conflicting pending operation causes zero writes. Settings revisions do not rewrite saved mode snapshots, roll results, admission sheets, campaign birth, old receipts or FINAL.",
-      "CMP-008 exposes labeled, keyboard-accessible title, description and future-roll-mode controls, plus explicit next-listener address/port/interface controls; save and cancel are real controls with validation, pending and committed-revision feedback. Cancel discards only the unsaved draft and returns to the same CMP-007 authority. No new NPC, group/map, local-seat, shared-screen, import, master-transfer, archive or future capability is enabled. Passwords, verifiers, settings payloads and foreign device details never enter the player projection."
+      "CMP-008 exposes labeled, keyboard-accessible title, description and future-roll-mode controls, plus explicit next-listener address/port/interface controls; save and cancel are real controls with validation, pending and committed-revision feedback. Cancel discards only the unsaved draft and returns to the same CMP-007 authority. No new NPC, group/map, local-seat, shared-screen, import, master-transfer, archive or future capability is enabled. Passwords, verifiers, settings payloads and foreign device details never enter the player projection.",
+      "Управление назначением не открывается через CMP-010. Повтор не выдаёт реплику, устаревшие назначения не получают автоматического согласия."
     ],
     "accessibility": {
       "contrast": "Контраст не ниже WCAG AA; состояние не кодируется только цветом.",
@@ -76106,8 +76107,8 @@
         "Только операции, перечисленные в references.operationIds либо соответствующей journey.",
         "Идемпотентный повтор того же commandId с тем же payload возвращает прежний результат.",
         "Самостоятельные mutation OperationID отсутствуют; допустимы только перечисленные переходы, read-only проекция либо rule/system handler без свободной команды.",
-        "Разрешённые видимые действия/CTA именно этой формы: Открыть «Клиенты и локальные места»; Открыть «Снимки и синхронизация кампании»; Открыть «Журнал мастерских операций»; Открыть «Пауза и возобновление кампании»; Открыть «Изменить вместимость кампании»; Открыть «Сменить пароль мастера»; Открыть «Отключить клиент»; Сохранить настройки; Отменить изменения.",
-        "Разрешённые atlas workflow commands этой формы: UI-CMD-CAMPAIGN-SETTINGS-SET."
+        "Разрешённые видимые действия/CTA именно этой формы: Открыть «Клиенты и локальные места»; Открыть «Снимки и синхронизация кампании»; Открыть «Журнал мастерских операций»; Открыть «Пауза и возобновление кампании»; Открыть «Изменить вместимость кампании»; Открыть «Сменить пароль мастера»; Открыть «Отключить клиент»; Сохранить настройки; Отменить изменения; Подтвердить назначение установки.",
+        "Разрешённые atlas workflow commands этой формы: UI-CMD-CAMPAIGN-SETTINGS-SET, UI-CMD-REPLICA-ASSIGN."
       ],
       "availabilityContract": {
         "authoritativeSource": {
@@ -76116,7 +76117,8 @@
           "ruleIds": [],
           "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
           "workflowCommandIds": [
-            "UI-CMD-CAMPAIGN-SETTINGS-SET"
+            "UI-CMD-CAMPAIGN-SETTINGS-SET",
+            "UI-CMD-REPLICA-ASSIGN"
           ]
         },
         "availabilityInputs": [
@@ -76639,6 +76641,51 @@
           ],
           "targetFormId": "CMP-007",
           "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
+        },
+        {
+          "actionKey": "CMP-008::CTA::010",
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": [
+              "UI-CMD-REPLICA-ASSIGN"
+            ]
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "guard": "UI-CMD-REPLICA-ASSIGN — Текущий единственный мастер, подтверждённые пара, отсутствие копии, полная версия, безопасная граница и действующие ревизии. Показать выбранный адрес и версию до отдельного подтверждения. Не выдавать содержимое.",
+          "hiddenReasonDiagnostic": {
+            "audience": "GM_QA_ONLY",
+            "channel": "actionAvailabilityTrace",
+            "fields": [
+              "actionKey",
+              "failedPredicate",
+              "sourceRuleOrGuard",
+              "evaluatedRevision"
+            ],
+            "playerProjection": "ABSENT"
+          },
+          "kind": "workflow-command",
+          "label": "Подтвердить назначение установки",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ],
+          "targetFormId": "CMP-008",
+          "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
         }
       ],
       "dynamicAvailability": "Форма показывает только операции, разрешённые текущей ролью и guard-состоянием.",
@@ -76659,7 +76706,8 @@
         "Открыть «Сменить пароль мастера»",
         "Открыть «Отключить клиент»",
         "Сохранить настройки",
-        "Отменить изменения"
+        "Отменить изменения",
+        "Подтвердить назначение установки"
       ],
       "workflowCommandAvailability": [
         {
@@ -76703,6 +76751,37 @@
             "game time/campaign state",
             "stateRevision/projectionRevision"
           ]
+        },
+        {
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": [
+              "UI-CMD-REPLICA-ASSIGN"
+            ]
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "commandId": "UI-CMD-REPLICA-ASSIGN",
+          "guard": "Текущий единственный мастер, подтверждённые пара, отсутствие копии, полная версия, безопасная граница и действующие ревизии.",
+          "hiddenReasonDiagnosticAudience": "GM_QA_ONLY",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ]
         }
       ]
     },
@@ -76719,7 +76798,8 @@
       "Индикатор связи и ревизии",
       "Название, описание и режим будущих бросков: ввод, ошибки и подтверждённая ревизия настроек.",
       "Сеть следующего запуска: адрес, порт и интерфейс; действующий endpoint показан отдельно.",
-      "Сохранить настройки / отменить изменения; арт только для чтения."
+      "Сохранить настройки / отменить изменения; арт только для чтения.",
+      "Назначение сопряжённой установки для хранения, статус предложения и отдельное подтверждение мастера"
     ],
     "contexts": [
       "campaign"
@@ -76751,7 +76831,10 @@
     "purpose": "Редактируемые метаданные, сеть, вместимость и режим только будущих roll requests.",
     "qaScenarioIds": [
       "QA-FORM-CMP-008",
-      "QA-WORKFLOW-UI-CMD-CAMPAIGN-SETTINGS-SET"
+      "QA-WORKFLOW-UI-CMD-CAMPAIGN-SETTINGS-SET",
+      "QA-REPLICA-PAIR",
+      "QA-REPLICA-GENESIS",
+      "QA-REPLICA-BARRIER"
     ],
     "references": {
       "abilityIds": [],
@@ -76785,7 +76868,8 @@
         137
       ],
       "workflowCommandIds": [
-        "UI-CMD-CAMPAIGN-SETTINGS-SET"
+        "UI-CMD-CAMPAIGN-SETTINGS-SET",
+        "UI-CMD-REPLICA-ASSIGN"
       ]
     },
     "requiredFields": [
@@ -76804,13 +76888,15 @@
       "campaignArtChecksumOrNull",
       "safeBoundary",
       "pendingOperationCount",
-      "commandId"
+      "commandId",
+      "Replica assignment only: current paired target selection, verified absence on both stores, complete version and receipt frontier, current authority epoch, signed confirmation and assignment receipt when committed"
     ],
     "roles": [
       "gm"
     ],
     "route": "/master/campaigns/:campaignId/campaign/cmp-008",
     "states": {
+      "REPLICA_ASSIGNMENT": "Точный адресат и версия показаны до подтверждения. Сохранение предложения не затрагивает черновик настроек.",
       "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
       "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
       "empty": "Показывается объяснимое отсутствие данных и только разрешённый следующий шаг.",
@@ -76897,6 +76983,12 @@
         "guard": "UI-CMD-CAMPAIGN-SETTINGS-SET guards: Sole current authenticated campaign GM authority; expectedSettingsRevision current; safe boundary and no pending operation; valid creation-derived metadata and MANUAL|AUTO future roll mode; a changed next-listener network configuration requires PAUSED and a valid explicit hostAddress/hostPort/networkInterface.",
         "kind": "workflow-command",
         "trigger": "Сохранить настройки"
+      },
+      {
+        "from": "CMP-008",
+        "guard": "UI-CMD-REPLICA-ASSIGN — Текущий единственный мастер, подтверждённые пара, отсутствие копии, полная версия, безопасная граница и действующие ревизии. Показать выбранный адрес и версию до отдельного подтверждения. Не выдавать содержимое.",
+        "kind": "workflow-command",
+        "trigger": "Подтвердить назначение установки"
       }
     ],
     "transitionsOut": [
@@ -76953,6 +77045,12 @@
         "kind": "safe-return",
         "to": "CMP-007",
         "trigger": "Отменить изменения"
+      },
+      {
+        "guard": "UI-CMD-REPLICA-ASSIGN — Текущий единственный мастер, подтверждённые пара, отсутствие копии, полная версия, безопасная граница и действующие ревизии. Показать выбранный адрес и версию до отдельного подтверждения. Не выдавать содержимое.",
+        "kind": "workflow-command",
+        "to": "CMP-008",
+        "trigger": "Подтвердить назначение установки"
       }
     ],
     "type": "screen"
@@ -125784,7 +125882,7 @@
         "Только операции, перечисленные в references.operationIds либо соответствующей journey.",
         "Идемпотентный повтор того же commandId с тем же payload возвращает прежний результат.",
         "Разрешённые atlas workflow commands этой формы: UI-CMD-IMPORT-RECIPIENT-REGISTER.",
-        "Разрешённые видимые действия/CTA именно этой формы: Открыть «Отправка запроса устройства»; Открыть «Отправка сохранённого персонажа»; Открыть «Ожидание решения мастера»; Вернуться к «Выбор локального профиля и места»; Вернуть устройство мастеру; Предложить место для импорта.",
+        "Разрешённые видимые действия/CTA именно этой формы: Открыть «Отправка запроса устройства»; Открыть «Отправка сохранённого персонажа»; Открыть «Ожидание решения мастера»; Вернуться к «Выбор локального профиля и места»; Вернуть устройство мастеру; Предложить место для импорта; Передать устройство для локальных действий.",
         "Исполняемых профильных OperationID нет. Регистрация места ввода не создаёт заявку или слот персонажа."
       ],
       "availabilityContract": {
@@ -126148,6 +126246,49 @@
           ],
           "targetFormId": "NET-003",
           "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
+        },
+        {
+          "actionKey": "NET-003::CTA::007",
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": []
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "guard": "Подтверждённая удалённая установка, текущий адрес NET-003, безопасная граница. Наличие приглашения не влияет на доступность. Удалить прежнюю проекцию до нейтральной завесы REPLICA_CONTEXT.",
+          "hiddenReasonDiagnostic": {
+            "audience": "GM_QA_ONLY",
+            "channel": "actionAvailabilityTrace",
+            "fields": [
+              "actionKey",
+              "failedPredicate",
+              "sourceRuleOrGuard",
+              "evaluatedRevision"
+            ],
+            "playerProjection": "ABSENT"
+          },
+          "kind": "normative",
+          "label": "Передать устройство для локальных действий",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ],
+          "targetFormId": "PLY-030",
+          "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
         }
       ],
       "dynamicAvailability": "Форма показывает только операции, разрешённые текущей ролью и guard-состоянием.",
@@ -126165,7 +126306,8 @@
         "Открыть «Ожидание решения мастера»",
         "Вернуться к «Выбор локального профиля и места»",
         "Вернуть устройство мастеру",
-        "Предложить место для импорта"
+        "Предложить место для импорта",
+        "Передать устройство для локальных действий"
       ],
       "workflowCommandAvailability": [
         {
@@ -126410,6 +126552,12 @@
         "guard": "UI-CMD-IMPORT-RECIPIENT-REGISTER — REMOTE_PLAYER, без отправки обычной заявки. Удалённый игрок, подтверждённая активная вкладка, собственное свободное место ввода и текущая техническая сессия. Выбор FINAL не требуется.",
         "kind": "workflow-command",
         "trigger": "Предложить место для импорта"
+      },
+      {
+        "from": "PLY-030",
+        "guard": "REPLICA_CONTEXT RETURN. Только после сохранённого ACK возврата на текущей завесе. Сверить точный исходный контекст и текущую подписанную цель NET-003. Без REPLICA_WAIT. Сохранённая собственная техническая сессия без выдачи места.",
+        "kind": "system-event",
+        "trigger": "Адресный возврат к подключению"
       }
     ],
     "transitionsOut": [
@@ -126454,6 +126602,12 @@
         "kind": "workflow-command",
         "to": "NET-003",
         "trigger": "Предложить место для импорта"
+      },
+      {
+        "guard": "Подтверждённая удалённая установка, текущий адрес NET-003, безопасная граница. Наличие приглашения не влияет на доступность. Удалить прежнюю проекцию до нейтральной завесы REPLICA_CONTEXT.",
+        "kind": "normative",
+        "to": "PLY-030",
+        "trigger": "Передать устройство для локальных действий"
       }
     ],
     "type": "screen"
@@ -127498,7 +127652,7 @@
         "Только операции, перечисленные в references.operationIds либо соответствующей journey.",
         "Идемпотентный повтор того же commandId с тем же payload возвращает прежний результат.",
         "Самостоятельные mutation OperationID отсутствуют; допустимы только перечисленные переходы, read-only проекция либо rule/system handler без свободной команды.",
-        "Разрешённые видимые действия/CTA именно этой формы: Вернуться к «Итог согласования персонажа»; Start подтверждён мастером; Готов; Отменить готовность; Передать устройство мастеру.",
+        "Разрешённые видимые действия/CTA именно этой формы: Вернуться к «Итог согласования персонажа»; Start подтверждён мастером; Готов; Отменить готовность; Передать устройство мастеру; Передать устройство для локальных действий.",
         "Разрешённые atlas workflow commands этой формы: UI-CMD-CAMPAIGN-READY-SET."
       ],
       "availabilityContract": {
@@ -127811,6 +127965,49 @@
           ],
           "targetFormId": "PLY-030",
           "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
+        },
+        {
+          "actionKey": "NET-006::CTA::006",
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": []
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "guard": "Подтверждённая удалённая установка, текущий адрес NET-006, безопасная граница. Наличие приглашения не влияет на доступность. Удалить прежнюю проекцию до нейтральной завесы REPLICA_CONTEXT.",
+          "hiddenReasonDiagnostic": {
+            "audience": "GM_QA_ONLY",
+            "channel": "actionAvailabilityTrace",
+            "fields": [
+              "actionKey",
+              "failedPredicate",
+              "sourceRuleOrGuard",
+              "evaluatedRevision"
+            ],
+            "playerProjection": "ABSENT"
+          },
+          "kind": "normative",
+          "label": "Передать устройство для локальных действий",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ],
+          "targetFormId": "PLY-030",
+          "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
         }
       ],
       "dynamicAvailability": "Форма показывает только операции, разрешённые текущей ролью и guard-состоянием.",
@@ -127827,7 +128024,8 @@
         "Start подтверждён мастером",
         "Готов",
         "Отменить готовность",
-        "Передать устройство мастеру"
+        "Передать устройство мастеру",
+        "Передать устройство для локальных действий"
       ],
       "workflowCommandAvailability": [
         {
@@ -128026,6 +128224,12 @@
         "guard": "handoffType=HOST_LOCAL_HANDOFF; decision=ACTIVATE_TARGET; current committed handoff receipt and signed destination; PRE_START_PLAYER: Current PAUSED/PRE_START, no Start receipt, selected local profile with actual ACCEPT receipt/campaignCharacterId/controller. Own admitted lobby only; Ready may have changed. POST_START_BLOCKED_PLAYER: From actual GM-001 PEACE through PLY-027/PLY-028::CTA::003, selected admitted local blocked PROPOSED target excluded from confirmed Start included ACTIVE IDs; same campaign and controller. Own lobby only; never PLY-001.",
         "kind": "system-event",
         "trigger": "Dispatch acknowledged host-local handoff to NET-006"
+      },
+      {
+        "from": "PLY-030",
+        "guard": "REPLICA_CONTEXT RETURN. Только после сохранённого ACK возврата на текущей завесе. Сверить точный исходный контекст и текущую подписанную цель NET-006. Без REPLICA_WAIT. Подтверждённое собственное место и действующее лобби. Переход в PLY-001 только по условиям NET-006::CTA::002.",
+        "kind": "system-event",
+        "trigger": "Адресный возврат в лобби"
       }
     ],
     "transitionsOut": [
@@ -128058,6 +128262,12 @@
         "kind": "normative",
         "to": "PLY-030",
         "trigger": "Передать устройство мастеру"
+      },
+      {
+        "guard": "Подтверждённая удалённая установка, текущий адрес NET-006, безопасная граница. Наличие приглашения не влияет на доступность. Удалить прежнюю проекцию до нейтральной завесы REPLICA_CONTEXT.",
+        "kind": "normative",
+        "to": "PLY-030",
+        "trigger": "Передать устройство для локальных действий"
       }
     ],
     "type": "screen"
@@ -129744,7 +129954,7 @@
       "Для обычной сверки нет конфликтующей незавершённой операции. При REPLICA_WAIT конфликт блокирует продолжение и запись, до проверки не предлагать переходы возобновления."
     ],
     "id": "NET-010",
-    "inputOwner": "active controllerSeat/GM context according to roles",
+    "inputOwner": "active controllerSeat/GM context according to roles OR passive REPLICA_WAIT on a verified technical tab without an admitted seat, no commands",
     "origin": "v1.1-base-catalog",
     "projection": {
       "controller": "Показывает только данные и команды, разрешённые effectiveController и controllerSeat.",
@@ -129812,7 +130022,7 @@
     "states": {
       "IDEMPOTENT_RECEIPT": "Загружена точная квитанция. До подписанного возврата показать её через NET-014 без второго исполнения.",
       "LOCAL_UNCONFIRMED_REJECTED": "Нормативный снимок и объяснение отказа доступны в NET-015 до подписанного возврата. Частичное исполнение исключено.",
-      "REPLICA_WAIT": "При непроверенной реплике или конфликте нет resume и повторного исполнения. Только текущий мастер с проверенным снимком может открыть ограниченную диагностику.",
+      "REPLICA_WAIT": "При доказанном конфликте прервать все затронутые сеансы. Пока сама сверка не подтверждена, не возобновлять ожидающий контекст. Недоступность реплики сама по себе не блокирует действующего мастера. Не повторять команды. Только текущий мастер с проверенным снимком может открыть ограниченную диагностику.",
       "SERVER_CONFIRMED": "Подтверждённый сервером подписанный возврат без неразрешённых команд. Применяется исходная ветвь сцены или локального контекста.",
       "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
       "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
@@ -139976,6 +140186,397 @@
     ],
     "type": "screen"
   },
+  "NET-029": {
+    "acceptanceCriteria": [
+      "NET-029 достижим только в разрешённой роли/сцене и имеет явный безопасный выход либо системное завершение.",
+      "Loading/empty/error/conflict/connection-lost/reconnect не приводят к частичному commit.",
+      "Player projection не содержит скрытых GM-данных или недопустимых executable-команд.",
+      "Идемпотентный повтор не создаёт второго результата, броска, XP или расхода.",
+      "Назначение реализовано буквально: Личное подтверждение выбранной установки для хранения реплики. Проверка записи отделена от согласия.",
+      "Проверить поля соответствующего режима перед каждым действием.",
+      "Принятие не открывает игровые данные. Отказ, потеря ответа и повтор не дают второй выдачи.",
+      "Вне подтверждённого технического контекста очистить выдачу и проверить подписанный возврат через новую завесу."
+    ],
+    "accessibility": {
+      "contrast": "Контраст не ниже WCAG AA; состояние не кодируется только цветом.",
+      "keyboard": "Полная навигация клавиатурой; логичный focus order и возврат фокуса после dialog/overlay.",
+      "reducedMotion": "Каждая анимация имеет краткий статический/opacity-вариант без потери результата и тайминга правила.",
+      "screenReader": "Название, состояние, ошибки и изменения объявляются; скрытые команды отсутствуют в accessibility tree."
+    },
+    "actions": {
+      "allowed": [
+        "Только операции, перечисленные в references.operationIds либо соответствующей journey.",
+        "Идемпотентный повтор того же commandId с тем же payload возвращает прежний результат.",
+        "Разрешённые atlas workflow commands этой формы: UI-CMD-REPLICA-DECIDE.",
+        "Исполняемых профильных OperationID нет; изменение состояния допускается только через перечисленные atlas workflow commands.",
+        "Разрешённые видимые действия/CTA именно этой формы: Согласиться на хранение; Отказаться от хранения; Завершить локальные действия."
+      ],
+      "availabilityContract": {
+        "authoritativeSource": {
+          "abilityIds": [],
+          "operationIds": [],
+          "ruleIds": [],
+          "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+          "workflowCommandIds": [
+            "UI-CMD-REPLICA-DECIDE"
+          ]
+        },
+        "availabilityInputs": [
+          "current signed context",
+          "authenticated installation pair",
+          "verified role and address",
+          "authority epoch",
+          "stateRevision",
+          "projectionRevision",
+          "receipt frontier and offer status",
+          "safe boundary",
+          "privacy purge and direction"
+        ],
+        "closedDiagnostics": "Failed reasons are available only in GM/QA actionAvailabilityTrace and never serialized to a player/effective-controller projection.",
+        "recomputeTriggers": [
+          "address, delivery, role or connection changed",
+          "new confirmed version or storage result",
+          "pending command, decision or conflict changed",
+          "stateRevision/projectionRevision"
+        ],
+        "visibleSemantics": "visible is the curated primary CTA vocabulary; ctaAvailabilityByAction is the exhaustive route/command vocabulary. At runtime either kind exists only while its own per-action guard evaluates true."
+      },
+      "ctaAvailability": "CTA существует только при выполненных entry/guard conditions и актуальных revisions.",
+      "ctaAvailabilityByAction": [
+        {
+          "actionKey": "NET-029::CTA::001",
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": [
+              "UI-CMD-REPLICA-DECIDE"
+            ]
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "guard": "UI-CMD-REPLICA-DECIDE — OFFER и ACCEPT. Только адресат после отдельного ACK входа, подписанное актуальное предложение и видимое явное решение. Для принятия повторно доказаны пара, отсутствие копии и точная версия. Не подтверждать фактическую запись.",
+          "hiddenReasonDiagnostic": {
+            "audience": "GM_QA_ONLY",
+            "channel": "actionAvailabilityTrace",
+            "fields": [
+              "actionKey",
+              "failedPredicate",
+              "sourceRuleOrGuard",
+              "evaluatedRevision"
+            ],
+            "playerProjection": "ABSENT"
+          },
+          "kind": "workflow-command",
+          "label": "Согласиться на хранение",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ],
+          "targetFormId": "NET-029",
+          "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
+        },
+        {
+          "actionKey": "NET-029::CTA::002",
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": [
+              "UI-CMD-REPLICA-DECIDE"
+            ]
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "guard": "UI-CMD-REPLICA-DECIDE — OFFER и DECLINE. Только текущий адресат до решения. Сохранить отказ без выдачи.",
+          "hiddenReasonDiagnostic": {
+            "audience": "GM_QA_ONLY",
+            "channel": "actionAvailabilityTrace",
+            "fields": [
+              "actionKey",
+              "failedPredicate",
+              "sourceRuleOrGuard",
+              "evaluatedRevision"
+            ],
+            "playerProjection": "ABSENT"
+          },
+          "kind": "workflow-command",
+          "label": "Отказаться от хранения",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ],
+          "targetFormId": "NET-029",
+          "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
+        },
+        {
+          "actionKey": "NET-029::CTA::003",
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": []
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "guard": "Вне неподтверждённой команды очистить технический контекст, затем адресная завеса REPLICA_CONTEXT RETURN. Выход не меняет решение.",
+          "hiddenReasonDiagnostic": {
+            "audience": "GM_QA_ONLY",
+            "channel": "actionAvailabilityTrace",
+            "fields": [
+              "actionKey",
+              "failedPredicate",
+              "sourceRuleOrGuard",
+              "evaluatedRevision"
+            ],
+            "playerProjection": "ABSENT"
+          },
+          "kind": "normative",
+          "label": "Завершить локальные действия",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ],
+          "targetFormId": "PLY-030",
+          "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
+        }
+      ],
+      "dynamicAvailability": "Форма показывает только операции, разрешённые текущей ролью и guard-состоянием.",
+      "operationAvailability": [],
+      "prohibited": [
+        "Mutation из неверной роли, чужого controllerSeat или устаревшей projectionRevision.",
+        "Частичный commit, повторный расход ресурса, повторный бросок или скрытая автоматизация tombstone-правила.",
+        "Выдача игроку GM-only данных либо внутренних Rule ID в игровом сообщении.",
+        "Форма не может отправить иной OperationID; projected OperationID и наличие RuleID в references сами по себе не создают CTA.",
+        "Любой CTA, route target или same-form command, отсутствующий в visible и ctaAvailabilityByAction этой записи, запрещён."
+      ],
+      "visible": [
+        "Согласиться на хранение",
+        "Отказаться от хранения",
+        "Завершить локальные действия"
+      ],
+      "workflowCommandAvailability": [
+        {
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": [
+              "UI-CMD-REPLICA-DECIDE"
+            ]
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "commandId": "UI-CMD-REPLICA-DECIDE",
+          "guard": "Только адресат после отдельного ACK входа, подписанное актуальное предложение и видимое явное решение. Для принятия повторно доказаны пара, отсутствие копии и точная версия.",
+          "hiddenReasonDiagnosticAudience": "GM_QA_ONLY",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ]
+        }
+      ]
+    },
+    "auditAtomicity": {
+      "audit": "Для изменения хранить actor/author, timestamp, before/after, reason/source и итоговую revision.",
+      "command": "Mutation имеет commandId/operationId и выполняется атомарно после повторной серверной проверки guards.",
+      "reconnect": "Восстанавливать только server-confirmed state; незавершённый commit не повторяет бросок или расход."
+    },
+    "components": [
+      "Назначение и последствия хранения",
+      "Решение на этой установке",
+      "Статус решения и подтверждения записи",
+      "Возврат через завесу"
+    ],
+    "contexts": [
+      "network",
+      "private-device-context"
+    ],
+    "dataSources": [
+      "Текущая техническая связь пары и подтверждённая локальная установка.",
+      "Адресная выдача назначения и его квитанции по replicaCustody."
+    ],
+    "domain": "Подключение и полномочия",
+    "entryConditions": [
+      "Подтверждённая пара и подписанный вход из PLY-030 этой установки.",
+      "Предыдущая проекция удалена, нет игровой проекции и незавершённой несовместимой операции."
+    ],
+    "guardStates": [
+      "Только перед UI-CMD-REPLICA-DECIDE. Только адресат после отдельного ACK входа, подписанное актуальное предложение и видимое явное решение. Для принятия повторно доказаны пара, отсутствие копии и точная версия.",
+      "Отсутствующее либо недействительное предложение не допускает решения. Публичный контекст не узнаёт о назначении."
+    ],
+    "id": "NET-029",
+    "inputOwner": "Только адресат установки после отдельного REPLICA_CONTEXT ACK входа. Игровое место доступа не даёт.",
+    "origin": "v1.28-web",
+    "projection": {
+      "controller": "Только адресованный технический контекст этой установки. Отдельная карточка решения без игровых данных, хешей и причин внутреннего отказа.",
+      "observer": "Игрок, другое место и другая вкладка не получают форму, назначение или решение."
+    },
+    "purpose": "Личное подтверждение выбранной установки для хранения реплики. Проверка записи отделена от согласия.",
+    "qaScenarioIds": [
+      "QA-FORM-NET-029",
+      "QA-CHANGE-NET-029",
+      "QA-REPLICA-DECISION",
+      "QA-REPLICA-CATCHUP"
+    ],
+    "references": {
+      "abilityIds": [],
+      "effectTypeIds": [],
+      "executableOperationIds": [],
+      "legacyCatalogTrace": {
+        "granularity": "legacy catalog page-group; not an exact per-form mapping",
+        "normative": false,
+        "qnaIds": [],
+        "ruleIds": []
+      },
+      "manualOnlyNodeIds": [],
+      "operationIds": [],
+      "operationModes": {},
+      "projectedOperationIds": [],
+      "qnaIds": [],
+      "ruleIds": [],
+      "sourceFiles": [
+        "docs/adr/0107-replica-custody.md"
+      ],
+      "sourcePages": [],
+      "workflowCommandIds": [
+        "UI-CMD-REPLICA-DECIDE"
+      ]
+    },
+    "requiredFields": [
+      "contextId",
+      "stateRevision",
+      "projectionRevision",
+      "signed return address",
+      "priorProjectionErased=true",
+      "replicaContextAckId",
+      "state=NO_OFFER|OFFER|DECLINED|ACCEPTED|STORED|UNVERIFIED",
+      "OFFER only: signed assignment reference, safe campaign and device labels, exact version number, storage purpose and scope",
+      "Decision only: commandId, decision=ACCEPT|DECLINE",
+      "Confirmed decision only: own decisionReceiptId",
+      "STORED only: verified local storage acknowledgement for the assigned version"
+    ],
+    "roles": [
+      "player"
+    ],
+    "route": "/player/campaigns/:campaignId/network/net-029",
+    "states": {
+      "ACCEPTED": "Согласие сохранено, подтверждение записи ещё не получено.",
+      "DECLINED": "Отказ сохранён, копия не выдаётся.",
+      "NO_OFFER": "Нет доступного назначения. Возможен возврат.",
+      "OFFER": "Точное предложение, требуется отдельное решение.",
+      "STORED": "Копия сохранена и перечитана, подтверждена именно эта версия.",
+      "UNVERIFIED": "Недостаточно данных. Повторно проверить состояние при восстановлении связи.",
+      "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
+      "connectionLost": "Закрыть форму, очистить проекцию и ждать проверки адресного входа.",
+      "empty": "Показывается объяснимое отсутствие данных и только разрешённый следующий шаг.",
+      "loading": "Данные ещё не готовы; mutation CTA отсутствуют.",
+      "ready": "Показана подтверждённая сервером либо локальным хранилищем ревизия.",
+      "reconnecting": "Сверять прежнюю квитанцию без повторной выдачи данных.",
+      "restored": "Показана серверная подтверждённая ревизия без повторного броска или расхода.",
+      "submitting": "Одна команда отправлена; повтор с тем же commandId идемпотентен.",
+      "success": "Показан подтверждённый результат и новая stateRevision.",
+      "validationError": "Состояние не меняется; ошибка связана с полем и объяснена без внутренних Rule ID игроку."
+    },
+    "status": "active",
+    "supersedes": [],
+    "title": "Хранение копии кампании на этой установке",
+    "transitionsIn": [
+      {
+        "from": "PLY-030",
+        "guard": "UI-CMD-REPLICA-CONTEXT-ACK — REPLICA_CONTEXT ENTER. Проверить точную доставку и адрес, записать ACK до выдачи отдельного технического контекста. Не подтверждать хранение.",
+        "kind": "workflow-command",
+        "trigger": "Подтвердить получение установки"
+      },
+      {
+        "from": "NET-029",
+        "guard": "UI-CMD-REPLICA-DECIDE — OFFER и ACCEPT. Только адресат после отдельного ACK входа, подписанное актуальное предложение и видимое явное решение. Для принятия повторно доказаны пара, отсутствие копии и точная версия. Не подтверждать фактическую запись.",
+        "kind": "workflow-command",
+        "trigger": "Согласиться на хранение"
+      },
+      {
+        "from": "NET-029",
+        "guard": "UI-CMD-REPLICA-DECIDE — OFFER и DECLINE. Только текущий адресат до решения. Сохранить отказ без выдачи.",
+        "kind": "workflow-command",
+        "trigger": "Отказаться от хранения"
+      }
+    ],
+    "transitionsOut": [
+      {
+        "guard": "UI-CMD-REPLICA-DECIDE — OFFER и ACCEPT. Только адресат после отдельного ACK входа, подписанное актуальное предложение и видимое явное решение. Для принятия повторно доказаны пара, отсутствие копии и точная версия. Не подтверждать фактическую запись.",
+        "kind": "workflow-command",
+        "to": "NET-029",
+        "trigger": "Согласиться на хранение"
+      },
+      {
+        "guard": "UI-CMD-REPLICA-DECIDE — OFFER и DECLINE. Только текущий адресат до решения. Сохранить отказ без выдачи.",
+        "kind": "workflow-command",
+        "to": "NET-029",
+        "trigger": "Отказаться от хранения"
+      },
+      {
+        "guard": "Вне неподтверждённой команды очистить технический контекст, затем адресная завеса REPLICA_CONTEXT RETURN. Выход не меняет решение.",
+        "kind": "normative",
+        "to": "PLY-030",
+        "trigger": "Завершить локальные действия"
+      },
+      {
+        "guard": "При обрыве удалить выдачу. Проверить исходное обязательство до нового действия. Без выдачи прежнего контекста.",
+        "kind": "system-event",
+        "to": "PLY-030",
+        "trigger": "REPLICA_CONTEXT_LOST"
+      }
+    ],
+    "type": "screen"
+  },
   "NPC-001": {
     "acceptanceCriteria": [
       "NPC-001 достижим только в разрешённой роли/сцене и имеет явный безопасный выход либо системное завершение.",
@@ -147764,7 +148365,7 @@
         "Только операции, перечисленные в references.operationIds либо соответствующей journey.",
         "Идемпотентный повтор того же commandId с тем же payload возвращает прежний результат.",
         "Самостоятельные mutation OperationID отсутствуют; допустимы только перечисленные переходы, read-only проекция либо rule/system handler без свободной команды.",
-        "Разрешённые видимые действия/CTA именно этой формы: Открыть «Закрытая панель мирных команд»; Открыть «Характеристики и модификаторы»; Открыть «Навыки персонажа»; Открыть «Эффекты, болезни, раны и травмы»; Открыть «Симбионты персонажа»; Открыть «Симбионт: подробности»; Открыть «Дерево развития симбионта»; Открыть «Инвентарь»; Открыть «Карточка предмета»; Открыть «Экипировка и занятость рук»; Запросить длительный отдых; Открыть своё местоположение; Соединение потеряно; Быстрый звук; Открыть переключатель локального контекста; Открыть кабинет Хранителя; Открыть историю Пожираний Химеры; Открыть монитор заражённых Чумного доктора."
+        "Разрешённые видимые действия/CTA именно этой формы: Открыть «Закрытая панель мирных команд»; Открыть «Характеристики и модификаторы»; Открыть «Навыки персонажа»; Открыть «Эффекты, болезни, раны и травмы»; Открыть «Симбионты персонажа»; Открыть «Симбионт: подробности»; Открыть «Дерево развития симбионта»; Открыть «Инвентарь»; Открыть «Карточка предмета»; Открыть «Экипировка и занятость рук»; Запросить длительный отдых; Открыть своё местоположение; Соединение потеряно; Быстрый звук; Открыть переключатель локального контекста; Открыть кабинет Хранителя; Открыть историю Пожираний Химеры; Открыть монитор заражённых Чумного доктора; Передать устройство для локальных действий."
       ],
       "availabilityContract": {
         "authoritativeSource": {
@@ -148778,6 +149379,49 @@
           ],
           "targetFormId": "PLY-035",
           "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
+        },
+        {
+          "actionKey": "PLY-001::CTA::019",
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": []
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "guard": "Подтверждённая удалённая установка, текущий адрес PLY-001, безопасная граница. Наличие приглашения не влияет на доступность. Удалить прежнюю проекцию до нейтральной завесы REPLICA_CONTEXT.",
+          "hiddenReasonDiagnostic": {
+            "audience": "GM_QA_ONLY",
+            "channel": "actionAvailabilityTrace",
+            "fields": [
+              "actionKey",
+              "failedPredicate",
+              "sourceRuleOrGuard",
+              "evaluatedRevision"
+            ],
+            "playerProjection": "ABSENT"
+          },
+          "kind": "normative",
+          "label": "Передать устройство для локальных действий",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ],
+          "targetFormId": "PLY-030",
+          "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
         }
       ],
       "dynamicAvailability": "Executable chooser получает только server-authoritative availableActions; недоступные действия, цели и параметры отсутствуют в payload, DOM и accessibility tree.",
@@ -148807,7 +149451,8 @@
         "Открыть переключатель локального контекста",
         "Открыть кабинет Хранителя",
         "Открыть историю Пожираний Химеры",
-        "Открыть монитор заражённых Чумного доктора"
+        "Открыть монитор заражённых Чумного доктора",
+        "Передать устройство для локальных действий"
       ],
       "workflowCommandAvailability": []
     },
@@ -149185,6 +149830,12 @@
         "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=PLAYER; returnContext=peace/player",
         "kind": "safe-return",
         "trigger": "Закрыть и вернуть вызывающий player context"
+      },
+      {
+        "from": "PLY-030",
+        "guard": "REPLICA_CONTEXT RETURN. Только после сохранённого ACK возврата на текущей завесе. Сверить точный исходный контекст и текущую подписанную цель PLY-001. Без REPLICA_WAIT. Исходный PLY-001 или исходный NET-006 с подтверждённым за время передачи Start по NET-006::CTA::002. Во втором случае прежнее лобби не требуется, исходный адрес NET-006 сохраняется. В обоих случаях собственный включённый ACTIVE, действующий контроллер и текущая мирная сцена.",
+        "kind": "system-event",
+        "trigger": "Адресный возврат к мирной сцене"
       }
     ],
     "transitionsOut": [
@@ -149463,6 +150114,12 @@
         "kind": "system-event",
         "to": "SYS-022",
         "trigger": "Исключительное системное событие в мирной сцене"
+      },
+      {
+        "guard": "Подтверждённая удалённая установка, текущий адрес PLY-001, безопасная граница. Наличие приглашения не влияет на доступность. Удалить прежнюю проекцию до нейтральной завесы REPLICA_CONTEXT.",
+        "kind": "normative",
+        "to": "PLY-030",
+        "trigger": "Передать устройство для локальных действий"
       }
     ],
     "type": "screen"
@@ -164170,13 +164827,14 @@
       "Loading/empty/error/conflict/connection-lost/reconnect не приводят к частичному commit.",
       "Player projection не содержит скрытых GM-данных или недопустимых executable-команд.",
       "Идемпотентный повтор не создаёт второго результата, броска, XP или расхода.",
-      "Назначение реализовано буквально: Полноэкранная privacy curtain очищает предыдущую проекцию до player↔player, GM↔player, provisional HOST_LOCAL_CANDIDATE, IMPORTED_OWNER_CLAIM и forced handoff; следующая проекция выдаётся только после явного «Готов открыть» её локального владельца. Обычный target уже admitted/authorized, но host provisional candidate и imported owner claimant подтверждают только владение подписанным кандидатом и не получают campaign authority; вложенный prompt затем возвращает инициатора без раннего резерва. При первичной привязке неназначенных FINAL раздельные текущие подписи и явные ACK адресуют сначала DEVICE_LIBRARY_SELECTOR, затем HOST_LOCAL_CANDIDATE. Для повторного входа EXISTING_OWNER_LIBRARY хост сразу выдаёт новую адресованную шторку в текущей кампании. Только явный ACK выбранного профиля открывает его библиотеку; новый selector ACK для этого входа не требуется. При адресной завесе до ACK видны только служебные метка и точный ID. HOST_LOCAL_HANDOFF допускает отдельно подтверждённые адреса локального заявителя без места, реального допущенного controller и единственного GM. До ACK доступны только допустимые нейтральные метаданные адресата.",
+      "Назначение реализовано буквально: Полноэкранная privacy curtain очищает предыдущую проекцию до player↔player, GM↔player, provisional HOST_LOCAL_CANDIDATE, IMPORTED_OWNER_CLAIM и forced handoff; следующая проекция выдаётся только после явного «Готов открыть» её локального владельца. Обычный target уже admitted/authorized, но host provisional candidate и imported owner claimant подтверждают только владение подписанным кандидатом и не получают campaign authority; вложенный prompt затем возвращает инициатора без раннего резерва. При первичной привязке неназначенных FINAL раздельные текущие подписи и явные ACK адресуют сначала DEVICE_LIBRARY_SELECTOR, затем HOST_LOCAL_CANDIDATE. Для повторного входа EXISTING_OWNER_LIBRARY хост сразу выдаёт новую адресованную шторку в текущей кампании. Только явный ACK выбранного профиля открывает его библиотеку; новый selector ACK для этого входа не требуется. При адресной завесе до ACK видны только служебные метка и точный ID. HOST_LOCAL_HANDOFF допускает отдельно подтверждённые адреса локального заявителя без места, реального допущенного controller и единственного GM. До ACK доступны только допустимые нейтральные метаданные адресата. Для REPLICA_CONTEXT действует только отдельная адресная ветвь из replicaCustody. Сначала подтверждается получение установки, отдельно решение о хранении, затем новая завеса и адресный возврат.",
       "Для выбранного режима проверяются только его входные поля до соответствующего действия. Поля результата появляются после успешной команды. Обычные и fresh-пути валидируют собственные поля; неперечисленный OperationID недоступен.",
       "For ACTIVATE_TARGET or RETURN_INITIATOR, persist exactly one active local context and publish only its projection while keeping pending-command ownership unchanged; HOST_LOCAL_CANDIDATE opens only the local candidate/library bootstrap projection and grants no campaign authority; no action, OE, item, dose, roll or unrelated authority mutates. IMPORTED_OWNER_CLAIM opens only the signed destination after PLY-029 dispatch: ACTIVATE_TARGET opens NET-028 before the answer or, on a fresh delivery bound to the CLAIM receipt, NET-027 for the published proposal or NET-007 for the recorded rejection. RETURN_INITIATOR restores the initiating GM only, at GM-002 after owner DECLINE or a verified cancellation of delivery before decision or NET-017 after CLAIM or an unsuccessful admission; ACK itself never claims/admit the candidate, allocates a seat/reserve or grants campaign authority. No prior GM payload is published.",
       "Same handoffId/commandId returns the same receipt; only the currently authorized active context may be restored; reconnect restores the curtain or committed target/initiator projection without exposing the prior owner, admitting a provisional candidate or repeating a nested response. The same signed imported candidate/provisional-owner binding is restored; a remote claim is not a local privacy handoff.",
       "Trusted host installation and device for the same campaign, current signed source/return and revisions, safe boundary with no pending command, target, reaction, series or roll. Erase prior private data and revoke source-context subscriptions on every affected connection before the neutral PLY-030 curtain.",
       "EXISTING_OWNER_LIBRARY требует нового адреса кампании и явного ACK. Отмена до ACK и выход после просмотра возвращают устройство через подписанную завесу к исходному мастеру текущей кампании.",
-      "Только LOCAL_HANDOFF. IMPORTED_OWNER_CLAIM. Удалить прежнюю проекцию и подписки, затем показать нейтральную PLY-030. После явного ACTIVATE_TARGET проверить текущее основание и через PLY-029 выдать только назначенный экран. Закрытие вкладки NET-028 до ответа стирает данные и возвращает нейтральную шторку. Сначала сверить неопределённую команду. До нового ACK можно отменить передачу без решения и через RETURN_INITIATOR вернуться мастеру для отзыва. После CLAIM и DECLINE очистить данные игрока и через PLY-030 и RETURN_INITIATOR вернуть именно инициировавшего мастера. Для NET-027 или NET-007 мастер инициирует новую передачу по квитанции CLAIM с новыми handoffId и deliveryId. Режим и исходную квитанцию сохранить. При отказе от предложения перейти в NET-007 и вернуть устройство мастеру через шторку. После допуска перейти в NET-006 и применять передачу места в лобби."
+      "Только LOCAL_HANDOFF. IMPORTED_OWNER_CLAIM. Удалить прежнюю проекцию и подписки, затем показать нейтральную PLY-030. После явного ACTIVATE_TARGET проверить текущее основание и через PLY-029 выдать только назначенный экран. Закрытие вкладки NET-028 до ответа стирает данные и возвращает нейтральную шторку. Сначала сверить неопределённую команду. До нового ACK можно отменить передачу без решения и через RETURN_INITIATOR вернуться мастеру для отзыва. После CLAIM и DECLINE очистить данные игрока и через PLY-030 и RETURN_INITIATOR вернуть именно инициировавшего мастера. Для NET-027 или NET-007 мастер инициирует новую передачу по квитанции CLAIM с новыми handoffId и deliveryId. Режим и исходную квитанцию сохранить. При отказе от предложения перейти в NET-007 и вернуть устройство мастеру через шторку. После допуска перейти в NET-006 и применять передачу места в лобби.",
+      "REPLICA_CONTEXT открывает только подтверждённую установку или подтверждённого адресата возврата после очистки. Прежние ACK здесь неприменимы."
     ],
     "accessibility": {
       "contrast": "Контраст не ниже WCAG AA; состояние не кодируется только цветом.",
@@ -164188,9 +164846,9 @@
       "allowed": [
         "Только операции, перечисленные в references.operationIds либо соответствующей journey.",
         "Идемпотентный повтор того же commandId с тем же payload возвращает прежний результат.",
-        "Разрешённые atlas workflow commands этой формы: UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK.",
+        "Разрешённые atlas workflow commands этой формы: UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK, UI-CMD-REPLICA-CONTEXT-ACK.",
         "Исполняемых профильных OperationID нет; изменение состояния допускается только через перечисленные atlas workflow commands.",
-        "Разрешённые видимые действия/CTA именно этой формы: Готов открыть следующую проекцию; Вернуть управление инициатору после ответа; Подтвердить получение устройства для выбора листов; Подтвердить получение устройства указанным профилем; Позже; Подтвердить возврат устройства мастеру; Продолжить передачу: [метка + идентификатор]; Отменить передачу до подтверждения."
+        "Разрешённые видимые действия/CTA именно этой формы: Готов открыть следующую проекцию; Вернуть управление инициатору после ответа; Подтвердить получение устройства для выбора листов; Подтвердить получение устройства указанным профилем; Позже; Подтвердить возврат устройства мастеру; Продолжить передачу: [метка + идентификатор]; Отменить передачу до подтверждения; Подтвердить получение установки; Вернуть устройство без открытия; Подтвердить возврат устройства."
       ],
       "availabilityContract": {
         "authoritativeSource": {
@@ -164203,7 +164861,8 @@
           ],
           "service": "SERVER_AVAILABLE_ACTIONS",
           "workflowCommandIds": [
-            "UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK"
+            "UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK",
+            "UI-CMD-REPLICA-CONTEXT-ACK"
           ]
         },
         "availabilityInputs": [
@@ -164608,6 +165267,139 @@
           ],
           "targetFormId": "PLY-030",
           "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
+        },
+        {
+          "actionKey": "PLY-030::CTA::009",
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": [
+              "UI-CMD-REPLICA-CONTEXT-ACK"
+            ]
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "guard": "UI-CMD-REPLICA-CONTEXT-ACK — REPLICA_CONTEXT ENTER. Проверить точную доставку и адрес, записать ACK до выдачи отдельного технического контекста. Не подтверждать хранение.",
+          "hiddenReasonDiagnostic": {
+            "audience": "GM_QA_ONLY",
+            "channel": "actionAvailabilityTrace",
+            "fields": [
+              "actionKey",
+              "failedPredicate",
+              "sourceRuleOrGuard",
+              "evaluatedRevision"
+            ],
+            "playerProjection": "ABSENT"
+          },
+          "kind": "workflow-command",
+          "label": "Подтвердить получение установки",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ],
+          "targetFormId": "NET-029",
+          "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
+        },
+        {
+          "actionKey": "PLY-030::CTA::010",
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": []
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "guard": "REPLICA_CONTEXT ENTER до ACK. Очистить выдачу и создать отдельную адресную завесу RETURN без принятия или отклонения предложения.",
+          "hiddenReasonDiagnostic": {
+            "audience": "GM_QA_ONLY",
+            "channel": "actionAvailabilityTrace",
+            "fields": [
+              "actionKey",
+              "failedPredicate",
+              "sourceRuleOrGuard",
+              "evaluatedRevision"
+            ],
+            "playerProjection": "ABSENT"
+          },
+          "kind": "normative",
+          "label": "Вернуть устройство без открытия",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ],
+          "targetFormId": "PLY-030",
+          "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
+        },
+        {
+          "actionKey": "PLY-030::CTA::011",
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": [
+              "UI-CMD-REPLICA-CONTEXT-ACK"
+            ]
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "guard": "UI-CMD-REPLICA-CONTEXT-ACK — REPLICA_CONTEXT RETURN. Проверить доставку, исходный контекст, действующие права и очистку, сохранить ACK возврата до системного перехода. Только подписанный адрес. Без REPLICA_WAIT.",
+          "hiddenReasonDiagnostic": {
+            "audience": "GM_QA_ONLY",
+            "channel": "actionAvailabilityTrace",
+            "fields": [
+              "actionKey",
+              "failedPredicate",
+              "sourceRuleOrGuard",
+              "evaluatedRevision"
+            ],
+            "playerProjection": "ABSENT"
+          },
+          "kind": "workflow-command",
+          "label": "Подтвердить возврат устройства",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ],
+          "targetFormId": "PLY-030",
+          "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE"
         }
       ],
       "dynamicAvailability": "Executable chooser получает только server-authoritative availableActions; недоступные действия, цели и параметры отсутствуют в payload, DOM и accessibility tree.",
@@ -164627,7 +165419,10 @@
         "Позже",
         "Подтвердить возврат устройства мастеру",
         "Продолжить передачу: [метка + идентификатор]",
-        "Отменить передачу до подтверждения"
+        "Отменить передачу до подтверждения",
+        "Подтвердить получение установки",
+        "Вернуть устройство без открытия",
+        "Подтвердить возврат устройства"
       ],
       "workflowCommandAvailability": [
         {
@@ -164675,6 +165470,37 @@
             "game time/campaign state",
             "stateRevision/projectionRevision"
           ]
+        },
+        {
+          "authoritativeSource": {
+            "abilityIds": [],
+            "operationIds": [],
+            "ruleIds": [],
+            "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+            "workflowCommandIds": [
+              "UI-CMD-REPLICA-CONTEXT-ACK"
+            ]
+          },
+          "availabilityInputs": [
+            "current signed context",
+            "authenticated installation pair",
+            "verified role and address",
+            "authority epoch",
+            "stateRevision",
+            "projectionRevision",
+            "receipt frontier and offer status",
+            "safe boundary",
+            "privacy purge and direction"
+          ],
+          "commandId": "UI-CMD-REPLICA-CONTEXT-ACK",
+          "guard": "Только REPLICA_CONTEXT, очищенная проекция, точное направление, адресат и подписанный маршрут актуальны. Для возврата требуется проверенный источник без REPLICA_WAIT.",
+          "hiddenReasonDiagnosticAudience": "GM_QA_ONLY",
+          "recomputeTriggers": [
+            "address, delivery, role or connection changed",
+            "new confirmed version or storage result",
+            "pending command, decision or conflict changed",
+            "stateRevision/projectionRevision"
+          ]
         }
       ]
     },
@@ -164715,29 +165541,30 @@
     ],
     "domain": "Повседневная проекция игрока",
     "entryConditions": [
-      "Существует подписанный TAB_SWITCH, FORCED_INPUT, CONSENT, MASTER_PREDICATE, HOST_LOCAL_CANDIDATE, IMPORTED_OWNER_CLAIM, DEVICE_LIBRARY_SELECTOR, HOST_LOCAL_HANDOFF или CONTROL_LEASE handoff envelope. Восстановленная нейтральная точка на доверенном устройстве допускает PENDING_NEUTRAL_RESUME по непрозрачному идентификатору; переход создаёт текущую подписанную адресную завесу.",
+      "Существует подписанный TAB_SWITCH, FORCED_INPUT, CONSENT, MASTER_PREDICATE, HOST_LOCAL_CANDIDATE, IMPORTED_OWNER_CLAIM, DEVICE_LIBRARY_SELECTOR, HOST_LOCAL_HANDOFF или CONTROL_LEASE handoff envelope. Восстановленная нейтральная точка на доверенном устройстве допускает PENDING_NEUTRAL_RESUME по непрозрачному идентификатору; переход создаёт текущую подписанную адресную завесу. Альтернатива только для REPLICA_CONTEXT — отдельная подписанная техническая завеса входа или возврата. Она не имеет обычного handoffType.",
       "Исходная проекция уже удалена из DOM, a11y tree и client cache.",
       "Для IMPORTED_OWNER_CLAIM и исходных ветвей HOST_LOCAL_CANDIDATE (fresh bootstrap, BIND и его продолжение) выбранный provisional local owner совпадает с envelope, остаётся not admitted и не имеет campaign authority. На основании EXISTING_OWNER_LIBRARY хост отдельно сверяет текущий адрес кампании и GM, точный профиль и принадлежность FINAL. Выдача библиотеки сама по себе не даёт прав кампании, заявки или controller."
     ],
     "guardStates": [
       "target owner explicitly acknowledges",
-      "Dispatch only by the signed handoffType: require an admitted/authorized target for an ordinary handoffType OR require the signed imported provisional owner without campaign authority for IMPORTED_OWNER_CLAIM OR DEVICE_LIBRARY_SELECTOR matches a signed cooperative selection-only envelope with localOwnerIdOrNull=null and no campaign authority OR HOST_LOCAL_HANDOFF matches its host-local signed branch: pre-seat request owner/session, accepted local owner/controller, or sole current GM; the provisional owner receives only their own request and no campaign authority. For HOST_LOCAL_CANDIDATE evaluate only the current signed path. At initial APP-003::CTA::013 entry the explicitly selected fresh profile must be empty. Its target ACK verifies the current signed bootstrap address and delivery; no selector, BIND grant or pendingContinuationId is required. CMP-009::CTA::004 may address the returned provisional owner only after its verified signed pre-SUBMIT return, for the same exact profile, campaign and entire original GM origin, without an unreleased scope, current submitted request or in-flight SUBMIT. Issue a new signed targeted handoff and require a new explicit ACK on the current delivery. Previously created own drafts and FINAL remain available; emptiness is not rechecked. The separate signed APP-003::CTA::003 path requires the current GM on this host, exact selected provisional profile and its already selected owner-safe batch of 1..3 distinct current FINAL. Recheck each exact sourceUuid against current membership for that profile, the signed source/return, revisions and addressed delivery; erase the GM projection and require the current explicit target ACK. Retain the original signed dispatch. For both the initial target curtain immediately after BIND and its deferred continuation, ACTIVATE_TARGET requires the erased selector, the exact durable grant target, the current signed pendingContinuationId and an independent explicit target ACK. EXISTING_OWNER_LIBRARY verifies the new signed installation/device, campaign, GM and profile address and current owned FINAL at the addressed ACK. The handoff gives no campaign authority.",
+      "Для ветвей с handoffType. Dispatch only by the signed handoffType: require an admitted/authorized target for an ordinary handoffType OR require the signed imported provisional owner without campaign authority for IMPORTED_OWNER_CLAIM OR DEVICE_LIBRARY_SELECTOR matches a signed cooperative selection-only envelope with localOwnerIdOrNull=null and no campaign authority OR HOST_LOCAL_HANDOFF matches its host-local signed branch: pre-seat request owner/session, accepted local owner/controller, or sole current GM; the provisional owner receives only their own request and no campaign authority. For HOST_LOCAL_CANDIDATE evaluate only the current signed path. At initial APP-003::CTA::013 entry the explicitly selected fresh profile must be empty. Its target ACK verifies the current signed bootstrap address and delivery; no selector, BIND grant or pendingContinuationId is required. CMP-009::CTA::004 may address the returned provisional owner only after its verified signed pre-SUBMIT return, for the same exact profile, campaign and entire original GM origin, without an unreleased scope, current submitted request or in-flight SUBMIT. Issue a new signed targeted handoff and require a new explicit ACK on the current delivery. Previously created own drafts and FINAL remain available; emptiness is not rechecked. The separate signed APP-003::CTA::003 path requires the current GM on this host, exact selected provisional profile and its already selected owner-safe batch of 1..3 distinct current FINAL. Recheck each exact sourceUuid against current membership for that profile, the signed source/return, revisions and addressed delivery; erase the GM projection and require the current explicit target ACK. Retain the original signed dispatch. For both the initial target curtain immediately after BIND and its deferred continuation, ACTIVATE_TARGET requires the erased selector, the exact durable grant target, the current signed pendingContinuationId and an independent explicit target ACK. EXISTING_OWNER_LIBRARY verifies the new signed installation/device, campaign, GM and profile address and current owned FINAL at the addressed ACK. The handoff gives no campaign authority.",
       "no unsafe mid-command manual switch",
       "nested prompt reserves no action/OE/item/dose",
       "returnContext and returnFormId are server-signed and preserved",
       "После очистки GM-проекции человек за доверенным устройством явно подтверждает кооперативную роль DEVICE_LIBRARY_SELECTOR. Только этот контекст с localOwnerIdOrNull=null видит неназначенные неизменяемые FINAL этой установки. Чужие строки, UUID, имена, artwork, счётчики, поисковые результаты и команды отсутствуют в payload, DOM, accessibility tree, hotkeys и cache. Секрет, loopback/listener/origin и подпись удостоверяют устройство и контекст, личность человека не проверяется. Тот же человек вправе подтвердить обе разные завесы последовательно.",
       "После commit селектор и его буферы стираются до адресной завесы HOST_LOCAL_CANDIDATE. «Позже» сохраняет тот же grant и pendingContinuationId и ведёт через подписанный возврат к GM. В CMP-009 и нейтральной завесе доступны только метка, идентификатор адресата и непрозрачный pendingContinuationId. После restart продолжение требует нового текущего подписанного контекста и отдельного ACK адресата. Replay возвращает прежнюю квитанцию без повторной записи и активации исторического контекста.",
       "В режимах SELECTOR_CURTAIN, TARGET_CURTAIN, SIGNED_GM_RETURN и PENDING_NEUTRAL_RESUME доступны только адресные действия globalContracts.localOwnerBinding.modeActions. Прежние общие ACK ведут в PLY-029 только в своих обычных контекстах.",
-      "До commit из NEUTRAL_PROFILE_SETUP, SELECTOR_BIND_CONFIRM, непринятой SELECTOR_CURTAIN или свежей TARGET_CURTAIN можно отменить без выбора/создания профиля, ACK селектора/адресата или открытия библиотеки. Стереть private buffers и вернуться к точной signedReturnContext через нейтральную завесу. GM-проекция выдаётся только после своего адресного ACK. Отмена не пишет профиль, membership, grant, binding/selector/target receipt, character/copy, seat или reserve; ранее явно созданный пустой профиль сохраняется."
+      "До commit из NEUTRAL_PROFILE_SETUP, SELECTOR_BIND_CONFIRM, непринятой SELECTOR_CURTAIN или свежей TARGET_CURTAIN можно отменить без выбора/создания профиля, ACK селектора/адресата или открытия библиотеки. Стереть private buffers и вернуться к точной signedReturnContext через нейтральную завесу. GM-проекция выдаётся только после своего адресного ACK. Отмена не пишет профиль, membership, grant, binding/selector/target receipt, character/copy, seat или reserve; ранее явно созданный пустой профиль сохраняется.",
+      "Только для REPLICA_CONTEXT. Не использовать handoffType, PLY-029 и прежний ACK. Адресованный вход и возврат требуют разных текущих подписанных завес без прежней проекции."
     ],
     "id": "PLY-030",
-    "inputOwner": "active controllerSeat/GM context according to roles",
+    "inputOwner": "active controllerSeat/GM context according to roles OR for REPLICA_CONTEXT only the addressed installation context bound to the exact local tab and delivery, even without an admitted seat",
     "origin": "v1.1-base-catalog",
     "projection": {
-      "controller": "Показывает только данные и команды, разрешённые effectiveController и controllerSeat. В обеих адресных завесах доступны только targetProfileLabel и targetLocalOwnerId адресата; служебный pendingContinuationId используется для продолжения. Имена персонажей, их UUID, арты, GM и прежняя проекция исключены.",
+      "controller": "Показывает только данные и команды, разрешённые effectiveController и controllerSeat. В обеих адресных завесах доступны только targetProfileLabel и targetLocalOwnerId адресата; служебный pendingContinuationId используется для продолжения. Имена персонажей, их UUID, арты, GM и прежняя проекция исключены. Для REPLICA_CONTEXT показывать только нейтральную метку адресата и направление без ID прежнего профиля и сведений о предложении.",
       "observer": "Скрывает GM-only и actor-invisible данные до сериализации player projection."
     },
-    "purpose": "Полноэкранная privacy curtain очищает предыдущую проекцию до player↔player, GM↔player, provisional HOST_LOCAL_CANDIDATE, IMPORTED_OWNER_CLAIM и forced handoff; следующая проекция выдаётся только после явного «Готов открыть» её локального владельца. Обычный target уже admitted/authorized, но host provisional candidate и imported owner claimant подтверждают только владение подписанным кандидатом и не получают campaign authority; вложенный prompt затем возвращает инициатора без раннего резерва. При первичной привязке неназначенных FINAL раздельные текущие подписи и явные ACK адресуют сначала DEVICE_LIBRARY_SELECTOR, затем HOST_LOCAL_CANDIDATE. Для повторного входа EXISTING_OWNER_LIBRARY хост сразу выдаёт новую адресованную шторку в текущей кампании. Только явный ACK выбранного профиля открывает его библиотеку; новый selector ACK для этого входа не требуется. При адресной завесе до ACK видны только служебные метка и точный ID. HOST_LOCAL_HANDOFF допускает отдельно подтверждённые адреса локального заявителя без места, реального допущенного controller и единственного GM. До ACK доступны только допустимые нейтральные метаданные адресата.",
+    "purpose": "Полноэкранная privacy curtain очищает предыдущую проекцию до player↔player, GM↔player, provisional HOST_LOCAL_CANDIDATE, IMPORTED_OWNER_CLAIM и forced handoff; следующая проекция выдаётся только после явного «Готов открыть» её локального владельца. Обычный target уже admitted/authorized, но host provisional candidate и imported owner claimant подтверждают только владение подписанным кандидатом и не получают campaign authority; вложенный prompt затем возвращает инициатора без раннего резерва. При первичной привязке неназначенных FINAL раздельные текущие подписи и явные ACK адресуют сначала DEVICE_LIBRARY_SELECTOR, затем HOST_LOCAL_CANDIDATE. Для повторного входа EXISTING_OWNER_LIBRARY хост сразу выдаёт новую адресованную шторку в текущей кампании. Только явный ACK выбранного профиля открывает его библиотеку; новый selector ACK для этого входа не требуется. При адресной завесе до ACK видны только служебные метка и точный ID. HOST_LOCAL_HANDOFF допускает отдельно подтверждённые адреса локального заявителя без места, реального допущенного controller и единственного GM. До ACK доступны только допустимые нейтральные метаданные адресата. Для REPLICA_CONTEXT действует только отдельная адресная ветвь из replicaCustody. Сначала подтверждается получение установки, отдельно решение о хранении, затем новая завеса и адресный возврат.",
     "qaScenarioIds": [
       "QA-FORM-PLY-030",
       "QA-CHANGE-PLY-030",
@@ -164754,7 +165581,8 @@
       "QA-LOCAL-OWNER-REENTRY-LIFETIME",
       "QA-LOCAL-OWNER-REENTRY-CONFLICT",
       "QA-LOCAL-OWNER-REENTRY-PRIVACY",
-      "QA-IMPORT-HANDOFF"
+      "QA-IMPORT-HANDOFF",
+      "QA-REPLICA-PRIVACY"
     ],
     "references": {
       "abilityIds": [],
@@ -164799,7 +165627,8 @@
         142
       ],
       "workflowCommandIds": [
-        "UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK"
+        "UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK",
+        "UI-CMD-REPLICA-CONTEXT-ACK"
       ]
     },
     "requiredFields": [
@@ -164821,7 +165650,8 @@
       "SELECTOR_CURTAIN input: current signedReturnContext, exact targetLocalOwnerId + targetProfileLabel, priorProjectionErased and localOwnerIdOrNull=null. selectorHandoffReceiptId is returned only by explicit selector ACK.",
       "TARGET_CURTAIN input: current signed addressed profile after purge. Only a committed grant handoff has pendingContinuationId; fresh empty owner has none. Target ACK yields its own receipt; cancel before bind or Later before target ACK never yields a target receipt. Empty is checked only on initial ::013 entry. A resumed provisional profile needs a verified current CMP-009::CTA::004 same-campaign pre-SUBMIT return and can retain its own FINAL. A preselected 1..3 owner-safe batch follows its separate signed ::003 path. EXISTING_OWNER_LIBRARY has neither a selector receipt nor a pendingContinuationId; verify the new campaign/GM address and current membership before ACK.",
       "PENDING_NEUTRAL_RESUME input: retained pendingContinuationId plus target label/ID. SIGNED_GM_RETURN uses the current signed return only; ordinary tab switch, forced prompt and imported claim keep their original inputs.",
-      "HOST_LOCAL_HANDOFF input before ACK: current signed case, safe source, erased private context, exact address and actual conditional witnesses from hostLocalHandoff.address. The command creates handoffReceiptId only on commit. The curtain shows targetProfileLabel and targetLocalOwnerId, or GM designation and opaque addressed confirmation only."
+      "HOST_LOCAL_HANDOFF input before ACK: current signed case, safe source, erased private context, exact address and actual conditional witnesses from hostLocalHandoff.address. The command creates handoffReceiptId only on commit. The curtain shows targetProfileLabel and targetLocalOwnerId, or GM designation and opaque addressed confirmation only.",
+      "REPLICA_CONTEXT only: instead of handoff fields use signed curtainId, direction=ENTER|RETURN, neutral target label, signed return address, priorProjectionErased=true, stateRevision, projectionRevision, commandId, exact replicaContextAckId only after explicit ACK"
     ],
     "roles": [
       "player",
@@ -164832,6 +165662,7 @@
       "PENDING_NEUTRAL_RESUME": "same installation/device; trusted safe current boundary; exact retained pendingContinuationId and targetLocalOwnerId with targetProfileLabel; fresh signed HOST_LOCAL_CANDIDATE target; no target projection before new ACK",
       "PRIVACY_HANDOFF": "Предыдущая проекция уже удалена; новая ещё не сериализована в UI.",
       "RECONNECT_RESTORED": "Незавершённый handoff восстановлен без выдачи чужой проекции.",
+      "REPLICA_CONTEXT": "До ACK показать только нейтрального адресата и направление. Не показывать кампанию, наличие предложения и прежние сведения. Вход не означает согласия на хранение.",
       "RETURN_TO_INITIATOR": "После ответа та же curtain очищает target projection и возвращает сохранённый контекст инициатора.",
       "SELECTOR_CURTAIN": "neutral curtain; all private projections erased; address exact targetProfileLabel + targetLocalOwnerId; no FINAL/candidate metadata",
       "SIGNED_GM_RETURN": "safe current server-signed return to original GM context; selector and player payload purged before GM ACK; pending-command ownership preserved",
@@ -165136,6 +165967,48 @@
         "guard": "LOCAL_HANDOFF, IMPORTED_OWNER_CLAIM. Решение CLAIM и копия сохранены. Снять данные и подписки игрока до выдачи шторки инициировавшему мастеру.",
         "kind": "system-event",
         "trigger": "Return local claimant after committed CLAIM"
+      },
+      {
+        "from": "NET-003",
+        "guard": "Подтверждённая удалённая установка, текущий адрес NET-003, безопасная граница. Наличие приглашения не влияет на доступность. Удалить прежнюю проекцию до нейтральной завесы REPLICA_CONTEXT.",
+        "kind": "normative",
+        "trigger": "Передать устройство для локальных действий"
+      },
+      {
+        "from": "NET-006",
+        "guard": "Подтверждённая удалённая установка, текущий адрес NET-006, безопасная граница. Наличие приглашения не влияет на доступность. Удалить прежнюю проекцию до нейтральной завесы REPLICA_CONTEXT.",
+        "kind": "normative",
+        "trigger": "Передать устройство для локальных действий"
+      },
+      {
+        "from": "PLY-001",
+        "guard": "Подтверждённая удалённая установка, текущий адрес PLY-001, безопасная граница. Наличие приглашения не влияет на доступность. Удалить прежнюю проекцию до нейтральной завесы REPLICA_CONTEXT.",
+        "kind": "normative",
+        "trigger": "Передать устройство для локальных действий"
+      },
+      {
+        "from": "PLY-030",
+        "guard": "REPLICA_CONTEXT ENTER до ACK. Очистить выдачу и создать отдельную адресную завесу RETURN без принятия или отклонения предложения.",
+        "kind": "normative",
+        "trigger": "Вернуть устройство без открытия"
+      },
+      {
+        "from": "PLY-030",
+        "guard": "UI-CMD-REPLICA-CONTEXT-ACK — REPLICA_CONTEXT RETURN. Проверить доставку, исходный контекст, действующие права и очистку, сохранить ACK возврата до системного перехода. Только подписанный адрес. Без REPLICA_WAIT.",
+        "kind": "workflow-command",
+        "trigger": "Подтвердить возврат устройства"
+      },
+      {
+        "from": "NET-029",
+        "guard": "Вне неподтверждённой команды очистить технический контекст, затем адресная завеса REPLICA_CONTEXT RETURN. Выход не меняет решение.",
+        "kind": "normative",
+        "trigger": "Завершить локальные действия"
+      },
+      {
+        "from": "NET-029",
+        "guard": "При обрыве удалить выдачу. Проверить исходное обязательство до нового действия. Без выдачи прежнего контекста.",
+        "kind": "system-event",
+        "trigger": "REPLICA_CONTEXT_LOST"
       }
     ],
     "transitionsOut": [
@@ -165186,6 +166059,42 @@
         "kind": "normative",
         "to": "PLY-030",
         "trigger": "Отменить передачу до подтверждения"
+      },
+      {
+        "guard": "UI-CMD-REPLICA-CONTEXT-ACK — REPLICA_CONTEXT ENTER. Проверить точную доставку и адрес, записать ACK до выдачи отдельного технического контекста. Не подтверждать хранение.",
+        "kind": "workflow-command",
+        "to": "NET-029",
+        "trigger": "Подтвердить получение установки"
+      },
+      {
+        "guard": "REPLICA_CONTEXT ENTER до ACK. Очистить выдачу и создать отдельную адресную завесу RETURN без принятия или отклонения предложения.",
+        "kind": "normative",
+        "to": "PLY-030",
+        "trigger": "Вернуть устройство без открытия"
+      },
+      {
+        "guard": "UI-CMD-REPLICA-CONTEXT-ACK — REPLICA_CONTEXT RETURN. Проверить доставку, исходный контекст, действующие права и очистку, сохранить ACK возврата до системного перехода. Только подписанный адрес. Без REPLICA_WAIT.",
+        "kind": "workflow-command",
+        "to": "PLY-030",
+        "trigger": "Подтвердить возврат устройства"
+      },
+      {
+        "guard": "REPLICA_CONTEXT RETURN. Только после сохранённого ACK возврата на текущей завесе. Сверить точный исходный контекст и текущую подписанную цель NET-003. Без REPLICA_WAIT. Сохранённая собственная техническая сессия без выдачи места.",
+        "kind": "system-event",
+        "to": "NET-003",
+        "trigger": "Адресный возврат к подключению"
+      },
+      {
+        "guard": "REPLICA_CONTEXT RETURN. Только после сохранённого ACK возврата на текущей завесе. Сверить точный исходный контекст и текущую подписанную цель NET-006. Без REPLICA_WAIT. Подтверждённое собственное место и действующее лобби. Переход в PLY-001 только по условиям NET-006::CTA::002.",
+        "kind": "system-event",
+        "to": "NET-006",
+        "trigger": "Адресный возврат в лобби"
+      },
+      {
+        "guard": "REPLICA_CONTEXT RETURN. Только после сохранённого ACK возврата на текущей завесе. Сверить точный исходный контекст и текущую подписанную цель PLY-001. Без REPLICA_WAIT. Исходный PLY-001 или исходный NET-006 с подтверждённым за время передачи Start по NET-006::CTA::002. Во втором случае прежнее лобби не требуется, исходный адрес NET-006 сохраняется. В обоих случаях собственный включённый ACTIVE, действующий контроллер и текущая мирная сцена.",
+        "kind": "system-event",
+        "to": "PLY-001",
+        "trigger": "Адресный возврат к мирной сцене"
       }
     ],
     "type": "component"
