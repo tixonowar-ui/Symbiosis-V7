@@ -1866,7 +1866,8 @@
           "Вернуться к «Настройки кампании»",
           "Вернуться к «Сверка состояния после переподключения»",
           "Открыть «Журнал мастерских операций»",
-          "Вернуться к «Разблокировка полномочий нового мастера»"
+          "Вернуться к «Разблокировка полномочий нового мастера»",
+          "Выбрать версию снимка"
         ],
         "workflowCommandIds": []
       },
@@ -1876,7 +1877,9 @@
         "primaryActions": [
           "Вернуться к «Настройки кампании»",
           "Открыть «Операция применена»",
-          "Вернуться к «Мастерская операция: итог»"
+          "Вернуться к «Мастерская операция: итог»",
+          "Вернуться к выбранному снимку",
+          "Вернуться к выбранному архиву"
         ],
         "workflowCommandIds": []
       },
@@ -1886,7 +1889,8 @@
         "primaryActions": [
           "Открыть архив read-only",
           "Экспортировать завершённую campaign copy",
-          "Вернуться в главное меню мастера"
+          "Вернуться в главное меню мастера",
+          "Открыть журнал выбранного архива"
         ],
         "workflowCommandIds": []
       },
@@ -1915,11 +1919,23 @@
       }
     ],
     "coverageStatus": "COVERED",
-    "errorOfflinePath": "Для CMP-008, CMP-010, CMP-011, CMP-012, CMP-013, CMP-016 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта.",
+    "errorOfflinePath": "Для CMP-008, CMP-010, CMP-011, CMP-012, CMP-013, CMP-016 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. При чтении истории отклонить подмену, пропуск обязательного доказательства и переход по ID. Проверить отсутствие записи при возврате и reconnect.",
     "expectedStateDeltas": {
-      "audit": "Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision.",
+      "audit": "Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision. Reading existing VERIFIED_HISTORY never writes. Represent historically unrecorded or inapplicable fields explicitly under checkpointAudit.fields. Missing mandatory evidence fails closed.",
       "mutationBoundary": "Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.",
       "terminalStatesByForm": {
+        "CMP-010": [
+          "UNSET",
+          "INITIAL_TIME",
+          "STARTED",
+          "REPLICA_WAIT"
+        ],
+        "CMP-011": [
+          "VERIFIED_HISTORY"
+        ],
+        "CMP-012": [
+          "VERIFIED_HISTORY"
+        ],
         "CMP-013": [
           "BLOCKED_PENDING_OPERATION",
           "PASSWORD_INVALID",
@@ -1942,7 +1958,7 @@
       "CMP-013",
       "CMP-016"
     ],
-    "happyPath": "Выполнить J-CAMPAIGN-LIFECYCLE через формы CMP-008, CMP-010, CMP-011, CMP-012, CMP-013, CMP-016; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-CAMPAIGN-FINISH, UI-CMD-CAMPAIGN-PAUSE-SET; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Проверить сохранение настроек CMP-008 и отдельные действующий/следующий endpoint.",
+    "happyPath": "Выполнить J-CAMPAIGN-LIFECYCLE через формы CMP-008, CMP-010, CMP-011, CMP-012, CMP-013, CMP-016; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-CAMPAIGN-FINISH, UI-CMD-CAMPAIGN-PAUSE-SET; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Проверить сохранение настроек CMP-008 и отдельные действующий/следующий endpoint. Из CMP-008 открыть историю текущей подтверждённой версии и вернуться к тем же настройкам. Из проверенного архива открыть журнал и вернуться в тот же архив.",
     "journeyIds": [
       "J-CAMPAIGN-LIFECYCLE"
     ],
@@ -5949,6 +5965,14 @@
       },
       {
         "executableOperationIds": [],
+        "formId": "NET-010",
+        "primaryActions": [
+          "Открыть «Снимки и синхронизация кампании»"
+        ],
+        "workflowCommandIds": []
+      },
+      {
+        "executableOperationIds": [],
         "formId": "NET-011",
         "primaryActions": [
           "Повторить прерванную сессию по тому же адресу",
@@ -5982,7 +6006,7 @@
       }
     ],
     "coverageStatus": "COVERED",
-    "errorOfflinePath": "Для NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. Verified complete checkpoint is compatible with every accepted receipt; conflicting or insufficient history, unresolved authority fencing or partition keeps the campaign frozen. Password knowledge alone never grants authority; no unilateral recovery, automatic merge or loss of committed history.",
+    "errorOfflinePath": "Для NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. Verified complete checkpoint is compatible with every accepted receipt; conflicting or insufficient history, unresolved authority fencing or partition keeps the campaign frozen. Password knowledge alone never grants authority; no unilateral recovery, automatic merge or loss of committed history. Проверить REPLICA_WAIT, отсутствие resume и повторов, ограничение диагностики мастером и сохранение блокировки после перезапуска при расхождении.",
     "expectedStateDeltas": {
       "audit": "Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision.",
       "mutationBoundary": "Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.",
@@ -6003,6 +6027,12 @@
           "TRANSFER_PROOF_PENDING",
           "TRANSFER_RECONNECT_READY",
           "TRANSFER_PROOF_REFUSED"
+        ],
+        "NET-010": [
+          "SERVER_CONFIRMED",
+          "IDEMPOTENT_RECEIPT",
+          "LOCAL_UNCONFIRMED_REJECTED",
+          "REPLICA_WAIT"
         ],
         "NET-011": [
           "UNAVAILABLE",
@@ -9302,7 +9332,8 @@
           "Вернуться к «Настройки кампании»",
           "Вернуться к «Сверка состояния после переподключения»",
           "Открыть «Журнал мастерских операций»",
-          "Вернуться к «Разблокировка полномочий нового мастера»"
+          "Вернуться к «Разблокировка полномочий нового мастера»",
+          "Выбрать версию снимка"
         ],
         "workflowCommandIds": []
       },
@@ -10063,7 +10094,8 @@
           "Вернуться к «Настройки кампании»",
           "Вернуться к «Сверка состояния после переподключения»",
           "Открыть «Журнал мастерских операций»",
-          "Вернуться к «Разблокировка полномочий нового мастера»"
+          "Вернуться к «Разблокировка полномочий нового мастера»",
+          "Выбрать версию снимка"
         ],
         "workflowCommandIds": []
       },
@@ -10073,7 +10105,9 @@
         "primaryActions": [
           "Вернуться к «Настройки кампании»",
           "Открыть «Операция применена»",
-          "Вернуться к «Мастерская операция: итог»"
+          "Вернуться к «Мастерская операция: итог»",
+          "Вернуться к выбранному снимку",
+          "Вернуться к выбранному архиву"
         ],
         "workflowCommandIds": []
       },
@@ -10088,18 +10122,31 @@
       }
     ],
     "coverageStatus": "COVERED",
-    "errorOfflinePath": "Для CMP-010, CMP-011, GM-026 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта.",
+    "errorOfflinePath": "Для CMP-010, CMP-011, GM-026 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. При чтении истории отклонить подмену, пропуск обязательного доказательства и переход по ID. Проверить отсутствие записи при возврате и reconnect.",
     "expectedStateDeltas": {
-      "audit": "Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision.",
+      "audit": "Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision. Reading existing VERIFIED_HISTORY never writes. Represent historically unrecorded or inapplicable fields explicitly under checkpointAudit.fields. Missing mandatory evidence fails closed.",
       "mutationBoundary": "Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.",
-      "terminalStatesByForm": {}
+      "terminalStatesByForm": {
+        "CMP-010": [
+          "UNSET",
+          "INITIAL_TIME",
+          "STARTED",
+          "REPLICA_WAIT"
+        ],
+        "CMP-011": [
+          "VERIFIED_HISTORY"
+        ],
+        "GM-026": [
+          "VERIFIED_HISTORY"
+        ]
+      }
     },
     "formIds": [
       "CMP-010",
       "CMP-011",
       "GM-026"
     ],
-    "happyPath": "Выполнить J-CHECKPOINT-CONFLICT-AUDIT через формы CMP-010, CMP-011, GM-026; использовать только primaryActions каждой actionSteps-записи и команды none; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary.",
+    "happyPath": "Выполнить J-CHECKPOINT-CONFLICT-AUDIT через формы CMP-010, CMP-011, GM-026; использовать только primaryActions каждой actionSteps-записи и команды none; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Выбрать версию, просмотреть её журнал и завершённую команду, вернуться к той же строке и снимку без записи.",
     "journeyIds": [
       "J-CHECKPOINT-CONFLICT-AUDIT"
     ],
@@ -10318,7 +10365,8 @@
           "Вернуться к «Настройки кампании»",
           "Вернуться к «Сверка состояния после переподключения»",
           "Открыть «Журнал мастерских операций»",
-          "Вернуться к «Разблокировка полномочий нового мастера»"
+          "Вернуться к «Разблокировка полномочий нового мастера»",
+          "Выбрать версию снимка"
         ],
         "workflowCommandIds": []
       },
@@ -13019,7 +13067,9 @@
         "primaryActions": [
           "Вернуться к «Настройки кампании»",
           "Открыть «Операция применена»",
-          "Вернуться к «Мастерская операция: итог»"
+          "Вернуться к «Мастерская операция: итог»",
+          "Вернуться к выбранному снимку",
+          "Вернуться к выбранному архиву"
         ],
         "workflowCommandIds": []
       }
@@ -13138,7 +13188,9 @@
         "primaryActions": [
           "Вернуться к «Настройки кампании»",
           "Открыть «Операция применена»",
-          "Вернуться к «Мастерская операция: итог»"
+          "Вернуться к «Мастерская операция: итог»",
+          "Вернуться к выбранному снимку",
+          "Вернуться к выбранному архиву"
         ],
         "workflowCommandIds": []
       }

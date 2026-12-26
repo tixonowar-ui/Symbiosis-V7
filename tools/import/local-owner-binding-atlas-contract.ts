@@ -304,7 +304,7 @@ function jsonDigest(value: JsonValue | undefined): string {
 
 export function assertLocalOwnerBindingDeclaration(
   value: JsonValue | undefined,
-  version: JsonValue | undefined = '1.26',
+  version: JsonValue | undefined = '1.27',
 ): void {
   const path = 'globalContracts.localOwnerBinding';
   const declaration = asObject(value, WHERE, path);

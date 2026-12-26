@@ -10196,15 +10196,20 @@
         {
           "actionKey": "CMP-010::CTA::004",
           "label": "Вернуться к «Разблокировка полномочий нового мастера»"
+        },
+        {
+          "actionKey": "CMP-010::CTA::005",
+          "label": "Выбрать версию снимка"
         }
       ]
     },
     "components": [
       "Заголовок и текущий контекст",
-      "Содержательная область: Состояние локальных реплик и время последнего подтверждения.",
+      "Содержательная область: Проверяемые версии кампании, состояние реальных реплик и время последнего подтверждения при наличии записи.",
       "Основной CTA",
       "Back/Cancel/Retry только на безопасной границе",
-      "Индикатор связи и ревизии"
+      "Индикатор связи и ревизии",
+      "Версии и подтверждения реплик в разрешённой области"
     ],
     "contexts": [
       "campaign"
@@ -10212,18 +10217,23 @@
     "domain": "Кампания",
     "id": "CMP-010",
     "qaScenarioIds": [
-      "QA-FORM-CMP-010"
+      "QA-FORM-CMP-010",
+      "QA-CHECKPOINT-TIME",
+      "QA-CHECKPOINT-PREFIX",
+      "QA-CHECKPOINT-REPLICA"
     ],
     "requiredFields": [
       "contextId",
       "stateRevision",
       "projectionRevision",
-      "campaignTimestamp",
-      "clockMode",
-      "dayPhase",
       "campaignId",
       "campaignStatus",
-      "checkpointViewContext=GM_AUTHORIZED|FROZEN_RECOVERY_READ_ONLY"
+      "checkpointViewContext=GM_AUTHORIZED|FROZEN_RECOVERY_READ_ONLY",
+      "signed entry and return context",
+      "Ordinary only: timeState=UNSET|INITIAL_TIME|STARTED, campaignTimestamp and dayPhase iff INITIAL_TIME or STARTED, clockMode iff STARTED",
+      "Ordinary only: versions[] with completeness, verified version and checkpoint hashes where proven, and selectedVersionOrNull within authorized scope",
+      "Ordinary only: replicas[] with CONFIRMED|STALE_PREFIX|UNVERIFIED|DIVERGENT and recorded acknowledgementOrNull, verified replica hashes and freshness only where proven",
+      "NET-024 evidence or REPLICA_WAIT only: permitted diagnostics and exact return, no ordinary view fields"
     ],
     "roles": [
       "gm",
@@ -10231,6 +10241,10 @@
     ],
     "route": "/master/campaigns/:campaignId/campaign/cmp-010",
     "states": {
+      "INITIAL_TIME": "Заданы начальная минута и её фаза. Режима часов нет.",
+      "REPLICA_WAIT": "Только ограниченная диагностика текущего мастера без перехода к журналу, выбора версии или продолжения игры.",
+      "STARTED": "Сохранены сцена, время, фаза и режим часов, в том числе при паузе после Start.",
+      "UNSET": "Календарь не задан, все три поля времени отсутствуют.",
       "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
       "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
       "empty": "Показывается объяснимое отсутствие данных и только разрешённый следующий шаг.",
@@ -10259,6 +10273,14 @@
         {
           "actionKey": "CMP-011::CTA::003",
           "label": "Вернуться к «Мастерская операция: итог»"
+        },
+        {
+          "actionKey": "CMP-011::CTA::004",
+          "label": "Вернуться к выбранному снимку"
+        },
+        {
+          "actionKey": "CMP-011::CTA::005",
+          "label": "Вернуться к выбранному архиву"
         }
       ]
     },
@@ -10267,7 +10289,8 @@
       "Содержательная область: Аудит изменений персонажей, предметов, эффектов, времени и боя.",
       "Основной CTA",
       "Back/Cancel/Retry только на безопасной границе",
-      "Индикатор связи и ревизии"
+      "Индикатор связи и ревизии",
+      "Подтверждённые записи, сведения о полноте и возврат к проверенному источнику"
     ],
     "contexts": [
       "campaign"
@@ -10275,24 +10298,25 @@
     "domain": "Кампания",
     "id": "CMP-011",
     "qaScenarioIds": [
-      "QA-FORM-CMP-011"
+      "QA-FORM-CMP-011",
+      "QA-AUDIT-EMPTY"
     ],
     "requiredFields": [
       "contextId",
       "stateRevision",
       "projectionRevision",
-      "itemInstanceId",
-      "itemTypeId",
-      "quantity/profileVersion",
-      "effectInstanceId/EffectTypeID",
-      "source",
-      "duration/stackPolicy"
+      "campaignId",
+      "VERIFIED_HISTORY only: signed originFormId=CMP-008|CMP-010|CMP-012, version, selected revisions, acceptedReceiptFrontier, completeness, rows[] and selectedRowOrNull",
+      "Each verified row: family, scope, position or original key, command and receipt identities, versions and fingerprints, typed author/target and timestamp evidence by family, recorded field evidence",
+      "Item branch: itemInstanceId, itemTypeId, quantity/profileVersion",
+      "Effect branch: effectInstanceId/EffectTypeID, source, duration/stackPolicy"
     ],
     "roles": [
       "gm"
     ],
     "route": "/master/campaigns/:campaignId/campaign/cmp-011",
     "states": {
+      "VERIFIED_HISTORY": "Проверенная выборка и отдельный пустой результат в пределах доказанной границы. Явно отмечать неполноту старой версии.",
       "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
       "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
       "empty": "Показывается объяснимое отсутствие данных и только разрешённый следующий шаг.",
@@ -10321,6 +10345,10 @@
         {
           "actionKey": "CMP-012::CTA::003",
           "label": "Открыть архив read-only"
+        },
+        {
+          "actionKey": "CMP-012::CTA::004",
+          "label": "Открыть журнал выбранного архива"
         }
       ]
     },
@@ -10328,7 +10356,8 @@
       "Immutable archive list",
       "Read-only campaign summary",
       "Export campaign copy",
-      "Возврат в APP-011"
+      "Возврат в APP-011",
+      "Журнал выбранного неизменяемого архива"
     ],
     "contexts": [
       "campaign"
@@ -10337,7 +10366,8 @@
     "id": "CMP-012",
     "qaScenarioIds": [
       "QA-FORM-CMP-012",
-      "QA-CHANGE-CMP-012"
+      "QA-CHANGE-CMP-012",
+      "QA-AUDIT-ARCHIVE"
     ],
     "requiredFields": [
       "archiveId",
@@ -10351,6 +10381,7 @@
     ],
     "route": "/master/campaigns/:campaignId/campaign/cmp-012",
     "states": {
+      "VERIFIED_HISTORY": "Возврат к той же неизменяемой версии архива после проверки хранителя и контекста без возобновления кампании.",
       "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
       "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
       "empty": "Показывается объяснимое отсутствие данных и только разрешённый следующий шаг.",
@@ -14226,7 +14257,7 @@
       "Before/after и параметры операции",
       "Причина/автор/время",
       "Append-only audit link",
-      "CTA «Закрыть квитанцию»"
+      "CTA «Закрыть квитанцию» только в исходной ветви. Для истории возврат в тот же журнал."
     ],
     "contexts": [
       "gm-operations"
@@ -14235,31 +14266,28 @@
     "id": "GM-026",
     "qaScenarioIds": [
       "QA-FORM-GM-026",
-      "QA-CHANGE-GM-026"
+      "QA-CHANGE-GM-026",
+      "QA-AUDIT-DETAIL",
+      "QA-AUDIT-LIVE"
     ],
     "requiredFields": [
-      "operationId/awardId",
-      "status=COMMITTED",
-      "author",
-      "target",
-      "before",
-      "after",
-      "baseXP/multiplier/finalXP when applicable",
-      "reason",
-      "timestamp",
-      "stateRevision"
+      "Live only: operationId/awardId, status=COMMITTED, author, target, before, after, baseXP/multiplier/finalXP when applicable, reason, timestamp, stateRevision",
+      "VERIFIED_HISTORY only: contextId, stateRevision, projectionRevision, campaignId, signed CMP-011 parent and selected verified row with command and receipt evidence, status=COMMITTED for the recorded action distinct from its decision",
+      "Historical fields by family: author, target, timestamp, before, after, reason, source with RECORDED|ABSENT|NOT_APPLICABLE as defined by checkpointAudit.fields",
+      "Applicable item, effect and GM_DIRECT award fields retain their original requirements"
     ],
     "roles": [
       "gm"
     ],
     "route": "@dialog/gm-026",
     "states": {
-      "closed": "Нет связанного pending request.",
+      "VERIFIED_HISTORY": "Только чтение завершённой команды с возвратом в ту же строку. Рядом с COMMITTED показывается фактический результат, включая отказ. Никаких новых подтверждений.",
+      "closed": "В живой ветви нет связанного pending request/command context. В VERIFIED_HISTORY выполнен возврат либо утрачена проверенная выборка.",
       "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
       "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
       "empty": "Показывается объяснимое отсутствие данных и только разрешённый следующий шаг.",
       "loading": "Данные ещё не готовы; mutation CTA отсутствуют.",
-      "open": "Контекст и владелец ввода зафиксированы.",
+      "open": "Живая операция требует исходный pending-контекст и владельца ввода. VERIFIED_HISTORY требует подтверждённую строку открытого журнала и завершённую команду.",
       "ready": "Показана подтверждённая сервером либо локальным хранилищем ревизия.",
       "reconnecting": "Восстанавливаются server-authoritative seat, projection и pending command.",
       "restored": "Показана серверная подтверждённая ревизия без повторного броска или расхода.",
@@ -17088,11 +17116,12 @@
       ]
     },
     "components": [
-      "Server snapshot and revisions",
-      "Authoritative resume envelope",
-      "Pending command/request owner",
-      "Receipt reconciliation",
-      "No duplicate roll/action/effect"
+      "Ordinary only: Server snapshot and revisions",
+      "Ordinary only: Authoritative resume envelope",
+      "Ordinary only: Pending command/request owner",
+      "Ordinary only: Receipt reconciliation",
+      "Ordinary only: No duplicate roll/action/effect",
+      "Нейтральное ожидание подтверждения реплики без продолжения игры"
     ],
     "contexts": [
       "network"
@@ -17101,25 +17130,16 @@
     "id": "NET-010",
     "qaScenarioIds": [
       "QA-FORM-NET-010",
-      "QA-CHANGE-NET-010"
+      "QA-CHANGE-NET-010",
+      "QA-CHECKPOINT-FREEZE"
     ],
     "requiredFields": [
-      "serverSnapshotId",
       "serverStateRevision",
       "serverProjectionRevision",
       "activeRole=PLAYER|GM",
-      "activeSeatOrGm",
-      "resumeContext=PEACE|COMBAT|LOCAL_HANDOFF",
-      "resumeFormId(server-authoritative)",
-      "pendingCommandIdOrNull",
-      "pendingRequestIdOrNull",
-      "pendingCommandOwnerOrNull",
-      "combatPhaseOrNull",
-      "turnOrReactionWindowOrNull",
-      "observerVisibilityRevisionOrNull",
-      "controlLeaseIdOrNull",
-      "receiptIds[]",
-      "reconciliationResult=SERVER_CONFIRMED|IDEMPOTENT_RECEIPT|LOCAL_UNCONFIRMED_REJECTED"
+      "reconciliationResult=SERVER_CONFIRMED|IDEMPOTENT_RECEIPT|LOCAL_UNCONFIRMED_REJECTED|REPLICA_WAIT",
+      "Ordinary reconciliation only: serverSnapshotId, activeSeatOrGm, resumeContext=PEACE|COMBAT|LOCAL_HANDOFF, resumeFormId(server-authoritative), pendingCommandIdOrNull, pendingRequestIdOrNull, pendingCommandOwnerOrNull, combatPhaseOrNull, turnOrReactionWindowOrNull, observerVisibilityRevisionOrNull, controlLeaseIdOrNull, receiptIds[]",
+      "REPLICA_WAIT only: neutral waiting state without resumeContext or resumeFormId. Diagnostic CTA requires confirmed current GM and verified serverSnapshotId"
     ],
     "roles": [
       "player",
@@ -17127,6 +17147,10 @@
     ],
     "route": "/player/campaigns/:campaignId/network/net-010",
     "states": {
+      "IDEMPOTENT_RECEIPT": "Загружена точная квитанция. До подписанного возврата показать её через NET-014 без второго исполнения.",
+      "LOCAL_UNCONFIRMED_REJECTED": "Нормативный снимок и объяснение отказа доступны в NET-015 до подписанного возврата. Частичное исполнение исключено.",
+      "REPLICA_WAIT": "При непроверенной реплике или конфликте нет resume и повторного исполнения. Только текущий мастер с проверенным снимком может открыть ограниченную диагностику.",
+      "SERVER_CONFIRMED": "Подтверждённый сервером подписанный возврат без неразрешённых команд. Применяется исходная ветвь сцены или локального контекста.",
       "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
       "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
       "empty": "Показывается объяснимое отсутствие данных и только разрешённый следующий шаг.",

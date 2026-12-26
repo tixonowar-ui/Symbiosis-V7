@@ -92,10 +92,10 @@ describe('catalog extraction', () => {
       roles: 3,
       guardStates: 10,
       forms: 376,
-      transitions: 1770,
+      transitions: 1774,
       journeys: 66,
       requirements: 91,
-      qaScenarios: 2482,
+      qaScenarios: 2490,
     });
   });
 

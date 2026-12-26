@@ -83,17 +83,29 @@ it('keeps the file review private to its GM connection and only advertises or ex
   verifyImport(process.cwd(), currentBaseline);
 });
 
-it('restores a B20 pending import from disk under B21 without replacing its receipt', async () => {
-  const previous = createBaselineLineageFixture('B20');
-  try {
-    const baseline = await loadLocalCharacterExportBaseline(previous.projectRoot);
-    expect(baseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B20);
-    expect(currentBaseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B21);
-    verifyImport(previous.projectRoot, baseline, currentBaseline);
-  } finally {
-    previous.close();
-  }
-});
+it.each([
+  ['B20', 'B21'],
+  ['B20', 'B22'],
+  ['B21', 'B22'],
+] as const)(
+  'restores a %s pending import from disk under %s without replacing its receipt',
+  async (source, target) => {
+    const previous = createBaselineLineageFixture(target === 'B21' ? target : source);
+    try {
+      let installed = currentBaseline;
+      if (target === 'B21') {
+        installed = await loadLocalCharacterExportBaseline(previous.projectRoot);
+        previous.apply(source);
+      }
+      const baseline = await loadLocalCharacterExportBaseline(previous.projectRoot);
+      expect(baseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS[source]);
+      expect(installed.baselineVersion).toBe(BASELINE_FIXTURE_IDS[target]);
+      verifyImport(previous.projectRoot, baseline, installed);
+    } finally {
+      previous.close();
+    }
+  },
+);
 
 function verifyImport(
   root: string,

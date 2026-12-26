@@ -1,10 +1,10 @@
 {
   "$schema": "urn:symbiosis:v7:web-ui-screen-atlas:1.2",
   "schemaVersion": "1.2.0",
-  "atlasVersion": "1.26",
+  "atlasVersion": "1.27",
   "title": "Symbiosis V7 Web UI Screen Atlas",
   "language": "ru-RU",
-  "releaseDate": "2026-12-17",
+  "releaseDate": "2026-12-25",
   "normativeStatus": "APPROVED_BASELINE_DERIVATIVE_NO_OPEN_UX_QUESTIONS",
   "sourceRefs": [
     {
@@ -1887,6 +1887,24 @@
         "QA-IMPORT-HANDOFF",
         "QA-IMPORT-ARCHIVE"
       ]
+    },
+    "checkpointAudit": {
+      "scope": "ADR 0105 / #272 / B22. Только проверяемые версии, реплики и чтение подтверждённой истории. Без нового игрового действия, восстановления или передачи власти.",
+      "creation": "Одна атомарная запись текущего хоста при создании, принятом checkpoint, включая Start и Finish, либо изменении подтверждённого префикса при той же ревизии корня. Проверить единственную authority и её версию, подписанный контекст, безопасную границу и отсутствие чужих ожидающих записей, передач, handoff и входящих операций до и внутри записи. Исключить только собственный зарегистрированный токен. По Q-CAMP-009 замороженный шаг сохранить без завершения. Открытие, повтор, выбор версии, restart и reconnect ничего не создают.",
+      "identity": "Для каждой версии обязательны campaignId, схема и baseline, происхождение и эпоха полномочий, тройка ревизий корня, точные байты UTF-8 snapshotJson, предыдущая версия, границы журналов и подтверждённые части незавершённых действий. Сохранить исходный checkpointId либо доказуемую составную идентичность. finalCheckpointHash остаётся хешем snapshotJson по ADR 0101.",
+      "acceptedReceiptFrontier": "Для каждого семейства и области закрепить точный подтверждённый префикс, позиции, связи с корнем, исходные идентификаторы команд и квитанций, версии и отпечатки точных записей с результатом каждого шага. Для цепочки проверять порядок, предыдущие хеши и голову, для независимых записей состав, кратность и связи. Время и rowid не определяют порядок.",
+      "completeness": "Проверить замкнутый состав по схеме и эпохе, включая копии, права, заявки, импорт, решения, изменения, группы, контроллеры, инвентарь, лобби, сцену, lifecycle, NPC, врагов, вложения, зависимости, подписи и завершение. Хеш не доказывает подлинность и пригодность восстановления. Неполная версия явно отмечена и не даёт права догонки.",
+      "time": "UNSET до Start исключает campaignTimestamp, clockMode и dayPhase. INITIAL_TIME до Start требует заданную минуту campaignTimestamp и проверенную dayPhase без clockMode. STARTED требует сохранённую сцену и все три поля, в том числе при PAUSED после Start.",
+      "replica": "CONFIRMED требует отдельной аутентифицированной установки, проверки реально сохранённых байтов и квитанций после записи и адресного подтверждения версии. Только доказанный совместимый STALE_PREFIX допускает догонку от единственного нормативного хоста без повторного исполнения. UNVERIFIED запрещает успех и перезапись. DIVERGENT при чужой кампании, подмене байтов, несовместимости механик или квитанций требует сохраняемой блокировки записи. Нет слияния, выбора по времени или автоматической смены мастера.",
+      "wait": "NET-010 REPLICA_WAIT при неподтверждённой реплике или конфликте не имеет resume, продолжения и повтора команд. При доказанном расхождении блокировка переживает вход и перезапуск. Игрок видит только ожидание. Ограниченная CMP-010 доступна только текущему мастеру с проверенным серверным снимком. Обычная сверка и её переходы сохраняют прежние условия. До Start нет входа в сцену.",
+      "access": "Для текущего единственного мастера из CMP-008 при действующих полномочиях и отсутствии конфликта CMP-011 фиксирует проверенную границу текущей версии без записи, выбора другой версии и подстановки предыдущей полной. CMP-010 в GM_AUTHORIZED разрешает выбор существующей версии и журнал только при текущих полномочиях, вне REPLICA_WAIT, без конфликта и вне входа из NET-024. При входе из NET-024 в NORMAL_TRANSFER и FROZEN_RECOVERY_READ_ONLY доступны только происхождение снимка, совместимость квитанций, причины блокировки и возврат через CMP-010::CTA::004. FROZEN_RECOVERY_READ_ONLY остаётся ограниченным просмотром, без журнала. CMP-012 разрешает вход только подтверждённому хранителю после возвращения в меню и выбора неизменяемого архива по ADR 0102, без игрового порта и восстановления authority. Исключены подтверждение Finish, переход по ID и вход игрока.",
+      "history": "VERIFIED_HISTORY связывает подписанный вход, текущие contextId, stateRevision и projectionRevision с выбранной кампанией, её исторической версией, собственными ревизиями и acceptedReceiptFrontier. Список состоит из подтверждённых действий. Пустая коллекция не заменяет неизвестную границу. Каждая строка задаёт семейство, область, позицию или исходный ключ, команду, квитанцию, точные версии и отпечатки. Идентификаторы сохраняются без синтетического operationId.",
+      "fields": "Для существующих записей типизировать автора и цель по доказанной роли и сущности, timestamp брать из столбца семейства. Для каждого доступного поля, включая before, after, reason и source, RECORDED содержит точное значение, ABSENT означает исторически незаписанное поле, NOT_APPLICABLE означает отсутствие такого смысла у семейства. Последние два не несут значений. Пропуск обязательного доказательства, неоднозначность, неизвестное семейство и повреждение дают отказ. Аудит новых записей остаётся обязательным.",
+      "detail": "Историческая GM-026 открывается из текущей серверной выборки CMP-011 по завершённой операции. Проверить родителя, выбранную строку, точную команду и квитанцию, кампанию, префикс, полномочия и отсутствие конфликтующей незавершённой операции. У живой ветви остаются обязательными pending request/command context, исходные guards и все поля применимого варианта, включая GM_DIRECT.",
+      "return": "В VERIFIED_HISTORY из GM-026 только GM-026::CTA::005 к той же строке CMP-011 без acknowledgement и GM-003. Из журнала вернуться только к подписанному источнику. Это те же настройки CMP-008 через CMP-011::CTA::001, выбранная версия CMP-010 или тот же архив CMP-012. При reconnect повторно проверить весь контекст или прекратить выдачу. Чтение не создаёт ID операции, записей или продвижения ревизии кампании. Откат и компенсация запрещены.",
+      "privacy": "Исключать до сериализации закрытые поля, секреты, ключи и данные чужой кампании. Для локальных профилей, журналов установки и очередей передачи включать в реплику только относящееся к кампании доказательство. Скрытые значения не обозначать как отсутствующие. Для игрока запрещены журнал, мастерские детали, диагностика и их следы в DOM, доступности, горячих клавишах и кеше.",
+      "compatibility": "B0–B21 читаются на B22 только по явной проверенной линии при неизменных остальных источниках. Первая полная версия старой кампании закрепляется при следующей доказанной безопасной записи. Нельзя достраивать более раннюю границу, подставлять текущую голову или дополнять неизменяемый архив задним числом.",
+      "qa": "QA-CHECKPOINT-TIME, QA-CHECKPOINT-PREFIX, QA-CHECKPOINT-REPLICA, QA-CHECKPOINT-FREEZE, QA-AUDIT-EMPTY, QA-AUDIT-DETAIL, QA-AUDIT-LIVE, QA-AUDIT-ARCHIVE"
     }
   },
   "roles": [
@@ -7362,7 +7380,7 @@
             "CMP-010"
           ],
           "guards": "Server is normative; local unconfirmed command reconciled by commandId.",
-          "result": "Conflict report or restored revision."
+          "result": "Conflict report, REPLICA_WAIT without resume, or restored revision."
         },
         {
           "state": "RESTORED",
@@ -7373,7 +7391,7 @@
             "CMB-059",
             "PLY-029"
           ],
-          "guards": "Seat, observer visibility, timers, fixed initiative and pending command restored.",
+          "guards": "Seat, observer visibility, timers, fixed initiative and pending command restored. No REPLICA_WAIT and no gameplay before Start.",
           "result": "Original journey resumes."
         }
       ],
@@ -7381,7 +7399,8 @@
         "Refresh/closed tab uses same path.",
         "Host failover freezes campaign until single-master recovery.",
         "NET-009 permits an explicit address/port input and manual reconnect to the previously pinned campaign host identity, including after a saved next-listener endpoint is activated. The existing reconcile action sends that intent; NET-010 opens only after identity/binding verification and authoritative reconciliation. A different host identity is refused before trusting its snapshot. This is neither OPEN/new TOFU nor admission: no new device binding, campaign copy, group or scene is created. Failed input/connect does not overwrite the last authenticated endpoint; pending commandId and old receipts remain reconcilable.",
-        "Обычный reconnect сохраняет прежнюю pinned identity. После verified common transfer NET-009 отдельно предлагает explicit transfer reconnect; при недоступном old host NET-008 позволяет только frozen recovery через NET-026, без автоматического grant."
+        "Обычный reconnect сохраняет прежнюю pinned identity. После verified common transfer NET-009 отдельно предлагает explicit transfer reconnect; при недоступном old host NET-008 позволяет только frozen recovery через NET-026, без автоматического grant.",
+        "REPLICA_WAIT after verified binding does not resume a journey. Only the current confirmed sole GM with a verified server snapshot may inspect limited CMP-010 diagnostics."
       ],
       "errorOfflineReconnect": [
         "No reroll, double XP, double resource spend, duplicate NPC/item or repeated one-shot generator."
@@ -7704,8 +7723,8 @@
           "formIds": [
             "CMP-010"
           ],
-          "guards": "Safe campaign boundary or configured checkpoint event.",
-          "result": "Versioned snapshot and replica hashes."
+          "guards": "Safe authoritative write or configured receipt boundary. Reading an existing version is side-effect free.",
+          "result": "Versioned snapshot, exact acceptedReceiptFrontier and verified replica status."
         },
         {
           "state": "AUDIT",
@@ -7713,15 +7732,16 @@
             "CMP-011",
             "GM-026"
           ],
-          "guards": "Read-only query by confirmed master authority.",
-          "result": "Append-only operation receipts."
+          "guards": "Current confirmed sole GM or authorized immutable archive custodian from CMP-012. Historical details require a verified completed row. All live guards remain mandatory.",
+          "result": "Read-only receipts or explicit empty result within proven history. Return to the signed parent."
         }
       ],
       "alternatives": [
-        "Server snapshot wins over stale local replica; no auto-merge of divergent mechanics."
+        "Only a proven STALE_PREFIX may catch up from the authoritative server. No auto-merge of divergent mechanics. An authorized custodian can inspect immutable history from CMP-012 under REQ-008."
       ],
       "errorOfflineReconnect": [
-        "Conflict freezes unsafe mutation until explicit recovery; accepted receipts are never replayed."
+        "Conflict freezes unsafe mutation until explicit recovery; accepted receipts are never replayed.",
+        "No history route from REPLICA_WAIT or FROZEN_RECOVERY_READ_ONLY. Revalidate the exact selection or stop disclosure."
       ],
       "safeBoundaries": "Back/Cancel доступны только до первой необратимой случайности, резерва или commit; refresh/reconnect возвращает подтверждённую state machine.",
       "formIds": [
@@ -14260,8 +14280,8 @@
       "roles": [
         "gm"
       ],
-      "happyPath": "Выполнить J-CAMPAIGN-LIFECYCLE через формы CMP-008, CMP-010, CMP-011, CMP-012, CMP-013, CMP-016; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-CAMPAIGN-FINISH, UI-CMD-CAMPAIGN-PAUSE-SET; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Проверить сохранение настроек CMP-008 и отдельные действующий/следующий endpoint.",
-      "errorOfflinePath": "Для CMP-008, CMP-010, CMP-011, CMP-012, CMP-013, CMP-016 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта.",
+      "happyPath": "Выполнить J-CAMPAIGN-LIFECYCLE через формы CMP-008, CMP-010, CMP-011, CMP-012, CMP-013, CMP-016; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-CAMPAIGN-FINISH, UI-CMD-CAMPAIGN-PAUSE-SET; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Проверить сохранение настроек CMP-008 и отдельные действующий/следующий endpoint. Из CMP-008 открыть историю текущей подтверждённой версии и вернуться к тем же настройкам. Из проверенного архива открыть журнал и вернуться в тот же архив.",
+      "errorOfflinePath": "Для CMP-008, CMP-010, CMP-011, CMP-012, CMP-013, CMP-016 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. При чтении истории отклонить подмену, пропуск обязательного доказательства и переход по ID. Проверить отсутствие записи при возврате и reconnect.",
       "qa": "QA-REQ-008",
       "workflowCommandIds": [
         "UI-CMD-CAMPAIGN-FINISH",
@@ -14306,7 +14326,8 @@
             "Вернуться к «Настройки кампании»",
             "Вернуться к «Сверка состояния после переподключения»",
             "Открыть «Журнал мастерских операций»",
-            "Вернуться к «Разблокировка полномочий нового мастера»"
+            "Вернуться к «Разблокировка полномочий нового мастера»",
+            "Выбрать версию снимка"
           ],
           "executableOperationIds": [],
           "workflowCommandIds": []
@@ -14316,7 +14337,9 @@
           "primaryActions": [
             "Вернуться к «Настройки кампании»",
             "Открыть «Операция применена»",
-            "Вернуться к «Мастерская операция: итог»"
+            "Вернуться к «Мастерская операция: итог»",
+            "Вернуться к выбранному снимку",
+            "Вернуться к выбранному архиву"
           ],
           "executableOperationIds": [],
           "workflowCommandIds": []
@@ -14326,7 +14349,8 @@
           "primaryActions": [
             "Открыть архив read-only",
             "Экспортировать завершённую campaign copy",
-            "Вернуться в главное меню мастера"
+            "Вернуться в главное меню мастера",
+            "Открыть журнал выбранного архива"
           ],
           "executableOperationIds": [],
           "workflowCommandIds": []
@@ -14368,10 +14392,22 @@
             "PAUSE_BLOCKED",
             "PAUSED",
             "RESUMED"
+          ],
+          "CMP-010": [
+            "UNSET",
+            "INITIAL_TIME",
+            "STARTED",
+            "REPLICA_WAIT"
+          ],
+          "CMP-011": [
+            "VERIFIED_HISTORY"
+          ],
+          "CMP-012": [
+            "VERIFIED_HISTORY"
           ]
         },
         "mutationBoundary": "Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.",
-        "audit": "Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision."
+        "audit": "Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision. Reading existing VERIFIED_HISTORY never writes. Represent historically unrecorded or inapplicable fields explicitly under checkpointAudit.fields. Missing mandatory evidence fails closed."
       },
       "offlineReconnectAssertions": [
         "Uncommitted local input may restore as draft but never as confirmed state.",
@@ -18315,7 +18351,7 @@
         "gm"
       ],
       "happyPath": "Выполнить J-RECONNECT, J-JOIN-REVIEW через формы NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-CONNECTION-OPEN, UI-CMD-DEVICE-REQUEST-CANCEL, UI-CMD-DEVICE-REQUEST-SUBMIT; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Отдельная transfer-ветвь NET-009 использует UI-CMD-MASTER-TRANSFER-RECONNECT только после verified common transfer proof и явного подтверждения; обычный reconnect неизменён.",
-      "errorOfflinePath": "Для NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. Verified complete checkpoint is compatible with every accepted receipt; conflicting or insufficient history, unresolved authority fencing or partition keeps the campaign frozen. Password knowledge alone never grants authority; no unilateral recovery, automatic merge or loss of committed history.",
+      "errorOfflinePath": "Для NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. Verified complete checkpoint is compatible with every accepted receipt; conflicting or insufficient history, unresolved authority fencing or partition keeps the campaign frozen. Password knowledge alone never grants authority; no unilateral recovery, automatic merge or loss of committed history. Проверить REPLICA_WAIT, отсутствие resume и повторов, ограничение диагностики мастером и сохранение блокировки после перезапуска при расхождении.",
       "qa": "QA-REQ-031",
       "workflowCommandIds": [
         "UI-CMD-CONNECTION-OPEN",
@@ -18383,6 +18419,14 @@
           ]
         },
         {
+          "formId": "NET-010",
+          "primaryActions": [
+            "Открыть «Снимки и синхронизация кампании»"
+          ],
+          "executableOperationIds": [],
+          "workflowCommandIds": []
+        },
+        {
           "formId": "NET-011",
           "primaryActions": [
             "Повторить прерванную сессию по тому же адресу",
@@ -18448,6 +18492,12 @@
             "TRANSFER_PROOF_PENDING",
             "TRANSFER_RECONNECT_READY",
             "TRANSFER_PROOF_REFUSED"
+          ],
+          "NET-010": [
+            "SERVER_CONFIRMED",
+            "IDEMPOTENT_RECEIPT",
+            "LOCAL_UNCONFIRMED_REJECTED",
+            "REPLICA_WAIT"
           ]
         },
         "mutationBoundary": "Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.",
@@ -21729,7 +21779,8 @@
             "Вернуться к «Настройки кампании»",
             "Вернуться к «Сверка состояния после переподключения»",
             "Открыть «Журнал мастерских операций»",
-            "Вернуться к «Разблокировка полномочий нового мастера»"
+            "Вернуться к «Разблокировка полномочий нового мастера»",
+            "Выбрать версию снимка"
           ],
           "executableOperationIds": [],
           "workflowCommandIds": []
@@ -22474,8 +22525,8 @@
       "roles": [
         "gm"
       ],
-      "happyPath": "Выполнить J-CHECKPOINT-CONFLICT-AUDIT через формы CMP-010, CMP-011, GM-026; использовать только primaryActions каждой actionSteps-записи и команды none; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary.",
-      "errorOfflinePath": "Для CMP-010, CMP-011, GM-026 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта.",
+      "happyPath": "Выполнить J-CHECKPOINT-CONFLICT-AUDIT через формы CMP-010, CMP-011, GM-026; использовать только primaryActions каждой actionSteps-записи и команды none; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Выбрать версию, просмотреть её журнал и завершённую команду, вернуться к той же строке и снимку без записи.",
+      "errorOfflinePath": "Для CMP-010, CMP-011, GM-026 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. При чтении истории отклонить подмену, пропуск обязательного доказательства и переход по ID. Проверить отсутствие записи при возврате и reconnect.",
       "qa": "QA-REQ-056",
       "workflowCommandIds": [],
       "qnaIds": [
@@ -22505,7 +22556,8 @@
             "Вернуться к «Настройки кампании»",
             "Вернуться к «Сверка состояния после переподключения»",
             "Открыть «Журнал мастерских операций»",
-            "Вернуться к «Разблокировка полномочий нового мастера»"
+            "Вернуться к «Разблокировка полномочий нового мастера»",
+            "Выбрать версию снимка"
           ],
           "executableOperationIds": [],
           "workflowCommandIds": []
@@ -22515,7 +22567,9 @@
           "primaryActions": [
             "Вернуться к «Настройки кампании»",
             "Открыть «Операция применена»",
-            "Вернуться к «Мастерская операция: итог»"
+            "Вернуться к «Мастерская операция: итог»",
+            "Вернуться к выбранному снимку",
+            "Вернуться к выбранному архиву"
           ],
           "executableOperationIds": [],
           "workflowCommandIds": []
@@ -22531,9 +22585,22 @@
         }
       ],
       "expectedStateDeltas": {
-        "terminalStatesByForm": {},
+        "terminalStatesByForm": {
+          "CMP-010": [
+            "UNSET",
+            "INITIAL_TIME",
+            "STARTED",
+            "REPLICA_WAIT"
+          ],
+          "CMP-011": [
+            "VERIFIED_HISTORY"
+          ],
+          "GM-026": [
+            "VERIFIED_HISTORY"
+          ]
+        },
         "mutationBoundary": "Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.",
-        "audit": "Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision."
+        "audit": "Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision. Reading existing VERIFIED_HISTORY never writes. Represent historically unrecorded or inapplicable fields explicitly under checkpointAudit.fields. Missing mandatory evidence fails closed."
       },
       "offlineReconnectAssertions": [
         "Uncommitted local input may restore as draft but never as confirmed state.",
@@ -22744,7 +22811,8 @@
             "Вернуться к «Настройки кампании»",
             "Вернуться к «Сверка состояния после переподключения»",
             "Открыть «Журнал мастерских операций»",
-            "Вернуться к «Разблокировка полномочий нового мастера»"
+            "Вернуться к «Разблокировка полномочий нового мастера»",
+            "Выбрать версию снимка"
           ],
           "executableOperationIds": [],
           "workflowCommandIds": []
@@ -25476,7 +25544,9 @@
           "primaryActions": [
             "Вернуться к «Настройки кампании»",
             "Открыть «Операция применена»",
-            "Вернуться к «Мастерская операция: итог»"
+            "Вернуться к «Мастерская операция: итог»",
+            "Вернуться к выбранному снимку",
+            "Вернуться к выбранному архиву"
           ],
           "executableOperationIds": [],
           "workflowCommandIds": []
@@ -25594,7 +25664,9 @@
           "primaryActions": [
             "Вернуться к «Настройки кампании»",
             "Открыть «Операция применена»",
-            "Вернуться к «Мастерская операция: итог»"
+            "Вернуться к «Мастерская операция: итог»",
+            "Вернуться к выбранному снимку",
+            "Вернуться к выбранному архиву"
           ],
           "executableOperationIds": [],
           "workflowCommandIds": []
@@ -43071,7 +43143,7 @@
       "contexts": [
         "network"
       ],
-      "purpose": "Сверить локально неподтверждённые commandId с нормативным server snapshot и получить подписанные resumeContext/resumeFormId; сервер всегда побеждает, а уже выданные receipts не исполняются повторно.",
+      "purpose": "При обычной сверке проверить неподтверждённые commandId по нормативному server snapshot и получить подписанные resumeContext/resumeFormId без повторного исполнения. При REPLICA_WAIT остановиться до разрешения конфликта или подтверждения реплики.",
       "inputOwner": "active controllerSeat/GM context according to roles",
       "entryConditions": [
         "Роль текущего shell входит в roles формы.",
@@ -43080,7 +43152,7 @@
       ],
       "guardStates": [
         "stateRevision и projectionRevision актуальны",
-        "нет конфликтующей незавершённой операции"
+        "Для обычной сверки нет конфликтующей незавершённой операции. При REPLICA_WAIT конфликт блокирует продолжение и запись, до проверки не предлагать переходы возобновления."
       ],
       "dataSources": [
         "Symbiosis_V7_Executable_Rules_Registry_v1.7.xlsx",
@@ -43089,38 +43161,31 @@
         "Symbiosis_V7_Windows_UI_Screen_Atlas_v1.1.pdf"
       ],
       "requiredFields": [
-        "serverSnapshotId",
         "serverStateRevision",
         "serverProjectionRevision",
         "activeRole=PLAYER|GM",
-        "activeSeatOrGm",
-        "resumeContext=PEACE|COMBAT|LOCAL_HANDOFF",
-        "resumeFormId(server-authoritative)",
-        "pendingCommandIdOrNull",
-        "pendingRequestIdOrNull",
-        "pendingCommandOwnerOrNull",
-        "combatPhaseOrNull",
-        "turnOrReactionWindowOrNull",
-        "observerVisibilityRevisionOrNull",
-        "controlLeaseIdOrNull",
-        "receiptIds[]",
-        "reconciliationResult=SERVER_CONFIRMED|IDEMPOTENT_RECEIPT|LOCAL_UNCONFIRMED_REJECTED"
+        "reconciliationResult=SERVER_CONFIRMED|IDEMPOTENT_RECEIPT|LOCAL_UNCONFIRMED_REJECTED|REPLICA_WAIT",
+        "Ordinary reconciliation only: serverSnapshotId, activeSeatOrGm, resumeContext=PEACE|COMBAT|LOCAL_HANDOFF, resumeFormId(server-authoritative), pendingCommandIdOrNull, pendingRequestIdOrNull, pendingCommandOwnerOrNull, combatPhaseOrNull, turnOrReactionWindowOrNull, observerVisibilityRevisionOrNull, controlLeaseIdOrNull, receiptIds[]",
+        "REPLICA_WAIT only: neutral waiting state without resumeContext or resumeFormId. Diagnostic CTA requires confirmed current GM and verified serverSnapshotId"
       ],
       "components": [
-        "Server snapshot and revisions",
-        "Authoritative resume envelope",
-        "Pending command/request owner",
-        "Receipt reconciliation",
-        "No duplicate roll/action/effect"
+        "Ordinary only: Server snapshot and revisions",
+        "Ordinary only: Authoritative resume envelope",
+        "Ordinary only: Pending command/request owner",
+        "Ordinary only: Receipt reconciliation",
+        "Ordinary only: No duplicate roll/action/effect",
+        "Нейтральное ожидание подтверждения реплики без продолжения игры"
       ],
       "actions": {
-        "visible": [],
+        "visible": [
+          "Открыть «Снимки и синхронизация кампании»"
+        ],
         "ctaAvailability": "CTA существует только при выполненных entry/guard conditions и актуальных revisions.",
         "allowed": [
           "Только операции, перечисленные в references.operationIds либо соответствующей journey.",
           "Идемпотентный повтор того же commandId с тем же payload возвращает прежний результат.",
           "Самостоятельные mutation OperationID отсутствуют; допустимы только перечисленные переходы, read-only проекция либо rule/system handler без свободной команды.",
-          "Разрешённые видимые действия/CTA именно этой формы: ."
+          "Разрешённые видимые действия/CTA именно этой формы: Открыть «Снимки и синхронизация кампании»."
         ],
         "prohibited": [
           "Mutation из неверной роли, чужого controllerSeat или устаревшей projectionRevision.",
@@ -43175,7 +43240,7 @@
           {
             "label": "Открыть «Снимки и синхронизация кампании»",
             "targetFormId": "CMP-010",
-            "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; activeRole=GM; confirmed sole master authority; server snapshot loaded; otherwise this diagnostic CTA and GM snapshot data are absent from player payload/DOM/a11y/cache",
+            "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; activeRole=GM; confirmed sole master authority; server snapshot loaded; otherwise this diagnostic CTA and GM snapshot data are absent from player payload/DOM/a11y/cache REPLICA_WAIT permits only limited diagnostics for a confirmed current sole GM with a verified server snapshot, without resume.",
             "kind": "normative",
             "actionKey": "NET-010::CTA::001",
             "availabilityInputs": [
@@ -43242,7 +43307,11 @@
         "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
         "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
         "reconnecting": "Восстанавливаются server-authoritative seat, projection и pending command.",
-        "restored": "Показана серверная подтверждённая ревизия без повторного броска или расхода."
+        "restored": "Показана серверная подтверждённая ревизия без повторного броска или расхода.",
+        "SERVER_CONFIRMED": "Подтверждённый сервером подписанный возврат без неразрешённых команд. Применяется исходная ветвь сцены или локального контекста.",
+        "IDEMPOTENT_RECEIPT": "Загружена точная квитанция. До подписанного возврата показать её через NET-014 без второго исполнения.",
+        "LOCAL_UNCONFIRMED_REJECTED": "Нормативный снимок и объяснение отказа доступны в NET-015 до подписанного возврата. Частичное исполнение исключено.",
+        "REPLICA_WAIT": "При непроверенной реплике или конфликте нет resume и повторного исполнения. Только текущий мастер с проверенным снимком может открыть ограниченную диагностику."
       },
       "transitionsIn": [
         {
@@ -43274,7 +43343,7 @@
         {
           "to": "CMP-010",
           "trigger": "J-RECONNECT::RECONCILE::open",
-          "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; Server is normative; local unconfirmed command reconciled by commandId.",
+          "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; Server is normative; local unconfirmed command reconciled by commandId. REPLICA_WAIT permits only limited diagnostics for a confirmed current sole GM with a verified server snapshot, without resume.",
           "kind": "subflow"
         },
         {
@@ -43304,7 +43373,7 @@
         {
           "to": "CMP-010",
           "trigger": "Открыть «Снимки и синхронизация кампании»",
-          "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; activeRole=GM; confirmed sole master authority; server snapshot loaded; otherwise this diagnostic CTA and GM snapshot data are absent from player payload/DOM/a11y/cache",
+          "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; activeRole=GM; confirmed sole master authority; server snapshot loaded; otherwise this diagnostic CTA and GM snapshot data are absent from player payload/DOM/a11y/cache REPLICA_WAIT permits only limited diagnostics for a confirmed current sole GM with a verified server snapshot, without resume.",
           "kind": "normative"
         }
       ],
@@ -43368,12 +43437,13 @@
         "Loading/empty/error/conflict/connection-lost/reconnect не приводят к частичному commit.",
         "Player projection не содержит скрытых GM-данных или недопустимых executable-команд.",
         "Идемпотентный повтор не создаёт второго результата, броска, XP или расхода.",
-        "Назначение реализовано буквально: Сверить локально неподтверждённые commandId с нормативным server snapshot и получить подписанные resumeContext/resumeFormId; сервер всегда побеждает, а уже выданные receipts не исполняются повторно.",
+        "Назначение реализовано буквально: При обычной сверке проверить неподтверждённые commandId по нормативному server snapshot и получить подписанные resumeContext/resumeFormId без повторного исполнения. При REPLICA_WAIT остановиться до разрешения конфликта или подтверждения реплики.",
         "Все перечисленные requiredFields валидируются до первой записи; неперечисленный OperationID недоступен."
       ],
       "qaScenarioIds": [
         "QA-FORM-NET-010",
-        "QA-CHANGE-NET-010"
+        "QA-CHANGE-NET-010",
+        "QA-CHECKPOINT-FREEZE"
       ],
       "supersedes": []
     },
@@ -55879,7 +55949,7 @@
           {
             "label": "Открыть «Журнал мастерских операций»",
             "targetFormId": "CMP-011",
-            "guard": "Изменения только на safe boundary; default roll mode влияет лишь на будущие requests.",
+            "guard": "Изменения только на safe boundary; default roll mode влияет лишь на будущие requests. VERIFIED_HISTORY requires current confirmed sole GM, signed origin CMP-008, current campaign and revisions, verified current prefix and no conflicting operation. Read only, outside REPLICA_WAIT and NET-024.",
             "kind": "subflow",
             "actionKey": "CMP-008::CTA::003",
             "availabilityInputs": [
@@ -56331,7 +56401,7 @@
         {
           "from": "CMP-011",
           "trigger": "J-CAMPAIGN-LIFECYCLE::OPERATE::return",
-          "guard": "safe boundary or completed child context",
+          "guard": "(safe boundary or completed child context) and VERIFIED_HISTORY with current signed CMP-008 parent, same settings context, campaign and verified version, current confirmed sole GM and no conflicting operation. Read only.",
           "kind": "subflow-return"
         },
         {
@@ -56405,7 +56475,7 @@
         {
           "to": "CMP-011",
           "trigger": "J-CAMPAIGN-LIFECYCLE::OPERATE::open",
-          "guard": "Изменения только на safe boundary; default roll mode влияет лишь на будущие requests.",
+          "guard": "Изменения только на safe boundary; default roll mode влияет лишь на будущие requests. VERIFIED_HISTORY requires current confirmed sole GM, signed origin CMP-008, current campaign and revisions, verified current prefix and no conflicting operation. Read only, outside REPLICA_WAIT and NET-024.",
           "kind": "subflow"
         },
         {
@@ -57094,7 +57164,7 @@
       "contexts": [
         "campaign"
       ],
-      "purpose": "Состояние локальных реплик и время последнего подтверждения.",
+      "purpose": "Проверяемые версии кампании, состояние реальных реплик и время последнего подтверждения при наличии записи.",
       "inputOwner": "Обычный current GM либо аутентифицированный оператор scoped FROZEN_RECOVERY_READ_ONLY; технический context не выдаёт gameplay authority.",
       "entryConditions": [
         "Роль текущего shell входит в roles формы.",
@@ -57105,7 +57175,8 @@
       "guardStates": [
         "stateRevision и projectionRevision актуальны",
         "Обычный просмотр сохраняет existing pending-operation guard; recovery evidence читает только полный frozen checkpoint без conflicting in-flight write.",
-        "Обычный просмотр: sole GM authority; recovery evidence: scoped FROZEN_RECOVERY без authority и без mutation."
+        "Обычный просмотр: sole GM authority; recovery evidence: scoped FROZEN_RECOVERY без authority и без mutation.",
+        "Только GM_AUTHORIZED вне REPLICA_WAIT выбирает версию и открывает журнал. При ожидании только диагностика текущего мастера с проверенным серверным снимком и возврат в NET-010. При подписанном входе из NET-024 в NORMAL_TRANSFER или FROZEN_RECOVERY_READ_ONLY доступны только происхождение снимка, совместимость квитанций, причины блокировки и возврат через CMP-010::CTA::004. Переходы к другим родителям запрещены."
       ],
       "dataSources": [
         "Symbiosis_V7_Executable_Rules_Registry_v1.7.xlsx",
@@ -57117,33 +57188,37 @@
         "contextId",
         "stateRevision",
         "projectionRevision",
-        "campaignTimestamp",
-        "clockMode",
-        "dayPhase",
         "campaignId",
         "campaignStatus",
-        "checkpointViewContext=GM_AUTHORIZED|FROZEN_RECOVERY_READ_ONLY"
+        "checkpointViewContext=GM_AUTHORIZED|FROZEN_RECOVERY_READ_ONLY",
+        "signed entry and return context",
+        "Ordinary only: timeState=UNSET|INITIAL_TIME|STARTED, campaignTimestamp and dayPhase iff INITIAL_TIME or STARTED, clockMode iff STARTED",
+        "Ordinary only: versions[] with completeness, verified version and checkpoint hashes where proven, and selectedVersionOrNull within authorized scope",
+        "Ordinary only: replicas[] with CONFIRMED|STALE_PREFIX|UNVERIFIED|DIVERGENT and recorded acknowledgementOrNull, verified replica hashes and freshness only where proven",
+        "NET-024 evidence or REPLICA_WAIT only: permitted diagnostics and exact return, no ordinary view fields"
       ],
       "components": [
         "Заголовок и текущий контекст",
-        "Содержательная область: Состояние локальных реплик и время последнего подтверждения.",
+        "Содержательная область: Проверяемые версии кампании, состояние реальных реплик и время последнего подтверждения при наличии записи.",
         "Основной CTA",
         "Back/Cancel/Retry только на безопасной границе",
-        "Индикатор связи и ревизии"
+        "Индикатор связи и ревизии",
+        "Версии и подтверждения реплик в разрешённой области"
       ],
       "actions": {
         "visible": [
           "Вернуться к «Настройки кампании»",
           "Вернуться к «Сверка состояния после переподключения»",
           "Открыть «Журнал мастерских операций»",
-          "Вернуться к «Разблокировка полномочий нового мастера»"
+          "Вернуться к «Разблокировка полномочий нового мастера»",
+          "Выбрать версию снимка"
         ],
         "ctaAvailability": "CTA существует только при выполненных entry/guard conditions и актуальных revisions.",
         "allowed": [
           "Только операции, перечисленные в references.operationIds либо соответствующей journey.",
           "Идемпотентный повтор того же commandId с тем же payload возвращает прежний результат.",
           "Самостоятельные mutation OperationID отсутствуют; допустимы только перечисленные переходы, read-only проекция либо rule/system handler без свободной команды.",
-          "Разрешённые видимые действия/CTA именно этой формы: Вернуться к «Настройки кампании»; Вернуться к «Сверка состояния после переподключения»; Открыть «Журнал мастерских операций»; Вернуться к «Разблокировка полномочий нового мастера»."
+          "Разрешённые видимые действия/CTA именно этой формы: Вернуться к «Настройки кампании»; Вернуться к «Сверка состояния после переподключения»; Открыть «Журнал мастерских операций»; Вернуться к «Разблокировка полномочий нового мастера»; Выбрать версию снимка."
         ],
         "prohibited": [
           "Mutation из неверной роли, чужого controllerSeat или устаревшей projectionRevision.",
@@ -57304,7 +57379,7 @@
           {
             "label": "Открыть «Журнал мастерских операций»",
             "targetFormId": "CMP-011",
-            "guard": "Read-only query by confirmed master authority.",
+            "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, signed origin CMP-010, read-only VERIFIED_HISTORY within proven frontier",
             "kind": "journey",
             "actionKey": "CMP-010::CTA::003",
             "availabilityInputs": [
@@ -57408,6 +57483,60 @@
               ],
               "playerProjection": "ABSENT"
             }
+          },
+          {
+            "label": "Выбрать версию снимка",
+            "targetFormId": "CMP-010",
+            "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, select existing version only, no write",
+            "kind": "read-only-command",
+            "actionKey": "CMP-010::CTA::005",
+            "availabilityInputs": [
+              "actorId",
+              "effectiveController",
+              "controllerSeat",
+              "projectionRole",
+              "scene",
+              "phase",
+              "turnOrReactionWindow",
+              "stateRevision",
+              "projectionRevision",
+              "actorVisibilityRevision",
+              "HP/OE/effects/position/range",
+              "inventory/equipment/ammo/cooldowns",
+              "consent/masterPredicate state",
+              "game time/local context"
+            ],
+            "authoritativeSource": {
+              "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+              "ruleIds": [],
+              "operationIds": [],
+              "workflowCommandIds": [],
+              "abilityIds": []
+            },
+            "recomputeTriggers": [
+              "action budget",
+              "HP/OE/effects/death or incapacity",
+              "position/range/visibility",
+              "inventory/equipment/ammo/cooldown",
+              "symbiont composition or learned nodes",
+              "turn/phase/reaction window",
+              "controller/seat/handoff",
+              "consent/masterPredicate response",
+              "game time/campaign state",
+              "stateRevision/projectionRevision"
+            ],
+            "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE",
+            "hiddenReasonDiagnostic": {
+              "audience": "GM_QA_ONLY",
+              "channel": "actionAvailabilityTrace",
+              "fields": [
+                "actionKey",
+                "failedPredicate",
+                "sourceRuleOrGuard",
+                "evaluatedRevision"
+              ],
+              "playerProjection": "ABSENT"
+            }
           }
         ],
         "operationAvailability": [],
@@ -57423,7 +57552,11 @@
         "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
         "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
         "reconnecting": "Восстанавливаются server-authoritative seat, projection и pending command.",
-        "restored": "Показана серверная подтверждённая ревизия без повторного броска или расхода."
+        "restored": "Показана серверная подтверждённая ревизия без повторного броска или расхода.",
+        "UNSET": "Календарь не задан, все три поля времени отсутствуют.",
+        "INITIAL_TIME": "Заданы начальная минута и её фаза. Режима часов нет.",
+        "STARTED": "Сохранены сцена, время, фаза и режим часов, в том числе при паузе после Start.",
+        "REPLICA_WAIT": "Только ограниченная диагностика текущего мастера без перехода к журналу, выбора версии или продолжения игры."
       },
       "transitionsIn": [
         {
@@ -57435,7 +57568,7 @@
         {
           "from": "NET-010",
           "trigger": "J-RECONNECT::RECONCILE::open",
-          "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; Server is normative; local unconfirmed command reconciled by commandId.",
+          "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; Server is normative; local unconfirmed command reconciled by commandId. REPLICA_WAIT permits only limited diagnostics for a confirmed current sole GM with a verified server snapshot, without resume.",
           "kind": "subflow"
         },
         {
@@ -57447,7 +57580,19 @@
         {
           "from": "NET-010",
           "trigger": "Открыть «Снимки и синхронизация кампании»",
-          "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; activeRole=GM; confirmed sole master authority; server snapshot loaded; otherwise this diagnostic CTA and GM snapshot data are absent from player payload/DOM/a11y/cache",
+          "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; activeRole=GM; confirmed sole master authority; server snapshot loaded; otherwise this diagnostic CTA and GM snapshot data are absent from player payload/DOM/a11y/cache REPLICA_WAIT permits only limited diagnostics for a confirmed current sole GM with a verified server snapshot, without resume.",
+          "kind": "normative"
+        },
+        {
+          "from": "CMP-010",
+          "trigger": "Выбрать версию снимка",
+          "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, select existing version only, no write",
+          "kind": "read-only-command"
+        },
+        {
+          "from": "CMP-011",
+          "trigger": "Вернуться к выбранному снимку",
+          "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, VERIFIED_HISTORY, signed current parent CMP-010 and same version",
           "kind": "normative"
         }
       ],
@@ -57467,7 +57612,7 @@
         {
           "to": "CMP-011",
           "trigger": "J-CHECKPOINT-CONFLICT-AUDIT::AUDIT",
-          "guard": "Read-only query by confirmed master authority.",
+          "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, signed origin CMP-010, read-only VERIFIED_HISTORY within proven frontier",
           "kind": "journey"
         },
         {
@@ -57475,6 +57620,12 @@
           "trigger": "J-MASTER-CONFLICT::RECOVER::return",
           "guard": "safe boundary or completed child context",
           "kind": "subflow-return"
+        },
+        {
+          "to": "CMP-010",
+          "trigger": "Выбрать версию снимка",
+          "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, select existing version only, no write",
+          "kind": "read-only-command"
         }
       ],
       "references": {
@@ -57531,11 +57682,14 @@
         "Loading/empty/error/conflict/connection-lost/reconnect не приводят к частичному commit.",
         "Player projection не содержит скрытых GM-данных или недопустимых executable-команд.",
         "Идемпотентный повтор не создаёт второго результата, броска, XP или расхода.",
-        "Назначение реализовано буквально: Состояние локальных реплик и время последнего подтверждения.",
+        "Назначение реализовано буквально: Проверяемые версии кампании, состояние реальных реплик и время последнего подтверждения при наличии записи.",
         "Все перечисленные requiredFields валидируются до первой записи; неперечисленный OperationID недоступен."
       ],
       "qaScenarioIds": [
-        "QA-FORM-CMP-010"
+        "QA-FORM-CMP-010",
+        "QA-CHECKPOINT-TIME",
+        "QA-CHECKPOINT-PREFIX",
+        "QA-CHECKPOINT-REPLICA"
       ],
       "supersedes": []
     },
@@ -57563,7 +57717,8 @@
       "guardStates": [
         "stateRevision и projectionRevision актуальны",
         "нет конфликтующей незавершённой операции",
-        "подтверждён единственный активный master authority"
+        "Для действующей кампании подтверждён единственный активный master authority. Для неизменяемого архива только подписанный вход из выбранного CMP-012 подтверждённого хранителя по ADR 0102.",
+        "VERIFIED_HISTORY требует проверенные источник, версию и границу чтения. Показать только разрешённые записи. При возврате проверить родителя, при потере контекста прекратить выдачу. Прежние переходы живых операций недоступны из истории."
       ],
       "dataSources": [
         "Symbiosis_V7_Executable_Rules_Registry_v1.7.xlsx",
@@ -57575,32 +57730,34 @@
         "contextId",
         "stateRevision",
         "projectionRevision",
-        "itemInstanceId",
-        "itemTypeId",
-        "quantity/profileVersion",
-        "effectInstanceId/EffectTypeID",
-        "source",
-        "duration/stackPolicy"
+        "campaignId",
+        "VERIFIED_HISTORY only: signed originFormId=CMP-008|CMP-010|CMP-012, version, selected revisions, acceptedReceiptFrontier, completeness, rows[] and selectedRowOrNull",
+        "Each verified row: family, scope, position or original key, command and receipt identities, versions and fingerprints, typed author/target and timestamp evidence by family, recorded field evidence",
+        "Item branch: itemInstanceId, itemTypeId, quantity/profileVersion",
+        "Effect branch: effectInstanceId/EffectTypeID, source, duration/stackPolicy"
       ],
       "components": [
         "Заголовок и текущий контекст",
         "Содержательная область: Аудит изменений персонажей, предметов, эффектов, времени и боя.",
         "Основной CTA",
         "Back/Cancel/Retry только на безопасной границе",
-        "Индикатор связи и ревизии"
+        "Индикатор связи и ревизии",
+        "Подтверждённые записи, сведения о полноте и возврат к проверенному источнику"
       ],
       "actions": {
         "visible": [
           "Вернуться к «Настройки кампании»",
           "Открыть «Операция применена»",
-          "Вернуться к «Мастерская операция: итог»"
+          "Вернуться к «Мастерская операция: итог»",
+          "Вернуться к выбранному снимку",
+          "Вернуться к выбранному архиву"
         ],
         "ctaAvailability": "CTA существует только при выполненных entry/guard conditions и актуальных revisions.",
         "allowed": [
           "Только операции, перечисленные в references.operationIds либо соответствующей journey.",
           "Идемпотентный повтор того же commandId с тем же payload возвращает прежний результат.",
           "Самостоятельные mutation OperationID отсутствуют; допустимы только перечисленные переходы, read-only проекция либо rule/system handler без свободной команды.",
-          "Разрешённые видимые действия/CTA именно этой формы: Вернуться к «Настройки кампании»; Открыть «Операция применена»; Вернуться к «Мастерская операция: итог»."
+          "Разрешённые видимые действия/CTA именно этой формы: Вернуться к «Настройки кампании»; Открыть «Операция применена»; Вернуться к «Мастерская операция: итог»; Вернуться к выбранному снимку; Вернуться к выбранному архиву."
         ],
         "prohibited": [
           "Mutation из неверной роли, чужого controllerSeat или устаревшей projectionRevision.",
@@ -57665,7 +57822,7 @@
           {
             "label": "Вернуться к «Настройки кампании»",
             "targetFormId": "CMP-008",
-            "guard": "safe boundary or completed child context",
+            "guard": "(safe boundary or completed child context) and VERIFIED_HISTORY with current signed CMP-008 parent, same settings context, campaign and verified version, current confirmed sole GM and no conflicting operation. Read only.",
             "kind": "subflow-return",
             "actionKey": "CMP-011::CTA::001",
             "availabilityInputs": [
@@ -57731,7 +57888,7 @@
           {
             "label": "Открыть «Операция применена»",
             "targetFormId": "GM-026",
-            "guard": "Read-only query by confirmed master authority.",
+            "guard": "Read-only. Live requires confirmed sole master authority and linked pending request/command context. VERIFIED_HISTORY requires current authorized CMP-011 parent, selected verified completed row, same campaign, version, exact command and receipt in verified prefix and no conflicting pending operation.",
             "kind": "subflow",
             "actionKey": "CMP-011::CTA::002",
             "availabilityInputs": [
@@ -57859,6 +58016,134 @@
               ],
               "playerProjection": "ABSENT"
             }
+          },
+          {
+            "label": "Вернуться к выбранному снимку",
+            "targetFormId": "CMP-010",
+            "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, VERIFIED_HISTORY, signed current parent CMP-010 and same version",
+            "kind": "normative",
+            "actionKey": "CMP-011::CTA::004",
+            "availabilityInputs": [
+              "actorId",
+              "effectiveController",
+              "controllerSeat",
+              "projectionRole",
+              "scene",
+              "phase",
+              "turnOrReactionWindow",
+              "stateRevision",
+              "projectionRevision",
+              "actorVisibilityRevision",
+              "HP/OE/effects/position/range",
+              "inventory/equipment/ammo/cooldowns",
+              "consent/masterPredicate state",
+              "game time/local context"
+            ],
+            "authoritativeSource": {
+              "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+              "ruleIds": [
+                "AQ2-005",
+                "AQ2-013",
+                "AQ2-019",
+                "AQ2-025",
+                "AQ2-033",
+                "AQA-029",
+                "CORE-190",
+                "CORE-234",
+                "SYM-055"
+              ],
+              "operationIds": [],
+              "workflowCommandIds": [],
+              "abilityIds": []
+            },
+            "recomputeTriggers": [
+              "action budget",
+              "HP/OE/effects/death or incapacity",
+              "position/range/visibility",
+              "inventory/equipment/ammo/cooldown",
+              "symbiont composition or learned nodes",
+              "turn/phase/reaction window",
+              "controller/seat/handoff",
+              "consent/masterPredicate response",
+              "game time/campaign state",
+              "stateRevision/projectionRevision"
+            ],
+            "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE",
+            "hiddenReasonDiagnostic": {
+              "audience": "GM_QA_ONLY",
+              "channel": "actionAvailabilityTrace",
+              "fields": [
+                "actionKey",
+                "failedPredicate",
+                "sourceRuleOrGuard",
+                "evaluatedRevision"
+              ],
+              "playerProjection": "ABSENT"
+            }
+          },
+          {
+            "label": "Вернуться к выбранному архиву",
+            "targetFormId": "CMP-012",
+            "guard": "projectionRole=GM, confirmed archive custodian after menu return, same verified selected immutable archive and authority revision, signed current context, no conflicting pending operation, outside Finish confirmation and frozen recovery, VERIFIED_HISTORY, signed current parent CMP-012 and same archive version",
+            "kind": "normative",
+            "actionKey": "CMP-011::CTA::005",
+            "availabilityInputs": [
+              "actorId",
+              "effectiveController",
+              "controllerSeat",
+              "projectionRole",
+              "scene",
+              "phase",
+              "turnOrReactionWindow",
+              "stateRevision",
+              "projectionRevision",
+              "actorVisibilityRevision",
+              "HP/OE/effects/position/range",
+              "inventory/equipment/ammo/cooldowns",
+              "consent/masterPredicate state",
+              "game time/local context"
+            ],
+            "authoritativeSource": {
+              "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+              "ruleIds": [
+                "AQ2-005",
+                "AQ2-013",
+                "AQ2-019",
+                "AQ2-025",
+                "AQ2-033",
+                "AQA-029",
+                "CORE-190",
+                "CORE-234",
+                "SYM-055"
+              ],
+              "operationIds": [],
+              "workflowCommandIds": [],
+              "abilityIds": []
+            },
+            "recomputeTriggers": [
+              "action budget",
+              "HP/OE/effects/death or incapacity",
+              "position/range/visibility",
+              "inventory/equipment/ammo/cooldown",
+              "symbiont composition or learned nodes",
+              "turn/phase/reaction window",
+              "controller/seat/handoff",
+              "consent/masterPredicate response",
+              "game time/campaign state",
+              "stateRevision/projectionRevision"
+            ],
+            "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE",
+            "hiddenReasonDiagnostic": {
+              "audience": "GM_QA_ONLY",
+              "channel": "actionAvailabilityTrace",
+              "fields": [
+                "actionKey",
+                "failedPredicate",
+                "sourceRuleOrGuard",
+                "evaluatedRevision"
+              ],
+              "playerProjection": "ABSENT"
+            }
           }
         ],
         "operationAvailability": [],
@@ -57874,13 +58159,14 @@
         "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
         "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
         "reconnecting": "Восстанавливаются server-authoritative seat, projection и pending command.",
-        "restored": "Показана серверная подтверждённая ревизия без повторного броска или расхода."
+        "restored": "Показана серверная подтверждённая ревизия без повторного броска или расхода.",
+        "VERIFIED_HISTORY": "Проверенная выборка и отдельный пустой результат в пределах доказанной границы. Явно отмечать неполноту старой версии."
       },
       "transitionsIn": [
         {
           "from": "CMP-008",
           "trigger": "J-CAMPAIGN-LIFECYCLE::OPERATE::open",
-          "guard": "Изменения только на safe boundary; default roll mode влияет лишь на будущие requests.",
+          "guard": "Изменения только на safe boundary; default roll mode влияет лишь на будущие requests. VERIFIED_HISTORY requires current confirmed sole GM, signed origin CMP-008, current campaign and revisions, verified current prefix and no conflicting operation. Read only, outside REPLICA_WAIT and NET-024.",
           "kind": "subflow"
         },
         {
@@ -57892,7 +58178,7 @@
         {
           "from": "CMP-010",
           "trigger": "J-CHECKPOINT-CONFLICT-AUDIT::AUDIT",
-          "guard": "Read-only query by confirmed master authority.",
+          "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, signed origin CMP-010, read-only VERIFIED_HISTORY within proven frontier",
           "kind": "journey"
         },
         {
@@ -57922,7 +58208,7 @@
         {
           "from": "GM-026",
           "trigger": "Открыть append-only аудит",
-          "guard": "audit entry exists",
+          "guard": "audit entry exists. VERIFIED_HISTORY requires current authorized CMP-011 parent and same verified selected row, return without acknowledgement. Live guards unchanged.",
           "kind": "normative"
         },
         {
@@ -57930,19 +58216,25 @@
           "trigger": "Открыть append-only аудит",
           "guard": "auditEntryId exists",
           "kind": "normative"
+        },
+        {
+          "from": "CMP-012",
+          "trigger": "Открыть журнал выбранного архива",
+          "guard": "projectionRole=GM, confirmed archive custodian after menu return, same verified selected immutable archive and authority revision, signed current context, no conflicting pending operation, outside Finish confirmation and frozen recovery, signed origin CMP-012, read-only VERIFIED_HISTORY within proven frontier",
+          "kind": "normative"
         }
       ],
       "transitionsOut": [
         {
           "to": "CMP-008",
           "trigger": "J-CAMPAIGN-LIFECYCLE::OPERATE::return",
-          "guard": "safe boundary or completed child context",
+          "guard": "(safe boundary or completed child context) and VERIFIED_HISTORY with current signed CMP-008 parent, same settings context, campaign and verified version, current confirmed sole GM and no conflicting operation. Read only.",
           "kind": "subflow-return"
         },
         {
           "to": "GM-026",
           "trigger": "J-CHECKPOINT-CONFLICT-AUDIT::AUDIT::open",
-          "guard": "Read-only query by confirmed master authority.",
+          "guard": "Read-only. Live requires confirmed sole master authority and linked pending request/command context. VERIFIED_HISTORY requires current authorized CMP-011 parent, selected verified completed row, same campaign, version, exact command and receipt in verified prefix and no conflicting pending operation.",
           "kind": "subflow"
         },
         {
@@ -57962,6 +58254,18 @@
           "trigger": "Compose internal RuleID trace inside audit row",
           "guard": "confirmed GM authority; selected append-only auditEntryId; underlayFormId=CMP-011; revealedForGmQa=true; component data absent from every player projection",
           "kind": "system-event"
+        },
+        {
+          "to": "CMP-010",
+          "trigger": "Вернуться к выбранному снимку",
+          "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, VERIFIED_HISTORY, signed current parent CMP-010 and same version",
+          "kind": "normative"
+        },
+        {
+          "to": "CMP-012",
+          "trigger": "Вернуться к выбранному архиву",
+          "guard": "projectionRole=GM, confirmed archive custodian after menu return, same verified selected immutable archive and authority revision, signed current context, no conflicting pending operation, outside Finish confirmation and frozen recovery, VERIFIED_HISTORY, signed current parent CMP-012 and same archive version",
+          "kind": "normative"
         }
       ],
       "references": {
@@ -58041,7 +58345,8 @@
         "Все перечисленные requiredFields валидируются до первой записи; неперечисленный OperationID недоступен."
       ],
       "qaScenarioIds": [
-        "QA-FORM-CMP-011"
+        "QA-FORM-CMP-011",
+        "QA-AUDIT-EMPTY"
       ],
       "supersedes": []
     },
@@ -58069,7 +58374,7 @@
       "guardStates": [
         "stateRevision и projectionRevision актуальны",
         "нет конфликтующей незавершённой операции",
-        "подтверждён единственный активный master authority"
+        "Для прежних операций подтверждён единственный активный master authority в установленном контексте. Вход в VERIFIED_HISTORY требует проверенного хранителя, сохранённой версии полномочий и выбранного после возврата в меню архива. Подтверждение Finish не даёт доступа."
       ],
       "dataSources": [
         "Symbiosis_V7_Executable_Rules_Registry_v1.7.xlsx",
@@ -58088,20 +58393,22 @@
         "Immutable archive list",
         "Read-only campaign summary",
         "Export campaign copy",
-        "Возврат в APP-011"
+        "Возврат в APP-011",
+        "Журнал выбранного неизменяемого архива"
       ],
       "actions": {
         "visible": [
           "Открыть архив read-only",
           "Экспортировать завершённую campaign copy",
-          "Вернуться в главное меню мастера"
+          "Вернуться в главное меню мастера",
+          "Открыть журнал выбранного архива"
         ],
         "ctaAvailability": "CTA существует только при выполненных entry/guard conditions и актуальных revisions.",
         "allowed": [
           "Только операции, перечисленные в references.operationIds либо соответствующей journey.",
           "Идемпотентный повтор того же commandId с тем же payload возвращает прежний результат.",
           "Самостоятельные mutation OperationID отсутствуют; допустимы только перечисленные переходы, read-only проекция либо rule/system handler без свободной команды.",
-          "Разрешённые видимые действия/CTA именно этой формы: Открыть архив read-only; Экспортировать завершённую campaign copy; Вернуться в главное меню мастера."
+          "Разрешённые видимые действия/CTA именно этой формы: Открыть архив read-only; Экспортировать завершённую campaign copy; Вернуться в главное меню мастера; Открыть журнал выбранного архива."
         ],
         "prohibited": [
           "Mutation из неверной роли, чужого controllerSeat или устаревшей projectionRevision.",
@@ -58312,6 +58619,60 @@
               ],
               "playerProjection": "ABSENT"
             }
+          },
+          {
+            "label": "Открыть журнал выбранного архива",
+            "targetFormId": "CMP-011",
+            "guard": "projectionRole=GM, confirmed archive custodian after menu return, same verified selected immutable archive and authority revision, signed current context, no conflicting pending operation, outside Finish confirmation and frozen recovery, signed origin CMP-012, read-only VERIFIED_HISTORY within proven frontier",
+            "kind": "normative",
+            "actionKey": "CMP-012::CTA::004",
+            "availabilityInputs": [
+              "actorId",
+              "effectiveController",
+              "controllerSeat",
+              "projectionRole",
+              "scene",
+              "phase",
+              "turnOrReactionWindow",
+              "stateRevision",
+              "projectionRevision",
+              "actorVisibilityRevision",
+              "HP/OE/effects/position/range",
+              "inventory/equipment/ammo/cooldowns",
+              "consent/masterPredicate state",
+              "game time/local context"
+            ],
+            "authoritativeSource": {
+              "service": "SERVER_ROUTE_AND_GUARD_EVALUATOR",
+              "ruleIds": [],
+              "operationIds": [],
+              "workflowCommandIds": [],
+              "abilityIds": []
+            },
+            "recomputeTriggers": [
+              "action budget",
+              "HP/OE/effects/death or incapacity",
+              "position/range/visibility",
+              "inventory/equipment/ammo/cooldown",
+              "symbiont composition or learned nodes",
+              "turn/phase/reaction window",
+              "controller/seat/handoff",
+              "consent/masterPredicate response",
+              "game time/campaign state",
+              "stateRevision/projectionRevision"
+            ],
+            "whenGuardFalse": "OMIT_FROM_PLAYER_OR_EFFECTIVE_CONTROLLER_PAYLOAD_DOM_A11Y_HOTKEY_CACHE",
+            "hiddenReasonDiagnostic": {
+              "audience": "GM_QA_ONLY",
+              "channel": "actionAvailabilityTrace",
+              "fields": [
+                "actionKey",
+                "failedPredicate",
+                "sourceRuleOrGuard",
+                "evaluatedRevision"
+              ],
+              "playerProjection": "ABSENT"
+            }
           }
         ],
         "operationAvailability": [],
@@ -58327,7 +58688,8 @@
         "conflict": "Конфликт revision либо повторное использование ID с другим payload отклонены до расхода.",
         "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
         "reconnecting": "Восстанавливаются server-authoritative seat, projection и pending command.",
-        "restored": "Показана серверная подтверждённая ревизия без повторного броска или расхода."
+        "restored": "Показана серверная подтверждённая ревизия без повторного броска или расхода.",
+        "VERIFIED_HISTORY": "Возврат к той же неизменяемой версии архива после проверки хранителя и контекста без возобновления кампании."
       },
       "transitionsIn": [
         {
@@ -58377,6 +58739,12 @@
           "trigger": "Открыть архив read-only",
           "guard": "archive selected",
           "kind": "read-only-command"
+        },
+        {
+          "from": "CMP-011",
+          "trigger": "Вернуться к выбранному архиву",
+          "guard": "projectionRole=GM, confirmed archive custodian after menu return, same verified selected immutable archive and authority revision, signed current context, no conflicting pending operation, outside Finish confirmation and frozen recovery, VERIFIED_HISTORY, signed current parent CMP-012 and same archive version",
+          "kind": "normative"
         }
       ],
       "transitionsOut": [
@@ -58397,6 +58765,12 @@
           "trigger": "Открыть архив read-only",
           "guard": "archive selected",
           "kind": "read-only-command"
+        },
+        {
+          "to": "CMP-011",
+          "trigger": "Открыть журнал выбранного архива",
+          "guard": "projectionRole=GM, confirmed archive custodian after menu return, same verified selected immutable archive and authority revision, signed current context, no conflicting pending operation, outside Finish confirmation and frozen recovery, signed origin CMP-012, read-only VERIFIED_HISTORY within proven frontier",
+          "kind": "normative"
         }
       ],
       "references": {
@@ -58457,7 +58831,8 @@
       ],
       "qaScenarioIds": [
         "QA-FORM-CMP-012",
-        "QA-CHANGE-CMP-012"
+        "QA-CHANGE-CMP-012",
+        "QA-AUDIT-ARCHIVE"
       ],
       "supersedes": []
     },
@@ -152842,8 +153217,8 @@
       "guardStates": [
         "stateRevision и projectionRevision актуальны",
         "нет конфликтующей незавершённой операции",
-        "подтверждён единственный активный master authority",
-        "существует связанный pending request/command context"
+        "Живая операция требует единственный активный master authority и связанный pending request/command context. Все прежние требования действуют.",
+        "Только VERIFIED_HISTORY из CMP-011 заменяет pending на подтверждённый контекст завершённой команды. Проверить права мастера или хранителя выбранного архива, родителя, строку, версию, префикс, команду и квитанцию. Из истории разрешён только GM-026::CTA::005."
       ],
       "dataSources": [
         "Symbiosis_V7_Executable_Rules_Registry_v1.7.xlsx",
@@ -152853,23 +153228,17 @@
         "Symbiosis_V7_Windows_UI_Screen_Atlas_v1.1.pdf"
       ],
       "requiredFields": [
-        "operationId/awardId",
-        "status=COMMITTED",
-        "author",
-        "target",
-        "before",
-        "after",
-        "baseXP/multiplier/finalXP when applicable",
-        "reason",
-        "timestamp",
-        "stateRevision"
+        "Live only: operationId/awardId, status=COMMITTED, author, target, before, after, baseXP/multiplier/finalXP when applicable, reason, timestamp, stateRevision",
+        "VERIFIED_HISTORY only: contextId, stateRevision, projectionRevision, campaignId, signed CMP-011 parent and selected verified row with command and receipt evidence, status=COMMITTED for the recorded action distinct from its decision",
+        "Historical fields by family: author, target, timestamp, before, after, reason, source with RECORDED|ABSENT|NOT_APPLICABLE as defined by checkpointAudit.fields",
+        "Applicable item, effect and GM_DIRECT award fields retain their original requirements"
       ],
       "components": [
         "Статус COMMITTED",
         "Before/after и параметры операции",
         "Причина/автор/время",
         "Append-only audit link",
-        "CTA «Закрыть квитанцию»"
+        "CTA «Закрыть квитанцию» только в исходной ветви. Для истории возврат в тот же журнал."
       ],
       "actions": {
         "visible": [
@@ -153180,7 +153549,7 @@
           {
             "label": "Открыть append-only аудит",
             "targetFormId": "CMP-011",
-            "guard": "audit entry exists",
+            "guard": "audit entry exists. VERIFIED_HISTORY requires current authorized CMP-011 parent and same verified selected row, return without acknowledgement. Live guards unchanged.",
             "kind": "normative",
             "actionKey": "GM-026::CTA::005",
             "availabilityInputs": [
@@ -153252,8 +153621,9 @@
         "connectionLost": "Новые mutation-команды блокированы; доступен безопасный просмотр последней подтверждённой проекции.",
         "reconnecting": "Восстанавливаются server-authoritative seat, projection и pending command.",
         "restored": "Показана серверная подтверждённая ревизия без повторного броска или расхода.",
-        "closed": "Нет связанного pending request.",
-        "open": "Контекст и владелец ввода зафиксированы."
+        "closed": "В живой ветви нет связанного pending request/command context. В VERIFIED_HISTORY выполнен возврат либо утрачена проверенная выборка.",
+        "open": "Живая операция требует исходный pending-контекст и владельца ввода. VERIFIED_HISTORY требует подтверждённую строку открытого журнала и завершённую команду.",
+        "VERIFIED_HISTORY": "Только чтение завершённой команды с возвратом в ту же строку. Рядом с COMMITTED показывается фактический результат, включая отказ. Никаких новых подтверждений."
       },
       "transitionsIn": [
         {
@@ -153271,7 +153641,7 @@
         {
           "from": "CMP-011",
           "trigger": "J-CHECKPOINT-CONFLICT-AUDIT::AUDIT::open",
-          "guard": "Read-only query by confirmed master authority.",
+          "guard": "Read-only. Live requires confirmed sole master authority and linked pending request/command context. VERIFIED_HISTORY requires current authorized CMP-011 parent, selected verified completed row, same campaign, version, exact command and receipt in verified prefix and no conflicting pending operation.",
           "kind": "subflow"
         },
         {
@@ -153387,7 +153757,7 @@
         {
           "to": "CMP-011",
           "trigger": "Открыть append-only аудит",
-          "guard": "audit entry exists",
+          "guard": "audit entry exists. VERIFIED_HISTORY requires current authorized CMP-011 parent and same verified selected row, return without acknowledgement. Live guards unchanged.",
           "kind": "normative"
         }
       ],
@@ -153468,7 +153838,9 @@
       ],
       "qaScenarioIds": [
         "QA-FORM-GM-026",
-        "QA-CHANGE-GM-026"
+        "QA-CHANGE-GM-026",
+        "QA-AUDIT-DETAIL",
+        "QA-AUDIT-LIVE"
       ],
       "supersedes": []
     },
@@ -224437,14 +224809,14 @@
       "from": "CMP-008",
       "to": "CMP-011",
       "trigger": "J-CAMPAIGN-LIFECYCLE::OPERATE::open",
-      "guard": "Изменения только на safe boundary; default roll mode влияет лишь на будущие requests.",
+      "guard": "Изменения только на safe boundary; default roll mode влияет лишь на будущие requests. VERIFIED_HISTORY requires current confirmed sole GM, signed origin CMP-008, current campaign and revisions, verified current prefix and no conflicting operation. Read only, outside REPLICA_WAIT and NET-024.",
       "kind": "subflow"
     },
     {
       "from": "CMP-011",
       "to": "CMP-008",
       "trigger": "J-CAMPAIGN-LIFECYCLE::OPERATE::return",
-      "guard": "safe boundary or completed child context",
+      "guard": "(safe boundary or completed child context) and VERIFIED_HISTORY with current signed CMP-008 parent, same settings context, campaign and verified version, current confirmed sole GM and no conflicting operation. Read only.",
       "kind": "subflow-return"
     },
     {
@@ -226698,7 +227070,7 @@
       "from": "NET-010",
       "to": "CMP-010",
       "trigger": "J-RECONNECT::RECONCILE::open",
-      "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; Server is normative; local unconfirmed command reconciled by commandId.",
+      "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; Server is normative; local unconfirmed command reconciled by commandId. REPLICA_WAIT permits only limited diagnostics for a confirmed current sole GM with a verified server snapshot, without resume.",
       "kind": "subflow"
     },
     {
@@ -226894,14 +227266,14 @@
       "from": "CMP-010",
       "to": "CMP-011",
       "trigger": "J-CHECKPOINT-CONFLICT-AUDIT::AUDIT",
-      "guard": "Read-only query by confirmed master authority.",
+      "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, signed origin CMP-010, read-only VERIFIED_HISTORY within proven frontier",
       "kind": "journey"
     },
     {
       "from": "CMP-011",
       "to": "GM-026",
       "trigger": "J-CHECKPOINT-CONFLICT-AUDIT::AUDIT::open",
-      "guard": "Read-only query by confirmed master authority.",
+      "guard": "Read-only. Live requires confirmed sole master authority and linked pending request/command context. VERIFIED_HISTORY requires current authorized CMP-011 parent, selected verified completed row, same campaign, version, exact command and receipt in verified prefix and no conflicting pending operation.",
       "kind": "subflow"
     },
     {
@@ -230842,7 +231214,7 @@
       "from": "GM-026",
       "to": "CMP-011",
       "trigger": "Открыть append-only аудит",
-      "guard": "audit entry exists",
+      "guard": "audit entry exists. VERIFIED_HISTORY requires current authorized CMP-011 parent and same verified selected row, return without acknowledgement. Live guards unchanged.",
       "kind": "normative"
     },
     {
@@ -232767,7 +233139,7 @@
       "from": "NET-010",
       "to": "CMP-010",
       "trigger": "Открыть «Снимки и синхронизация кампании»",
-      "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; activeRole=GM; confirmed sole master authority; server snapshot loaded; otherwise this diagnostic CTA and GM snapshot data are absent from player payload/DOM/a11y/cache",
+      "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; activeRole=GM; confirmed sole master authority; server snapshot loaded; otherwise this diagnostic CTA and GM snapshot data are absent from player payload/DOM/a11y/cache REPLICA_WAIT permits only limited diagnostics for a confirmed current sole GM with a verified server snapshot, without resume.",
       "kind": "normative"
     },
     {
@@ -236535,6 +236907,34 @@
       "trigger": "Dispatch verified imported-owner handoff to NET-007",
       "guard": "IMPORTED_OWNER_CLAIM. ACTIVATE_TARGET с resumeFormId(server-authoritative)=NET-007 по свежей квитанции ACK для точного deliveryId и подписанной цели. Только адресату CLAIM с подтверждённым отказом.",
       "kind": "system-event"
+    },
+    {
+      "from": "CMP-010",
+      "to": "CMP-010",
+      "trigger": "Выбрать версию снимка",
+      "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, select existing version only, no write",
+      "kind": "read-only-command"
+    },
+    {
+      "from": "CMP-011",
+      "to": "CMP-010",
+      "trigger": "Вернуться к выбранному снимку",
+      "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, VERIFIED_HISTORY, signed current parent CMP-010 and same version",
+      "kind": "normative"
+    },
+    {
+      "from": "CMP-011",
+      "to": "CMP-012",
+      "trigger": "Вернуться к выбранному архиву",
+      "guard": "projectionRole=GM, confirmed archive custodian after menu return, same verified selected immutable archive and authority revision, signed current context, no conflicting pending operation, outside Finish confirmation and frozen recovery, VERIFIED_HISTORY, signed current parent CMP-012 and same archive version",
+      "kind": "normative"
+    },
+    {
+      "from": "CMP-012",
+      "to": "CMP-011",
+      "trigger": "Открыть журнал выбранного архива",
+      "guard": "projectionRole=GM, confirmed archive custodian after menu return, same verified selected immutable archive and authority revision, signed current context, no conflicting pending operation, outside Finish confirmation and frozen recovery, signed origin CMP-012, read-only VERIFIED_HISTORY within proven frontier",
+      "kind": "normative"
     }
   ],
   "qaScenarios": [
@@ -237039,7 +237439,7 @@
     {
       "qaId": "QA-FORM-NET-010",
       "scope": "NET-010",
-      "scenario": "Проверить буквальное назначение NET-010: Сверить локально неподтверждённые commandId с нормативным server snapshot и получить подписанные resumeContext/resumeFormId; сервер всегда побеждает, а уже выданные receipts не исполняются повторно. Поля: serverSnapshotId, serverStateRevision, serverProjectionRevision, activeRole=PLAYER|GM, activeSeatOrGm, resumeContext=PEACE|COMBAT|LOCAL_HANDOFF, resumeFormId(server-authoritative), pendingCommandIdOrNull, pendingRequestIdOrNull, pendingCommandOwnerOrNull, combatPhaseOrNull, turnOrReactionWindowOrNull, observerVisibilityRevisionOrNull, controlLeaseIdOrNull, receiptIds[], reconciliationResult=SERVER_CONFIRMED|IDEMPOTENT_RECEIPT|LOCAL_UNCONFIRMED_REJECTED. CTA: .",
+      "scenario": "Проверить буквальное назначение NET-010: При обычной сверке проверить неподтверждённые commandId по нормативному server snapshot и получить подписанные resumeContext/resumeFormId без повторного исполнения. При REPLICA_WAIT остановиться до разрешения конфликта или подтверждения реплики. Поля: serverStateRevision, serverProjectionRevision, activeRole=PLAYER|GM, reconciliationResult=SERVER_CONFIRMED|IDEMPOTENT_RECEIPT|LOCAL_UNCONFIRMED_REJECTED|REPLICA_WAIT, Ordinary reconciliation only: serverSnapshotId, activeSeatOrGm, resumeContext=PEACE|COMBAT|LOCAL_HANDOFF, resumeFormId(server-authoritative), pendingCommandIdOrNull, pendingRequestIdOrNull, pendingCommandOwnerOrNull, combatPhaseOrNull, turnOrReactionWindowOrNull, observerVisibilityRevisionOrNull, controlLeaseIdOrNull, receiptIds[], REPLICA_WAIT only: neutral waiting state without resumeContext or resumeFormId. Diagnostic CTA requires confirmed current GM and verified serverSnapshotId. CTA: Открыть «Снимки и синхронизация кампании».",
       "expected": "Все form-specific поля/CTA/guards и loading/empty/validation/stale/connection/reconnect состояния совпадают с записью; mutation атомарна и идемпотентна."
     },
     {
@@ -237345,19 +237745,19 @@
     {
       "qaId": "QA-FORM-CMP-010",
       "scope": "CMP-010",
-      "scenario": "Проверить буквальное назначение CMP-010: Состояние локальных реплик и время последнего подтверждения. Поля: contextId, stateRevision, projectionRevision, campaignTimestamp, clockMode, dayPhase, campaignId, campaignStatus, checkpointViewContext=GM_AUTHORIZED|FROZEN_RECOVERY_READ_ONLY. CTA: Вернуться к «Настройки кампании», Вернуться к «Сверка состояния после переподключения», Открыть «Журнал мастерских операций», Вернуться к «Разблокировка полномочий нового мастера».",
+      "scenario": "Проверить буквальное назначение CMP-010: Проверяемые версии кампании, состояние реальных реплик и время последнего подтверждения при наличии записи. Поля: contextId, stateRevision, projectionRevision, campaignId, campaignStatus, checkpointViewContext=GM_AUTHORIZED|FROZEN_RECOVERY_READ_ONLY, signed entry and return context, Ordinary only: timeState=UNSET|INITIAL_TIME|STARTED, campaignTimestamp and dayPhase iff INITIAL_TIME or STARTED, clockMode iff STARTED, Ordinary only: versions[] with completeness, verified version and checkpoint hashes where proven, and selectedVersionOrNull within authorized scope, Ordinary only: replicas[] with CONFIRMED|STALE_PREFIX|UNVERIFIED|DIVERGENT and recorded acknowledgementOrNull, verified replica hashes and freshness only where proven, NET-024 evidence or REPLICA_WAIT only: permitted diagnostics and exact return, no ordinary view fields. CTA: Вернуться к «Настройки кампании», Вернуться к «Сверка состояния после переподключения», Открыть «Журнал мастерских операций», Вернуться к «Разблокировка полномочий нового мастера», Выбрать версию снимка.",
       "expected": "Все form-specific поля/CTA/guards и loading/empty/validation/stale/connection/reconnect состояния совпадают с записью; mutation атомарна и идемпотентна."
     },
     {
       "qaId": "QA-FORM-CMP-011",
       "scope": "CMP-011",
-      "scenario": "Проверить буквальное назначение CMP-011: Аудит изменений персонажей, предметов, эффектов, времени и боя. Поля: contextId, stateRevision, projectionRevision, itemInstanceId, itemTypeId, quantity/profileVersion, effectInstanceId/EffectTypeID, source, duration/stackPolicy. CTA: Вернуться к «Настройки кампании», Открыть «Операция применена», Вернуться к «Мастерская операция: итог».",
+      "scenario": "Проверить буквальное назначение CMP-011: Аудит изменений персонажей, предметов, эффектов, времени и боя. Поля: contextId, stateRevision, projectionRevision, campaignId, VERIFIED_HISTORY only: signed originFormId=CMP-008|CMP-010|CMP-012, version, selected revisions, acceptedReceiptFrontier, completeness, rows[] and selectedRowOrNull, Each verified row: family, scope, position or original key, command and receipt identities, versions and fingerprints, typed author/target and timestamp evidence by family, recorded field evidence, Item branch: itemInstanceId, itemTypeId, quantity/profileVersion, Effect branch: effectInstanceId/EffectTypeID, source, duration/stackPolicy. CTA: Вернуться к «Настройки кампании», Открыть «Операция применена», Вернуться к «Мастерская операция: итог», Вернуться к выбранному снимку, Вернуться к выбранному архиву.",
       "expected": "Все form-specific поля/CTA/guards и loading/empty/validation/stale/connection/reconnect состояния совпадают с записью; mutation атомарна и идемпотентна."
     },
     {
       "qaId": "QA-FORM-CMP-012",
       "scope": "CMP-012",
-      "scenario": "Проверить буквальное назначение CMP-012: Закрытые кампании и их просмотр без запуска сервера. Поля: archiveId, campaignId, completedAt, finalCheckpointHash, readOnly=true. CTA: Открыть архив read-only, Экспортировать завершённую campaign copy, Вернуться в главное меню мастера.",
+      "scenario": "Проверить буквальное назначение CMP-012: Закрытые кампании и их просмотр без запуска сервера. Поля: archiveId, campaignId, completedAt, finalCheckpointHash, readOnly=true. CTA: Открыть архив read-only, Экспортировать завершённую campaign copy, Вернуться в главное меню мастера, Открыть журнал выбранного архива.",
       "expected": "Все form-specific поля/CTA/guards и loading/empty/validation/stale/connection/reconnect состояния совпадают с записью; mutation атомарна и идемпотентна."
     },
     {
@@ -239337,7 +239737,7 @@
     {
       "qaId": "QA-FORM-GM-026",
       "scope": "GM-026",
-      "scenario": "Проверить буквальное назначение GM-026: Read-only квитанция уже подтверждённой мастерской операции; для GM_DIRECT показывает awardId, baseXP, multiplier, finalXP, reason и append-only audit без Confirm, Cancel, rollback или compensation. Поля: operationId/awardId, status=COMMITTED, author, target, before, after, baseXP/multiplier/finalXP when applicable, reason, timestamp, stateRevision. CTA: Закрыть квитанцию, Открыть append-only аудит.",
+      "scenario": "Проверить буквальное назначение GM-026: Read-only квитанция уже подтверждённой мастерской операции; для GM_DIRECT показывает awardId, baseXP, multiplier, finalXP, reason и append-only audit без Confirm, Cancel, rollback или compensation. Поля: Live only: operationId/awardId, status=COMMITTED, author, target, before, after, baseXP/multiplier/finalXP when applicable, reason, timestamp, stateRevision, VERIFIED_HISTORY only: contextId, stateRevision, projectionRevision, campaignId, signed CMP-011 parent and selected verified row with command and receipt evidence, status=COMMITTED for the recorded action distinct from its decision, Historical fields by family: author, target, timestamp, before, after, reason, source with RECORDED|ABSENT|NOT_APPLICABLE as defined by checkpointAudit.fields, Applicable item, effect and GM_DIRECT award fields retain their original requirements. CTA: Закрыть квитанцию, Открыть append-only аудит.",
       "expected": "Все form-specific поля/CTA/guards и loading/empty/validation/stale/connection/reconnect состояния совпадают с записью; mutation атомарна и идемпотентна."
     },
     {
@@ -240909,8 +241309,8 @@
     {
       "qaId": "QA-REQ-008",
       "scope": "REQ-008",
-      "scenario": "Требование «Пауза, checkpoint, состав, завершение и immutable archive». Preconditions: Роль и authority соответствуют gm.; Загружены current server/local stateRevision, projectionRevision и все guards перечисленных форм.; Player/effective-controller projection содержит только CTA, для которых per-action guard=true. Happy: Выполнить J-CAMPAIGN-LIFECYCLE через формы CMP-008, CMP-010, CMP-011, CMP-012, CMP-013, CMP-016; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-CAMPAIGN-FINISH, UI-CMD-CAMPAIGN-PAUSE-SET; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Проверить сохранение настроек CMP-008 и отдельные действующий/следующий endpoint. Error/offline: Для CMP-008, CMP-010, CMP-011, CMP-012, CMP-013, CMP-016 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта.",
-      "expected": "Terminal states/deltas: {\"audit\": \"Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision.\", \"mutationBoundary\": \"Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.\", \"terminalStatesByForm\": {\"CMP-013\": [\"BLOCKED_PENDING_OPERATION\", \"PASSWORD_INVALID\", \"READY_TO_FINISH\", \"ARCHIVED\"], \"CMP-016\": [\"HOSTING\", \"PAUSE_BLOCKED\", \"PAUSED\", \"RESUMED\"]}} Reconnect assertions: Uncommitted local input may restore as draft but never as confirmed state.; Committed command restores by commandId with the same receipt/random result and no duplicate side effect.; Fresh server projection recomputes allowed CTA/targets and omits stale or forbidden actions from payload/DOM/a11y/hotkeys/cache.; Exact commandId/payload replay returns the original immutable receipt separately from the current projection. Foreign authority, stale revision, changed payload, invalid fields or conflicting pending operation causes zero writes. Settings revisions do not rewrite saved mode snapshots, roll results, admission sheets, campaign birth, old receipts or FINAL.; Owner decision #208, 2026-11-02: hostAddress, hostPort and networkInterface configure the NEXT campaign listener launch only. Saving never rebinds the current listener or disconnects peers. Display the actual active endpoint separately from the saved next endpoint; if no listener is running, show that explicit absence. The next launch validates/binds the saved endpoint with the same campaignId and host identity. Occupied port or unavailable address/interface refuses launch explicitly, without fallback, replacement campaign or authority. Existing character/controller/reconnect bindings survive.; NET-009 permits an explicit address/port input and manual reconnect to the previously pinned campaign host identity, including after a saved next-listener endpoint is activated. The existing reconcile action sends that intent; NET-010 opens only after identity/binding verification and authoritative reconciliation. A different host identity is refused before trusting its snapshot. This is neither OPEN/new TOFU nor admission: no new device binding, campaign copy, group or scene is created. Failed input/connect does not overwrite the last authenticated endpoint; pending commandId and old receipts remain reconcilable."
+      "scenario": "Требование «Пауза, checkpoint, состав, завершение и immutable archive». Preconditions: Роль и authority соответствуют gm.; Загружены current server/local stateRevision, projectionRevision и все guards перечисленных форм.; Player/effective-controller projection содержит только CTA, для которых per-action guard=true. Happy: Выполнить J-CAMPAIGN-LIFECYCLE через формы CMP-008, CMP-010, CMP-011, CMP-012, CMP-013, CMP-016; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-CAMPAIGN-FINISH, UI-CMD-CAMPAIGN-PAUSE-SET; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Проверить сохранение настроек CMP-008 и отдельные действующий/следующий endpoint. Из CMP-008 открыть историю текущей подтверждённой версии и вернуться к тем же настройкам. Из проверенного архива открыть журнал и вернуться в тот же архив. Error/offline: Для CMP-008, CMP-010, CMP-011, CMP-012, CMP-013, CMP-016 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. При чтении истории отклонить подмену, пропуск обязательного доказательства и переход по ID. Проверить отсутствие записи при возврате и reconnect.",
+      "expected": "Terminal states/deltas: {\"audit\": \"Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision. Reading existing VERIFIED_HISTORY never writes. Represent historically unrecorded or inapplicable fields explicitly under checkpointAudit.fields. Missing mandatory evidence fails closed.\", \"mutationBoundary\": \"Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.\", \"terminalStatesByForm\": {\"CMP-010\": [\"UNSET\", \"INITIAL_TIME\", \"STARTED\", \"REPLICA_WAIT\"], \"CMP-011\": [\"VERIFIED_HISTORY\"], \"CMP-012\": [\"VERIFIED_HISTORY\"], \"CMP-013\": [\"BLOCKED_PENDING_OPERATION\", \"PASSWORD_INVALID\", \"READY_TO_FINISH\", \"ARCHIVED\"], \"CMP-016\": [\"HOSTING\", \"PAUSE_BLOCKED\", \"PAUSED\", \"RESUMED\"]}} Reconnect assertions: Uncommitted local input may restore as draft but never as confirmed state.; Committed command restores by commandId with the same receipt/random result and no duplicate side effect.; Fresh server projection recomputes allowed CTA/targets and omits stale or forbidden actions from payload/DOM/a11y/hotkeys/cache.; Exact commandId/payload replay returns the original immutable receipt separately from the current projection. Foreign authority, stale revision, changed payload, invalid fields or conflicting pending operation causes zero writes. Settings revisions do not rewrite saved mode snapshots, roll results, admission sheets, campaign birth, old receipts or FINAL.; Owner decision #208, 2026-11-02: hostAddress, hostPort and networkInterface configure the NEXT campaign listener launch only. Saving never rebinds the current listener or disconnects peers. Display the actual active endpoint separately from the saved next endpoint; if no listener is running, show that explicit absence. The next launch validates/binds the saved endpoint with the same campaignId and host identity. Occupied port or unavailable address/interface refuses launch explicitly, without fallback, replacement campaign or authority. Existing character/controller/reconnect bindings survive.; NET-009 permits an explicit address/port input and manual reconnect to the previously pinned campaign host identity, including after a saved next-listener endpoint is activated. The existing reconcile action sends that intent; NET-010 opens only after identity/binding verification and authoritative reconciliation. A different host identity is refused before trusting its snapshot. This is neither OPEN/new TOFU nor admission: no new device binding, campaign copy, group or scene is created. Failed input/connect does not overwrite the last authenticated endpoint; pending commandId and old receipts remain reconcilable."
     },
     {
       "qaId": "QA-REQ-009",
@@ -241047,8 +241447,8 @@
     {
       "qaId": "QA-REQ-031",
       "scope": "REQ-031",
-      "scenario": "Требование «Waiting/connect/reconnect/connection-lost states». Preconditions: Роль и authority соответствуют player/gm.; Загружены current server/local stateRevision, projectionRevision и все guards перечисленных форм.; Player/effective-controller projection содержит только CTA, для которых per-action guard=true. Happy: Выполнить J-RECONNECT, J-JOIN-REVIEW через формы NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-CONNECTION-OPEN, UI-CMD-DEVICE-REQUEST-CANCEL, UI-CMD-DEVICE-REQUEST-SUBMIT; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Отдельная transfer-ветвь NET-009 использует UI-CMD-MASTER-TRANSFER-RECONNECT только после verified common transfer proof и явного подтверждения; обычный reconnect неизменён. Error/offline: Для NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. Verified complete checkpoint is compatible with every accepted receipt; conflicting or insufficient history, unresolved authority fencing or partition keeps the campaign frozen. Password knowledge alone never grants authority; no unilateral recovery, automatic merge or loss of committed history.",
-      "expected": "Terminal states/deltas: {\"terminalStatesByForm\":{\"NET-004\":[\"DRAFT_REQUEST\",\"SUBMITTED\"],\"NET-005\":[\"WAITING_GM\",\"READY_TO_CANCEL\",\"CANCELLED\",\"DECISION_WON_RACE\",\"IN_REVIEW\",\"REJECTED\"],\"NET-011\":[\"UNAVAILABLE\",\"RETRY_READY\",\"RETRYING\",\"EXITED_TO_LOCAL\"],\"NET-012\":[\"hidden\",\"visible\"],\"NET-013\":[\"hidden\",\"visible\"],\"NET-009\":[\"TRANSFER_PROOF_PENDING\",\"TRANSFER_RECONNECT_READY\",\"TRANSFER_PROOF_REFUSED\"]},\"mutationBoundary\":\"Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.\",\"audit\":\"Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision.\"} Reconnect assertions: Uncommitted local input may restore as draft but never as confirmed state.; Committed command restores by commandId with the same receipt/random result and no duplicate side effect.; Fresh server projection recomputes allowed CTA/targets and omits stale or forbidden actions from payload/DOM/a11y/hotkeys/cache.; Preliminary accept/reject and owner cancel serialize by requestRevision; exact replay keeps the original receipt while the current view may be newer; no duplicate request, campaign copy, seat or capacity reservation.; REJECTED safe-return changes only the local cursor; the owning historical request and immutable receipt survive return/reconnect, and a new submit requires a fresh explicit command.; CANCELLED requests and their immutable receipts remain in durable history but are excluded from the current requests[] queue. If a selected request becomes CANCELLED, the next authoritative queue snapshot clears selectedRequestIdOrNull to null; replay/reconnect does not restore the removed selection. REJECTED rows remain displayable under the closed row enum. This projection update does not delete or reset any request.; Transfer proof не создаёт admission/copies и не повторяет gameplay receipts; без него прежний pin неизменен. NET-008 открывает только frozen recovery evidence, не GM authority."
+      "scenario": "Требование «Waiting/connect/reconnect/connection-lost states». Preconditions: Роль и authority соответствуют player/gm.; Загружены current server/local stateRevision, projectionRevision и все guards перечисленных форм.; Player/effective-controller projection содержит только CTA, для которых per-action guard=true. Happy: Выполнить J-RECONNECT, J-JOIN-REVIEW через формы NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-CONNECTION-OPEN, UI-CMD-DEVICE-REQUEST-CANCEL, UI-CMD-DEVICE-REQUEST-SUBMIT; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Отдельная transfer-ветвь NET-009 использует UI-CMD-MASTER-TRANSFER-RECONNECT только после verified common transfer proof и явного подтверждения; обычный reconnect неизменён. Error/offline: Для NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. Verified complete checkpoint is compatible with every accepted receipt; conflicting or insufficient history, unresolved authority fencing or partition keeps the campaign frozen. Password knowledge alone never grants authority; no unilateral recovery, automatic merge or loss of committed history. Проверить REPLICA_WAIT, отсутствие resume и повторов, ограничение диагностики мастером и сохранение блокировки после перезапуска при расхождении.",
+      "expected": "Terminal states/deltas: {\"terminalStatesByForm\":{\"NET-004\":[\"DRAFT_REQUEST\",\"SUBMITTED\"],\"NET-005\":[\"WAITING_GM\",\"READY_TO_CANCEL\",\"CANCELLED\",\"DECISION_WON_RACE\",\"IN_REVIEW\",\"REJECTED\"],\"NET-011\":[\"UNAVAILABLE\",\"RETRY_READY\",\"RETRYING\",\"EXITED_TO_LOCAL\"],\"NET-012\":[\"hidden\",\"visible\"],\"NET-013\":[\"hidden\",\"visible\"],\"NET-009\":[\"TRANSFER_PROOF_PENDING\",\"TRANSFER_RECONNECT_READY\",\"TRANSFER_PROOF_REFUSED\"],\"NET-010\":[\"SERVER_CONFIRMED\",\"IDEMPOTENT_RECEIPT\",\"LOCAL_UNCONFIRMED_REJECTED\",\"REPLICA_WAIT\"]},\"mutationBoundary\":\"Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.\",\"audit\":\"Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision.\"} Reconnect assertions: Uncommitted local input may restore as draft but never as confirmed state.; Committed command restores by commandId with the same receipt/random result and no duplicate side effect.; Fresh server projection recomputes allowed CTA/targets and omits stale or forbidden actions from payload/DOM/a11y/hotkeys/cache.; Preliminary accept/reject and owner cancel serialize by requestRevision; exact replay keeps the original receipt while the current view may be newer; no duplicate request, campaign copy, seat or capacity reservation.; REJECTED safe-return changes only the local cursor; the owning historical request and immutable receipt survive return/reconnect, and a new submit requires a fresh explicit command.; CANCELLED requests and their immutable receipts remain in durable history but are excluded from the current requests[] queue. If a selected request becomes CANCELLED, the next authoritative queue snapshot clears selectedRequestIdOrNull to null; replay/reconnect does not restore the removed selection. REJECTED rows remain displayable under the closed row enum. This projection update does not delete or reset any request.; Transfer proof не создаёт admission/copies и не повторяет gameplay receipts; без него прежний pin неизменен. NET-008 открывает только frozen recovery evidence, не GM authority."
     },
     {
       "qaId": "QA-REQ-032",
@@ -241197,8 +241597,8 @@
     {
       "qaId": "QA-REQ-056",
       "scope": "REQ-056",
-      "scenario": "Требование «Самостоятельная обязательная ветвь: Checkpoint, replica reconciliation и журнал мастерских операций». Preconditions: Роль и authority соответствуют gm.; Загружены current server/local stateRevision, projectionRevision и все guards перечисленных форм.; Player/effective-controller projection содержит только CTA, для которых per-action guard=true. Happy: Выполнить J-CHECKPOINT-CONFLICT-AUDIT через формы CMP-010, CMP-011, GM-026; использовать только primaryActions каждой actionSteps-записи и команды none; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Error/offline: Для CMP-010, CMP-011, GM-026 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта.",
-      "expected": "Terminal states/deltas: {\"audit\": \"Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision.\", \"mutationBoundary\": \"Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.\", \"terminalStatesByForm\": {}} Reconnect assertions: Uncommitted local input may restore as draft but never as confirmed state.; Committed command restores by commandId with the same receipt/random result and no duplicate side effect.; Fresh server projection recomputes allowed CTA/targets and omits stale or forbidden actions from payload/DOM/a11y/hotkeys/cache."
+      "scenario": "Требование «Самостоятельная обязательная ветвь: Checkpoint, replica reconciliation и журнал мастерских операций». Preconditions: Роль и authority соответствуют gm.; Загружены current server/local stateRevision, projectionRevision и все guards перечисленных форм.; Player/effective-controller projection содержит только CTA, для которых per-action guard=true. Happy: Выполнить J-CHECKPOINT-CONFLICT-AUDIT через формы CMP-010, CMP-011, GM-026; использовать только primaryActions каждой actionSteps-записи и команды none; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Выбрать версию, просмотреть её журнал и завершённую команду, вернуться к той же строке и снимку без записи. Error/offline: Для CMP-010, CMP-011, GM-026 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. При чтении истории отклонить подмену, пропуск обязательного доказательства и переход по ID. Проверить отсутствие записи при возврате и reconnect.",
+      "expected": "Terminal states/deltas: {\"audit\": \"Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision. Reading existing VERIFIED_HISTORY never writes. Represent historically unrecorded or inapplicable fields explicitly under checkpointAudit.fields. Missing mandatory evidence fails closed.\", \"mutationBoundary\": \"Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.\", \"terminalStatesByForm\": {\"CMP-010\": [\"UNSET\", \"INITIAL_TIME\", \"STARTED\", \"REPLICA_WAIT\"], \"CMP-011\": [\"VERIFIED_HISTORY\"], \"GM-026\": [\"VERIFIED_HISTORY\"]}} Reconnect assertions: Uncommitted local input may restore as draft but never as confirmed state.; Committed command restores by commandId with the same receipt/random result and no duplicate side effect.; Fresh server projection recomputes allowed CTA/targets and omits stale or forbidden actions from payload/DOM/a11y/hotkeys/cache."
     },
     {
       "qaId": "QA-REQ-057",
@@ -251429,6 +251829,54 @@
       "scope": "J-GM-IMPORT-ADMISSION",
       "scenario": "Проверить архив без доверенного хранителя, затем с подтверждённым checkpoint и историей реального экспорта. Подменить квитанцию или удалить изменение.",
       "expected": "До подтверждения только ожидание. Для проверенной копии полный удалённый и локальный допуск сохраняет оригинал. Заглушка истории не проходит."
+    },
+    {
+      "qaId": "QA-CHECKPOINT-TIME",
+      "scope": "CMP-010",
+      "scenario": "Проверить создание без времени, задание начальной минуты и паузу после Start. Повторно выбрать прежнюю версию. Войти из NET-024 в NORMAL_TRANSFER и при замороженном восстановлении.",
+      "expected": "UNSET не содержит времени. INITIAL_TIME содержит минуту и проверенную фазу без clockMode. STARTED сохраняет все три поля. Выбор не создаёт версию. Из NET-024 нет выбора и журнала, только ограниченная диагностика и возврат."
+    },
+    {
+      "qaId": "QA-CHECKPOINT-PREFIX",
+      "scope": "CMP-010",
+      "scenario": "Проверить две принятые квитанции при одной ревизии корня, затем разрыв цепочки, потерю вложения и старую кампанию без первой полной границы.",
+      "expected": "Различимы обе версии и их собственные acceptedReceiptFrontier. Пробел исключает полноту и догонку. Чтение и reconnect ничего не дописывают."
+    },
+    {
+      "qaId": "QA-CHECKPOINT-REPLICA",
+      "scope": "CMP-010",
+      "scenario": "Сверить точное подтверждение второй установки, совместимый префикс, потерю подтверждения и чужую кампанию.",
+      "expected": "Только STALE_PREFIX допускает догонку от единственного хоста. CONFIRMED требует проверки сохранённых байтов и адресной квитанции. UNVERIFIED не даёт разрешения. DIVERGENT блокирует запись."
+    },
+    {
+      "qaId": "QA-CHECKPOINT-FREEZE",
+      "scope": "NET-010",
+      "scenario": "После разрыва подменить механику или префикс квитанций. Перезапустить оба узла, проверить игрока и мастера.",
+      "expected": "REPLICA_WAIT не возобновляет игру и не повторяет команды. Блокировка при доказанном расхождении сохраняется. Игроку видно только ожидание, текущему мастеру по проверенному снимку доступна ограниченная диагностика."
+    },
+    {
+      "qaId": "QA-AUDIT-EMPTY",
+      "scope": "CMP-011",
+      "scenario": "Из CMP-008 открыть пустой журнал, затем журнал с одним подтверждённым семейством без предметов. Проверить неполноту старой версии и отсутствие доказанной границы.",
+      "expected": "Подтверждённый пустой префикс даёт пустой журнал. Без доказанной границы журнал недоступен. При неполноте доступны только доказанные записи с явной отметкой и возвратом в исходные настройки. Обязательные поля иной ветви не синтезируются."
+    },
+    {
+      "qaId": "QA-AUDIT-DETAIL",
+      "scope": "GM-026",
+      "scenario": "Из проверенного журнала открыть квитанцию и вернуться. Заменить строку, команду, квитанцию, подписанный вход или родительскую версию.",
+      "expected": "VERIFIED_HISTORY показывает только исходные значения и различает ABSENT и NOT_APPLICABLE. Подмена, переход по ID и конфликт отклонены. Возврат через GM-026::CTA::005 не пишет подтверждение."
+    },
+    {
+      "qaId": "QA-AUDIT-LIVE",
+      "scope": "GM-026",
+      "scenario": "Проверить живую операцию GM_DIRECT без связанного pending-контекста, а затем с ним и полным набором полей награды.",
+      "expected": "Без контекста отказ. В исходной ветви обязательны awardId, baseXP, multiplier, finalXP и reason. Исторический режим не разрешает живые операции, откат или компенсацию."
+    },
+    {
+      "qaId": "QA-AUDIT-ARCHIVE",
+      "scope": "CMP-012",
+      "scenario": "Завершить кампанию, вернуться в меню и выбрать неизменяемый архив. Сравнить переход из подтверждения Finish, вход игрока, старую вкладку и вход хранителя.",
+      "expected": "Только подтверждённый хранитель выбранного архива открывает журнал и возвращается в тот же архив. Порт, полномочия, журнал и ревизии кампании не меняются."
     }
   ],
   "registryCoverage": {
@@ -284710,10 +285158,10 @@
     "forms": 376,
     "legacyFormsPreserved": 355,
     "newForms": 21,
-    "transitions": 1770,
+    "transitions": 1774,
     "journeys": 66,
     "requirements": 91,
-    "qaScenarios": 2482,
+    "qaScenarios": 2490,
     "activeRules": 699,
     "tombstoneRules": 40,
     "operations": 70,

@@ -288,14 +288,14 @@
   },
   {
     "from": "CMP-008",
-    "guard": "Изменения только на safe boundary; default roll mode влияет лишь на будущие requests.",
+    "guard": "Изменения только на safe boundary; default roll mode влияет лишь на будущие requests. VERIFIED_HISTORY requires current confirmed sole GM, signed origin CMP-008, current campaign and revisions, verified current prefix and no conflicting operation. Read only, outside REPLICA_WAIT and NET-024.",
     "kind": "subflow",
     "to": "CMP-011",
     "trigger": "J-CAMPAIGN-LIFECYCLE::OPERATE::open"
   },
   {
     "from": "CMP-011",
-    "guard": "safe boundary or completed child context",
+    "guard": "(safe boundary or completed child context) and VERIFIED_HISTORY with current signed CMP-008 parent, same settings context, campaign and verified version, current confirmed sole GM and no conflicting operation. Read only.",
     "kind": "subflow-return",
     "to": "CMP-008",
     "trigger": "J-CAMPAIGN-LIFECYCLE::OPERATE::return"
@@ -2549,7 +2549,7 @@
   },
   {
     "from": "NET-010",
-    "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; Server is normative; local unconfirmed command reconciled by commandId.",
+    "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; Server is normative; local unconfirmed command reconciled by commandId. REPLICA_WAIT permits only limited diagnostics for a confirmed current sole GM with a verified server snapshot, without resume.",
     "kind": "subflow",
     "to": "CMP-010",
     "trigger": "J-RECONNECT::RECONCILE::open"
@@ -2745,14 +2745,14 @@
   },
   {
     "from": "CMP-010",
-    "guard": "Read-only query by confirmed master authority.",
+    "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, signed origin CMP-010, read-only VERIFIED_HISTORY within proven frontier",
     "kind": "journey",
     "to": "CMP-011",
     "trigger": "J-CHECKPOINT-CONFLICT-AUDIT::AUDIT"
   },
   {
     "from": "CMP-011",
-    "guard": "Read-only query by confirmed master authority.",
+    "guard": "Read-only. Live requires confirmed sole master authority and linked pending request/command context. VERIFIED_HISTORY requires current authorized CMP-011 parent, selected verified completed row, same campaign, version, exact command and receipt in verified prefix and no conflicting pending operation.",
     "kind": "subflow",
     "to": "GM-026",
     "trigger": "J-CHECKPOINT-CONFLICT-AUDIT::AUDIT::open"
@@ -6693,7 +6693,7 @@
   },
   {
     "from": "GM-026",
-    "guard": "audit entry exists",
+    "guard": "audit entry exists. VERIFIED_HISTORY requires current authorized CMP-011 parent and same verified selected row, return without acknowledgement. Live guards unchanged.",
     "kind": "normative",
     "to": "CMP-011",
     "trigger": "Открыть append-only аудит"
@@ -8618,7 +8618,7 @@
   },
   {
     "from": "NET-010",
-    "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; activeRole=GM; confirmed sole master authority; server snapshot loaded; otherwise this diagnostic CTA and GM snapshot data are absent from player payload/DOM/a11y/cache",
+    "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; activeRole=GM; confirmed sole master authority; server snapshot loaded; otherwise this diagnostic CTA and GM snapshot data are absent from player payload/DOM/a11y/cache REPLICA_WAIT permits only limited diagnostics for a confirmed current sole GM with a verified server snapshot, without resume.",
     "kind": "normative",
     "to": "CMP-010",
     "trigger": "Открыть «Снимки и синхронизация кампании»"
@@ -12388,5 +12388,33 @@
     "kind": "system-event",
     "to": "NET-007",
     "trigger": "Dispatch verified imported-owner handoff to NET-007"
+  },
+  {
+    "from": "CMP-010",
+    "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, select existing version only, no write",
+    "kind": "read-only-command",
+    "to": "CMP-010",
+    "trigger": "Выбрать версию снимка"
+  },
+  {
+    "from": "CMP-011",
+    "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, VERIFIED_HISTORY, signed current parent CMP-010 and same version",
+    "kind": "normative",
+    "to": "CMP-010",
+    "trigger": "Вернуться к выбранному снимку"
+  },
+  {
+    "from": "CMP-011",
+    "guard": "projectionRole=GM, confirmed archive custodian after menu return, same verified selected immutable archive and authority revision, signed current context, no conflicting pending operation, outside Finish confirmation and frozen recovery, VERIFIED_HISTORY, signed current parent CMP-012 and same archive version",
+    "kind": "normative",
+    "to": "CMP-012",
+    "trigger": "Вернуться к выбранному архиву"
+  },
+  {
+    "from": "CMP-012",
+    "guard": "projectionRole=GM, confirmed archive custodian after menu return, same verified selected immutable archive and authority revision, signed current context, no conflicting pending operation, outside Finish confirmation and frozen recovery, signed origin CMP-012, read-only VERIFIED_HISTORY within proven frontier",
+    "kind": "normative",
+    "to": "CMP-011",
+    "trigger": "Открыть журнал выбранного архива"
   }
 ]

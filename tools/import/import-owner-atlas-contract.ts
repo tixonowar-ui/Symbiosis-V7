@@ -75,8 +75,11 @@ export function assertImportOwnerDeclaration(value: JsonValue | undefined): Json
 
 /** B21 fixes both sides of the address, the private replay evidence and the decision boundary.
  * Equality of two mirrors alone would permit the same incorrect grant in both. */
-export function assertAdr0099ImportOwner(root: JsonObject): void {
-  equal(root['atlasVersion'], '1.26', 'atlasVersion');
+export function assertAdr0099ImportOwner(
+  root: JsonObject,
+  expectedVersion: '1.26' | '1.27' = '1.27',
+): void {
+  equal(root['atlasVersion'], expectedVersion, 'atlasVersion');
   const contract = assertImportOwnerDeclaration(
     asObject(root['globalContracts'], WHERE, 'globalContracts')[GLOBAL],
   );
@@ -180,11 +183,16 @@ export function assertAdr0099ImportOwner(root: JsonObject): void {
 
 /** The approved text also contains auxiliary rows outside the global contract, including
  * both transition tables and the recovery scenarios. Preserve their exact delivered bytes. */
-export function assertAdr0099ImportOwnerMarkdown(md: string): void {
+export function assertAdr0099ImportOwnerMarkdown(
+  md: string,
+  expectedVersion: '1.26' | '1.27' = '1.27',
+): void {
   equal(
     createHash('sha256').update(md).digest('hex'),
-    '99febc08a30f9ff55c3c9cfffa9937a51a640b554edebfa59fadb84e4372d44b',
-    'Atlas 1.26 Markdown',
+    expectedVersion === '1.26'
+      ? '99febc08a30f9ff55c3c9cfffa9937a51a640b554edebfa59fadb84e4372d44b'
+      : '6c936b85667265c1a403b7577da4b63cf51551c731c969adc42fab87093a0df1',
+    'Atlas ' + expectedVersion + ' Markdown',
   );
 }
 

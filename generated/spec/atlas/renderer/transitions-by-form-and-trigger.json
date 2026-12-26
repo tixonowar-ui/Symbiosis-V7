@@ -2453,6 +2453,31 @@
       "trigger": "Продолжить передачу: [метка + идентификатор]"
     }
   },
+  "CMP-010": {
+    "Выбрать версию снимка": {
+      "from": "CMP-010",
+      "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, select existing version only, no write",
+      "kind": "read-only-command",
+      "to": "CMP-010",
+      "trigger": "Выбрать версию снимка"
+    }
+  },
+  "CMP-011": {
+    "Вернуться к выбранному архиву": {
+      "from": "CMP-011",
+      "guard": "projectionRole=GM, confirmed archive custodian after menu return, same verified selected immutable archive and authority revision, signed current context, no conflicting pending operation, outside Finish confirmation and frozen recovery, VERIFIED_HISTORY, signed current parent CMP-012 and same archive version",
+      "kind": "normative",
+      "to": "CMP-012",
+      "trigger": "Вернуться к выбранному архиву"
+    },
+    "Вернуться к выбранному снимку": {
+      "from": "CMP-011",
+      "guard": "projectionRole=GM, current confirmed sole master authority, GM_AUTHORIZED, signed current context and revisions, verified campaign version, no conflicting pending operation, outside REPLICA_WAIT and FROZEN_RECOVERY_READ_ONLY, signed entry is not from NET-024 including NORMAL_TRANSFER, VERIFIED_HISTORY, signed current parent CMP-010 and same version",
+      "kind": "normative",
+      "to": "CMP-010",
+      "trigger": "Вернуться к выбранному снимку"
+    }
+  },
   "CMP-012": {
     "Вернуться в главное меню мастера": {
       "from": "CMP-012",
@@ -2467,6 +2492,13 @@
       "kind": "read-only-command",
       "to": "CMP-012",
       "trigger": "Открыть архив read-only"
+    },
+    "Открыть журнал выбранного архива": {
+      "from": "CMP-012",
+      "guard": "projectionRole=GM, confirmed archive custodian after menu return, same verified selected immutable archive and authority revision, signed current context, no conflicting pending operation, outside Finish confirmation and frozen recovery, signed origin CMP-012, read-only VERIFIED_HISTORY within proven frontier",
+      "kind": "normative",
+      "to": "CMP-011",
+      "trigger": "Открыть журнал выбранного архива"
     },
     "Экспортировать завершённую campaign copy": {
       "from": "CMP-012",
@@ -3237,7 +3269,7 @@
     },
     "Открыть append-only аудит": {
       "from": "GM-026",
-      "guard": "audit entry exists",
+      "guard": "audit entry exists. VERIFIED_HISTORY requires current authorized CMP-011 parent and same verified selected row, return without acknowledgement. Live guards unchanged.",
       "kind": "normative",
       "to": "CMP-011",
       "trigger": "Открыть append-only аудит"
@@ -3846,6 +3878,15 @@
       "kind": "normative",
       "to": "NET-010",
       "trigger": "Получен snapshot"
+    }
+  },
+  "NET-010": {
+    "Открыть «Снимки и синхронизация кампании»": {
+      "from": "NET-010",
+      "guard": "otherwise CTA and target-only data are absent from payload, DOM, accessibility tree, hotkeys and client cache; projectionRole=GM; activeRole=GM; confirmed sole master authority; server snapshot loaded; otherwise this diagnostic CTA and GM snapshot data are absent from player payload/DOM/a11y/cache REPLICA_WAIT permits only limited diagnostics for a confirmed current sole GM with a verified server snapshot, without resume.",
+      "kind": "normative",
+      "to": "CMP-010",
+      "trigger": "Открыть «Снимки и синхронизация кампании»"
     }
   },
   "NET-011": {

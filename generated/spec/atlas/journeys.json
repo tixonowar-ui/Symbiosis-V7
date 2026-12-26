@@ -5036,7 +5036,8 @@
       "Refresh/closed tab uses same path.",
       "Host failover freezes campaign until single-master recovery.",
       "NET-009 permits an explicit address/port input and manual reconnect to the previously pinned campaign host identity, including after a saved next-listener endpoint is activated. The existing reconcile action sends that intent; NET-010 opens only after identity/binding verification and authoritative reconciliation. A different host identity is refused before trusting its snapshot. This is neither OPEN/new TOFU nor admission: no new device binding, campaign copy, group or scene is created. Failed input/connect does not overwrite the last authenticated endpoint; pending commandId and old receipts remain reconcilable.",
-      "Обычный reconnect сохраняет прежнюю pinned identity. После verified common transfer NET-009 отдельно предлагает explicit transfer reconnect; при недоступном old host NET-008 позволяет только frozen recovery через NET-026, без автоматического grant."
+      "Обычный reconnect сохраняет прежнюю pinned identity. После verified common transfer NET-009 отдельно предлагает explicit transfer reconnect; при недоступном old host NET-008 позволяет только frozen recovery через NET-026, без автоматического grant.",
+      "REPLICA_WAIT after verified binding does not resume a journey. Only the current confirmed sole GM with a verified server snapshot may inspect limited CMP-010 diagnostics."
     ],
     "coverageStatus": "COVERED",
     "errorOfflineReconnect": [
@@ -5098,7 +5099,7 @@
           "CMP-010"
         ],
         "guards": "Server is normative; local unconfirmed command reconciled by commandId.",
-        "result": "Conflict report or restored revision.",
+        "result": "Conflict report, REPLICA_WAIT without resume, or restored revision.",
         "state": "RECONCILE"
       },
       {
@@ -5109,7 +5110,7 @@
           "CMB-059",
           "PLY-029"
         ],
-        "guards": "Seat, observer visibility, timers, fixed initiative and pending command restored.",
+        "guards": "Seat, observer visibility, timers, fixed initiative and pending command restored. No REPLICA_WAIT and no gameplay before Start.",
         "result": "Original journey resumes.",
         "state": "RESTORED"
       }
@@ -5396,11 +5397,12 @@
   },
   {
     "alternatives": [
-      "Server snapshot wins over stale local replica; no auto-merge of divergent mechanics."
+      "Only a proven STALE_PREFIX may catch up from the authoritative server. No auto-merge of divergent mechanics. An authorized custodian can inspect immutable history from CMP-012 under REQ-008."
     ],
     "coverageStatus": "COVERED",
     "errorOfflineReconnect": [
-      "Conflict freezes unsafe mutation until explicit recovery; accepted receipts are never replayed."
+      "Conflict freezes unsafe mutation until explicit recovery; accepted receipts are never replayed.",
+      "No history route from REPLICA_WAIT or FROZEN_RECOVERY_READ_ONLY. Revalidate the exact selection or stop disclosure."
     ],
     "formIds": [
       "CMP-010",
@@ -5449,8 +5451,8 @@
         "formIds": [
           "CMP-010"
         ],
-        "guards": "Safe campaign boundary or configured checkpoint event.",
-        "result": "Versioned snapshot and replica hashes.",
+        "guards": "Safe authoritative write or configured receipt boundary. Reading an existing version is side-effect free.",
+        "result": "Versioned snapshot, exact acceptedReceiptFrontier and verified replica status.",
         "state": "CHECKPOINT"
       },
       {
@@ -5458,8 +5460,8 @@
           "CMP-011",
           "GM-026"
         ],
-        "guards": "Read-only query by confirmed master authority.",
-        "result": "Append-only operation receipts.",
+        "guards": "Current confirmed sole GM or authorized immutable archive custodian from CMP-012. Historical details require a verified completed row. All live guards remain mandatory.",
+        "result": "Read-only receipts or explicit empty result within proven history. Return to the signed parent.",
         "state": "AUDIT"
       }
     ],

@@ -221,7 +221,30 @@ describe('NET connection and CHR-027 literal source contracts', () => {
     expect(lookup('NET-005').requiredFields).toContain(
       'requestStatus=PENDING|IN_REVIEW|REJECTED|PROPOSED',
     );
-    expect(lookup('NET-010').requiredFields).toContain('resumeContext=PEACE|COMBAT|LOCAL_HANDOFF');
+    const reconciliation = lookup('NET-010').requiredFields;
+    expect(reconciliation).toContain(
+      'reconciliationResult=SERVER_CONFIRMED|IDEMPOTENT_RECEIPT|LOCAL_UNCONFIRMED_REJECTED|REPLICA_WAIT',
+    );
+    expect(reconciliation).toContainEqual(
+      expect.stringMatching(
+        /^Ordinary reconciliation only: .*resumeContext=PEACE\|COMBAT\|LOCAL_HANDOFF, resumeFormId\(server-authoritative\)/u,
+      ),
+    );
+    const wait =
+      'REPLICA_WAIT only: neutral waiting state without resumeContext or resumeFormId. Diagnostic CTA requires confirmed current GM and verified serverSnapshotId';
+    expect(reconciliation).toContain(wait);
+    const reconnect = forms['NET-010'] as SourceForm;
+    expect(() =>
+      assertNetConnectScreenContracts({
+        ...forms,
+        'NET-010': {
+          ...reconnect,
+          requiredFields: reconnect.requiredFields.map((field) =>
+            field === wait ? 'REPLICA_WAIT only: resumeFormId(server-authoritative)' : field,
+          ),
+        },
+      }),
+    ).toThrow('NET-010');
     expect(lookup('NET-012')).toMatchObject({ type: 'banner', route: '@banner/net-012' });
     expect(lookup('NET-012').requiredFields).toEqual([
       'contextId',
@@ -263,6 +286,9 @@ describe('NET connection and CHR-027 literal source contracts', () => {
       'no interrupted session/device binding/resumeContext',
     );
     expect(lookup('NET-010::CTA::001')[3]).toBe('CMP-010');
+    expect(lookup('NET-010::CTA::001')[5]).toContain(
+      'REPLICA_WAIT permits only limited diagnostics for a confirmed current sole GM with a verified server snapshot, without resume.',
+    );
     expect(lookup('NET-010::CTA::001')[5]).toContain(
       'projectionRole=GM; activeRole=GM; confirmed sole master authority',
     );

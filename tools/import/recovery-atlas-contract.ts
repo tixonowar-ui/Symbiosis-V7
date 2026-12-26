@@ -10,6 +10,7 @@ import { asArray, asObject, type JsonObject } from './lib/json.js';
 // Intersecting witnesses include the accepted initial life source clarification in ADR 0085.
 // Intersecting witnesses include the accepted formal Weaver source clarification in ADR 0086.
 // Intersecting witnesses include the accepted initial poison source clarification in ADR 0087.
+// ADR 0105 refines CMP-010 and its QA mirror. The NET-024 entry stays diagnostic only.
 const OBJECT_SEALS = [
   {
     target: 'forms',
@@ -39,7 +40,7 @@ const OBJECT_SEALS = [
     target: 'forms',
     key: 'id',
     id: 'CMP-010',
-    sha256: 'e720a863aee987eea1034b0a02a8120da97a6c42b227419c9cad88ef01bfb920',
+    sha256: 'e089f7b66946f818699ea220b303373e34e20b25ea79b49df606a3aa94f40394',
   },
   {
     target: 'forms',
@@ -57,7 +58,7 @@ const OBJECT_SEALS = [
     target: 'journeys',
     key: 'id',
     id: 'J-RECONNECT',
-    sha256: '49967269ebad7d06f85e28da6ad4b8f564c4831957f7120511c7738fb7f68883',
+    sha256: '787331cccdc6d39a8afb749dc9da00257c19e85efdd9ffc76044fda8b8eb57d3',
   },
   {
     target: 'journeys',
@@ -75,13 +76,13 @@ const OBJECT_SEALS = [
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-031',
-    sha256: 'f57dcba83779ea68261cbcb3b19891909d2857c538fb00f08105bb726ed1fb95',
+    sha256: '8d4603364fd8310cc1d0ce25284c4fcb41304378939edf82cb0fb256308275d8',
   },
   {
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-050',
-    sha256: 'd006033582d37e8569017da6b17556425d5904b72af3e79e04cff4d423c88784',
+    sha256: '3afa19a07995c17540c03d0a89025a9ff1ca83d331a53840fa4c735c09e0a2fa',
   },
   {
     target: 'coverageRequirements',
@@ -93,7 +94,7 @@ const OBJECT_SEALS = [
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-058',
-    sha256: '10092dd50dd7d3f8a3d54803c0d929f79985bd3c5d2759ca90ef07081fe3adf8',
+    sha256: 'f222154d7785c4d5fd3ca58273ac6795160828539ebf010f23a8389f9a55614d',
   },
   {
     target: 'qaScenarios',
@@ -123,13 +124,13 @@ const OBJECT_SEALS = [
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-FORM-CMP-010',
-    sha256: '0a9015825f743eb29b1db7787f0dad660d50865107eb33343735a781246b7b1a',
+    sha256: '0b031a2fe91d5f095587971e2cd498aa758074001d467491553b63ac830f7cd9',
   },
   {
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-REQ-031',
-    sha256: 'e779f1bb2ee5d51724c470454dd16bb27878e0f37e1af54cfdf3ff165d9a4111',
+    sha256: '0c76a47c29427861107c5bcc412e5b923acc9710309b7c99841c415c4cd4a4d8',
   },
   {
     target: 'qaScenarios',
@@ -195,11 +196,11 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'counts',
-    sha256: '40e67039ce85632b7afe3d5394d423d8b68431912e46c1d8b9de299557ddfd2d',
+    sha256: '44ed533c5ac2ecae38461e962220c7b55ec1bca6852b46272e2874e2f257459e',
   },
   {
     key: 'transitions',
-    sha256: 'c5f7af811648103abafdf2e6d7b0421376185d36d01a56a06eb7bc4cb129e404',
+    sha256: 'b16f80aecae94680c1f0325eef633fad44aaafbb70af1495743abc9fbfd32098',
   },
   {
     // ADR 0092 / #284 changes only the intersecting SENTIENT PATCH witness.
@@ -227,7 +228,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### CMP-010 —',
-    sha256: 'b5b47dcc4bd570dc798e47a3046889639fbc4cdec0982145377cf28ef0ecadcf',
+    sha256: 'ed0ad1d57387acb68fa522db73e2308d8add64e9123c8e91ecd6cdde7704d876',
   },
   {
     prefix: '### CMP-015 —',
@@ -239,7 +240,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### J-RECONNECT —',
-    sha256: '9fdce05998ad3cbed4c0c7eff834ad47da4b2f8a4b71f9cbd3b297a4b11be48f',
+    sha256: 'aef14fda407c1fb09dd0952cb81719b0474470d1cf7d973ffdf5b8bd86bf46eb',
   },
   {
     prefix: '### J-MASTER-TRANSFER —',
@@ -253,11 +254,11 @@ const MARKDOWN_SECTIONS = [
 const MARKDOWN_LINES = [
   {
     prefix: '| REQ-031 |',
-    sha256: '9ddc703b881384f51a7df3dc852c1524791cfe238d85e934ff95de8fe27510ee',
+    sha256: 'e1bea2b9e2fe2aaa5a93bef7956cd9cbb0b382176da7e727d576b59d774edb81',
   },
   {
     prefix: '| REQ-050 |',
-    sha256: 'f5807b8e982d83f4208bca21c513db7c18802c5c81eb447d342c8bcb511471b4',
+    sha256: '59bd5c14ad0e4b932689a059a739f1c2955fa8b20971eb5adfb96e6d86988129',
   },
   {
     prefix: '| REQ-057 |',
@@ -265,7 +266,7 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| REQ-058 |',
-    sha256: '9a241514da19a9911a9f033e329ce7e4edf42a1b342f8046ab7719ab9a68cf08',
+    sha256: '0291c7b5d4267920e8deb502a6af4fcab6f10f06bc63099512572968a0388a05',
   },
   {
     prefix: '| QA-FORM-NET-008 |',
@@ -285,11 +286,11 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| QA-FORM-CMP-010 |',
-    sha256: '0abb2fa73e4d1acad097247d7079a1acf7f4418033eeff7ca9cd33942e75cc40',
+    sha256: '35b46470c25355f54cdd291eb05a1946ea4afb887ddc65240f86872341076ba2',
   },
   {
     prefix: '| QA-REQ-031 |',
-    sha256: '385a1979cbcedbbb66a9f34a6383cc44e5dd58a086d5f86df0a6f6bf844c50c8',
+    sha256: 'c222ed093cc6d7e76711a781be6f36997ab0a734098773734a4030c232bf591b',
   },
   {
     prefix: '| QA-REQ-050 |',

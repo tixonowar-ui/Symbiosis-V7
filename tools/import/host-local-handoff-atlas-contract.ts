@@ -49,9 +49,9 @@ const SECTION_SHA256 = {
 
 export function assertHostLocalHandoffDeclaration(
   value: JsonValue | undefined,
-  version: JsonValue | undefined = '1.26',
+  version: JsonValue | undefined = '1.27',
 ): JsonObject {
-  if (version !== '1.24' && version !== '1.25' && version !== '1.26')
+  if (version !== '1.24' && version !== '1.25' && version !== '1.26' && version !== '1.27')
     fail(WHERE, 'host-local handoff is absent from this release');
   const declaration = asObject(value, WHERE, GLOBAL);
   if (!isDeepStrictEqual(Object.keys(declaration).sort(), Object.keys(SECTION_SHA256).sort()))
