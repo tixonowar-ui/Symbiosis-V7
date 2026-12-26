@@ -536,7 +536,35 @@ export function createCompletedCampaignMechanicsSnapshot(
   };
 }
 
-const revisions = (head: PostSaveHead) => ({
+// The admitted source may itself be an archive. Only its original creation is carried forward.
+function finishedSnapshot(
+  document: JsonObject,
+  sheet: AdmissionMechanicalSheetV1,
+  baseline: LocalCharacterExportBaseline,
+) {
+  if (document['sourceKind'] === 'LOCAL_FINAL')
+    return createCompletedCampaignMechanicsSnapshot(document, sheet, baseline);
+  const pinned = resolveStoredLocalCharacterExportBaseline(
+    baseline,
+    document['baselineVersion'] as string,
+  );
+  validateCharacterExportProjection(document, pinned, 'COMPLETED_CAMPAIGN_COPY');
+  const snapshot = document['mechanicsSnapshot'] as JsonObject;
+  if (
+    snapshot['kind'] !== 'COMPLETED_CAMPAIGN_COPY' ||
+    !matchesCharacterExportProvenance(document, pinned)
+  )
+    return fail('missing completed source mechanics');
+  const creation = characterCreationMechanics(snapshot);
+  const metadata = document['metadata'] as unknown as PostSaveMetadata;
+  return {
+    kind: 'COMPLETED_CAMPAIGN_COPY',
+    creation,
+    final: projectCompletedCampaignFinal(sheet, creation, metadata.name, pinned),
+  };
+}
+
+const revisions = (head: PostSaveScope['baseRevisions']) => ({
   stateRevision: head.stateRevision,
   projectionRevision: head.projectionRevision,
   actorVisibilityRevision: head.actorVisibilityRevision,
@@ -603,18 +631,42 @@ function source(d: ArchivedCharacterExportDependencies) {
       finished.campaignCharacterId !== trusted.campaignCharacterId)
   )
     return fail('selected character or checkpoint differs');
-  const ownerDeviceId = loadDeviceId(d.database);
+  const current = archiveFile(
+    document,
+    d.baseline,
+    trusted,
+    loadDeviceId(d.database),
+    snapshotSha256,
+    revisions(stored.checkpoint),
+    postSaveSha256(stored.payloadJson),
+    finished ? { archiveId: finished.archiveId, sheet: finished.sheet } : undefined,
+  );
+  d.finished?.validateFile(current.contentText);
+  return current;
+}
+
+// A receiver can reproduce the addressed receipt without access to the rest of the checkpoint.
+function archiveFile(
+  document: JsonObject,
+  baseline: LocalCharacterExportBaseline,
+  trusted: ArchivedCharacterExportAuthority,
+  ownerDeviceId: string,
+  snapshotSha256: string,
+  baseRevisions: PostSaveScope['baseRevisions'],
+  copyPayloadSha256: string,
+  finished?: { readonly archiveId: string; readonly sheet: AdmissionMechanicalSheetV1 },
+) {
   const metadataRevision = document['metadataRevision'] as number;
   const sourceBinding: JsonObject = {
     kind: 'COMPLETED_CAMPAIGN_COPY',
-    ...(d.finished ? { archiveId: d.finished.archiveId } : {}),
+    ...(finished ? { archiveId: finished.archiveId } : {}),
     ownerDeviceId,
     campaignId: trusted.campaignId,
     campaignCharacterId: trusted.campaignCharacterId,
     masterAuthorityRevision: trusted.masterAuthorityRevision,
     snapshotSha256,
-    sourceUuid: stored.sourceUuid,
-    copyPayloadSha256: postSaveSha256(stored.payloadJson),
+    sourceUuid: document['sourceUuid']!,
+    copyPayloadSha256,
     metadataRevision,
     originFormId: 'CMP-012',
     returnFormId: 'CMP-012',
@@ -626,11 +678,7 @@ function source(d: ArchivedCharacterExportDependencies) {
     ownerContext: 'GM_ARCHIVE_EXPORT',
     ownerDeviceId,
     baseSnapshotSha256: snapshotSha256,
-    baseRevisions: {
-      stateRevision: stored.checkpoint.stateRevision,
-      projectionRevision: stored.checkpoint.projectionRevision,
-      actorVisibilityRevision: stored.checkpoint.actorVisibilityRevision,
-    },
+    baseRevisions,
     sourceBinding,
   };
   const sourceSnapshotId = `sha256:${snapshotSha256}`;
@@ -645,11 +693,7 @@ function source(d: ArchivedCharacterExportDependencies) {
     ...original,
     ...(finished
       ? {
-          mechanicsSnapshot: createCompletedCampaignMechanicsSnapshot(
-            document,
-            finished.sheet,
-            d.baseline,
-          ),
+          mechanicsSnapshot: finishedSnapshot(document, finished.sheet, baseline),
         }
       : {}),
     sourceUuid: trusted.campaignCharacterId,
@@ -660,7 +704,6 @@ function source(d: ArchivedCharacterExportDependencies) {
   };
   const checksum = postSaveSha256(canonicalPostSaveJson(rebound));
   const contentText = `${canonicalPostSaveJson({ ...rebound, checksum })}\n`;
-  d.finished?.validateFile(contentText);
   return {
     scope,
     authority: trusted,
@@ -671,6 +714,122 @@ function source(d: ArchivedCharacterExportDependencies) {
     provenance,
     contentText,
     bytesSha256: postSaveSha256(contentText),
+  };
+}
+function exportReceipt(
+  request: PostSaveRequest,
+  current: ReturnType<typeof archiveFile>,
+  next: PostSaveHead,
+  id: string,
+) {
+  const p = request.payload,
+    head = next;
+  if (p.expectedMetadataRevisionOrNull !== current.metadataRevision)
+    return fail('archive metadata revision differs');
+  const occupied = new Set([
+    head.scope.entityId,
+    current.authority.campaignId,
+    current.document['sourceUuid'],
+    current.document['sourceSnapshotId'],
+    ...(current.document['creationRandomReceipts'] as readonly JsonObject[]).flatMap((r) => [
+      r['rollRequestId'],
+      r['rollReceiptId'],
+    ]),
+  ]);
+  if (occupied.has(request.commandId) || occupied.has(id))
+    return fail('export ID belongs to the source');
+  const result: PostSaveCommandResult = {
+    ...common(head),
+    stage: 'LOCAL_CHARACTER_POST_SAVE',
+    variant: 'EXPORT',
+    sourceFormId: 'APP-010',
+    sourceRevisions: { ...request.expectedRevisions },
+    nextFormId: 'APP-010',
+    targetEntityId: head.scope.entityId,
+    targetRevisions: { ...revisions(next) },
+    localMetadataRevision: current.metadataRevision,
+    createdVariantUuidOrNull: null,
+    restoredCheckpointOrNull: null,
+    downloadOrNull: {
+      fileName: `character-${head.scope.entityId}.json`,
+      mediaType: 'application/json',
+      contentText: current.contentText,
+      bytesSha256: current.bytesSha256,
+    },
+  };
+  const receipt: CommandReceipt<PostSaveCommandResult> = {
+    commandId: request.commandId,
+    receiptId: id,
+    revisions: revisions(next),
+    result,
+  };
+  return receipt as unknown as JsonObject;
+}
+
+/** Rebuild the sealed, no-write export command. The source binding is built in its original
+ * field order because the v1 request hashes JSON.stringify(binding), not canonical JSON. */
+export function replayFinishedExport(
+  document: JsonObject,
+  baseline: LocalCharacterExportBaseline,
+  step: {
+    readonly archiveId: string;
+    readonly campaignId: string;
+    readonly campaignCharacterId: string;
+    readonly masterAuthorityRevision: number;
+    readonly snapshotSha256: string;
+    readonly baseRevisions: PostSaveScope['baseRevisions'];
+    readonly copyPayloadSha256: string;
+    readonly sheet: AdmissionMechanicalSheetV1;
+    readonly commandId: string;
+    readonly receiptId: string;
+  },
+  ownerDeviceId: string,
+) {
+  const { campaignId, campaignCharacterId, masterAuthorityRevision, commandId, receiptId } = step;
+  const current = archiveFile(
+    document,
+    baseline,
+    { campaignId, campaignCharacterId, masterAuthorityRevision },
+    ownerDeviceId,
+    step.snapshotSha256,
+    step.baseRevisions,
+    step.copyPayloadSha256,
+    step,
+  );
+  const { scope, metadataRevision, contentText } = current;
+  const head: PostSaveHead = {
+    scope,
+    metadataRevision,
+    ...scope.baseRevisions,
+    presentation: { formId: 'APP-010' },
+  };
+  const request: PostSaveRequest = {
+    messageType: 'command.request',
+    protocolVersion: 1,
+    commandKind: 'workflow-command',
+    workflowCommandId: 'UI-CMD-CHAR-EXPORT',
+    commandId,
+    role: 'gm',
+    expectedRevisions: revisions(head),
+    payload: {
+      ...common(head),
+      stage: 'LOCAL_CHARACTER_POST_SAVE',
+      variant: 'EXPORT',
+      sourceFormId: 'APP-010',
+      expectedMetadataRevisionOrNull: metadataRevision,
+    },
+  };
+  return {
+    scope,
+    contentText,
+    command: {
+      scopeId: scope.scopeId,
+      commandId,
+      receiptId,
+      commandKind: request.workflowCommandId,
+      request: request as unknown as JsonObject,
+      receipt: exportReceipt(request, current, head, receiptId),
+    },
   };
 }
 function validatedSource(d: ArchivedCharacterExportDependencies, head: PostSaveHead) {
@@ -776,48 +935,8 @@ export function commitArchivedCharacterExport(
     return fail('unknown or foreign archive export scope');
   // Both the initial result and a replay must describe this exact source. A valid
   // journal entry alone cannot authorize a download after the visit is revoked.
-  const expectedReceipt = (current: ReturnType<typeof source>, next: PostSaveHead, id: string) => {
-    if (p.expectedMetadataRevisionOrNull !== current.metadataRevision)
-      return fail('archive metadata revision differs');
-    const occupied = new Set([
-      head.scope.entityId,
-      current.authority.campaignId,
-      current.document['sourceUuid'],
-      current.document['sourceSnapshotId'],
-      ...(current.document['creationRandomReceipts'] as readonly JsonObject[]).flatMap((r) => [
-        r['rollRequestId'],
-        r['rollReceiptId'],
-      ]),
-    ]);
-    if (occupied.has(request.commandId) || occupied.has(id))
-      return fail('export ID belongs to the source');
-    const result: PostSaveCommandResult = {
-      ...common(head),
-      stage: 'LOCAL_CHARACTER_POST_SAVE',
-      variant: 'EXPORT',
-      sourceFormId: 'APP-010',
-      sourceRevisions: { ...request.expectedRevisions },
-      nextFormId: 'APP-010',
-      targetEntityId: head.scope.entityId,
-      targetRevisions: { ...revisions(next) },
-      localMetadataRevision: current.metadataRevision,
-      createdVariantUuidOrNull: null,
-      restoredCheckpointOrNull: null,
-      downloadOrNull: {
-        fileName: `character-${head.scope.entityId}.json`,
-        mediaType: 'application/json',
-        contentText: current.contentText,
-        bytesSha256: current.bytesSha256,
-      },
-    };
-    const receipt: CommandReceipt<PostSaveCommandResult> = {
-      commandId: request.commandId,
-      receiptId: id,
-      revisions: revisions(next),
-      result,
-    };
-    return receipt as unknown as JsonObject;
-  };
+  const expectedReceipt = (current: ReturnType<typeof source>, next: PostSaveHead, id: string) =>
+    exportReceipt(request, current, next, id);
   let checked: ReturnType<typeof source> | undefined;
   return commitPostSaveCommand(
     d.database,

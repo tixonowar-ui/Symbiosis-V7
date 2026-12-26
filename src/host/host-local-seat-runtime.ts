@@ -1110,6 +1110,9 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
               !isDeepStrictEqual(base.availableActionKeys, [
                 'APP-010::CTA::003',
                 'APP-010::CTA::005',
+                ...(c.campaign.executableReview.includes('UI-CMD-IMPORT-SOURCE-PROVE')
+                  ? ['APP-010::CTA::006']
+                  : []),
               ])
             : base.formId !== current.cursor.formId) ||
         !isDeepStrictEqual(

@@ -20,7 +20,7 @@ export interface ImportSourceChallenge {
   readonly candidateId: string;
   readonly host: ImportSourcePeer;
   readonly source: ImportSourcePeer;
-  readonly sourceKind: 'LOCAL_FINAL';
+  readonly sourceKind: 'LOCAL_FINAL' | 'COMPLETED_CAMPAIGN_COPY';
   readonly descriptor: {
     readonly sourceUuid: string;
     readonly sourceSnapshotId: string;
@@ -65,7 +65,24 @@ CREATE TABLE import_source_consent (
 ) STRICT;
 `;
 
-export function listSourceExports(db: Database.Database, device: string, character: string) {
+export function listSourceExports(
+  db: Database.Database,
+  device: string,
+  character: string,
+  archiveScopeId?: string,
+) {
+  if (archiveScopeId !== undefined)
+    return db
+      .prepare(
+        `SELECT c.command_id FROM local_character_post_save_command c
+      JOIN local_character_post_save_head h ON h.scope_id=c.scope_id
+      WHERE h.owner_device_id=? AND h.entity_id=? AND h.scope_id=?
+      AND h.entity_kind='COMPLETED_CAMPAIGN_COPY' AND h.owner_context='GM_ARCHIVE_EXPORT'
+      AND json_type(h.scope_json,'$.sourceBinding.archiveId')='text'
+      AND c.command_kind='UI-CMD-CHAR-EXPORT' ORDER BY c.rowid DESC`,
+      )
+      .pluck()
+      .all(device, character, archiveScopeId) as string[];
   return db
     .prepare(
       `SELECT c.command_id FROM local_character_post_save_command c
@@ -122,11 +139,25 @@ export function insertSourceConsent(
   db: Database.Database,
   row: Omit<SourceConsentRow, 'result_json'>,
 ) {
+  if (archiveChallengeInUse(db, row.challenge_id)) throw new Error('Source challenge in use');
   db.prepare(
     `INSERT INTO import_source_consent
     (command_id,device_id,campaign_id,source_uuid,challenge_id,export_command_id,consent_json)
     VALUES(@command_id,@device_id,@campaign_id,@source_uuid,@challenge_id,@export_command_id,@consent_json)`,
   ).run(row);
+}
+
+/** A host challenge can authorise only one outbox entry across the two source kinds. */
+export function archiveChallengeInUse(db: Database.Database, id: string, except?: string) {
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM local_character_post_save_command
+      WHERE command_kind='UI-CMD-IMPORT-SOURCE-PROVE' AND command_id IS NOT ?
+        AND json_extract(request_json,'$.challenge_id')=? LIMIT 1`,
+      )
+      .get(except ?? null, id) !== undefined
+  );
 }
 
 export function confirmSourceConsent(

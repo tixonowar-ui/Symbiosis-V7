@@ -100,11 +100,7 @@ function requireLink(value: unknown, campaignId: string) {
     ['WAITING', 'OFFERED', 'DECLINE', 'CLAIM', 'CLOSED'],
     '$.ownerLink.status',
   );
-  const sourceKind = r.oneOf(
-    row['sourceKind'],
-    ['LOCAL_FINAL', 'COMPLETED_CAMPAIGN_COPY'],
-    '$.ownerLink.sourceKind',
-  );
+  r.oneOf(row['sourceKind'], ['LOCAL_FINAL', 'COMPLETED_CAMPAIGN_COPY'], '$.ownerLink.sourceKind');
   linkSourceValue(row['host']);
   if (row['source'] !== null) linkSourceValue(row['source']);
   if (row['challengeId'] !== null) r.uuid(row['challengeId'], 'challengeId');
@@ -124,7 +120,7 @@ function requireLink(value: unknown, campaignId: string) {
   if (
     typeof verified !== 'boolean' ||
     (row['source'] === null) !== (row['challengeId'] === null) ||
-    (row['source'] !== null && (revision === 0 || sourceKind !== 'LOCAL_FINAL')) ||
+    (row['source'] !== null && revision === 0) ||
     (verified && (row['source'] === null || revision < 2 || status === 'CLOSED')) ||
     (offer !== null) !== (status === 'OFFERED' || status === 'DECLINE' || status === 'CLAIM') ||
     (offer !== null && !verified) ||
@@ -493,10 +489,8 @@ export function gmImportActions(p: GmImportProjection): readonly ActionKey[] {
         const link = p.ownerLink;
         const actions: ActionKey[] = ['CHR-045::CTA::003'];
         if (link.status === 'WAITING') {
-          if (!link.verified) {
-            if (link.sourceKind === 'LOCAL_FINAL') actions.push('CHR-045::CTA::008');
-            actions.push('CHR-045::CTA::007');
-          } else if (link.recipients.length) actions.push('CHR-045::CTA::005');
+          if (!link.verified) actions.push('CHR-045::CTA::008', 'CHR-045::CTA::007');
+          else if (link.recipients.length) actions.push('CHR-045::CTA::005');
         } else if (link.status === 'OFFERED') actions.push('CHR-045::CTA::006');
         return actions;
       }

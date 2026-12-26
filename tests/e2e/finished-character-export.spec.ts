@@ -129,6 +129,7 @@ test('GM retrieves one finished copy export after a lost reply and offline resta
     expect([...source.presentation.base.availableActionKeys].sort()).toEqual([
       'APP-010::CTA::003',
       'APP-010::CTA::005',
+      'APP-010::CTA::006',
     ]);
     expect(p).toMatchObject({
       ownerContext: 'GM_ARCHIVE_EXPORT',

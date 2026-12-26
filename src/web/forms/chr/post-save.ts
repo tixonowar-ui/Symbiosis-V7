@@ -571,12 +571,17 @@ export function expectedPostSaveActions(
         ...(can('METADATA_PATCH') ? ['CHR-040::CTA::004' as const] : []),
       ];
     case 'APP-010':
-      if (p['ownerContext'] === 'GM_ARCHIVE_EXPORT')
-        return can('EXPORT')
-          ? p['archiveId'] !== undefined
-            ? ['APP-010::CTA::003', 'APP-010::CTA::005']
-            : ['APP-010::CTA::005']
-          : [];
+      if (p['ownerContext'] === 'GM_ARCHIVE_EXPORT') {
+        if (!can('EXPORT')) return [];
+        if (p['archiveId'] === undefined) return ['APP-010::CTA::005'];
+        return [
+          'APP-010::CTA::003',
+          'APP-010::CTA::005',
+          ...(capabilities.includes('UI-CMD-IMPORT-SOURCE-PROVE')
+            ? ['APP-010::CTA::006' as const]
+            : []),
+        ];
+      }
       return [
         ...(p['ownerContext'] === 'PLAYER_LOCAL' && can('VARIANT_CREATE')
           ? ['APP-010::CTA::004' as const]

@@ -156,6 +156,7 @@ function CandidateControls({
       <p role="status">Игрок подтвердил владение. Откройте входящие запросы для проверки копии.</p>
     );
   const offer = link.offer;
+  const archive = link.sourceKind === 'COMPLETED_CAMPAIGN_COPY';
   return (
     <fieldset disabled={blocked}>
       <legend>Привязка владельца</legend>
@@ -163,72 +164,61 @@ function CandidateControls({
         Идентификатор кандидата
         <input readOnly value={candidateId} />
       </label>
-      {link.sourceKind === 'LOCAL_FINAL' && (
-        <>
-          <label>
-            Идентификатор хоста
-            <input readOnly value={link.host.ownerDeviceId} />
-          </label>
-          <label>
-            Отпечаток хоста
-            <input readOnly value={link.host.keyFingerprintSha256} />
-          </label>
-        </>
-      )}
+      <label>
+        Идентификатор хоста
+        <input readOnly value={link.host.ownerDeviceId} />
+      </label>
+      <label>
+        Отпечаток хоста
+        <input readOnly value={link.host.keyFingerprintSha256} />
+      </label>
       {link.verified ? (
         <p role="status">История создания подтверждена исходной установкой.</p>
       ) : (
         <>
-          {link.sourceKind === 'LOCAL_FINAL' ? (
-            <>
-              <p>
-                Сверьте с автором идентификаторы и отпечатки обеих установок. Автор подтверждает эту
-                версию в окне экспорта.
-              </p>
-              {link.challengeId && (
-                <p role="status">
-                  Ожидается подтверждение автора. Новый запрос отменит предыдущий.
-                </p>
-              )}
-              <label>
-                Идентификатор источника
-                <input
-                  value={id}
-                  onChange={(e) => {
-                    setId(e.target.value.trim());
-                    confirm(false);
-                  }}
-                />
-              </label>
-              <label>
-                Отпечаток источника
-                <input
-                  value={fingerprint}
-                  onChange={(e) => {
-                    setFingerprint(e.target.value.trim().toLowerCase());
-                    confirm(false);
-                  }}
-                />
-              </label>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={confirmed}
-                  onChange={(e) => confirm(e.target.checked)}
-                />
-                Я сверил обе установки и отпечатки ключей
-              </label>
-              {action(
-                'CHR-045::CTA::008',
-                { ownerDeviceId: id, keyFingerprintSha256: fingerprint },
-                confirmed && !!id && !!fingerprint,
-              )}
-            </>
-          ) : (
-            <p>
-              Для архивной копии требуется подтверждение завершённой кампании. Проверка архива пока
-              недоступна.
+          <p>
+            {archive
+              ? 'Сверьте с хранителем архива идентификаторы и отпечатки обеих установок. Хранитель подтверждает эту версию в окне экспорта завершённой копии.'
+              : 'Сверьте с автором идентификаторы и отпечатки обеих установок. Автор подтверждает эту версию в окне экспорта.'}
+          </p>
+          {link.challengeId && (
+            <p role="status">
+              Ожидается подтверждение {archive ? 'хранителя архива' : 'автора'}. Новый запрос
+              отменит предыдущий.
             </p>
+          )}
+          <label>
+            Идентификатор источника
+            <input
+              value={id}
+              onChange={(e) => {
+                setId(e.target.value.trim());
+                confirm(false);
+              }}
+            />
+          </label>
+          <label>
+            Отпечаток источника
+            <input
+              value={fingerprint}
+              onChange={(e) => {
+                setFingerprint(e.target.value.trim().toLowerCase());
+                confirm(false);
+              }}
+            />
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={confirmed}
+              onChange={(e) => confirm(e.target.checked)}
+            />
+            Я сверил обе установки и отпечатки ключей
+          </label>
+          {action(
+            'CHR-045::CTA::008',
+            { ownerDeviceId: id, keyFingerprintSha256: fingerprint },
+            confirmed && !!id && !!fingerprint,
           )}
           <label>
             <input type="checkbox" checked={close} onChange={(e) => setClose(e.target.checked)} />
@@ -412,6 +402,7 @@ export function GmImportFields({
           )}
           {p.ownerLink && manage && (
             <CandidateControls
+              key={`${p.committedReceiptOrNull.candidateId}-${p.ownerLink.revision}`}
               link={p.ownerLink}
               candidateId={p.committedReceiptOrNull.candidateId}
               blocked={blocked || !p.safeBoundary}

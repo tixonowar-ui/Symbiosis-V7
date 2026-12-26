@@ -23,6 +23,10 @@ import type {
   WorkflowCommandRequestMessage,
 } from '@shared/wire-protocol.js';
 import { readImportChallenge, acceptImportProof } from '../persistence/gm-character-import.js';
+import {
+  appendArchiveSourceConsent,
+  archiveSourceConsents,
+} from '../persistence/archive-source-consent.js';
 import { readHostLocalCharacterOwner } from '../persistence/host-local-seat.js';
 import {
   confirmSourceConsent,
@@ -64,6 +68,7 @@ import {
   type LocalCharacterExportBaseline,
 } from './local-character-export.js';
 import { postSaveRevisions, type LocalPostSaveDependencies } from './local-character-post-save.js';
+import type { ArchivedCharacterExportDependencies } from './local-character-archive-export.js';
 import {
   importHostPeer,
   importPeer,
@@ -368,6 +373,8 @@ export function createImportSourcePeer(d: {
 
 type PeerOptions = {
   readonly local: LocalPostSaveDependencies;
+  readonly archive?: ArchivedCharacterExportDependencies;
+  readonly consentPersisted?: () => void;
   readonly config: NetworkApplicationConfig;
   readonly active: () => PostSaveHead;
   readonly targetLocalOwnerId: string | null;
@@ -417,7 +424,7 @@ async function withSourceHost<T>(
   const campaignId =
     target.campaignId ??
     (await readManualCampaignLocator(target, d.config.channel.handshakeTimeoutMs, d.signal));
-  d.active();
+  activeSource(d);
   const pin = checkedPin(db, campaignId);
   const channel = await connectCampaignPeerChannel({
     campaignId,
@@ -430,7 +437,7 @@ async function withSourceHost<T>(
   const abort = () => channel.close();
   d.signal.addEventListener('abort', abort, { once: true });
   try {
-    d.active();
+    activeSource(d);
     requireSource(
       !d.signal.aborted &&
         channel.campaign.campaignId === campaignId &&
@@ -473,7 +480,12 @@ async function requestChallenge(
     context(channel, request, null),
     decoded(reply.sealed, d.config.transfer.maxSubmitBodyBytes),
   );
-  const selected = selectedSourceExport(d.local, d.active(), selection.exportCommandId);
+  const selected = selectedSourceExport(
+    d.local,
+    activeSource(d),
+    selection.exportCommandId,
+    d.archive,
+  );
   requireSource(
     selected.exportReceiptId === selection.exportReceiptId &&
       challenge.campaignId === channel.campaign.campaignId &&
@@ -511,9 +523,10 @@ type Consent = {
   readonly proof: ImportSourceProof;
   readonly localOwner: string | null;
 };
-function sourceRequest(request: WorkflowCommandRequestMessage) {
+function sourceRequest(d: PeerOptions, request: WorkflowCommandRequestMessage) {
   requireSource(
-    request.role === 'player' && request.workflowCommandId === 'UI-CMD-IMPORT-SOURCE-PROVE',
+    request.role === (d.archive ? 'gm' : 'player') &&
+      request.workflowCommandId === 'UI-CMD-IMPORT-SOURCE-PROVE',
   );
   const preview = importSourcePreviewValue(request.payload['preview']);
   const postSaveScopeId = request.payload['postSaveScopeId'];
@@ -526,8 +539,12 @@ function sourceRequest(request: WorkflowCommandRequestMessage) {
     expectedRevisions: request.expectedRevisions,
   };
 }
-function receiptFor(request: WorkflowCommandRequestMessage, receiptId: string): CommandReceipt {
-  const { preview, commandId, expectedRevisions, postSaveScopeId } = sourceRequest(request);
+function receiptFor(
+  d: PeerOptions,
+  request: WorkflowCommandRequestMessage,
+  receiptId: string,
+): CommandReceipt {
+  const { preview, commandId, expectedRevisions, postSaveScopeId } = sourceRequest(d, request);
   return {
     receiptId,
     commandId,
@@ -543,11 +560,37 @@ function receiptFor(request: WorkflowCommandRequestMessage, receiptId: string): 
 
 function activeSource(d: PeerOptions) {
   const head = d.active();
-  const { ownerDeviceId, entityId } = head.scope;
+  const { ownerDeviceId, entityId, entityKind, ownerContext, sourceBinding } = head.scope;
+  if (d.archive) {
+    const authority = d.archive.readAuthority();
+    requireSource(
+      d.archive.database === d.local.database &&
+        d.archive.finished &&
+        d.targetLocalOwnerId === null &&
+        entityKind === 'COMPLETED_CAMPAIGN_COPY' &&
+        ownerContext === 'GM_ARCHIVE_EXPORT' &&
+        head.presentation['formId'] === 'APP-010' &&
+        d.archive.finished.archiveId === sourceBinding['archiveId'] &&
+        authority?.campaignCharacterId === entityId &&
+        authority.campaignId === sourceBinding['campaignId'] &&
+        authority.masterAuthorityRevision === sourceBinding['masterAuthorityRevision'],
+    );
+    return head;
+  }
   requireSource(
-    readHostLocalCharacterOwner(d.local.database, ownerDeviceId, entityId) === d.targetLocalOwnerId,
+    entityKind === 'LOCAL_FINAL' &&
+      ownerContext === 'PLAYER_LOCAL' &&
+      readHostLocalCharacterOwner(d.local.database, ownerDeviceId, entityId) ===
+        d.targetLocalOwnerId,
   );
   return head;
+}
+
+function storedConsent(d: PeerOptions, head: PostSaveHead, commandId: string) {
+  const db = d.local.database;
+  return d.archive
+    ? archiveSourceConsents(db, head).find((row) => row.command_id === commandId)
+    : sourceConsent(db, commandId);
 }
 
 /** Binding a previously unassigned FINAL changes who may approve a new transfer.
@@ -558,10 +601,11 @@ function verifyStoredConsent(d: PeerOptions, head: PostSaveHead, row: SourceCons
   const { signature, ...record } = parse<Consent & { signature: string }>(row.consent_json);
   verifySource(identity, 'CONSENT', record, signature);
   const { request, challenge, proof, localOwner } = record;
-  const info = sourceRequest(request);
+  const info = sourceRequest(d, request);
   if (localOwner !== null) networkApplicationStorage.uuid(localOwner);
   requireSource(
-    row.source_uuid === head.scope.entityId &&
+    challenge.sourceKind === head.scope.entityKind &&
+      row.source_uuid === head.scope.entityId &&
       row.device_id === identity.ownerDeviceId &&
       row.campaign_id === challenge.campaignId &&
       row.challenge_id === challenge.challengeId &&
@@ -576,9 +620,29 @@ function verifyStoredConsent(d: PeerOptions, head: PostSaveHead, row: SourceCons
   const host = checkedPin(db, challenge.campaignId);
   requireSource(host);
   sameSourceValue(importPeer(host), challenge.host);
+  if (d.archive) {
+    // A previous receipt proves delivery, not continued authority over the archive.
+    requireSource(localOwner === null && info.postSaveScopeId === head.scope.scopeId);
+    sameSourceValue(info.expectedRevisions, postSaveRevisions(head));
+    sameSourceValue(
+      proof,
+      prepareImportProof(
+        d.local,
+        head,
+        null,
+        proof.exportCommandId,
+        proof.exportReceiptId,
+        host,
+        challenge,
+        proof.commandId,
+        d.config.transfer,
+        d.archive,
+      ),
+    );
+  }
   if (row.result_json === null) return { record, info, receipt: null };
   const result = parse<{ receipt: CommandReceipt; signature: string }>(row.result_json);
-  const receipt = receiptFor(request, result.receipt.receiptId);
+  const receipt = receiptFor(d, request, result.receipt.receiptId);
   identifier(receipt.receiptId);
   sameSourceValue(receipt, result.receipt);
   verifySource(
@@ -603,7 +667,7 @@ export function pendingImportSourceRequest(
 ): boolean {
   try {
     const active = activeSource(d);
-    const pending = sourceConsent(d.local.database, request.commandId);
+    const pending = storedConsent(d, active, request.commandId);
     if (!pending || pending.result_json !== null) return false;
     const saved = readConsent(d, active, pending);
     sameSourceValue(request, saved.record.request);
@@ -626,7 +690,7 @@ export async function readImportSource(
     return head;
   };
   if (selection) {
-    const selected = selectedSourceExport(d.local, check(), selection.exportCommandId);
+    const selected = selectedSourceExport(d.local, check(), selection.exportCommandId, d.archive);
     requireSource(selected.exportReceiptId === selection.exportReceiptId);
   }
   const preview = selection
@@ -639,12 +703,11 @@ export async function readImportSource(
     .transaction(() => {
       const active = check();
       const source = importHostPeer(db);
-      const exports = sourceExportChoices(d.local, active);
-      const confirmations = listSourceConsents(
-        db,
-        source.ownerDeviceId,
-        active.scope.entityId,
-      ).flatMap((row) => {
+      const exports = sourceExportChoices(d.local, active, d.archive);
+      const rows = d.archive
+        ? archiveSourceConsents(db, active)
+        : listSourceConsents(db, source.ownerDeviceId, active.scope.entityId);
+      const confirmations = rows.flatMap((row) => {
         const { record, info, receipt } = verifyStoredConsent(d, active, row);
         if (record.localOwner !== d.targetLocalOwnerId) return [];
         return [{ ...info, receiptId: receipt?.receiptId ?? null }];
@@ -693,6 +756,11 @@ async function transfer(d: PeerOptions, channel: CampaignPeerClientChannel, cons
         campaignPeerPublicIdentity(loadNetworkInstallation(d.local.database)),
       );
       sameSourceValue(channel.hostIdentity, checkedPin(d.local.database, challenge.campaignId));
+      if (d.archive) {
+        const saved = storedConsent(d, active, consent.request.commandId);
+        requireSource(saved);
+        sameSourceValue(readConsent(d, active, saved).record, consent);
+      }
     };
     validate();
     sealed = createImportSeal(publicKey, context(channel, begin, transferId), bytes);
@@ -720,7 +788,7 @@ async function transfer(d: PeerOptions, channel: CampaignPeerClientChannel, cons
     );
     identifier(result.receiptId);
     sameSourceValue(result, { commandId: proof.commandId, receiptId: result.receiptId });
-    return receiptFor(consent.request, result.receiptId);
+    return receiptFor(d, consent.request, result.receiptId);
   } finally {
     bytes.fill(0);
     sealed?.fill(0);
@@ -730,11 +798,11 @@ async function transfer(d: PeerOptions, channel: CampaignPeerClientChannel, cons
 /** The durable outbox contains only an already authorised proof. A failed transfer never
  * creates new authority and a retry cannot switch to another host, file or command body. */
 export async function sendImportSource(d: PeerOptions, request: WorkflowCommandRequestMessage) {
-  const { preview, commandId, postSaveScopeId, expectedRevisions } = sourceRequest(request);
+  const { preview, commandId, postSaveScopeId, expectedRevisions } = sourceRequest(d, request);
   const db = d.local.database;
   const read = () => {
     const active = activeSource(d);
-    const previous = sourceConsent(db, commandId);
+    const previous = storedConsent(d, active, commandId);
     if (previous) {
       const saved = readConsent(d, active, previous);
       sameSourceValue(request, saved.record.request);
@@ -746,11 +814,12 @@ export async function sendImportSource(d: PeerOptions, request: WorkflowCommandR
     );
     sameSourceValue(postSaveRevisions(active), expectedRevisions);
     networkApplicationStorage.assertUnused(db, networkApplicationStorage.uuid(commandId));
-    const source = selectedSourceExport(d.local, active, preview.exportCommandId);
+    const source = selectedSourceExport(d.local, active, preview.exportCommandId, d.archive);
     requireSource(source.exportReceiptId === preview.exportReceiptId);
     return null;
   };
   const existing = read();
+  if (existing) d.consentPersisted?.();
   if (existing?.receipt) return { replayed: true, receipt: existing.receipt };
   requireSource(
     checkedPin(db, preview.campaignId)?.keyFingerprintSha256 === preview.hostFingerprint,
@@ -769,9 +838,10 @@ export async function sendImportSource(d: PeerOptions, request: WorkflowCommandR
         // and the host's acceptance. Pin both command IDs in the signed outbox before BEGIN.
         const proofCommandId = previous?.record.proof.commandId ?? randomUUID();
         requireSource(proofCommandId !== commandId);
+        const head = activeSource(d);
         const proof = prepareImportProof(
           d.local,
-          d.active(),
+          head,
           d.targetLocalOwnerId,
           preview.exportCommandId,
           preview.exportReceiptId,
@@ -779,11 +849,16 @@ export async function sendImportSource(d: PeerOptions, request: WorkflowCommandR
           challenge,
           proofCommandId,
           d.config.transfer,
+          d.archive,
         );
         const record = { request, challenge, proof, localOwner: d.targetLocalOwnerId };
         if (previous) sameSourceValue(record, previous.record);
         else {
-          insertSourceConsent(db, {
+          requireSource(
+            Buffer.byteLength(canonical(proof)) + IMPORT_SEAL_OVERHEAD <=
+              d.config.transfer.maxSubmitBodyBytes,
+          );
+          const row = {
             command_id: commandId,
             device_id: proof.sourceIdentity.ownerDeviceId,
             campaign_id: challenge.campaignId,
@@ -791,7 +866,9 @@ export async function sendImportSource(d: PeerOptions, request: WorkflowCommandR
             challenge_id: challenge.challengeId,
             export_command_id: preview.exportCommandId,
             consent_json: canonical({ ...record, signature: signSource(db, 'CONSENT', record) }),
-          });
+          };
+          if (d.archive) appendArchiveSourceConsent(db, head, { ...row, result_json: null });
+          else insertSourceConsent(db, row);
         }
         const saved = read();
         requireSource(saved);
@@ -799,13 +876,15 @@ export async function sendImportSource(d: PeerOptions, request: WorkflowCommandR
         return saved;
       })
       .immediate();
+    d.consentPersisted?.();
     if (consent.receipt) return { replayed: true, receipt: consent.receipt };
     const receipt = await transfer(d, channel, consent.record);
     return db
       .transaction(() => {
-        const previous = sourceConsent(db, commandId);
+        const head = activeSource(d);
+        const previous = storedConsent(d, head, commandId);
         requireSource(previous);
-        const current = readConsent(d, activeSource(d), previous);
+        const current = readConsent(d, head, previous);
         sameSourceValue(consent.record, current.record);
         if (!current.receipt) {
           const signature = signSource(db, 'RECEIPT', {
@@ -813,12 +892,9 @@ export async function sendImportSource(d: PeerOptions, request: WorkflowCommandR
             challenge,
             proofCommandId: consent.record.proof.commandId,
           });
-          confirmSourceConsent(
-            db,
-            commandId,
-            previous.consent_json,
-            canonical({ receipt, signature }),
-          );
+          const result = canonical({ receipt, signature });
+          if (d.archive) appendArchiveSourceConsent(db, head, { ...previous, result_json: result });
+          else confirmSourceConsent(db, commandId, previous.consent_json, result);
         }
         sameSourceValue(read()?.receipt, receipt);
         return { replayed: !!existing, receipt };

@@ -362,6 +362,7 @@ export function verifiedCampaignFinish(
       readonly cursor: CampaignCreationCursor;
       readonly contextProjectionRevision: number;
       readonly baselineVersion: string;
+      readonly historySha256: string;
       readonly archive: CampaignArchiveSummary;
     })
   | null {
@@ -434,6 +435,7 @@ export function verifiedCampaignFinish(
     cursor,
     contextProjectionRevision: s.integer(event.contextProjectionRevision),
     baselineVersion,
+    historySha256: event.historySha256,
     archive: {
       archiveId: receipt.archiveId,
       campaignId: id,

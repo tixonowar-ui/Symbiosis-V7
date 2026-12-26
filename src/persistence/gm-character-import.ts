@@ -279,7 +279,7 @@ function readImportJournal(db: Database.Database, a: GmRequestReviewScope) {
   return { events, digest, reserved, links, enabled };
 }
 
-export { seal as sealImport };
+export { seal as sealImport, checkSeal as checkPublicImportSeal };
 
 export function checkImportSeal(
   db: Database.Database,

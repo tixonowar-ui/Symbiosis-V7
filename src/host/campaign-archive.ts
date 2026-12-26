@@ -346,6 +346,11 @@ export function createCampaignArchiveReader(
         layers: [],
         base: {
           ...base,
+          availableActionKeys:
+            selected.dependencies.finished &&
+            c.executableReview?.includes('UI-CMD-IMPORT-SOURCE-PROVE')
+              ? [...base.availableActionKeys, 'APP-010::CTA::006']
+              : base.availableActionKeys,
           roleFilteredPayload: {
             ...base.roleFilteredPayload,
             gmLocalContextId: view.contextId,
@@ -415,6 +420,18 @@ export function createCampaignArchiveReader(
       known?.command.receiptId ?? allocateReceiptId(),
     );
   }
+  function activeSource(c: CampaignConnection) {
+    const selected = exports.get(c) ?? denied();
+    if (
+      !c.archiveAllowed?.() ||
+      !c.executableReview?.includes('UI-CMD-IMPORT-SOURCE-PROVE') ||
+      !c.executableReview.includes('UI-CMD-CHAR-EXPORT') ||
+      !selected.dependencies.finished ||
+      selected.dependencies.finished.archiveId !== current(c).archiveId
+    )
+      return denied();
+    return selected;
+  }
   function destination(c: CampaignConnection, id: string) {
     return presentation(c, exports.get(c) ?? denied(), id, 'COMMAND_DESTINATION');
   }
@@ -461,6 +478,7 @@ export function createCampaignArchiveReader(
     read,
     leave,
     navigateCopy,
+    activeSource,
     submit,
     destination,
     recover,

@@ -54,17 +54,21 @@ export function deriveAdmissionReviewMechanicalSheets(
 ): Readonly<{ beforeSheet: AdmissionMechanicalSheetV1; afterCore: AdmissionMechanicalCore }> {
   const properties = deriveAdmissionSourceProperties(source),
     cores = deriveAdmissionMechanicalCores(source, baseline, draft);
+  const completed = source.completedSheet;
+  const inventory = admissionSourceInventorySheet(
+    properties,
+    identities.filter((identity) => identity.sourceEntryIdOrNull !== null),
+  );
   const before = admissionMechanicalSheetValue({
     ...cores.before,
-    massReview: {
+    massReview: completed?.massReview ?? {
       massKg: cores.before.identity.massKg,
       decision: 'PENDING_MASTER_APPROVAL' as const,
     },
-    inventoryReview: admissionSourceInventorySheet(
-      properties,
-      identities.filter((identity) => identity.sourceEntryIdOrNull !== null),
-    ),
-    moneyReview: { status: 'PENDING' as const, amountOrNull: null },
+    inventoryReview: completed
+      ? { status: 'FINAL', entries: inventory.entries, unresolvedSourceEntryIds: [] }
+      : inventory,
+    moneyReview: completed?.moneyReview ?? { status: 'PENDING' as const, amountOrNull: null },
     groupAssignmentOrNull: null,
     locationAssignmentOrNull: null,
   });

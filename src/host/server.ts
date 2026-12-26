@@ -602,6 +602,7 @@ interface NavigationDependencies {
     readonly stillActive: () => boolean;
   };
   readonly campaignCreation: ReturnType<typeof createCampaignCreationRuntime>;
+  readonly gmScheduler: ReturnType<typeof createCampaignGmScheduler>;
   readonly network: ReturnType<typeof createLocalNetworkRuntime>;
   readonly gmNetwork: ReturnType<typeof createGmNetworkRuntime>;
   readonly archivedCharacterExport?: ArchivedCharacterExportDependencies;
@@ -6980,25 +6981,43 @@ async function handleImportSource(
   const { vocabulary } = dependencies;
   const local = postSaveDependencies(dependencies);
   const current = connection.current;
+  const gm = connection.campaign.gmLocalContextId !== null;
+  let visit: ReturnType<typeof dependencies.campaignCreation.activeArchiveSource> | undefined;
   const controller = new AbortController();
   const abort = () => controller.abort();
   socket.once('close', abort);
   const active = () => {
     requireSource(
-      current &&
-        connection.current === current &&
-        connection.sessionEstablished &&
+      connection.sessionEstablished &&
         currentDelivery(socket) &&
         socket.readyState === socket.OPEN &&
-        connection.network.trusted() &&
         connection.network.transportClosed?.() === false &&
+        connection.network.networkScopeId === null &&
+        connection.activeLayer === null &&
+        !controller.signal.aborted,
+    );
+    if (gm) {
+      requireSource(
+        dependencies.candidate === undefined &&
+          connection.current === null &&
+          connection.campaign.archiveAllowed?.(),
+      );
+      const selected = dependencies.campaignCreation.activeArchiveSource(connection.campaign);
+      // Reopening the same copy is a different visit even when its durable scope is identical.
+      requireSource(!visit || visit === selected);
+      if (!visit) projectArchivedCharacterExport(selected.dependencies, selected.head);
+      visit = selected;
+      return selected.head;
+    }
+    requireSource(
+      current &&
+        connection.current === current &&
+        connection.network.trusted() &&
         current.formId === 'APP-010' &&
         current.postSaveScopeId !== undefined &&
         current.entityLocalCharacterId !== null &&
         connection.campaign.gmLocalContextId === null &&
-        connection.network.networkScopeId === null &&
         !dependencies.network.ordinaryLocked(connection.network) &&
-        connection.activeLayer === null &&
         connection.executableWorkflowCommandIds.has('UI-CMD-IMPORT-SOURCE-PROVE') &&
         confirmedPlayerContext(current, dependencies) &&
         characterVisibleToOwner(dependencies, current.deviceId, current.entityLocalCharacterId) &&
@@ -7013,16 +7032,22 @@ async function handleImportSource(
     );
     return head;
   };
-  const options = {
+  let consentPersisted = false;
+  const peer = () => ({
     local,
     active,
+    consentPersisted: () => {
+      consentPersisted = true;
+    },
+    ...(visit ? { archive: visit.dependencies } : {}),
     config: dependencies.networkConfig,
     targetLocalOwnerId: dependencies.candidate?.targetLocalOwnerId ?? null,
     signal: controller.signal,
-  };
+  });
   try {
     const head = active();
-    requireSource(validatePostSaveSource(local, head));
+    if (!gm) requireSource(validatePostSaveSource(local, head));
+    const options = peer();
     if (message.messageType === 'network.import-source.read') {
       const view = await readImportSource(
         options,
@@ -7031,6 +7056,7 @@ async function handleImportSource(
         message.selection,
       );
       active();
+      if (visit) projectArchivedCharacterExport(visit.dependencies, visit.head);
       sendCheckedV3(
         socket,
         {
@@ -7045,6 +7071,7 @@ async function handleImportSource(
     } else {
       const response = await sendImportSource(options, message);
       active();
+      if (visit) projectArchivedCharacterExport(visit.dependencies, visit.head);
       sendChecked(
         socket,
         response.replayed ? commandReplay(response.receipt) : commandResult(response.receipt),
@@ -7052,6 +7079,8 @@ async function handleImportSource(
       );
     }
   } catch {
+    if (!currentDelivery(socket) || socket.readyState !== socket.OPEN || controller.signal.aborted)
+      return true;
     if (message.messageType === 'network.import-source.read') {
       sendCheckedV3(
         socket,
@@ -7068,7 +7097,7 @@ async function handleImportSource(
       // An interrupted COMMIT may already have reached the other installation. A negative
       // receipt would be false. The author can resume the same proof from the durable outbox.
       if (
-        pendingImportSourceRequest(options, message) &&
+        (consentPersisted || pendingImportSourceRequest(peer(), message)) &&
         typeof message.payload['postSaveScopeId'] === 'string'
       )
         sendCheckedV3(
@@ -7125,6 +7154,17 @@ async function handleFrame(
       if (await binding.runtime.handle(binding.client, message)) return true;
       const authority = binding.runtime.authority(binding.client);
       if (!currentDelivery(socket)) return true;
+      if (
+        (authority.role === 'GM' || authority.role === 'LEGACY') &&
+        connection.campaign.gmLocalContextId !== null &&
+        (message.messageType === 'network.import-source.read' ||
+          (message.messageType === 'command.request' &&
+            message.commandKind === 'workflow-command' &&
+            message.workflowCommandId === 'UI-CMD-IMPORT-SOURCE-PROVE'))
+      )
+        return dependencies.gmScheduler.wire(connection.campaign, () =>
+          handleImportSource(socket, message, connection, dependencies),
+        );
       if (
         (authority.role === 'LEGACY' ||
           (authority.role === 'CANDIDATE' && authority.networkScopeIdOrNull === null)) &&
@@ -7842,6 +7882,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
     networkConfig,
     network: localNetwork,
     campaignCreation,
+    gmScheduler,
     gmNetwork,
     localCharacterExportBaseline,
     ...(config.readArchivedCharacterExportAuthority === undefined

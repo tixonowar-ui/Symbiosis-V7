@@ -560,8 +560,9 @@ export async function createNetworkBrowserProcess(finalCount: number) {
           db.close();
         }
       },
-      async restart() {
+      async restart(whileStopped?: () => Promise<void>) {
         await stop();
+        if (whileStopped) await whileStopped();
         await start();
       },
       async startNextOwnerLibraryCampaign(previousId: string) {
