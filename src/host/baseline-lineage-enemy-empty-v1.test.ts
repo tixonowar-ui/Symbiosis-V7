@@ -19,6 +19,7 @@ import { migration0028 } from '../persistence/migrations/0028-import-owner-link.
 import { migration0029 } from '../persistence/migrations/0029-master-import-admission.js';
 import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
 import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
+import { migration0032 } from '../persistence/migrations/0032-campaign-checkpoint-history.js';
 import type { GmRequestReviewScope } from '../persistence/campaign-creation.js';
 import { readGmRequestReviewSourceWith } from '../persistence/network-device-request.js';
 import { loadLocalCharacterExportBaseline } from './local-character-export.js';
@@ -74,8 +75,14 @@ it('physically opens genuine B15 schema21 empty V1 and open attempt under B22 an
     writeFileSync(filename, seed);
     const raw = new Database(filename, { readonly: true, fileMustExist: true });
     let before: ReturnType<typeof rows>;
+    let legacyCreationSha256: string;
     try {
       before = rows(raw);
+      legacyCreationSha256 = raw
+        .prepare<[string], { journal_sha256: string }>(
+          'SELECT journal_sha256 FROM campaign_creation_command WHERE campaign_id=?',
+        )
+        .get(metadata.scope.campaignId)!.journal_sha256;
     } finally {
       raw.close();
     }
@@ -137,6 +144,11 @@ it('physically opens genuine B15 schema21 empty V1 and open attempt under B22 an
                 name: migration0031.name,
                 checksum_sha256: createHash('sha256').update(migration0031.sql).digest('hex'),
               },
+              {
+                version: migration0032.version,
+                name: migration0032.name,
+                checksum_sha256: createHash('sha256').update(migration0032.sql).digest('hex'),
+              },
             ],
           },
     );
@@ -159,6 +171,20 @@ it('physically opens genuine B15 schema21 empty V1 and open attempt under B22 an
       { name: 'local_import_recipient_event', rows: [] },
       { name: 'local_import_recipient_head', rows: [] },
       { name: 'campaign_finish', rows: [] },
+      {
+        name: 'campaign_checkpoint_origin',
+        rows: [
+          {
+            campaign_id: metadata.scope.campaignId,
+            origin_kind: 'LEGACY',
+            legacy_creation_sha256: legacyCreationSha256,
+            legacy_evidence_json: null,
+            legacy_signature: null,
+          },
+        ],
+      },
+      { name: 'campaign_checkpoint_version', rows: [] },
+      { name: 'campaign_checkpoint_head', rows: [] },
     );
     expectedRows.sort((left, right) =>
       Buffer.compare(Buffer.from(left.name), Buffer.from(right.name)),
@@ -207,7 +233,7 @@ it('physically opens genuine B15 schema21 empty V1 and open attempt under B22 an
     expect(database().memory).toBe(false);
     expect(
       database().prepare('SELECT MAX(version) version,COUNT(*) count FROM schema_migration').get(),
-    ).toEqual({ version: 31, count: 31 });
+    ).toEqual({ version: 32, count: 32 });
     expect(database().pragma('user_version', { simple: true })).toBe(0);
     const view = enemyAuthoringProjectionValue(app().project().base.roleFilteredPayload);
     expect(storedBaselines).toEqual([BASELINE_FIXTURE_IDS.B15]);

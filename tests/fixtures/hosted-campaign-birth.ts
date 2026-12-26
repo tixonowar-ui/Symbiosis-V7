@@ -1,3 +1,4 @@
+import { initializeNetworkInstallation } from '../../src/host/network-installation.js';
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { campaignQrPayload } from '../../src/shared/campaign-creation.js';
@@ -53,6 +54,7 @@ export async function createFixtureHostedCampaign(
   const campaignId = randomUUID();
   const context = randomUUID(),
     draftId = randomUUID();
+  initializeNetworkInstallation(db);
   ensureLocalGmProfile(db, { ownerDeviceId: owner, masterProfileId: randomUUID() }, owned);
   createLocalGmContext(
     db,

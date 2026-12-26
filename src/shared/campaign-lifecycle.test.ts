@@ -44,6 +44,26 @@ const started = (paused = false): CampaignLifecycleGmProjection => ({
   clockMode: 'STOPPED',
 });
 describe('closed campaign lifecycle GM presentation', () => {
+  it('offers the checkpoint reader only on a signed and safe settings parent', () => {
+    const authorized = { ...p, checkpointInspection: 'f'.repeat(64) };
+    expect(campaignLifecycleGmProjectionValue(authorized)).toEqual(authorized);
+    expect(
+      campaignLifecycleGmActions('CMP-008', authorized, CAMPAIGN_LIFECYCLE_WORKFLOW_IDS),
+    ).toContain('CMP-008::CTA::002');
+    expect(campaignLifecycleGmActions('CMP-008', authorized, [])).not.toContain(
+      'CMP-008::CTA::002',
+    );
+    expect(() =>
+      campaignLifecycleGmProjectionValue({ ...p, checkpointInspection: true }),
+    ).toThrow();
+    expect(() =>
+      campaignLifecycleGmProjectionValue({
+        ...authorized,
+        safeBoundary: false,
+        pendingOperationCount: 1,
+      }),
+    ).toThrow();
+  });
   it('keeps pre-Start, running and paused states distinct without changing the stopped clock', () => {
     for (const value of [p, started(), started(true)])
       expect(campaignLifecycleGmProjectionValue(value)).toEqual(value);

@@ -1,3 +1,4 @@
+import { prepareCampaignBoundary } from './campaign-checkpoint-ledger.js';
 import type Database from 'better-sqlite3';
 import { types } from 'node:util';
 import type {
@@ -28,7 +29,11 @@ import {
 } from './campaign-creation.js';
 import { readGmRequestReviewSource, type GmRequestReviewSource } from './network-device-request.js';
 import { readAppliedMigrationVersion } from './migrations/index.js';
-import { checkEnemyArtRequestBytes, writeEnemyUpload } from './enemy-art-store.js';
+import {
+  checkEnemyArtRequestBytes,
+  validateEnemyArtUploads,
+  writeEnemyUpload,
+} from './enemy-art-store.js';
 import { npcIdentityInUse, legacyLocalIdentityInUse } from './npc-identities.js';
 import { readCampaignLifecycleLedger } from './campaign-lifecycle-ledger.js';
 import {
@@ -254,7 +259,8 @@ function schema(db: Database.Database): boolean {
     version !== 28 &&
     version !== 29 &&
     version !== 30 &&
-    version !== 31
+    version !== 31 &&
+    version !== 32
   )
     return s.fail('SOURCE_CHANGED');
   for (const table of tables) db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -273,6 +279,45 @@ function checked(row: Record<string, unknown>): Record<string, unknown> {
     return s.fail('SOURCE_CHANGED');
   return value as Record<string, unknown>;
 }
+/** A first version after migration has no signed prefix. Reconcile the stored
+ * history and uploads with their actual QUEUE causes, even for an archive
+ * whose GM cursor is no longer live. No campaign or host projection is read. */
+export function verifyCheckpointEnemyEvidence(
+  db: Database.Database,
+  scope: GmRequestReviewScope,
+): void {
+  if (!db.inTransaction) return s.fail('INVALID_INPUT');
+  if (!schema(db)) return;
+  const { campaignId } = scope;
+  const count = db
+    .prepare<[string], { n: number }>(
+      `SELECT count(*) AS n FROM gm_request_queue_event WHERE campaign_id=?
+      AND (kind='ENEMY_AUTHORING' OR json_extract(record_json,'$.mutation.kind')='ENEMY_AUTHORING')`,
+    )
+    .get(campaignId)!.n;
+  // Avoid reducing an unrelated GM journal on campaigns with no enemy work.
+  if (
+    count === 0 &&
+    !tables.some(
+      (table) =>
+        table !== 'campaign_enemy_current_version' &&
+        db.prepare(`SELECT 1 FROM ${table} WHERE campaign_id=? LIMIT 1`).get(campaignId) !==
+          undefined,
+    ) &&
+    (readAppliedMigrationVersion(db) < 25 ||
+      db
+        .prepare('SELECT 1 FROM campaign_enemy_art_upload WHERE campaign_id=? LIMIT 1')
+        .get(campaignId) === undefined)
+  )
+    return;
+  const { events } = readGmRequestReviewViewStateInTransaction(db, scope);
+  if (events.filter((event) => event.mutation.kind === 'ENEMY_AUTHORING').length !== count)
+    return s.fail('SOURCE_CHANGED');
+  validateEnemyArtUploads(db, scope, events);
+  validateEnemyCompositionReservations(db, scope, events);
+  readEnemyVersions(db, scope, events);
+}
+
 /** Complete primitive closure for this campaign; no gameplay decision or host loader belongs here. */
 export function readEnemyVersions(
   db: Database.Database,
@@ -682,6 +727,7 @@ export function commitEnemyAuthoring(
       );
       const prepared = preparedValue ?? s.fail('INVALID_INPUT'),
         version = prepared.versionOrNull;
+      const saveVersion = prepareCampaignBoundary(db, scope.campaignId);
       const before = s.changes(db);
       const fresh = [
         prepared.mutation.receiptId,
@@ -794,6 +840,7 @@ export function commitEnemyAuthoring(
         readGmRequestReviewSource(db, scope, validateOwner),
         'APPLY',
       );
+      saveVersion?.();
       return {
         replayed: false,
         receipt: enemyAuthoringReceipt(prepared.mutation, {

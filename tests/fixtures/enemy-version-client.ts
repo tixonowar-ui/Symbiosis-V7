@@ -18,11 +18,13 @@ import {
 } from '../../src/shared/enemy-authoring.js';
 import { enemyLibraryProjectionValue } from '../../src/shared/enemy-library.js';
 import { enemyVersionConfigurationInputValue } from '../../src/shared/enemy-version-configuration.js';
-import { openPersistenceDatabase } from '../../src/persistence/database.js';
+import { applyMigrations } from '../../src/persistence/migrations/index.js';
+import { openSchema31 } from './empty-import-schema.js';
 import { readGmRequestReviewSourceWith } from '../../src/persistence/network-device-request.js';
 import { readGmRequestReviewViewStateInTransaction } from '../../src/persistence/campaign-creation.js';
 import { readEnemyVersions } from '../../src/persistence/enemy-authoring-store.js';
 import { loadLocalCharacterExportBaseline } from '../../src/host/local-character-export.js';
+import { initializeNetworkInstallation } from '../../src/host/network-installation.js';
 import { loadNpcAuthoringSourceCatalog } from '../../src/host/npc-catalog.js';
 import { loadEnemySourceCatalog } from '../../src/host/enemy-catalog.js';
 import { loadEnemyAuthoringSourceCatalog } from '../../src/host/enemy-authoring-catalog.js';
@@ -84,8 +86,11 @@ export async function createEnemyVersionClientFixture(
   let db: Database.Database | undefined;
   try {
     writeFileSync(filename, gunzipSync(readFileSync(join('tests/fixtures', folder, file))));
-    db = openPersistenceDatabase(filename);
+    db = openSchema31(filename);
     const database = db;
+    // Prepare the isolated pre-checkpoint installation before migration 32.
+    initializeNetworkInstallation(database);
+    applyMigrations(database);
     const savedRows = () =>
       Object.fromEntries(
         [

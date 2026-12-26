@@ -1,3 +1,4 @@
+import { seedUnsupportedLifecycle } from '../../tests/fixtures/legacy-campaign-lifecycle.js';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -27,7 +28,6 @@ import {
   type RedactedCampaignDraftRequest,
 } from './campaign-creation.js';
 import {
-  commitCampaignCheckpoint,
   commitLocalCharacterCheckpoint,
   commitNewLocalCharacterCheckpoint,
   loadLocalCharacterCheckpoint,
@@ -1235,11 +1235,7 @@ it('reopens an addressed existing library from creation and preserves earlier re
       ),
     ).toThrow();
     expect(state()).toEqual(beforeSwitch);
-    commitCampaignCheckpoint(db, originA.campaignId, () => {
-      db.prepare(
-        "UPDATE campaign SET lifecycle_state='COMPLETED', stateRevision=stateRevision+1, projectionRevision=projectionRevision+1 WHERE campaign_id=?",
-      ).run(originA.campaignId);
-    });
+    seedUnsupportedLifecycle(db, originA.campaignId, 'COMPLETED');
     const releaseFrom = readHostLocalCampaignRelease(db, device, originA)!;
     expect(releaseFrom.origin).toEqual(originA);
     const scope = { ownerDeviceId: device, networkScopeId: randomUUID() };

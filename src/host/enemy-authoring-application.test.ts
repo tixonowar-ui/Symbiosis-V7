@@ -12,8 +12,11 @@ import { migration0028 } from '../persistence/migrations/0028-import-owner-link.
 import { migration0029 } from '../persistence/migrations/0029-master-import-admission.js';
 import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
 import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
+import { openSchema31 } from '../../tests/fixtures/empty-import-schema.js';
+import { migration0032 } from '../persistence/migrations/0032-campaign-checkpoint-history.js';
 import type * as NodeCrypto from 'node:crypto';
 import { createCampaignCreationRuntime } from './campaign-creation.js';
+import { initializeNetworkInstallation } from './network-installation.js';
 import { createCampaignBindManager } from './campaign-bind.js';
 import { campaignEnemyIdentityInUse } from '../persistence/npc-identities.js';
 import {
@@ -1369,8 +1372,14 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
     writeFileSync(filename, seed);
     const raw = new Database(filename, { readonly: true, fileMustExist: true });
     let rows: ReturnType<typeof compositionStorageRows>;
+    let legacyCreationSha256: string;
     try {
       rows = compositionStorageRows({ db: raw });
+      legacyCreationSha256 = raw
+        .prepare<[string], { journal_sha256: string }>(
+          'SELECT journal_sha256 FROM campaign_creation_command WHERE campaign_id=?',
+        )
+        .get(metadata.scope.campaignId)!.journal_sha256;
     } finally {
       raw.close();
     }
@@ -1397,6 +1406,17 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
       local_import_recipient_event: [],
       local_import_recipient_head: [],
       campaign_finish: [],
+      campaign_checkpoint_origin: [
+        {
+          campaign_id: metadata.scope.campaignId,
+          origin_kind: 'LEGACY',
+          legacy_creation_sha256: legacyCreationSha256,
+          legacy_evidence_json: null,
+          legacy_signature: null,
+        },
+      ],
+      campaign_checkpoint_version: [],
+      campaign_checkpoint_head: [],
       schema_migration: [
         ...originalRegistry,
         {
@@ -1449,6 +1469,11 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
           name: migration0031.name,
           checksum_sha256: createHash('sha256').update(migration0031.sql).digest('hex'),
         },
+        {
+          version: migration0032.version,
+          name: migration0032.name,
+          checksum_sha256: createHash('sha256').update(migration0032.sql).digest('hex'),
+        },
       ],
     };
     db = openPersistenceDatabase(filename);
@@ -1482,7 +1507,7 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
     expect(compositionStorageRows({ db: database() })).toEqual(migratedRows);
     expect(
       database().prepare('SELECT MAX(version) version,COUNT(*) count FROM schema_migration').get(),
-    ).toEqual({ version: 31, count: 31 });
+    ).toEqual({ version: 32, count: 32 });
     expect(database().pragma('user_version', { simple: true })).toBe(0);
     const current = enemyAuthoringProjectionValue(app().project().base.roleFilteredPayload);
     expect(current.formId).toBe('ENM-009');
@@ -1507,6 +1532,26 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
     expect(database().serialize().equals(bytes)).toBe(true);
     expect(compositionStorageRows({ db: database() })).toEqual(migratedRows);
     expect(database().pragma('foreign_key_check')).toEqual([]);
+    // The historical seed predates the startup identity in this harness.
+    // Preserve the exact replay above. For new writes, model an installation
+    // that was already initialized before the origin was sealed.
+    database().close();
+    const upgradePath = join(directory, 'initialized-before-migration.sqlite');
+    writeFileSync(upgradePath, seed);
+    const previous = openSchema31(upgradePath);
+    try {
+      initializeNetworkInstallation(previous);
+    } finally {
+      previous.close();
+    }
+    db = openPersistenceDatabase(upgradePath);
+    expect(app().command(metadata.originalCommitRequest)).toEqual({
+      ...metadata.originalCommitResult,
+      replayed: true,
+    });
+    expect(enemyAuthoringProjectionValue(app().project().base.roleFilteredPayload)).toEqual(
+      current,
+    );
     const nav = (actionKey: ActionKey) => {
       const projection = app().project();
       return commitGmRequestReviewNavigation(
@@ -1570,7 +1615,7 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
     expect(pending.buildOrNull).toEqual(old.buildOrNull);
     expect(pending.compositionOrNull).toEqual(old.compositionOrNull);
     database().close();
-    db = openPersistenceDatabase(filename);
+    db = openPersistenceDatabase(upgradePath);
     const discard = request('SENTIENT_BUILD', {
       operation: 'DISCARD_REBUILD',
       previewCommandId: previewRequest.commandId,
@@ -1636,7 +1681,7 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
       skillPlanState: { planOrNull: { revision: 1 } },
     });
     database().close();
-    db = openPersistenceDatabase(filename);
+    db = openPersistenceDatabase(upgradePath);
     const replayBytes = database().serialize();
     expect(app().command(previewRequest)).toEqual({ ...previewReceipt, replayed: true });
     expect(app().command(metadata.originalCommitRequest)).toEqual({

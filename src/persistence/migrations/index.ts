@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { bindLegacyCheckpointOrigins } from '../campaign-checkpoint-ledger.js';
 
 import type Database from 'better-sqlite3';
 
@@ -30,6 +31,7 @@ import { migration0028 } from './0028-import-owner-link.js';
 import { migration0029 } from './0029-master-import-admission.js';
 import { migration0030 } from './0030-import-recipient.js';
 import { migration0031 } from './0031-campaign-finish.js';
+import { migration0032 } from './0032-campaign-checkpoint-history.js';
 import { migration0024 } from './0024-monster-stat-roll-once.js';
 import { migration0020 } from './0020-enemy-library.js';
 import { migration0019 } from './0019-npc-poison-coating-identities.js';
@@ -79,6 +81,7 @@ const MIGRATIONS: readonly Migration[] = [
   migration0029,
   migration0030,
   migration0031,
+  migration0032,
 ];
 
 /** Reuse the canonical sequence rather than a second version-to-SQL table. */
@@ -117,6 +120,8 @@ const insertMigration = (database: Database.Database, migration: Migration): voi
        VALUES (?, ?, ?)`,
     )
     .run(migration.version, migration.name, checksum(migration.sql));
+  if (migration.version === migration0032.version && migration.sql === migration0032.sql)
+    bindLegacyCheckpointOrigins(database);
 };
 
 const validateRegistry = (

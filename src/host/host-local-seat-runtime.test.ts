@@ -52,7 +52,14 @@ import {
   nativeGmArtRequestId,
   type HostBindingRow,
 } from '../shared/host-seat.js';
-import { CAMPAIGN_LIFECYCLE_WORKFLOW_IDS } from '../shared/campaign-lifecycle.js';
+import {
+  CAMPAIGN_LIFECYCLE_WORKFLOW_IDS,
+  campaignLifecycleGmProjectionValue,
+} from '../shared/campaign-lifecycle.js';
+import {
+  campaignCheckpointHistoryValue,
+  checkpointNavigationId,
+} from '../shared/campaign-checkpoint-history.js';
 import { encodeHostMessageV2 } from '../shared/wire-v2-codec.js';
 import type { ProjectionSnapshotV2Message } from '../shared/wire-v2-protocol.js';
 import { loadProtocolVocabulary } from './protocol-vocabulary.js';
@@ -137,11 +144,12 @@ async function openFirstHostSettings(bindingRows?: readonly HostBindingRow[]) {
     sourceFormId: FormId,
     actionKey: ActionKey,
     expectedProjectionRevision: number,
+    navigationRequestId: string = randomUUID(),
   ) => {
     const m = {
       messageType: 'navigation.form-action' as const,
       protocolVersion: 2 as const,
-      navigationRequestId: randomUUID(),
+      navigationRequestId,
       sourceFormId,
       actionKey,
       expectedProjectionRevision,
@@ -241,6 +249,90 @@ async function enterFirstHostSetup() {
 
 it('opens CMP-009 from the confirmed CMP-008 GM cursor and erases its private settings at setup', async () => {
   await enterFirstHostSetup();
+}, 60_000);
+
+it('fences CMP-010 behind CMP-009 and never echoes checkpoint proof to a waiting seat', async () => {
+  const { runtime, socket, sent, h, gm, settings, nav } = await openFirstHostSettings();
+  vi.spyOn(socket, 'restoreGm').mockImplementation(async (origin, form, id, reason) => {
+    gm.runtime.refreshConnectionPresentation(gm.c);
+    const snapshot = await gm.campaign.snapshot(gm.c, id, reason);
+    return restoreHostSeatGmForm(snapshot, origin, form, id, reason, () => {
+      throw new Error('CMP-009 should have retained the settings cursor');
+    });
+  });
+  const payload = (view: ProjectionSnapshotV2Message) => {
+    const { currentCampaignLifecycle, ...fields } = view.presentation.base.roleFilteredPayload;
+    expect(currentCampaignLifecycle).toBeDefined();
+    return fields;
+  };
+  const parent = campaignLifecycleGmProjectionValue(payload(settings));
+  const request = {
+    messageType: 'navigation.form-action' as const,
+    protocolVersion: 2 as const,
+    navigationRequestId: checkpointNavigationId(parent, randomUUID()),
+    sourceFormId: 'CMP-008' as const,
+    actionKey: 'CMP-008::CTA::002' as const,
+    expectedProjectionRevision: parent.projectionRevision,
+  };
+  const refusal = {
+    messageType: 'protocol.refusal',
+    protocolVersion: 1,
+    relatedCommandId: null,
+    refusal: { code: 'UNRECOGNIZED', path: '$.checkpointContext', value: null },
+  };
+  const bytes = h.db.serialize();
+  const manage = await nav('CMP-008', 'CMP-008::CTA::001', parent.projectionRevision);
+  expect(runtime.authority(socket).role).toBe('LEGACY');
+  const before = sent.length;
+  expect(await runtime.handle(socket, request)).toBe(true);
+  expect(sent.slice(before)).toEqual([refusal]);
+  expect(h.db.serialize().equals(bytes)).toBe(true);
+
+  const back = await nav('CMP-009', 'CMP-009::CTA::001', manage.revisions.projectionRevision);
+  expect(back.presentation.base).toEqual(settings.presentation.base);
+  const current = campaignLifecycleGmProjectionValue(payload(back));
+  const entry = checkpointNavigationId(current, randomUUID());
+  const history = await nav('CMP-008', 'CMP-008::CTA::002', current.projectionRevision, entry);
+  const view = campaignCheckpointHistoryValue(payload(history));
+  const pick = checkpointNavigationId(view, randomUUID(), view.versions[0]!.versionHash);
+  const selection = await nav('CMP-010', 'CMP-010::CTA::005', view.projectionRevision, pick);
+  const selected = campaignCheckpointHistoryValue(payload(selection));
+  expect(selected.selectedVersionOrNull).toEqual(view.versions[0]);
+  const restored = await nav(
+    'CMP-010',
+    'CMP-010::CTA::001',
+    selected.projectionRevision,
+    checkpointNavigationId(selected, randomUUID()),
+  );
+  expect(restored.presentation.base).toEqual(settings.presentation.base);
+  const menu = await nav('CMP-008', 'CMP-008::CTA::001', current.projectionRevision);
+  expect(runtime.decorate(socket, history)).toBeNull();
+  expect(h.db.serialize().equals(bytes)).toBe(true);
+
+  expect(
+    await runtime.handle(socket, {
+      messageType: 'host.seat.control',
+      protocolVersion: 3,
+      operation: 'ENTER_SETUP',
+      requestId: randomUUID(),
+      expectedProjectionRevision: menu.revisions.projectionRevision,
+      deliveryKey: '8'.repeat(64),
+    }),
+  ).toBe(true);
+  const waiting = { ...socket, campaign: { ...gm.c }, network: { ...socket.network } };
+  expect(runtime.authority(waiting).role).toBe('WAITING');
+  const setupBytes = h.db.serialize();
+  const start = sent.length;
+  expect(
+    await runtime.handle(waiting, {
+      ...request,
+      sourceFormId: 'CMP-010',
+      actionKey: 'CMP-010::CTA::005',
+      navigationRequestId: pick,
+    }),
+  ).toBe(true);
+  expect(sent.slice(start)).toEqual([refusal]);
+  expect(h.db.serialize().equals(setupBytes)).toBe(true);
 }, 60_000);
 
 it('restores only the current native GM before entering setup and limits artwork to its live delivery', async () => {

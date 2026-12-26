@@ -30,6 +30,7 @@ import {
 import { CampaignPeerConnection } from './forms/net/campaign-peer-connection.js';
 import type { CampaignPeerStateV3Message } from '@shared/campaign-lifecycle.js';
 import { isCampaignLifecycleForm } from '@shared/campaign-lifecycle.js';
+import { CampaignSettingsVisit } from './forms/cmp/campaign-checkpoint-history.js';
 import {
   CampaignArchiveConfirmationFields,
   CampaignFinishFields,
@@ -227,11 +228,21 @@ function ConnectionBanner({ state }: { readonly state: WebClientState }): ReactE
     case 'host-refusal':
       return (
         <section role="alert" data-client-state={state.kind}>
-          <h1>Хост отказал в подключении</h1>
+          <h1>
+            {state.checkpointWithdrawn
+              ? 'Просмотр снимков недоступен'
+              : 'Хост отказал в подключении'}
+          </h1>
+          {state.checkpointWithdrawn && (
+            <p>
+              Не удалось подтвердить права мастера или целостность снимков. Обновите страницу для
+              повторного входа.
+            </p>
+          )}
           {state.archiveWithdrawn && (
             <p>Не удалось подтвердить права мастера или целостность архива. Данные скрыты.</p>
           )}
-          <pre>{JSON.stringify(state.refusal, null, 2)}</pre>
+          {state.checkpointWithdrawn ? null : <pre>{JSON.stringify(state.refusal, null, 2)}</pre>}
         </section>
       );
     case 'protocol-error':
@@ -248,13 +259,15 @@ function ConnectionBanner({ state }: { readonly state: WebClientState }): ReactE
           <h1>Связь с хостом оборвана</h1>
           <p>{state.detail}</p>
           <p>
-            {state.archiveWithdrawn ||
-            (state.snapshot &&
-              isCampaignArchiveScreen(state.snapshot.formId, state.snapshot.projection))
-              ? 'Для доступа к архиву переподключитесь и заново выберите кампанию.'
-              : state.snapshot === null
-                ? 'Подтверждённые данные APP-001 не были получены.'
-                : 'Последняя подтверждённая проекция оставлена только для чтения.'}
+            {state.checkpointWithdrawn
+              ? 'Для просмотра снимков переподключитесь и откройте историю заново.'
+              : state.archiveWithdrawn ||
+                  (state.snapshot &&
+                    isCampaignArchiveScreen(state.snapshot.formId, state.snapshot.projection))
+                ? 'Для доступа к архиву переподключитесь и заново выберите кампанию.'
+                : state.snapshot === null
+                  ? 'Подтверждённые данные APP-001 не были получены.'
+                  : 'Последняя подтверждённая проекция оставлена только для чтения.'}
           </p>
         </section>
       );
@@ -313,6 +326,7 @@ function displayValue(key: string, value: unknown): string {
 
 function HostProjection({ snapshot }: { readonly snapshot: ConfirmedProjectionSnapshot }) {
   if (
+    snapshot.formId === 'CMP-010' ||
     snapshot.projection['localImport'] ||
     snapshot.formId === 'CMP-012' ||
     isGmImportForm(snapshot.formId) ||
@@ -2750,6 +2764,7 @@ export function App(): ReactElement {
   const [startingWeaponDraft, setStartingWeaponDraft] = useState<StartingWeaponDraft | null>(null);
   const [characterArtReadPending, setCharacterArtReadPending] = useState(false);
   const lifecycleEditorRef = useRef<CampaignLifecycleEditor | null>(null);
+  const checkpointVersionRef = useRef<HTMLSelectElement>(null);
   const setLifecycleEditor = useCallback((editor: CampaignLifecycleEditor | null) => {
     lifecycleEditorRef.current = editor;
   }, []);
@@ -3237,7 +3252,21 @@ export function App(): ReactElement {
                 notice={setActionNotice}
               />
             ) : null}
-            {isCampaignLifecycleForm(snapshot.formId) ? (
+            {snapshot.formId === 'CMP-008' || snapshot.formId === 'CMP-010' ? (
+              <CampaignSettingsVisit
+                key={JSON.stringify([
+                  snapshot.projection['contextId'],
+                  snapshot.projection['campaignId'],
+                  snapshot.revisions.stateRevision,
+                  snapshot.currentCampaignLifecycle?.settingsRevision,
+                  snapshot.hostSeat?.hostSeatView === 'ACTIVE' ? snapshot.hostSeat.receiptId : '',
+                ])}
+                formId={snapshot.formId}
+                projection={snapshot.projection}
+                versionInput={checkpointVersionRef}
+                {...(layers.length === 0 ? { onEditor: setLifecycleEditor } : {})}
+              />
+            ) : isCampaignLifecycleForm(snapshot.formId) ? (
               <CampaignLifecycleFields
                 key={
                   snapshot.formId +
@@ -3927,6 +3956,7 @@ export function App(): ReactElement {
               }
               playerContentOnly={
                 !!localImport ||
+                snapshot.formId === 'CMP-010' ||
                 snapshot.formId === 'CMP-012' ||
                 isGmImportForm(snapshot.formId) ||
                 correction ||
@@ -4089,13 +4119,16 @@ export function App(): ReactElement {
                   selection.actionKey === 'NET-016::CTA::004' ? lobbyTimeRef.current : null,
                   selection.actionKey === 'NET-003::CTA::006'
                     ? { recipientLabel: recipientLabel.current?.value.trim() }
-                    : isCampaignLifecycleForm(snapshot.formId)
-                      ? takeLifecycleInputs()
-                      : selection.actionKey === 'CMP-012::CTA::001'
-                        ? { archiveCharacterId }
-                        : isArchiveSelectionAction(selection.actionKey)
-                          ? { archiveId }
-                          : undefined,
+                    : selection.actionKey === 'CMP-010::CTA::005'
+                      ? { versionIndex: checkpointVersionRef.current?.value }
+                      : isCampaignLifecycleForm(snapshot.formId) &&
+                          selection.actionKey !== 'CMP-008::CTA::002'
+                        ? takeLifecycleInputs()
+                        : selection.actionKey === 'CMP-012::CTA::001'
+                          ? { archiveCharacterId }
+                          : isArchiveSelectionAction(selection.actionKey)
+                            ? { archiveId }
+                            : undefined,
                 );
                 setActionNotice(result.ok ? null : `Переход не отправлен: ${result.detail}.`);
               }}

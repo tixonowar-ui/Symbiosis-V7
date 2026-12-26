@@ -1,3 +1,4 @@
+import { initializeNetworkInstallation } from '../host/network-installation.js';
 import { openLegacySchema19Database } from '../../tests/fixtures/legacy-schema-19.js';
 import {
   openLegacySchema20Database,
@@ -14,7 +15,12 @@ import {
   verifyNpcCampaignCheckpointHistory,
 } from './npc-campaign-checkpoints.js';
 import { readHostedCurrentPausedCampaign } from './current-paused-campaign.js';
-import { commitCampaignLobbyCommand, readCampaignLobby } from './campaign-lobby.js';
+import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
+import {
+  commitCampaignLobbyCommand,
+  readCampaignLobby,
+  readCampaignLobbyLedger,
+} from './campaign-lobby.js';
 import { readCampaignAdmissionAvailability } from './campaign-admission-decision.js';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
@@ -153,6 +159,7 @@ function fixture(
     const trusted = () => {
       expect(loadDeviceId(db)).toBe(ownerDeviceId);
     };
+    initializeNetworkInstallation(db);
     ensureLocalGmProfile(db, { ownerDeviceId, masterProfileId: profileId }, trusted);
     createLocalGmContext(
       db,
@@ -531,7 +538,7 @@ describe('technical NPC attempt and actual GM queue transaction integration', ()
       rmSync(directory, { recursive: true, force: true });
     }
   });
-  it('upgrades populated legacy-v1 schema20 NPC/QUEUE histories and original receipts to26 without old-row writes, then reopens SQLite and exactly replays', () => {
+  it('upgrades populated legacy-v1 schema20 NPC/QUEUE histories and original receipts to32 without old-row writes, then reopens SQLite and exactly replays', () => {
     const directory = mkdtempSync(join(tmpdir(), 'sentient-enemy-migration-'));
     try {
       const path = join(directory, 'legacy20.sqlite'),
@@ -569,7 +576,7 @@ describe('technical NPC attempt and actual GM queue transaction integration', ()
         registry = f.db.prepare('SELECT * FROM schema_migration ORDER BY version').all(),
         source = readNpcRecoveryClosure(f.db, f.scope.campaignId, f.readers),
         view = f.view();
-      expect(applyMigrations(f.db)).toBe(31);
+      expect(applyMigrations(f.db)).toBe(32);
       expect(rows(f.db)).toEqual(before);
       expect(
         f.db.prepare('SELECT * FROM schema_migration WHERE version<=20 ORDER BY version').all(),
@@ -604,6 +611,61 @@ describe('technical NPC attempt and actual GM queue transaction integration', ()
       expect(reopened.db.serialize()).toEqual(stable);
       expect(reopened.db.pragma('foreign_key_check')).toEqual([]);
       expect(reopened.db.pragma('integrity_check')).toEqual([{ integrity_check: 'ok' }]);
+      const versions = () =>
+        reopened.db
+          .transaction(
+            () =>
+              verifiedCheckpointVersions(
+                reopened.db,
+                loadCampaignCheckpoint(reopened.db, f.scope.campaignId),
+              ).versions,
+          )
+          .deferred();
+      expect(versions()).toEqual([]);
+      expect(reopened.db.serialize().equals(stable)).toBe(true);
+      const legacy = reopened.db
+        .prepare<
+          [],
+          { legacy_creation_sha256: string; legacy_evidence_json: string; legacy_signature: string }
+        >(
+          'SELECT legacy_creation_sha256,legacy_evidence_json,legacy_signature FROM campaign_checkpoint_origin',
+        )
+        .get()!;
+      expect(legacy.legacy_signature).toHaveLength(88);
+      const next = reopened.navigate(edit.attempt, 'NPC-002::CTA::001', 'NPC-011');
+      expect(next.result.replayed).toBe(false);
+      expect(versions()).toMatchObject([{ versionIndex: 1, timeState: 'UNSET' }]);
+      expect(reopened.db.prepare('SELECT * FROM campaign_checkpoint_origin').all()).toEqual([
+        {
+          campaign_id: f.scope.campaignId,
+          origin_kind: 'MIGRATED',
+          legacy_creation_sha256: null,
+          legacy_evidence_json: null,
+          legacy_signature: null,
+        },
+      ]);
+      const saved = reopened.db.serialize();
+      expect(reopened.save(next.boundary, next.attempt)).toEqual({
+        operation: next.result.operation,
+        replayed: true,
+      });
+      expect(versions()).toHaveLength(1);
+      expect(reopened.db.serialize().equals(saved)).toBe(true);
+      reopened.db.exec(
+        'DELETE FROM campaign_checkpoint_head;DELETE FROM campaign_checkpoint_version;',
+      );
+      expect(
+        reopened.db
+          .prepare(
+            `UPDATE campaign_checkpoint_origin SET origin_kind='LEGACY',
+          legacy_creation_sha256=@legacy_creation_sha256,legacy_evidence_json=@legacy_evidence_json,
+          legacy_signature=@legacy_signature`,
+          )
+          .run(legacy).changes,
+      ).toBe(1);
+      const lost = reopened.db.serialize();
+      expect(versions).toThrow();
+      expect(reopened.db.serialize().equals(lost)).toBe(true);
       reopened.db.close();
     } finally {
       for (const db of databases) if (db.open) db.close();
@@ -1372,6 +1434,208 @@ describe('lazy NPC preparation behind actual current GM queue and replay guards'
       expect(f.db.serialize().equals(bytes)).toBe(true);
     },
   );
+});
+
+describe('campaign checkpoint historical byte integrity', () => {
+  function timeFixture() {
+    const f = fixture();
+    f.ordinaryNav('NPC-001::CTA::003');
+    f.ordinaryNav('GM-001::CTA::013');
+    f.ordinaryNav('CMP-007::CTA::001');
+    const { scope, db } = f;
+    const { ownerDeviceId, gmLocalContextId, campaignId } = scope;
+    const authority = { kind: 'GM' as const, ownerDeviceId, gmLocalContextId };
+    const validate: CampaignPrivateOwnerValidator = (owner) => {
+      expect(owner).toMatchObject({ ...scope, masterProfileId: f.profileId, verifier });
+    };
+    const rules = {
+      verifyInitial: absentVersion,
+      reduce: absentVersion,
+      buildProposal: absentVersion,
+      npc: f.readers,
+    };
+    const lobby = () => readCampaignLobby(db, scope, validate, rules);
+    const command = () => ({
+      workflowCommandId: 'UI-CMD-CAMPAIGN-INITIAL-TIME-SET' as const,
+      commandId: randomUUID(),
+      campaignId,
+      expectedLobbySnapshotRevision: lobby().lobbySnapshotRevision,
+      dayNumber: 2,
+      hour: 21,
+      minute: 0,
+    });
+    const commit = (request: ReturnType<typeof command>) =>
+      commitCampaignLobbyCommand(
+        db,
+        scope,
+        authority,
+        request,
+        {
+          receiptId: randomUUID(),
+          committedAt: timestamp,
+          sceneIdOrNull: null,
+          checkpointIdOrNull: null,
+        },
+        validate,
+        rules,
+        () => undefined,
+      );
+    const inspect = (database: Database.Database = db) =>
+      database
+        .transaction(
+          () =>
+            verifiedCheckpointVersions(database, loadCampaignCheckpoint(database, campaignId))
+              .versions,
+        )
+        .deferred();
+    return { f, db, lobby, command, commit, inspect };
+  }
+
+  it('distinguishes two TIME receipts in one minute at one root, including replay and reopen', () => {
+    const { f, db, lobby, command, commit, inspect } = timeFixture();
+    const [birth] = inspect();
+    expect(birth).toMatchObject({ versionIndex: 1, timeState: 'UNSET' });
+    expect(birth).not.toHaveProperty('campaignTimestamp');
+    expect(commit(command()).replayed).toBe(false);
+    const first = lobby();
+    const second = command();
+    const result = commit(second);
+    expect(result.replayed).toBe(false);
+    expect(lobby()).toMatchObject({
+      timeRevision: first.timeRevision,
+      readinessRevision: first.readinessRevision,
+      eventRevision: first.eventRevision + 1,
+      checkpoint: first.checkpoint,
+    });
+    const versions = inspect();
+    expect(versions).toHaveLength(3);
+    for (const entry of versions.slice(1)) {
+      expect(entry).toMatchObject({
+        campaignTimestamp: 2700,
+        dayPhase: 'NIGHT',
+        timeState: 'INITIAL_TIME',
+        checkpointHash: birth!.checkpointHash,
+        stateRevision: 0,
+        projectionRevision: 0,
+        actorVisibilityRevision: 0,
+      });
+      expect(entry).not.toHaveProperty('clockMode');
+    }
+    expect(new Set(versions.map((v) => v.acceptedReceiptFrontierHash)).size).toBe(3);
+    expect(new Set(versions.map((v) => v.versionHash)).size).toBe(3);
+    const bytes = db.serialize();
+    expect(commit(second)).toEqual({ replayed: true, receipt: result.receipt });
+    expect(db.serialize().equals(bytes)).toBe(true);
+    const reopened = fixture({ bytes, scope: f.scope, profileId: f.profileId });
+    expect(inspect(reopened.db)).toEqual(versions);
+    expect(reopened.db.serialize().equals(bytes)).toBe(true);
+  });
+
+  it('refuses an older signed head when the second TIME left the snapshot unchanged', () => {
+    const { db, command, commit, inspect, f } = timeFixture();
+    commit(command());
+    const campaignId = f.scope.campaignId;
+    const first = loadCampaignCheckpoint(db, campaignId);
+    const head = db
+      .prepare<[], { version_index: number; version_hash: string; signature: string }>(
+        'SELECT version_index, version_hash, signature FROM campaign_checkpoint_head',
+      )
+      .get()!;
+    const second = command();
+    commit(second);
+    expect(loadCampaignCheckpoint(db, campaignId)).toEqual(first);
+    expect(inspect()).toHaveLength(3);
+    const next = command();
+    // Both signatures are genuine. The saved receipt is later than either
+    // signature on this pair of rows, even at the same in-game minute.
+    expect(
+      db
+        .prepare(
+          'UPDATE campaign_checkpoint_head SET version_index=?, version_hash=?, signature=? WHERE campaign_id=?',
+        )
+        .run(head.version_index, head.version_hash, head.signature, campaignId).changes,
+    ).toBe(1);
+    expect(
+      db
+        .prepare('DELETE FROM campaign_checkpoint_version WHERE campaign_id=? AND version_index>?')
+        .run(campaignId, head.version_index).changes,
+    ).toBe(1);
+    expect(readCampaignLobbyLedger(db, campaignId).at(-1)?.request.commandId).toBe(
+      second.commandId,
+    );
+    const damaged = db.serialize();
+    expect(() => inspect()).toThrow();
+    expect(() => commit(next)).toThrow();
+    expect(db.serialize().equals(damaged)).toBe(true);
+  });
+
+  it.each(['checksum', 'foreign event'] as const)(
+    'rejects a damaged reconnect %s before the next receipt can bind it',
+    (fault) => {
+      const { db, f, command, commit, inspect } = timeFixture();
+      const next = command();
+      const receipt = {
+        campaignId: f.scope.campaignId,
+        commandId: randomUUID(),
+        deviceId: randomUUID(),
+        disconnectCommandId: randomUUID(),
+        confirmedAt: timestamp,
+      };
+      const json = s.canonical(receipt);
+      db.pragma('foreign_keys=OFF');
+      try {
+        db.prepare('INSERT INTO campaign_disconnect_retry VALUES (?,?,?,?,?,?)').run(
+          receipt.commandId,
+          receipt.campaignId,
+          receipt.deviceId,
+          receipt.disconnectCommandId,
+          json,
+          fault === 'checksum' ? '0'.repeat(64) : s.sha(json),
+        );
+      } finally {
+        db.pragma('foreign_keys=ON');
+      }
+      const before = db.serialize();
+      expect(() => inspect()).toThrow();
+      expect(() => commit(next)).toThrow();
+      expect(db.serialize().equals(before)).toBe(true);
+    },
+  );
+
+  it('rolls back the receipt, lobby head and GM mirror if the new version fails', () => {
+    const { db, command, commit, inspect } = timeFixture();
+    db.exec(
+      "CREATE TRIGGER reject_point AFTER INSERT ON campaign_checkpoint_version BEGIN SELECT RAISE(ABORT,'checkpoint write failed'); END",
+    );
+    const request = command(),
+      bytes = db.serialize();
+    expect(() => commit(request)).toThrow();
+    expect(db.serialize().equals(bytes)).toBe(true);
+    db.exec('DROP TRIGGER reject_point');
+    expect(commit(request).replayed).toBe(false);
+    expect(inspect()).toHaveLength(2);
+  });
+
+  it('rejects a rewritten receipt even when the row hash, head and unchanged campaign root still agree', () => {
+    const { db, f, command, commit, inspect } = timeFixture();
+    commit(command());
+    const checkpoint = loadCampaignCheckpoint(db, f.scope.campaignId);
+    const [event] = readCampaignLobbyLedger(db, f.scope.campaignId);
+    const json = s.canonical({
+      ...event,
+      receipt: { ...event!.receipt, committedAt: '2001-02-03T04:05:06.789Z' },
+    });
+    db.prepare('UPDATE campaign_lobby_event SET record_json=?,record_sha256=?').run(
+      json,
+      s.sha(json),
+    );
+    db.prepare('UPDATE campaign_lobby_head SET record_sha256=?').run(s.sha(json));
+    expect(readCampaignLobbyLedger(db, f.scope.campaignId)).toHaveLength(1);
+    expect(loadCampaignCheckpoint(db, f.scope.campaignId)).toEqual(checkpoint);
+    const before = db.serialize();
+    expect(() => inspect()).toThrow();
+    expect(db.serialize().equals(before)).toBe(true);
+  });
 });
 
 /** Zero-PC is intentional: callback entry distinguishes the NPC child fence from normal Start preflight. */

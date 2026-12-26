@@ -1,6 +1,7 @@
-import { removeEmptyImportSchema } from '../../tests/fixtures/empty-import-schema.js';
+import { openSchema31, removeEmptyImportSchema } from '../../tests/fixtures/empty-import-schema.js';
 import { ENEMY_AUTHORING_SOURCE_SEALS } from './enemy-authoring-source-seals.js';
-import { readAppliedMigrationVersion } from '../persistence/migrations/index.js';
+import { applyMigrations, readAppliedMigrationVersion } from '../persistence/migrations/index.js';
+import { advanceRevisions, commitCampaignCheckpoint } from '../persistence/store.js';
 import { CUSTOM_MONSTER_PLACEHOLDER } from '@shared/custom-monster.js';
 import {
   ENEMY_PLACEHOLDER,
@@ -23,7 +24,7 @@ import {
 } from '../persistence/campaign-creation.js';
 import { networkApplicationStorage as storage } from '../persistence/network-local-application.js';
 import { createEnemyVersionClientFixture } from '../../tests/fixtures/enemy-version-client.js';
-import { randomUUID, randomInt } from 'node:crypto';
+import { createHash, randomUUID, randomInt } from 'node:crypto';
 import type * as NodeCrypto from 'node:crypto';
 import Database from 'better-sqlite3';
 import { readFileSync, mkdtempSync, writeFileSync, rmSync, copyFileSync, mkdirSync } from 'node:fs';
@@ -42,6 +43,7 @@ import {
   type EnemyPatchStage,
 } from '@shared/enemy-authoring.js';
 import { openPersistenceDatabase } from '../persistence/database.js';
+import { initializeNetworkInstallation } from './network-installation.js';
 import { readGmRequestReviewSourceWith } from '../persistence/network-device-request.js';
 import { readEnemyVersions } from '../persistence/enemy-authoring-store.js';
 import { loadLocalCharacterExportBaseline } from './local-character-export.js';
@@ -134,7 +136,7 @@ for (const [folder, file, kind, variant] of [
         ownerDeviceId: r.uuid(rawScope['ownerDeviceId'], '$.ownerDeviceId'),
       };
       writeFileSync(filename, gunzipSync(readFileSync(join(root, file))));
-      let db = openPersistenceDatabase(filename);
+      let db = openSchema31(filename);
       const oldRows = () => ({
         version: db.prepare('SELECT * FROM campaign_enemy_version WHERE version=1').all(),
         history: db
@@ -234,6 +236,12 @@ for (const [folder, file, kind, variant] of [
         };
       };
       try {
+        if (variant !== 'REGISTRY') {
+          // These isolated test copies predate installation provisioning.
+          // Model an installed schema 31 host before migrating its checkpoints.
+          initializeNetworkInstallation(db);
+          applyMigrations(db);
+        }
         const original = oldRows();
         // Abandon the independent old open creation attempt through its real existing safe controls.
         const back: Readonly<Record<string, ActionKey>> = {
@@ -2324,6 +2332,90 @@ for (const [folder, file, kind, variant] of [
                 : 120_000,
   ); // ADR0088: full-cohort body-timeout markers were MECHANICAL 572.129 s, CUSTOM COPY 67.141 s, CUSTOM card 191.543 s and SENTIENT card 391.571 s. Only these named bodies receive rounded 1.5x finite headroom; timings establish neither a resource cause nor a CI duration guarantee.
 }
+
+it.each(['intact', 'history ID', 'rehashed audit', 'orphan upload'] as const)(
+  'checks pre-migration enemy evidence at the first unrelated checkpoint (%s)',
+  (fault) => {
+    const directory = mkdtempSync(join(tmpdir(), 'symbiosis-enemy-origin-'));
+    const filename = join(directory, 'origin.sqlite');
+    let db: Database.Database | undefined;
+    try {
+      writeFileSync(
+        filename,
+        gunzipSync(readFileSync('tests/fixtures/enemy-composed-v1/schema21-composed-v1.sqlite.gz')),
+      );
+      db = openSchema31(filename);
+      const current = db;
+      initializeNetworkInstallation(current);
+      const row = current
+        .prepare<[], { campaign_id: string; history_id: string; record_json: string }>(
+          'SELECT campaign_id, history_id, record_json FROM campaign_enemy_history',
+        )
+        .get()!;
+      const campaignId = row.campaign_id;
+      const audit = storage.object(JSON.parse(row.record_json) as unknown);
+      if (fault === 'history ID') {
+        expect(
+          current
+            .prepare('UPDATE campaign_enemy_history SET history_id=? WHERE history_id=?')
+            .run(randomUUID(), row.history_id).changes,
+        ).toBe(1);
+      } else if (fault === 'rehashed audit') {
+        const replacement = storage.canonical({ ...audit, operationId: randomUUID() });
+        expect(
+          current
+            .prepare(
+              'UPDATE campaign_enemy_history SET record_json=?,record_sha256=? WHERE history_id=?',
+            )
+            .run(replacement, storage.sha(replacement), row.history_id).changes,
+        ).toBe(1);
+      } else if (fault === 'orphan upload') {
+        // A genuine command and a matching digest are insufficient without its ART cause.
+        const bytes = Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+          'base64',
+        );
+        expect(
+          current
+            .prepare(
+              "INSERT INTO campaign_enemy_art_upload(command_id,campaign_id,media_type,sha256,bytes) VALUES(?,?,'image/png',?,?)",
+            )
+            .run(
+              storage.uuid(audit['operationId']),
+              campaignId,
+              createHash('sha256').update(bytes).digest('hex'),
+              bytes,
+            ).changes,
+        ).toBe(1);
+      }
+      expect(current.pragma('foreign_key_check')).toEqual([]);
+      expect(applyMigrations(current)).toBe(32);
+      const saved = current.serialize();
+      const advance = () =>
+        commitCampaignCheckpoint(current, campaignId, () =>
+          advanceRevisions(
+            current,
+            { entity: 'campaign', entityId: campaignId },
+            { stateChanged: false, projectionChanged: true, actorVisibilityChanged: false },
+          ),
+        );
+      const versions = () =>
+        current.prepare('SELECT version_index FROM campaign_checkpoint_version').all();
+      expect(versions()).toEqual([]);
+      if (fault === 'intact') {
+        advance();
+        expect(versions()).toEqual([{ version_index: 1 }]);
+      } else {
+        expect(advance).toThrow('SOURCE_CHANGED');
+        expect(versions()).toEqual([]);
+        expect(current.serialize().equals(saved)).toBe(true);
+      }
+    } finally {
+      if (db?.open) db.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
 
 it('refuses source-valid-shaped changed displayed replacement costs, capacity or skills without any owning write', async () => {
   const source = await createEnemyVersionClientFixture('SENTIENT', {

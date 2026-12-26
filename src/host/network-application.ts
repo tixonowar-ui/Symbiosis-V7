@@ -101,6 +101,8 @@ import {
 import {
   isCampaignLifecycleForm,
   CAMPAIGN_LIFECYCLE_NAV_TARGETS,
+  campaignLifecycleGmActions,
+  campaignLifecycleGmProjectionValue,
   type CampaignLifecycleGmProjection,
 } from '@shared/campaign-lifecycle.js';
 import { projectGmCampaignLifecycle } from './projections/net-application.js';
@@ -257,6 +259,19 @@ export type LocalNetworkClientMessage =
   ClientToHostMessage | ClientToHostV2Message | ClientToHostV3Message;
 export type LocalNetworkHostMessage =
   HostToClientMessage | HostToClientV2Message | HostToClientV3Message;
+export const checkpointRelevant = (m: LocalNetworkClientMessage) =>
+  m.messageType === 'navigation.form-action' &&
+  (m.actionKey === 'CMP-008::CTA::002' ||
+    m.sourceFormId === 'CMP-010' ||
+    m.navigationRequestId.startsWith('checkpoint/'));
+export function checkpointRefusal(): LocalNetworkHostMessage {
+  return {
+    messageType: 'protocol.refusal',
+    protocolVersion: 1,
+    relatedCommandId: null,
+    refusal: { code: 'UNRECOGNIZED', path: '$.checkpointContext', value: null },
+  };
+}
 export interface LocalNetworkConnection {
   readonly retireImport?: () => void;
   networkScopeId: string | null;
@@ -4978,6 +4993,7 @@ export function createLocalNetworkRuntime(d: LocalNetworkRuntimeDependencies) {
   };
 }
 import type { CampaignConnection } from './campaign-creation.js';
+import { createCheckpointInspection } from './campaign-checkpoint-history.js';
 import type { PresentedBaseForm, WireV2Vocabulary } from '../shared/wire-v2-protocol.js';
 import type { ProtocolVocabulary } from '../shared/wire-protocol.js';
 import type { createCampaignNetworkRuntime } from './campaign-network-runtime.js';
@@ -5006,7 +5022,7 @@ import {
 import { NETWORK_GM_REQUEST_REVIEW_WORKFLOW_IDS } from '../shared/device-admission.js';
 import { projectGmRequestQueue } from './projections/net-application.js';
 import { encodeHostMessage } from '../shared/wire-codec.js';
-import { encodeHostMessageV2 } from '../shared/wire-v2-codec.js';
+import { encodeClientMessageV2, encodeHostMessageV2 } from '../shared/wire-v2-codec.js';
 import type { NetworkGmRequestDraftRefusal } from '../shared/network-application.js';
 import { createCampaignAdmissionRules } from './campaign-admission-service.js';
 import { projectGmAdmission } from './projections/net-application.js';
@@ -5051,6 +5067,7 @@ import type { PresentedLayerForm } from '../shared/wire-v2-protocol.js';
 
 /** Local GM authority and technical QUEUE heads remain separate from campaign birth/checkpoints. */
 export function createGmNetworkRuntime(d: {
+  readonly retireCheckpoint: (c: CampaignConnection) => void;
   readonly canOfferLocalImport?: (c: CampaignConnection) => boolean;
   readonly managesHostLocalGm?: (scope: GmRequestReviewScope) => boolean;
   readonly enemyCatalog?: EnemySourceCatalog;
@@ -5171,6 +5188,25 @@ export function createGmNetworkRuntime(d: {
         peer.pendingOperationCount + gm.queuedCommandCount + gm.executingCommandCount,
     };
   }
+  function projectedOperations(campaignId: string) {
+    // A sibling can resume its current panel while an inspection is queued. The
+    // connection journal and its presentation must describe the same facts,
+    // without journaling the read itself or hiding any real command.
+    const pending = pendingOperations(campaignId);
+    const reads = gmScheduler.queuedCheckpointReadCount(campaignId);
+    if (reads === 0) return pending;
+    return {
+      ...pending,
+      gm: { ...pending.gm, queuedCommandCount: pending.gm.queuedCommandCount - reads },
+      pendingOperationCount: pending.pendingOperationCount - reads,
+    };
+  }
+  const checkpoints = createCheckpointInspection({
+    db,
+    validate: validateOwner,
+    rules: () => admissionService().rules,
+    pending: (id) => projectedOperations(id).pendingOperationCount,
+  });
   const finish = createCampaignFinishApplication({
     db,
     authority: authorityScope,
@@ -5190,7 +5226,7 @@ export function createGmNetworkRuntime(d: {
         ...d.campaignNetwork.operationCounts(campaignId, deviceId),
       }));
     return {
-      operations: pendingOperations(campaignId),
+      operations: projectedOperations(campaignId),
       connections,
       deviceOperations,
       activeListenerEndpointOrNull: d.campaignNetwork.heldNetworkConfiguration(campaignId),
@@ -5226,7 +5262,7 @@ export function createGmNetworkRuntime(d: {
           })),
       });
     }
-    return projectGmCampaignLifecycle({
+    const presentation = projectGmCampaignLifecycle({
       source,
       history,
       ...facts,
@@ -5234,6 +5270,8 @@ export function createGmNetworkRuntime(d: {
       pendingOperationCount: facts.operations.pendingOperationCount,
       supported: c.executableReview ?? [],
     });
+    if (source.viewOrNull?.formId !== 'CMP-008' || history.imported?.active) return presentation;
+    return { ...presentation, base: checkpoints.offer(c, source, presentation.base) };
   };
   const campaignPanelPresentation = (
     c: CampaignConnection,
@@ -5281,7 +5319,7 @@ export function createGmNetworkRuntime(d: {
           history,
           conflictingOperationPending:
             importOwnsBoundary ||
-            pendingOperations(source.scope.campaignId).pendingOperationCount > 0,
+            projectedOperations(source.scope.campaignId).pendingOperationCount > 0,
           supported: c.executableReview ?? [],
           ...(d.npc === undefined ? {} : { npcFields: npcApplication(c).lobbyFields() }),
         });
@@ -5904,7 +5942,35 @@ export function createGmNetworkRuntime(d: {
         : base,
     };
   }
+  function checkpointPresentation(
+    c: CampaignConnection,
+    request?: FormActionIntentV2Message,
+    confirmScope?: () => void,
+  ) {
+    return db
+      .transaction(() => {
+        const { source, historyOrNull } = sourceForPresentation(c);
+        const history = historyOrNull ?? unavailable();
+        if (
+          source.viewOrNull?.formId !== 'CMP-008' ||
+          history.imported?.active ||
+          pendingOperations(source.scope.campaignId).pendingOperationCount !== 0 ||
+          (request && gmScheduler.currentToken(source.scope.campaignId) === null)
+        )
+          unavailable();
+        const parent = lifecyclePresentation(c, source, history);
+        const result = checkpoints.inspect(c, source, parent.base, request, confirmScope);
+        const presentation = withLifecycle(
+          c,
+          { ...parent, base: result.base },
+          { source, history },
+        );
+        return { presentation, accept: result.accept };
+      })
+      .deferred();
+  }
   const project = async (c: CampaignConnection): Promise<GmPresentation> => {
+    if (checkpoints.active(c)) return checkpointPresentation(c).presentation;
     const completed = finish.terminal(c);
     if (completed) return completed.presentation;
     const { source, historyOrNull } = sourceForPresentation(c);
@@ -6084,7 +6150,7 @@ export function createGmNetworkRuntime(d: {
               ? { recipientSetSha256: postSaveSha256(canonicalPostSaveJson(recipients)) }
               : {}),
             conflictingOperationPending:
-              pendingOperations(own.campaignId).pendingOperationCount > 0,
+              projectedOperations(own.campaignId).pendingOperationCount > 0,
             activeListenerEndpointOrNull: d.campaignNetwork.heldNetworkConfiguration(
               own.campaignId,
             ),
@@ -6132,7 +6198,7 @@ export function createGmNetworkRuntime(d: {
     // the host-local handoff. Seal that visibility change in its existing P-only cursor.
     const handoffBlocked = () =>
       d.managesHostLocalGm?.(own) === true &&
-      pendingOperations(own.campaignId).pendingOperationCount > 0;
+      projectedOperations(own.campaignId).pendingOperationCount > 0;
     const blocked = handoffBlocked();
     const connectionFactsSha256 = postSaveSha256(
       canonicalPostSaveJson(
@@ -6163,10 +6229,12 @@ export function createGmNetworkRuntime(d: {
   // A publication may discover a real channel change while no browser watcher existed.
   // Seal that technical P-only event explicitly; the public project() reader stays read-only.
   function refreshConnectionPresentation(c: CampaignConnection): void {
+    if (checkpoints.active(c)) return;
     if (finish.terminal(c)) return;
     connectionSource(c, false);
   }
   const publication = (c: CampaignConnection): GmPresentation | Promise<GmPresentation> => {
+    if (checkpoints.active(c)) return checkpointPresentation(c).presentation;
     const completed = finish.terminal(c);
     if (completed) return completed.presentation;
     const { source, facts, historyOrNull } = connectionSource(c);
@@ -6216,6 +6284,12 @@ export function createGmNetworkRuntime(d: {
     c: CampaignConnection,
     send: (m: LocalNetworkHostMessage) => void,
   ): Promise<void> {
+    if (checkpoints.active(c)) {
+      // A passive tick must never journal a visit as a connection change.
+      // Do not publish a newer head as a substitute for the selected version.
+      if (!pendingOperations(scope(c).campaignId).pendingOperationCount) checkpointPresentation(c);
+      return Promise.resolve();
+    }
     const completed = finish.terminal(c);
     if (completed) {
       const p = completed.presentation;
@@ -7158,11 +7232,64 @@ export function createGmNetworkRuntime(d: {
     }
     return true;
   }
+  function handleCheckpoint(
+    m: LocalNetworkClientMessage,
+    c: CampaignConnection,
+    send: (m: LocalNetworkHostMessage) => void,
+  ) {
+    const revisions = { stateRevision: 0, projectionRevision: 0, actorVisibilityRevision: 0 };
+    if (m.messageType === 'navigation.form-action') {
+      let message: ProjectionSnapshotV2Message;
+      let confirmed = false;
+      const contextId = c.gmLocalContextId;
+      try {
+        // Never go through commitGmRequestReviewNavigation or publication(),
+        // both of which may advance the durable settings cursor.
+        if (!encodeClientMessageV2(m, d.vocabulary).ok) unavailable();
+        const result = checkpointPresentation(c, m, () => {
+          confirmed = true;
+        });
+        message = encodeSnapshot(result.presentation, m.navigationRequestId, 'FORM_ACTION');
+        const own = scope(c);
+        if (pendingOperations(own.campaignId).pendingOperationCount !== 0) unavailable();
+        exact(own.campaignId, message.presentation.base.roleFilteredPayload['campaignId']);
+        exact(own.gmLocalContextId, message.presentation.base.roleFilteredPayload['contextId']);
+        result.accept();
+      } catch {
+        if (!confirmed || !c.trusted() || c.gmLocalContextId !== contextId) {
+          send(checkpointRefusal());
+          return true;
+        }
+        send({
+          messageType: 'navigation.form-action.refusal',
+          protocolVersion: 2,
+          navigationRequestId: m.navigationRequestId,
+          revisions,
+          presentationUnchanged: true,
+          refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+        });
+        return true;
+      }
+      watchers.set(c, { send, lastHash: '' });
+      sendSnapshot(c, send, message);
+    } else if (m.messageType === 'command.request') {
+      send({
+        messageType: 'command.refusal',
+        protocolVersion: 1,
+        commandId: m.commandId,
+        lastLifecycleState: null,
+        revisions,
+        refusal: { code: 'GUARD_REJECTED' },
+      });
+    } else send(checkpointRefusal());
+    return true;
+  }
   async function handle(
     m: LocalNetworkClientMessage,
     c: CampaignConnection,
     send: (m: LocalNetworkHostMessage) => void,
   ): Promise<boolean> {
+    if (checkpointRelevant(m) || checkpoints.active(c)) return handleCheckpoint(m, c, send);
     if (await handleFinish(m, c, send)) return true;
     if (finish.terminal(c)) {
       sendImportRefusal(m, c, send);
@@ -7474,6 +7601,29 @@ export function createGmNetworkRuntime(d: {
               !active.availableActionKeys.includes(m.actionKey)
             )
               unavailable();
+            // The displayed panel omits queued inspections. Recheck the
+            // shared action rules after the await against all pending work.
+            if (isCampaignLifecycleForm(active.formId)) {
+              const { pendingOperationCount } = pendingOperations(own.campaignId);
+              if (pendingOperationCount !== 0) {
+                const payload = { ...active.roleFilteredPayload };
+                delete payload['currentCampaignLifecycle'];
+                delete payload['checkpointInspection'];
+                const busy = campaignLifecycleGmProjectionValue({
+                  ...payload,
+                  pendingOperationCount,
+                  safeBoundary: false,
+                });
+                if (
+                  !campaignLifecycleGmActions(
+                    active.formId,
+                    busy,
+                    c.executableReview ?? [],
+                  ).includes(m.actionKey)
+                )
+                  unavailable();
+              }
+            }
           }
         }
         commitGmRequestReviewNavigation(db, own, m, validateOwner, guard(c));
@@ -7636,11 +7786,25 @@ export function createGmNetworkRuntime(d: {
     gmTimer = setTimeout(pollGm, 1000);
     gmTimer.unref();
   }
-  async function refreshGmWatchers(change?: {
-    actor: CampaignConnection;
-    scope: GmRequestReviewScope;
-  }) {
+  const deferredPolls = new Set<string>();
+  function unwatch(c: CampaignConnection) {
+    watchers.delete(c);
+    checkpoints.forget(c);
+    importPreviews.delete(c);
+  }
+  function revokeWatch(c: CampaignConnection) {
+    const viewing = checkpoints.active(c);
+    unwatch(c);
+    // WAITING cannot receive a GM notice. Close just the transport that
+    // displayed the now-unverifiable history so its client clears the view.
+    if (viewing) d.retireCheckpoint(c);
+  }
+  async function refreshGmWatchers(
+    change?: { actor: CampaignConnection; scope: GmRequestReviewScope },
+    deferredContextId?: string,
+  ) {
     for (const [c, w] of watchers) {
+      if (deferredContextId !== undefined && c.gmLocalContextId !== deferredContextId) continue;
       if (
         change &&
         (c === change.actor ||
@@ -7650,16 +7814,23 @@ export function createGmNetworkRuntime(d: {
         continue;
       try {
         if (!c.trusted() || c.gmLocalContextId === null) {
-          watchers.delete(c);
+          revokeWatch(c);
           continue;
         }
         if (change) exact(authorityScope(c), change.scope);
         // Keep the socket for a sibling's menu transition. A delivered, immutable
         // snapshot needs no polling. Every explicit request still verifies the archive.
         if (w.terminal) continue;
+        // A poll followed immediately by a read would otherwise journal the
+        // read itself as a transient connection change, invalidating its parent.
+        if (!change && gmScheduler.checkpointReadQueued(c.gmLocalContextId)) {
+          deferredPolls.add(c.gmLocalContextId);
+          continue;
+        }
         // Rebuild each watcher's own projection. Never forward another socket's FILE.
         await refresh(c, w.send);
       } catch {
+        if (checkpoints.active(c)) revokeWatch(c);
         /* A refused source never emits a partial or foreign queue. */
       }
     }
@@ -7676,10 +7847,7 @@ export function createGmNetworkRuntime(d: {
   scheduleGmPoll();
   return {
     project,
-    unwatch: (c: CampaignConnection) => {
-      watchers.delete(c);
-      importPreviews.delete(c);
-    },
+    unwatch,
     hostSeatScene: (origin: HostSeatOrigin) => {
       const own = {
         ownerDeviceId: loadDeviceId(db),
@@ -7742,6 +7910,7 @@ export function createGmNetworkRuntime(d: {
       };
     },
     withLifecycle: (c: CampaignConnection, value: GmPresentation) => withLifecycle(c, value),
+    projectedOperationPending: (id: string) => projectedOperations(id).pendingOperationCount > 0,
     refreshConnectionPresentation,
     receipt,
     watch(c: CampaignConnection, send: (m: LocalNetworkHostMessage) => void): void {
@@ -7752,7 +7921,29 @@ export function createGmNetworkRuntime(d: {
       c: CampaignConnection,
       send: (m: LocalNetworkHostMessage) => void,
     ) {
+      if (checkpointRelevant(m)) {
+        const contextId = c.gmLocalContextId;
+        return gmScheduler.wire(
+          c,
+          async () => {
+            try {
+              return await handle(m, c, send);
+            } finally {
+              // Resume the deferred poll even after refusal. Only the executing
+              // wire token is excluded. Peer and other GM work stays visible.
+              if (
+                contextId !== null &&
+                !gmScheduler.checkpointReadQueued(contextId) &&
+                deferredPolls.delete(contextId)
+              )
+                await refreshGmWatchers(undefined, contextId);
+            }
+          },
+          'CHECKPOINT_READ',
+        );
+      }
       const relevant =
+        checkpoints.active(c) ||
         finishRelevant(m) ||
         gmImportRelevant(m) ||
         ((m.messageType === 'navigation.form-action' ||
@@ -7785,6 +7976,7 @@ export function createGmNetworkRuntime(d: {
     close() {
       closed = true;
       clearTimeout(gmTimer);
+      deferredPolls.clear();
       watchers.clear();
       if (d.gmScheduler === undefined) gmScheduler.close();
     },

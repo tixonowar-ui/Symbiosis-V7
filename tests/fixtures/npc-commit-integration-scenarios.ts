@@ -1,3 +1,4 @@
+import { initializeNetworkInstallation } from '../../src/host/network-installation.js';
 import * as npcInventoryPublicationModule from '../../src/domain/rules/npc-authoring/inventory-publication.js';
 import * as npcGmSourceModule from '../../src/persistence/npc-gm-source.js';
 import * as npcHumanoidSheetModule from '../../src/domain/rules/npc-authoring/npc-humanoid-sheet.js';
@@ -201,6 +202,7 @@ function fixture(restored?: { bytes: Buffer; scope: NpcScope; profileId: string 
     const trusted = () => {
       expect(loadDeviceId(db)).toBe(ownerDeviceId);
     };
+    initializeNetworkInstallation(db);
     ensureLocalGmProfile(db, { ownerDeviceId, masterProfileId: profileId }, trusted);
     createLocalGmContext(
       db,

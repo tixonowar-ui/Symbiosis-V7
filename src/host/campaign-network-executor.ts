@@ -519,6 +519,7 @@ export interface CampaignGmWorkToken {
 interface Work {
   readonly token: CampaignGmWorkToken;
   readonly scope: CampaignGmWorkScope | null;
+  readonly kind: 'WIRE' | 'CHECKPOINT_READ';
   phase: 'QUEUED' | 'EXECUTING';
 }
 /** Tracks accepted GM calls, not undecoded socket frames. Polling and nested projection are not calls. */
@@ -551,12 +552,41 @@ export function createCampaignGmScheduler(
     );
     return next;
   }
+  function queuedInspections(match: (scope: CampaignGmWorkScope) => boolean): number {
+    if (closed) return fail();
+    let count = 0;
+    for (const entry of work.values())
+      if (
+        entry.kind === 'CHECKPOINT_READ' &&
+        entry.phase === 'QUEUED' &&
+        entry.scope !== null &&
+        match(entry.scope)
+      )
+        count++;
+    return count;
+  }
   return {
-    wire<T>(connection: CampaignConnection, run: () => Promise<T>): Promise<T> {
+    wire<T>(
+      connection: CampaignConnection,
+      run: () => Promise<T>,
+      kind: Work['kind'] = 'WIRE',
+    ): Promise<T> {
       if (closed) return Promise.reject(new Error('campaign GM work closed'));
       const scope = readScope(connection);
       const token = Object.freeze({}) as CampaignGmWorkToken;
-      return enqueue(run, { token, scope: scope === null ? null : { ...scope }, phase: 'QUEUED' });
+      return enqueue(run, {
+        token,
+        scope: scope === null ? null : { ...scope },
+        kind,
+        phase: 'QUEUED',
+      });
+    },
+    // Polls and visible connection facts only. Guards always use pendingCounts.
+    checkpointReadQueued(gmLocalContextId: string): boolean {
+      return queuedInspections((scope) => scope.gmLocalContextId === gmLocalContextId) !== 0;
+    },
+    queuedCheckpointReadCount(campaignId: string): number {
+      return queuedInspections((scope) => scope.campaignId === campaignId);
     },
     poll<T>(run: () => Promise<T>): Promise<T> {
       return enqueue(run, null);

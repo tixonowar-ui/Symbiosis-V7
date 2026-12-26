@@ -1,6 +1,33 @@
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { expect } from 'vitest';
-import { readAppliedMigrationVersion } from '../../src/persistence/migrations/index.js';
+import { configurePersistenceDatabase } from '../../src/persistence/database.js';
+import {
+  applyMigrationSequence,
+  knownMigration,
+  readAppliedMigrationVersion,
+} from '../../src/persistence/migrations/index.js';
+
+/** Migration 32 records the origin of existing campaigns. Start before it so a
+ * historical fixture never discards checkpoint history or its origin markers. */
+export function openSchema31(filename: string): Database.Database {
+  const db = new Database(filename, { fileMustExist: filename !== ':memory:' });
+  try {
+    configurePersistenceDatabase(db);
+    expect(
+      applyMigrationSequence(
+        db,
+        Array.from({ length: 31 }, (_, i) => knownMigration(i + 1)!),
+      ),
+    ).toBe(31);
+    expect(
+      db.prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'campaign_checkpoint_*'").all(),
+    ).toEqual([]);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
 
 /** Recreate the actual schema before GM import. Deleting only registry rows leaves
  * later tables and the new candidate index behind in historical guard tests. */

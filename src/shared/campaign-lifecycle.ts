@@ -308,6 +308,7 @@ export interface CampaignLifecycleGmProjection extends RevisionVector, CampaignL
     readonly campaignRevision: number;
     readonly checkpointSha256: string;
   };
+  readonly checkpointInspection?: string;
   readonly devices: readonly {
     readonly deviceId: string;
     readonly connected: boolean;
@@ -332,7 +333,15 @@ function lifecycleHash(value: unknown, path: string): string {
   return text;
 }
 export function campaignLifecycleGmProjectionValue(value: unknown): CampaignLifecycleGmProjection {
-  const row = r.exact(value, lifecycleProjectionKeys, '$.campaignLifecycleGm');
+  const inspection = Object.hasOwn(
+    w.record(value, '$.campaignLifecycleGm'),
+    'checkpointInspection',
+  );
+  const row = r.exact(
+    value,
+    lifecycleProjectionKeys + (inspection ? ' checkpointInspection' : ''),
+    '$.campaignLifecycleGm',
+  );
   for (const key of ['contextId', 'campaignId']) r.uuid(row[key], '$.' + key);
   for (const key of [
     'stateRevision',
@@ -378,6 +387,11 @@ export function campaignLifecycleGmProjectionValue(value: unknown): CampaignLife
   if (capacity > 5 || (row['activePlayerCount'] as number) > capacity)
     r.invalid('$.currentCapacity', 'Q-CAMP-001 capacity covering ACTIVE PCs', null);
   const safe = lifecycleBoolean(row['safeBoundary'], '$.safeBoundary');
+  if (inspection) {
+    if (!safe)
+      r.invalid('$.checkpointInspection', 'authorized inspection on a safe boundary', null);
+    lifecycleHash(row['checkpointInspection'], '$.checkpointInspection');
+  }
   if (safe !== (row['pendingOperationCount'] === 0))
     r.invalid('$.safeBoundary', 'no pending operation in supported PEACE/pre-Start context', null);
   w.literal(row['clockMode'], started ? 'STOPPED' : null, '$.clockMode');
@@ -428,6 +442,9 @@ export function campaignLifecycleGmActions(
   switch (form) {
     case 'CMP-008':
       return [
+        ...(p.checkpointInspection && enabled('UI-CMD-CAMPAIGN-SETTINGS-SET')
+          ? ['CMP-008::CTA::002' as const]
+          : []),
         ...(p.firstStartCompleted
           ? ['CMP-008::CTA::004' as const]
           : ['CMP-008::CTA::005' as const]),

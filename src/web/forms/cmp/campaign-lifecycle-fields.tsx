@@ -121,10 +121,12 @@ export function CampaignLifecycleFields({
   formId,
   projection,
   onEditor,
+  settingsDraft,
 }: {
   readonly formId: CampaignLifecycleForm;
   readonly projection: JsonObject;
   readonly onEditor?: (editor: CampaignLifecycleEditor | null) => void;
+  readonly settingsDraft?: Readonly<Record<string, string>>;
 }) {
   const p = campaignLifecycleGmProjectionValue(projection);
   const { hostAddress, hostPort, networkInterface } = p.networkForNextLaunch;
@@ -207,15 +209,21 @@ export function CampaignLifecycleFields({
         <>
           <label>
             Название кампании
-            <input name="title" defaultValue={p.title} />
+            <input name="title" defaultValue={settingsDraft?.['title'] ?? p.title} />
           </label>
           <label>
             Описание кампании
-            <textarea name="description" defaultValue={p.descriptionOrNull ?? ''} />
+            <textarea
+              name="description"
+              defaultValue={settingsDraft?.['description'] ?? p.descriptionOrNull ?? ''}
+            />
           </label>
           <label>
             Режим будущих бросков
-            <select name="defaultFutureRollMode" defaultValue={p.defaultFutureRollMode}>
+            <select
+              name="defaultFutureRollMode"
+              defaultValue={settingsDraft?.['defaultFutureRollMode'] ?? p.defaultFutureRollMode}
+            >
               <option value="MANUAL">Вручную</option>
               <option value="AUTO">Автоматически</option>
             </select>
@@ -227,7 +235,10 @@ export function CampaignLifecycleFields({
             <legend>Сеть следующего запуска</legend>
             <label>
               Адрес хоста
-              <input name="hostAddress" defaultValue={p.networkForNextLaunch.hostAddress} />
+              <input
+                name="hostAddress"
+                defaultValue={settingsDraft?.['hostAddress'] ?? p.networkForNextLaunch.hostAddress}
+              />
             </label>
             <label>
               Порт хоста
@@ -237,14 +248,16 @@ export function CampaignLifecycleFields({
                 min="1"
                 max="65535"
                 step="1"
-                defaultValue={p.networkForNextLaunch.hostPort}
+                defaultValue={settingsDraft?.['hostPort'] ?? p.networkForNextLaunch.hostPort}
               />
             </label>
             <label>
               Сетевой интерфейс
               <select
                 name="networkInterface"
-                defaultValue={p.networkForNextLaunch.networkInterface}
+                defaultValue={
+                  settingsDraft?.['networkInterface'] ?? p.networkForNextLaunch.networkInterface
+                }
               >
                 {[
                   ...new Set([

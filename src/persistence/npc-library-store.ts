@@ -1,3 +1,4 @@
+import { prepareCampaignBoundary } from './campaign-checkpoint-ledger.js';
 import type { DiseaseId } from '@generated/types/effects.js';
 import type Database from 'better-sqlite3';
 import { npcLifeStateRollFactValue, type NpcLifeStateRollFact } from './npc-life-facts.js';
@@ -1945,6 +1946,7 @@ function saveAttempt(
         closure,
       );
       if (known !== null) return writerEvidence(known, true, closure);
+      const saveVersion = prepareCampaignBoundary(db, b.scope.campaignId);
       const lazy =
         input.kind === 'PREPARED'
           ? preparedAttempt(
@@ -2098,6 +2100,7 @@ function saveAttempt(
         operation,
       );
       validateBoundary(db, b, checkpoint, integration, 'AFTER', after);
+      saveVersion?.();
       return writerEvidence(operation, false, after);
     })
     .immediate();

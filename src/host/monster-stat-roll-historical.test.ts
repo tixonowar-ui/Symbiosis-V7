@@ -31,6 +31,7 @@ import { migration0028 } from '../persistence/migrations/0028-import-owner-link.
 import { migration0029 } from '../persistence/migrations/0029-master-import-admission.js';
 import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
 import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
+import { migration0032 } from '../persistence/migrations/0032-campaign-checkpoint-history.js';
 
 vi.mock('node:crypto', async (original) => {
   const actual = await original<typeof NodeCrypto>();
@@ -71,7 +72,7 @@ for (const [kind, gzipSha256, inflatedSha256] of [
     'bf668fce4379cd3b941279065dabd000bd07c9ef4634dd235fb77cfa4d49fe93',
   ],
 ] as const)
-  it(`preserves genuine delivered259 ${kind} schema23 V1/V2/open attempt and exact original receipts through31 and physical reopen`, () => {
+  it(`preserves genuine delivered259 ${kind} schema23 V1/V2/open attempt and exact original receipts through32 and physical reopen`, () => {
     const root = join(process.cwd(), 'tests/fixtures/enemy-versioned-v2'),
       metadata = r.record(
         JSON.parse(readFileSync(join(root, 'metadata.json'), 'utf8')),
@@ -108,9 +109,15 @@ for (const [kind, gzipSha256, inflatedSha256] of [
       writeFileSync(filename, canonical);
       const raw = new Database(filename, { readonly: true, fileMustExist: true });
       let before: ReturnType<typeof rows>;
+      let legacyCreationSha256: string;
       try {
         expect(readAppliedMigrationVersion(raw)).toBe(23);
         before = rows(raw);
+        legacyCreationSha256 = raw
+          .prepare<[string], { journal_sha256: string }>(
+            'SELECT journal_sha256 FROM campaign_creation_command WHERE campaign_id=?',
+          )
+          .get(scope.campaignId)!.journal_sha256;
       } finally {
         raw.close();
       }
@@ -136,6 +143,17 @@ for (const [kind, gzipSha256, inflatedSha256] of [
         local_import_recipient_event: [],
         local_import_recipient_head: [],
         campaign_finish: [],
+        campaign_checkpoint_origin: [
+          {
+            campaign_id: scope.campaignId,
+            origin_kind: 'LEGACY',
+            legacy_creation_sha256: legacyCreationSha256,
+            legacy_evidence_json: null,
+            legacy_signature: null,
+          },
+        ],
+        campaign_checkpoint_version: [],
+        campaign_checkpoint_head: [],
         schema_migration: [
           ...(before['schema_migration'] ?? []),
           {
@@ -178,6 +196,11 @@ for (const [kind, gzipSha256, inflatedSha256] of [
             name: migration0031.name,
             checksum_sha256: hash(migration0031.sql),
           },
+          {
+            version: migration0032.version,
+            name: migration0032.name,
+            checksum_sha256: hash(migration0032.sql),
+          },
         ],
       };
       vi.mocked(randomInt).mockClear();
@@ -208,7 +231,7 @@ for (const [kind, gzipSha256, inflatedSha256] of [
           readCurrent,
           validateOwner: () => undefined,
         });
-      expect(readAppliedMigrationVersion(database())).toBe(31);
+      expect(readAppliedMigrationVersion(database())).toBe(32);
       expect(rows(database())).toEqual(expected);
       const originalResult = r.record(f['originalCommitResult'], '$.originalResult'),
         newResult = r.record(f['newVersionResult'], '$.newResult');

@@ -3,13 +3,13 @@ import {
   knownMigration,
   readAppliedMigrationVersion,
 } from './migrations/index.js';
-import { removeEmptyImportSchema } from '../../tests/fixtures/empty-import-schema.js';
+import { openSchema31, removeEmptyImportSchema } from '../../tests/fixtures/empty-import-schema.js';
 import { createHash, createPrivateKey, randomUUID, sign } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import type Database from 'better-sqlite3';
 import { initializeNetworkInstallation } from '../host/network-installation.js';
 import { canonicalPostSaveJson, postSaveSha256 } from '../host/local-character-export.js';
@@ -94,14 +94,16 @@ function openImport(owner = store()) {
   };
   return { owner, panel, picker, request };
 }
-beforeEach(() => {
+function openFixture(schema: 31 | 'CURRENT' | 'LATE_IDENTITY' = 'CURRENT') {
   directory = mkdtempSync(join(tmpdir(), 'symbiosis-gm-import-'));
   filename = join(directory, 'campaign.sqlite');
   writeFileSync(
     filename,
     gunzipSync(readFileSync('tests/fixtures/enemy-custom-v1/schema22-custom-v1.sqlite.gz')),
   );
-  db = openPersistenceDatabase(filename);
+  // The archived schema-22 fixture predates installation setup. A writable
+  // upgrade needs the same installation on both sides of migration 32.
+  db = schema === 'LATE_IDENTITY' ? openPersistenceDatabase(filename) : openSchema31(filename);
   const scope = db
     .prepare<[], GmRequestReviewScope>(
       'SELECT owner_device_id AS ownerDeviceId,context_id AS gmLocalContextId,campaign_id AS campaignId FROM gm_request_queue_view',
@@ -109,6 +111,8 @@ beforeEach(() => {
     .get()!;
   const profile = readLocalGmProfile(db, scope.ownerDeviceId)!;
   initializeNetworkInstallation(db);
+  if (schema === 'CURRENT') reopen();
+  expect(readAppliedMigrationVersion(db)).toBe(schema === 31 ? 31 : 32);
   authority = {
     ...scope,
     masterProfileId: profile.masterProfileId,
@@ -116,7 +120,7 @@ beforeEach(() => {
     parentEntryIdOrNull: randomUUID(),
     revisions,
   };
-});
+}
 afterEach(() => {
   try {
     if (db?.open) db.close();
@@ -126,6 +130,7 @@ afterEach(() => {
 });
 
 it('binds the private picker before file selection, returns to its confirmed context and reserves no character on refusal or cancellation', () => {
+  openFixture();
   const before = domainRows();
   const { owner, picker, request } = openImport();
   expect(picker).toMatchObject({
@@ -180,10 +185,49 @@ it('binds the private picker before file selection, returns to its confirmed con
   expect(domainRows()).toEqual(before);
 });
 
+it('cannot certify an old campaign by initializing the installation after migration 32', () => {
+  openFixture('LATE_IDENTITY');
+  const { owner, picker, request } = openImport();
+  const marker = () =>
+    db
+      .prepare('SELECT * FROM campaign_checkpoint_origin WHERE campaign_id=?')
+      .get(authority.campaignId);
+  expect(marker()).toMatchObject({
+    origin_kind: 'LEGACY',
+    legacy_evidence_json: null,
+    legacy_signature: null,
+  });
+  const original = marker();
+  const checkRefusal = (current: ReturnType<typeof store>) => {
+    expect(current.readPanel()).toEqual(picker);
+    const before = db.serialize();
+    const validate = vi.fn(verified);
+    expect(() => current.commit(request, validate, picker.revision)).toThrow('CORRUPT_STORAGE');
+    expect(validate).not.toHaveBeenCalled();
+    expect(current.committed(request.commandId)).toBeNull();
+    expect(marker()).toEqual(original);
+    expect(db.serialize().equals(before)).toBe(true);
+  };
+  checkRefusal(owner);
+  reopen();
+  checkRefusal(store());
+});
+
 it('restores a signed candidate, exact bytes and receipt after cold reopen and replays without reopening the old picker', () => {
+  openFixture();
   const before = domainRows();
   const { owner, picker, request } = openImport();
   const receipt = owner.commit(request, verified, picker.revision);
+  expect(
+    db
+      .prepare('SELECT origin_kind FROM campaign_checkpoint_origin WHERE campaign_id=?')
+      .get(authority.campaignId),
+  ).toEqual({ origin_kind: 'MIGRATED' });
+  expect(
+    db
+      .prepare('SELECT version_index FROM campaign_checkpoint_version WHERE campaign_id=?')
+      .all(authority.campaignId),
+  ).toEqual([{ version_index: 1 }]);
   expect(receipt).toMatchObject({
     status: 'PENDING_OWNER_LINK',
     importId: request.origin.importId,
@@ -261,6 +305,7 @@ it('restores a signed candidate, exact bytes and receipt after cold reopen and r
 });
 
 it('samples host UTC only for a new COMMIT and never exposes or refreshes it on replay', () => {
+  openFixture();
   const clock = vi.fn(() => committedAt);
   const { owner, picker, request } = openImport(store(clock));
   expect(clock).not.toHaveBeenCalled();
@@ -294,6 +339,7 @@ it('samples host UTC only for a new COMMIT and never exposes or refreshes it on 
 });
 
 it('authenticates the time, rejects malformed signed values and replays legacy commits', () => {
+  openFixture();
   const { owner, picker, request } = openImport();
   const receipt = owner.commit(request, verified, picker.revision);
   const row = eventRow(request.commandId);
@@ -337,6 +383,7 @@ it('authenticates the time, rejects malformed signed values and replays legacy c
 });
 
 it('preserves the current GM child across a background parent advance, rejects the stale apply and expires a child after navigation to a different visit', () => {
+  openFixture();
   const { owner, picker, request } = openImport();
   const original = authority;
   authority = {
@@ -380,6 +427,7 @@ it('preserves the current GM child across a background parent advance, rejects t
 });
 
 it('rolls back event, head, document and receipt on write failures or a mutable validation callback and permits exact retry', () => {
+  openFixture();
   const { owner, picker, request } = openImport();
   db.exec(
     "CREATE TRIGGER stop_gm_import BEFORE INSERT ON gm_import_candidate BEGIN SELECT RAISE(ABORT,'FAILED_CANDIDATE'); END",
@@ -421,6 +469,7 @@ it('rolls back event, head, document and receipt on write failures or a mutable 
 });
 
 it('requires the current GM for candidate, source and outcome reads and fails closed on damaged private documents', () => {
+  openFixture();
   const { owner, picker, request } = openImport();
   const receipt = owner.commit(request, verified, picker.revision);
   const current = authority;
@@ -453,6 +502,7 @@ it('requires the current GM for candidate, source and outcome reads and fails cl
 });
 
 it('upgrades a populated schema 27 without rewriting any signed import, file or reserved UUID', () => {
+  openFixture(31);
   removeEmptyImportSchema(db);
   expect(
     applyMigrationSequence(
@@ -466,7 +516,7 @@ it('upgrades a populated schema 27 without rewriting any signed import, file or 
   const original = eventRow(request.commandId);
   expect(owner.readCommittedDocument(receipt.importId)).toBe(documentText);
   reopen();
-  expect(readAppliedMigrationVersion(db)).toBe(31);
+  expect(readAppliedMigrationVersion(db)).toBe(32);
   expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   const after = store();
   expect(domainRows()).toEqual(before);
@@ -485,6 +535,7 @@ it('upgrades a populated schema 27 without rewriting any signed import, file or 
 });
 
 it('binds a local offer to a seat, rolls back a failed return and replays only the original NET-028 answer', () => {
+  openFixture();
   const { ownerDeviceId: device, gmLocalContextId: gmContextId, campaignId } = authority;
   const origin = { gmContextId, campaignId, returnFormId: 'CMP-009', gmDeliveryProof: s.sha('gm') };
   const allow = () => undefined;
@@ -754,6 +805,7 @@ it('binds a local offer to a seat, rolls back a failed return and replays only t
 });
 
 it('closes only the selected pre-copy reservation and preserves both import receipts over physical reopen', () => {
+  openFixture();
   const { owner, picker, request } = openImport();
   const first = owner.commit(request, verified, picker.revision);
   const panel = owner.returnToPanel(randomUUID(), first.importId, owner.readPanel()!.revision)!;
@@ -830,6 +882,7 @@ it('closes only the selected pre-copy reservation and preserves both import rece
 });
 
 it('does not release the imported UUID when a relational reservation disappears without a signed decision', () => {
+  openFixture();
   const { owner, picker, request } = openImport();
   const first = owner.commit(request, verified, picker.revision);
   db.prepare(

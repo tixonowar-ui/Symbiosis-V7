@@ -1,3 +1,4 @@
+import { CAMPAIGN_CHECKPOINT_HISTORY_TABLES } from './migrations/0032-campaign-checkpoint-history.js';
 import { NPC_TABLES } from './migrations/0015-persistent-npc.js';
 import { CAMPAIGN_LIFECYCLE_TABLES } from './migrations/0014-campaign-lifecycle.js';
 import { CAMPAIGN_LOBBY_TABLES } from './migrations/0013-campaign-lobby.js';
@@ -166,10 +167,15 @@ function requireSchema(db: Database.Database): void {
     row?.version !== 28 &&
     row?.version !== 29 &&
     row?.version !== 30 &&
-    row?.version !== 31
+    row?.version !== 31 &&
+    row?.version !== 32
   )
     return fail('CORRUPT_STORAGE');
-  if (row.version === 31) db.prepare('SELECT 1 FROM campaign_finish LIMIT 1').get();
+  if (row.version === 32)
+    for (const table of CAMPAIGN_CHECKPOINT_HISTORY_TABLES)
+      db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
+  if (row.version === 31 || row.version === 32)
+    db.prepare('SELECT 1 FROM campaign_finish LIMIT 1').get();
   if (row.version >= 9) {
     for (const table of LOCAL_NETWORK_TAB_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -198,7 +204,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 28 ||
     row.version === 29 ||
     row.version === 30 ||
-    row.version === 31
+    row.version === 31 ||
+    row.version === 32
   )
     for (const table of DEVICE_REQUEST_REVIEW_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -222,7 +229,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 28 ||
     row.version === 29 ||
     row.version === 30 ||
-    row.version === 31
+    row.version === 31 ||
+    row.version === 32
   )
     for (const table of CAMPAIGN_ADMISSION_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -245,7 +253,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 28 ||
     row.version === 29 ||
     row.version === 30 ||
-    row.version === 31
+    row.version === 31 ||
+    row.version === 32
   )
     for (const table of CAMPAIGN_LOBBY_TABLES) db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
   if (db.prepare('SELECT 1 FROM schema_migration WHERE version=14').get() !== undefined)
@@ -268,7 +277,8 @@ function requireSchema(db: Database.Database): void {
     row.version === 28 ||
     row.version === 29 ||
     row.version === 30 ||
-    row.version === 31
+    row.version === 31 ||
+    row.version === 32
   )
     for (const table of NPC_TABLES) db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
 }

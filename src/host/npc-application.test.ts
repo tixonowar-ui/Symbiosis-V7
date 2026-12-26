@@ -1,3 +1,4 @@
+import { initializeNetworkInstallation } from './network-installation.js';
 import * as calendarStore from '../persistence/campaign-admission-decision.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -85,6 +86,7 @@ function birth(db: Database.Database, port: number) {
   const trusted = () => {
     expect(loadDeviceId(db)).toBe(ownerDeviceId);
   };
+  initializeNetworkInstallation(db);
   ensureLocalGmProfile(db, { ownerDeviceId, masterProfileId: profileId }, trusted);
   createLocalGmContext(
     db,

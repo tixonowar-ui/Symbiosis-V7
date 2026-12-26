@@ -18,30 +18,11 @@ import {
   readHostLocalSeatHandoff,
 } from '../../src/persistence/host-local-seat.js';
 import { commitGmRequestReviewNavigation } from '../../src/persistence/network-device-request.js';
-import {
-  advanceRevisions,
-  commitCampaignCheckpoint,
-  loadCampaignCheckpoint,
-} from '../../src/persistence/store.js';
+import { seedUnsupportedLifecycle } from './legacy-campaign-lifecycle.js';
 import { createFixtureHostedCampaign } from './hosted-campaign-birth.js';
 
 function saveCompletedCampaign(db: ReturnType<typeof openPersistenceDatabase>, campaignId: string) {
-  const { checkpoint } = commitCampaignCheckpoint(db, campaignId, () => {
-    assert.equal(
-      db
-        .prepare(
-          "UPDATE campaign SET lifecycle_state='COMPLETED' WHERE campaign_id=? AND lifecycle_state='PAUSED'",
-        )
-        .run(campaignId).changes,
-      1,
-    );
-    advanceRevisions(
-      db,
-      { entity: 'campaign', entityId: campaignId },
-      { stateChanged: true, projectionChanged: true, actorVisibilityChanged: false },
-    );
-  });
-  assert.deepEqual(loadCampaignCheckpoint(db, campaignId), checkpoint);
+  seedUnsupportedLifecycle(db, campaignId, 'COMPLETED');
 }
 
 function checkedRelease(db: ReturnType<typeof openPersistenceDatabase>, campaignId: string) {
