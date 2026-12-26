@@ -23,6 +23,7 @@ reactTestGlobal.IS_REACT_ACT_ENVIRONMENT = true;
 
 /** Exact literals are intentional: applied traceability requires every implemented form in a test. */
 const TEST_IMPLEMENTED_FORM_IDS = [
+  'CMP-010',
   'CMP-012',
   'CMP-013',
   'NET-028',
@@ -306,7 +307,8 @@ describe('atlas implemented-form renderer', () => {
     // #266 adds the GM character panel and three character-import screens.
     // #267 adds the addressed imported-owner decision screen.
     // #269 adds the CMP-013 confirmation dialog and the CMP-012 archive screen.
-    expect(screens).toBe(110);
+    // #273 adds the read-only CMP-010 checkpoint history screen.
+    expect(screens).toBe(111);
     expect(dialogs).toBe(11);
     expect(components).toBe(4);
   });

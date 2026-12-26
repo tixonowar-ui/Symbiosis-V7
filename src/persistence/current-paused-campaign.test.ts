@@ -1,3 +1,5 @@
+import { seedUnsupportedLifecycle } from '../../tests/fixtures/legacy-campaign-lifecycle.js';
+import { initializeNetworkInstallation } from '../host/network-installation.js';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -61,6 +63,7 @@ const canonical = (value: unknown): string =>
 function setup(filename = ':memory:') {
   const db = open(filename);
   const device = bootstrapDeviceIdentity(db);
+  initializeNetworkInstallation(db);
   ensureLocalGmProfile(db, { ownerDeviceId: device, masterProfileId: 'profile' }, allow);
   createLocalGmContext(
     db,
@@ -401,7 +404,7 @@ describe('owned current PAUSED campaign source', () => {
     'rejects coherent unsupported campaign state %s',
     (state) => {
       const { db } = setup();
-      change(db, () => db.prepare('UPDATE campaign SET lifecycle_state=?').run(state));
+      seedUnsupportedLifecycle(db, 'campaign', state);
       expectCode(() => read(db));
     },
   );

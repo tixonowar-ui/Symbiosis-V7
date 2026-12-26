@@ -293,6 +293,65 @@ export async function createNetworkBrowserProcess(finalCount: number) {
           db.close();
         }
       },
+      inspectCheckpointHistory() {
+        const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+        try {
+          // Compare bytes, signatures and IDs without putting private records in test diagnostics.
+          const digest = (table: string) =>
+            createHash('sha256')
+              .update(JSON.stringify(db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()))
+              .digest('hex');
+          return db.transaction(() => ({
+            versions: db
+              .prepare<
+                [],
+                {
+                  campaignId: string;
+                  versionIndex: number;
+                  versionHash: string;
+                  checkpointHash: string;
+                  acceptedReceiptFrontierHash: string;
+                }
+              >(
+                `SELECT campaign_id AS campaignId, version_index AS versionIndex,
+                        version_hash AS versionHash,
+                        json_extract(record_json, '$.checkpointHash') AS checkpointHash,
+                        json_extract(record_json, '$.acceptedReceiptFrontierHash') AS acceptedReceiptFrontierHash
+                   FROM campaign_checkpoint_version ORDER BY campaign_id, version_index`,
+              )
+              .all(),
+            history: {
+              root: digest('campaign_checkpoint'),
+              versions: digest('campaign_checkpoint_version'),
+              head: digest('campaign_checkpoint_head'),
+              lobby: digest('campaign_lobby_event'),
+              lifecycle: digest('campaign_lifecycle_event'),
+              decisions: digest('campaign_admission_gm_decision'),
+            },
+            cursor: digest('campaign_creation_cursor'),
+            queue: digest('gm_request_queue_view'),
+            events: digest('gm_request_queue_event'),
+          }))();
+        } finally {
+          db.close();
+        }
+      },
+      damageHistoricalCheckpoint(campaignId: string, versionIndex: number) {
+        const db = new Database(databasePath, { fileMustExist: true });
+        try {
+          const change = db
+            .prepare(
+              `UPDATE campaign_checkpoint_version SET record_json = record_json || ' '
+                WHERE campaign_id = ? AND version_index = ?
+                  AND version_index < (SELECT version_index FROM campaign_checkpoint_head
+                                        WHERE campaign_id = ?)`,
+            )
+            .run(campaignId, versionIndex, campaignId);
+          if (change.changes !== 1) throw new Error('Missing historical checkpoint version');
+        } finally {
+          db.close();
+        }
+      },
       inspectAdmissionPublication() {
         const db = new Database(databasePath, { readonly: true, fileMustExist: true });
         try {

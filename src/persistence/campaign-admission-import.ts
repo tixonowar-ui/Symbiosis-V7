@@ -1,3 +1,4 @@
+import { commitReceiptBoundary } from './campaign-checkpoint-ledger.js';
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import type {
@@ -1643,7 +1644,9 @@ export function commitImportedGm(
   return {
     event: decision
       ? commitCampaignCheckpoint(db, scope.campaignId, write).result
-      : db.transaction(write).immediate(),
+      : operation.kind === 'NAV'
+        ? db.transaction(write).immediate()
+        : commitReceiptBoundary(db, scope.campaignId, write),
     replayed: false,
   };
 }

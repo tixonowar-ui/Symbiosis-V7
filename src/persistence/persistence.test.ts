@@ -1,3 +1,4 @@
+import { CAMPAIGN_CHECKPOINT_HISTORY_TABLES } from './migrations/0032-campaign-checkpoint-history.js';
 import { knownMigration } from './migrations/index.js';
 import { migration0026 } from './migrations/0026-local-seat-handoff.js';
 import { migration0025 } from './migrations/0025-enemy-art-upload.js';
@@ -165,6 +166,9 @@ describe('persistence schema', () => {
       'campaign_admission_player_decision',
       'campaign_character_copy',
       'campaign_checkpoint',
+      'campaign_checkpoint_head',
+      'campaign_checkpoint_origin',
+      'campaign_checkpoint_version',
       'campaign_creation_command',
       'campaign_creation_cursor',
       'campaign_disconnect_retry',
@@ -262,12 +266,12 @@ describe('persistence schema', () => {
     expect(database.pragma('journal_mode', { simple: true })).toBe('memory');
 
     insertCampaign(database, 'preserved');
-    expect(applyMigrations(database)).toBe(31);
+    expect(applyMigrations(database)).toBe(32);
     expect(
       database.prepare('SELECT payload_json FROM campaign WHERE campaign_id = ?').get('preserved'),
     ).toEqual({ payload_json: '{}' });
     expect(database.prepare('SELECT count(*) AS count FROM schema_migration').get()).toEqual({
-      count: 31,
+      count: 32,
     });
 
     database
@@ -919,7 +923,7 @@ describe('forward NPC custom profile identity migration', () => {
   });
 });
 describe('forward NPC coating identity migration', () => {
-  it('preserves populated 18 rows and item references through 22 and 31, refusals and file reopen', () => {
+  it('preserves populated 18 rows and item references through 22 and 32, refusals and file reopen', () => {
     const tempRoot = resolve(tmpdir());
     const directory = mkdtempSync(join(tempRoot, 'symbiosis-schema21-'));
     if (dirname(resolve(directory)) !== tempRoot) throw Error('Temporary path escaped its root');
@@ -981,8 +985,8 @@ describe('forward NPC coating identity migration', () => {
       expect(applyMigrationSequence(db, migrationsThrough22)).toBe(22);
       expect(readAppliedMigrationVersion(db)).toBe(22);
       expect(tableRows(db, tables)).toEqual(oldRows);
-      expect(applyMigrations(db)).toBe(31);
-      expect(readAppliedMigrationVersion(db)).toBe(31);
+      expect(applyMigrations(db)).toBe(32);
+      expect(readAppliedMigrationVersion(db)).toBe(32);
       expect(tableRows(db, tables)).toEqual(oldRows);
       expect(
         db.prepare('SELECT * FROM schema_migration WHERE version<=18 ORDER BY version').all(),
@@ -1040,12 +1044,12 @@ describe('forward NPC coating identity migration', () => {
       expect(db.serialize().equals(beforeRefusals)).toBe(true);
       const migrated = db.serialize(),
         rows = tableRows(db, tables);
-      expect(applyMigrations(db)).toBe(31);
+      expect(applyMigrations(db)).toBe(32);
       expect(db.serialize().equals(migrated)).toBe(true);
       db.close();
       db = new Database(file);
       db.pragma('foreign_keys=ON');
-      expect(applyMigrations(db)).toBe(31);
+      expect(applyMigrations(db)).toBe(32);
       expect(db.serialize().equals(migrated)).toBe(true);
       expect(tableRows(db, tables)).toEqual(rows);
       expect(
@@ -1133,8 +1137,8 @@ describe('migration 15 closed compatibility', () => {
     const tables = allTableNames(db).filter((t) => t !== 'schema_migration'),
       before = tableRows(db, tables),
       registry = db.prepare('SELECT * FROM schema_migration ORDER BY version').all();
-    expect(applyMigrations(db)).toBe(31);
-    expect(readAppliedMigrationVersion(db)).toBe(31);
+    expect(applyMigrations(db)).toBe(32);
+    expect(readAppliedMigrationVersion(db)).toBe(32);
     expect(tableRows(db, tables)).toEqual(before);
     expect(
       db.prepare('SELECT * FROM schema_migration WHERE version<=14 ORDER BY version').all(),
@@ -1147,6 +1151,7 @@ describe('migration 15 closed compatibility', () => {
         'campaign_enemy_template',
         'campaign_enemy_version',
         'campaign_finish',
+        ...CAMPAIGN_CHECKPOINT_HISTORY_TABLES,
         'campaign_enemy_history',
         'campaign_enemy_current_version',
         'campaign_enemy_art_upload',
@@ -1170,11 +1175,11 @@ describe('migration 15 closed compatibility', () => {
     );
     expect(db.pragma('foreign_key_check')).toEqual([]);
     const migrated = db.serialize();
-    expect(applyMigrations(db)).toBe(31);
+    expect(applyMigrations(db)).toBe(32);
     expect(db.serialize().equals(migrated)).toBe(true);
     const reopened = new Database(migrated);
     databases.push(reopened);
-    expect(applyMigrations(reopened)).toBe(31);
+    expect(applyMigrations(reopened)).toBe(32);
     expect(tableRows(reopened, tables)).toEqual(before);
     expect(() => db.prepare('UPDATE campaign_creation_cursor SET kind=?').run('NPC')).toThrow(
       /CHECK/,
@@ -1250,7 +1255,7 @@ describe('migration 15 closed compatibility', () => {
     expect(readAppliedMigrationVersion(db)).toBe(14);
     expect(allTableNames(db).filter((t) => t.startsWith('npc_'))).toEqual([]);
   });
-  it('keeps the same empty legacy family reads at 14, 22, 23, 24, 25, 26, 30 and 31 without creating NPC state', () => {
+  it('keeps the same empty legacy family reads at 14, 22, 23, 24, 25, 26, 30, 31 and 32 without creating NPC state', () => {
     const db = legacy14(),
       owner = bootstrapDeviceIdentity(db);
     readableLegacyFamilies(db, owner);
@@ -1285,23 +1290,41 @@ describe('migration 15 closed compatibility', () => {
     const before30 = db.serialize();
     readableLegacyFamilies(db, owner);
     expect(db.serialize().equals(before30)).toBe(true);
-    expect(applyMigrations(db)).toBe(31);
+    expect(
+      applyMigrationSequence(
+        db,
+        Array.from({ length: 31 }, (_, i) => knownMigration(i + 1)!),
+      ),
+    ).toBe(31);
+    const before31 = db.serialize();
+    readableLegacyFamilies(db, owner);
+    expect(db.serialize().equals(before31)).toBe(true);
+    expect(applyMigrations(db)).toBe(32);
     const before = db.serialize();
     readableLegacyFamilies(db, owner);
     expect(db.serialize().equals(before)).toBe(true);
     for (const name of NPC_TABLES) expect(db.prepare(`SELECT * FROM ${name}`).all()).toEqual([]);
   });
-  it('rejects unknown future32 after intact schema31 before migration or reader writes', () => {
+  it('rejects a gap at 31 below a valid migration 32 without repairing the registry', () => {
+    const db = memoryDatabase();
+    expect(db.prepare('DELETE FROM schema_migration WHERE version=31').run().changes).toBe(1);
+    const damaged = db.serialize();
+    for (const read of [readAppliedMigrationVersion, applyMigrations]) {
+      expect(() => read(db)).toThrow('migration history mismatch at version 32: expected 31');
+      expect(db.serialize().equals(damaged)).toBe(true);
+    }
+  });
+  it('rejects unknown future33 after intact schema32 before migration or reader writes', () => {
     const db = memoryDatabase(),
       owner = bootstrapDeviceIdentity(db);
-    expect(readAppliedMigrationVersion(db)).toBe(31);
+    expect(readAppliedMigrationVersion(db)).toBe(32);
     const registry = db.prepare('SELECT * FROM schema_migration ORDER BY version').all();
-    db.prepare('INSERT INTO schema_migration VALUES(?,?,?)').run(32, 'future', 'f'.repeat(64));
+    db.prepare('INSERT INTO schema_migration VALUES(?,?,?)').run(33, 'future', 'f'.repeat(64));
     expect(
-      db.prepare('SELECT * FROM schema_migration WHERE version<=31 ORDER BY version').all(),
+      db.prepare('SELECT * FROM schema_migration WHERE version<=32 ORDER BY version').all(),
     ).toEqual(registry);
     expect(db.prepare('SELECT MAX(version) AS version FROM schema_migration').get()).toEqual({
-      version: 32,
+      version: 33,
     });
     const before = db.serialize();
     for (const read of [
@@ -1324,6 +1347,7 @@ describe('migration 15 closed compatibility', () => {
     'campaign_lobby_head',
     'campaign_lifecycle_head',
     'campaign_finish',
+    ...CAMPAIGN_CHECKPOINT_HISTORY_TABLES,
     ...NPC_TABLES,
   ])('refuses missing %s in the current schema and preserves the damaged bytes', (table) => {
     const db = memoryDatabase(),
@@ -1332,8 +1356,10 @@ describe('migration 15 closed compatibility', () => {
     db.exec(`DROP TABLE ${table}`);
     db.pragma('foreign_keys=ON');
     const before = db.serialize();
-    // Installation and post-save retain every older family check and require all new NPC tables.
+    // Installation and post-save must still detect damage to earlier schema families.
     expect(() => readDeviceInstallationIdentity(db, owner)).toThrow();
+    if (CAMPAIGN_CHECKPOINT_HISTORY_TABLES.some((name) => name === table))
+      expect(() => readActiveLocalNetworkTab(db, owner)).toThrow();
     expect(() =>
       db.transaction(() => retirePostSaveRestoreCursor(db, 'unused')).immediate(),
     ).toThrow();
@@ -1350,14 +1376,15 @@ describe('network schema probes against live SQLite', () => {
     ...DEVICE_REQUEST_REVIEW_TABLES,
     ...CAMPAIGN_ADMISSION_TABLES,
     'campaign_finish',
+    ...CAMPAIGN_CHECKPOINT_HISTORY_TABLES,
   ];
-  it.each([10, 11, 12, 13, 14, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31])(
+  it.each([10, 11, 12, 13, 14, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32])(
     'accepts the actual empty migration %s prefix without adding state',
     (version) => {
       const db = new Database(':memory:');
       databases.push(db);
       db.pragma('foreign_keys=ON');
-      if (version === 31) expect(applyMigrations(db)).toBe(version);
+      if (version === 32) expect(applyMigrations(db)).toBe(version);
       else if (version >= 27)
         expect(
           applyMigrationSequence(

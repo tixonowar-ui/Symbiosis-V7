@@ -1,3 +1,4 @@
+import { prepareCampaignBoundary, commitReceiptBoundary } from './campaign-checkpoint-ledger.js';
 import type Database from 'better-sqlite3';
 import { campaignCheckpointParts } from './campaign-lifecycle-state.js';
 import { readRevisions, type CampaignCheckpoint } from './store.js';
@@ -127,7 +128,7 @@ function schema(db: Database.Database): void {
   if (
     !(
       [
-        12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
       ] as readonly unknown[]
     ).includes(
       (db.prepare('SELECT MAX(version) AS version FROM schema_migration').get() as Row)['version'],
@@ -748,7 +749,9 @@ export function commitAdmissionReviewOpen(
 ): ReturnType<typeof openInTransaction> {
   const [db] = args;
   if (db.inTransaction) return s.fail('INVALID_INPUT');
-  return s.safe(() => db.transaction(() => openInTransaction(...args)).immediate());
+  return s.safe(() =>
+    commitReceiptBoundary(db, args[1].campaignId, () => openInTransaction(...args)),
+  );
 }
 /** The first workspace and its presentation cursor are one atomic owner operation. */
 export function commitAdmissionReviewOpenWithView(...args: Parameters<typeof openInTransaction>) {
@@ -780,6 +783,7 @@ export function commitAdmissionReviewOpenWithView(...args: Parameters<typeof ope
             entryOrNull: known,
           };
         }
+        const saveVersion = prepareCampaignBoundary(db, scope.campaignId);
         const opened = openInTransaction(
           db,
           scope,
@@ -808,6 +812,7 @@ export function commitAdmissionReviewOpenWithView(...args: Parameters<typeof ope
         const source = readGmRequestReviewSource(db, scope, validate),
           review = readInTransaction(db, source, opened.review.current.admissionBatchId, rules);
         s.guarded(db, guard, source, 'APPLY');
+        if (opened.kind === 'CREATED') saveVersion?.();
         return { kind: opened.kind, review, viewOrNull: saved.current, entryOrNull: saved.event };
       })
       .immediate(),
@@ -1024,6 +1029,7 @@ export function commitAdmissionReviewEdit(
         assertClientView(db, scope, clientRequestJsonOrNull);
         verifyClientEditFields(request, clientRequestJsonOrNull, review.current);
         s.guarded(db, guard, review, 'APPLY');
+        const saveVersion = prepareCampaignBoundary(db, scope.campaignId);
         let prepared: string | null = null;
         s.guarded(
           db,
@@ -1092,6 +1098,7 @@ export function commitAdmissionReviewEdit(
           rules,
         );
         s.guarded(db, guard, fresh, 'APPLY');
+        saveVersion?.();
         return { event: record, review: fresh, replayed: false };
       })
       .immediate(),

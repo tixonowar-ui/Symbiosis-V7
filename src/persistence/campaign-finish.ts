@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { campaignEvidence } from './campaign-checkpoint-evidence.js';
+import { assertCampaignCheckpointHistory } from './campaign-checkpoint-ledger.js';
 import type Database from 'better-sqlite3';
 import type { CampaignArchiveSummary } from '@shared/campaign-archive.js';
 import type { JsonObject, RevisionVector } from '@shared/wire-protocol.js';
@@ -189,89 +190,8 @@ function plan(before: CampaignCheckpoint) {
   };
 }
 
-/** Live admission and NPC readers deliberately require a live checkpoint.
- * Bind the relational evidence they verified at Finish so that offline reads can
- * detect changed rows, missing links and orphan appends without reviving that scope.
- * Sorting digests avoids depending on SQL rowid or a particular query plan. */
-const DIRECT = [
-  'campaign_creation_command',
-  'campaign_private_owner',
-  'gm_request_queue_view',
-  'gm_request_queue_event',
-  'gm_admission_view',
-  'gm_admission_view_event',
-  'hosted_device_request',
-  'hosted_device_request_decision',
-  'hosted_device_request_lane_binding',
-  'hosted_technical_session',
-  'hosted_network_command',
-  'hosted_import_recipient',
-  'campaign_admission_batch',
-  'campaign_admission_gm_decision',
-  'campaign_admission_player_decision',
-  'campaign_admission_checkpoint_event',
-  'campaign_admission_copy',
-  'campaign_admission_group',
-  'campaign_admission_controller',
-  'campaign_lobby_event',
-  'campaign_lobby_head',
-  'campaign_peace_scene',
-  'campaign_lifecycle_event',
-  'campaign_lifecycle_head',
-  'campaign_disconnect_retry',
-  'npc_attempt_event',
-  'npc_attempt_head',
-  'npc_identity_reservation',
-  'npc_child_identity',
-  'npc_art',
-  'npc_version',
-  'npc_current_head',
-  'npc_library_checkpoint',
-  'npc_operation',
-  'campaign_enemy_template',
-  'campaign_enemy_version',
-  'campaign_enemy_history',
-  'campaign_enemy_art_upload',
-  'gm_import_event',
-  'gm_import_head',
-  'gm_import_candidate',
-  'gm_import_link',
-  'gm_import_link_event',
-  'master_admission_event',
-  'master_admission_head',
-  'master_admission_identity',
-  'master_admission_controller',
-];
-const TABLES = [
-  ...DIRECT.map((name) => name + ' WHERE campaign_id=?'),
-  // A peer key is pinned on first OPEN and reused by other campaigns on this installation.
-  'hosted_network_peer WHERE (host_owner_device_id,peer_device_id) IN (SELECT host_owner_device_id,peer_device_id FROM hosted_technical_session WHERE campaign_id=?)',
-  ...['campaign_admission_event', 'campaign_admission_identity', 'campaign_admission_head'].map(
-    (name) =>
-      name +
-      ' WHERE admission_batch_id IN (SELECT admission_batch_id FROM campaign_admission_batch WHERE campaign_id=?)',
-  ),
-  'campaign_admission_inventory WHERE campaign_character_id IN (SELECT campaign_character_id FROM campaign_admission_copy WHERE campaign_id=?)',
-  'campaign_enemy_current_version WHERE template_id IN (SELECT template_id FROM campaign_enemy_template WHERE campaign_id=?)',
-  'campaign_draft WHERE draft_id IN (SELECT draft_id FROM campaign_creation_command WHERE campaign_id=?)',
-  'campaign_draft_update WHERE draft_id IN (SELECT draft_id FROM campaign_creation_command WHERE campaign_id=?)',
-];
 function historyHash(db: Db, id: string) {
-  const tables = TABLES.map((query) => {
-    const hashes: string[] = [];
-    for (const row of db
-      .prepare<[string], Record<string, unknown>>('SELECT * FROM ' + query)
-      .iterate(id)) {
-      if (Buffer.isBuffer(row['bytes'])) {
-        const digest = createHash('sha256').update(row['bytes']).digest('hex');
-        if (digest !== row['sha256']) return s.fail();
-        row['bytes'] = digest;
-      }
-      hashes.push(s.sha(s.canonical(row)));
-    }
-    return [query.split(' ')[0], hashes.sort()];
-  });
-  return s.sha(s.canonical(tables));
+  return s.sha(s.canonical(campaignEvidence(db, id)));
 }
 
 function owner(db: Db, scope: Scope) {
@@ -296,7 +216,7 @@ function source(
   validate: CampaignPrivateOwnerValidator,
   rules: AdmissionPublicationRules,
 ) {
-  if (readAppliedMigrationVersion(db) !== 31) return s.fail('UNAVAILABLE');
+  if (![31, 32].includes(readAppliedMigrationVersion(db))) return s.fail('UNAVAILABLE');
   if (s.at(db, 'campaign_finish', 'campaign_id', scope.campaignId) !== undefined)
     return s.fail('UNAVAILABLE');
   active(db, scope);
@@ -376,7 +296,7 @@ export function verifiedCampaignFinish(
     return null;
   }
   const scope = checkedScope(value);
-  if (readAppliedMigrationVersion(db) !== 31) return s.fail();
+  if (![31, 32].includes(readAppliedMigrationVersion(db))) return s.fail();
   const event = s.parseCanonicalObject(s.text(row['record_json'])) as unknown as FinishEvent;
   checkImportSeal(db, scope.ownerDeviceId, PURPOSE, event, s.text(row['signature']));
   const { binding, profile } = owner(db, scope);
@@ -429,6 +349,7 @@ export function verifiedCampaignFinish(
     event.historySha256 !== historyHash(db, id)
   )
     return s.fail();
+  assertCampaignCheckpointHistory(db, checkpoint);
   return {
     request,
     receipt,
@@ -718,7 +639,7 @@ export function commitCampaignFinish(
           return s.fail('SOURCE_CHANGED');
         return { receipt, checkpoint, expectedWrites: writes + activeCopyCount + 4 };
       },
-      (saved, actual) => {
+      (saved, actual, saveVersion) => {
         // One additional UPSERT is owned by commitCampaignCheckpoint. Verify its
         // physical row before allowing the seat journal to acknowledge a release.
         if (
@@ -728,6 +649,8 @@ export function commitCampaignFinish(
           !s.same(loadCampaignCheckpoint(db, id), actual)
         )
           return s.fail('SOURCE_CHANGED');
+        // The signed archive must already see its terminal version during the seat handoff.
+        saveVersion();
         if (afterCheckpoint !== undefined) {
           const response: unknown = afterCheckpoint(
             Object.freeze({ ...actual }),

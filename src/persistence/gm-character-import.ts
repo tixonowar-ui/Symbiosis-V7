@@ -1,3 +1,4 @@
+import { prepareCampaignBoundary, commitReceiptBoundary } from './campaign-checkpoint-ledger.js';
 import type Database from 'better-sqlite3';
 import {
   importRecipientAddressValue,
@@ -698,6 +699,7 @@ export function acceptImportProof(
         const previous = link.entries.find((e) => e.action.kind === 'PROOF') ?? unavailable();
         return { receiptId: previous.receiptId, commandId };
       }
+      const saveVersion = prepareCampaignBoundary(db, campaignId);
       const { receiptId } = appendLink(
         db,
         link,
@@ -710,6 +712,7 @@ export function acceptImportProof(
         randomUUID(),
         new Date().toISOString(),
       );
+      saveVersion?.();
       return { receiptId, commandId };
     })
     .immediate();
@@ -1188,7 +1191,7 @@ function decideOwner(
   };
   return claim
     ? commitCampaignCheckpoint(db, address.campaignId, write).result
-    : db.transaction(write).immediate();
+    : commitReceiptBoundary(db, address.campaignId, write);
 }
 
 function copyOrCandidateExists(
@@ -1520,8 +1523,9 @@ export function createGmImportStore(
         challenge: ImportSourceChallenge,
         proof: ImportSourceProof,
       ) => void,
-    ) =>
-      db
+    ) => {
+      const nested = db.inTransaction;
+      return db
         .transaction(() => {
           const a = authority(),
             state = history(a),
@@ -1586,7 +1590,12 @@ export function createGmImportStore(
                     handoffIdOrNull: null,
                   }
               : option;
-          return appendLink(
+          // A local handoff also owns the signed BEGIN_IMPORT and panel return.
+          const saveVersion =
+            nested && option.kind === 'OFFER' && 'handoffId' in option
+              ? undefined
+              : prepareCampaignBoundary(db, a.campaignId);
+          const receipt = appendLink(
             db,
             link,
             {
@@ -1598,8 +1607,11 @@ export function createGmImportStore(
             freshId(request.commandId),
             readHostTime(),
           );
+          saveVersion?.();
+          return receipt;
         })
-        .immediate(),
+        .immediate();
+    },
     openPanel: (requestId: string) =>
       navigate(requestId, null, { kind: 'OPEN' }, (a, _c, revision) => {
         const selected = a.selectedCampaignCharacterIdOrNull ?? null;
@@ -1743,6 +1755,7 @@ export function createGmImportStore(
           )
             unavailable();
           s.assertUnused(db, id);
+          const saveVersion = prepareCampaignBoundary(db, a.campaignId);
           const before = s.changes(db);
           const checked = validate(request.documentText);
           if (s.changes(db) !== before) unavailable();
@@ -1793,6 +1806,7 @@ export function createGmImportStore(
           equal(history(a).cursor, cursor);
           if (s.changes(db) !== before + (state.enabled ? 4 : 3)) unavailable();
           if (documentOf(a, event) !== request.documentText) unavailable();
+          saveVersion?.();
           return receipt;
         })
         .immediate(),

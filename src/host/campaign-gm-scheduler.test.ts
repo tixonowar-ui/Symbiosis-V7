@@ -23,6 +23,39 @@ const scheduler = () =>
       : null,
   );
 describe('host-wide GM work accounting', () => {
+  it('defers only the matching inspection poll and keeps both kinds of GM work counted', async () => {
+    const q = scheduler();
+    const read = q.wire(
+      connection,
+      async () => {
+        expect(q.checkpointReadQueued('trusted-context')).toBe(false);
+        expect(q.queuedCheckpointReadCount('campaign')).toBe(0);
+        expect(q.pendingCounts('campaign')).toEqual({
+          queuedCommandCount: 1,
+          executingCommandCount: 1,
+        });
+        expect(q.pendingCounts('campaign', q.currentToken())).toEqual({
+          queuedCommandCount: 1,
+          executingCommandCount: 0,
+        });
+        await Promise.resolve();
+      },
+      'CHECKPOINT_READ',
+    );
+    const command = q.wire(connection, () => Promise.resolve());
+    expect(q.checkpointReadQueued('trusted-context')).toBe(true);
+    expect(q.checkpointReadQueued('another-context')).toBe(false);
+    expect(q.queuedCheckpointReadCount('campaign')).toBe(1);
+    expect(q.queuedCheckpointReadCount('other')).toBe(0);
+    expect(q.pendingCounts('campaign')).toEqual({
+      queuedCommandCount: 2,
+      executingCommandCount: 0,
+    });
+    await Promise.all([read, command]);
+    expect(q.checkpointReadQueued('trusted-context')).toBe(false);
+    expect(q.queuedCheckpointReadCount('campaign')).toBe(0);
+    q.close();
+  });
   it('counts queued calls across tabs, excludes only the current opaque token, and ignores queued polls', async () => {
     const q = scheduler(),
       gate = deferred(),

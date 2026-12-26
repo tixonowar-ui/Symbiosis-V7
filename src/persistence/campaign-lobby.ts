@@ -1,3 +1,4 @@
+import { commitReceiptBoundary } from './campaign-checkpoint-ledger.js';
 import type Database from 'better-sqlite3';
 import {
   campaignLobbyCommandValue,
@@ -237,7 +238,7 @@ export function commitCampaignLobbyCommand(
     };
     return request.workflowCommandId === 'UI-CMD-CAMPAIGN-START'
       ? commitCampaignCheckpoint(db, scope.campaignId, write).result
-      : db.transaction(write).immediate();
+      : commitReceiptBoundary(db, scope.campaignId, write);
   });
 }
 

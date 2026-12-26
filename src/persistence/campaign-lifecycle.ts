@@ -247,6 +247,32 @@ export function commitCampaignLifecycleCommand(
   );
 }
 
+export function verifiedCampaignRetries(
+  db: Database.Database,
+  campaignId: string,
+  events: readonly CampaignLifecycleEvent[],
+) {
+  if (!db.inTransaction) return s.fail('INVALID_INPUT');
+  const rows = db
+    .prepare('SELECT * FROM campaign_disconnect_retry WHERE campaign_id=?')
+    .all(campaignId) as Record<string, unknown>[];
+  return rows.map((row) => {
+    const receipt = campaignReconnectReceiptValue(s.checked(row));
+    const event = events.find((e) => e.request.commandId === receipt.disconnectCommandId);
+    if (
+      row['campaign_id'] !== receipt.campaignId ||
+      row['device_id'] !== receipt.deviceId ||
+      row['command_id'] !== receipt.commandId ||
+      row['disconnect_command_id'] !== receipt.disconnectCommandId ||
+      receipt.campaignId !== campaignId ||
+      event?.request.workflowCommandId !== 'UI-CMD-CLIENT-DISCONNECT' ||
+      event.request.deviceId !== receipt.deviceId
+    )
+      return s.fail();
+    return receipt;
+  });
+}
+
 interface Source {
   readonly status: CampaignConnectionStatus;
   readonly retries: readonly CampaignReconnectReceipt[];
@@ -278,24 +304,7 @@ function source(
   )
     return s.fail();
   const events = readCampaignLifecycleLedger(db, scope.campaignId);
-  const rows = db
-    .prepare('SELECT * FROM campaign_disconnect_retry WHERE campaign_id=?')
-    .all(scope.campaignId) as Record<string, unknown>[];
-  const retries = rows.map((row) => {
-    const receipt = campaignReconnectReceiptValue(s.checked(row));
-    const event = events.find((e) => e.request.commandId === receipt.disconnectCommandId);
-    if (
-      row['campaign_id'] !== receipt.campaignId ||
-      row['device_id'] !== receipt.deviceId ||
-      row['command_id'] !== receipt.commandId ||
-      row['disconnect_command_id'] !== receipt.disconnectCommandId ||
-      receipt.campaignId !== scope.campaignId ||
-      event?.request.workflowCommandId !== 'UI-CMD-CLIENT-DISCONNECT' ||
-      event.request.deviceId !== receipt.deviceId
-    )
-      return s.fail();
-    return receipt;
-  });
+  const retries = verifiedCampaignRetries(db, scope.campaignId, events);
   const event = events.findLast(
     (e) =>
       e.request.workflowCommandId === 'UI-CMD-CLIENT-DISCONNECT' &&

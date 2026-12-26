@@ -1,3 +1,4 @@
+import { prepareCampaignBoundary } from './campaign-checkpoint-ledger.js';
 import {
   CampaignArchiveIntegrityError,
   readCampaignArchiveCandidates,
@@ -289,7 +290,8 @@ function reviewSchema(db: Database.Database): void {
     r['version'] !== 28 &&
     r['version'] !== 29 &&
     r['version'] !== 30 &&
-    r['version'] !== 31
+    r['version'] !== 31 &&
+    r['version'] !== 32
   )
     return s.fail();
 }
@@ -1061,6 +1063,7 @@ export function commitGmDeviceRequestDecision(
         };
         const record = { scope, request, receipt };
         s.guarded(db, guard, source, 'APPLY');
+        const saveVersion = prepareCampaignBoundary(db, scope.campaignId);
         const before = s.changes(db);
         db.prepare('INSERT INTO hosted_device_request_decision VALUES (?,?,?,?,?,?,?,?,?)').run(
           request.commandId,
@@ -1080,6 +1083,7 @@ export function commitGmDeviceRequestDecision(
         if (!s.same(s.vectorOf(verified.viewOrNull ?? s.fail()), receipt.revisions))
           return s.fail('SOURCE_CHANGED');
         s.guarded(db, guard, verified, 'APPLY');
+        saveVersion?.();
         return {
           command: { request, receipt },
           current: verified.viewOrNull ?? s.fail(),
@@ -1154,6 +1158,7 @@ export function commitHostedRequestLaneBinding(
         });
         s.guarded(db, guard, proof, 'APPLY');
         verifyViews(db, p.campaignId, validate);
+        const saveVersion = prepareCampaignBoundary(db, p.campaignId);
         const before = s.changes(db),
           record = { principal: p, request, receipt };
         db.prepare('INSERT INTO hosted_device_request_lane_binding VALUES (?,?,?,?,?,?,?,?,?)').run(
@@ -1172,6 +1177,7 @@ export function commitHostedRequestLaneBinding(
         const verified = readCurrentRequest(db, p, request.requestId);
         s.guarded(db, guard, proof, 'APPLY');
         s.owner(db, p.hostOwnerDeviceId);
+        saveVersion?.();
         return { receipt, current: verified };
       })
       .immediate(),
@@ -1417,6 +1423,33 @@ function readSession(
   )
     return s.fail();
   return expected;
+}
+/** OPEN can extend the connection journal without advancing a checkpoint.
+ * Check both directions before binding those rows in a later receipt frontier. */
+export function verifyCheckpointSessions(db: Database.Database, scope: GmRequestReviewScope) {
+  if (!db.inTransaction) return s.fail('INVALID_INPUT');
+  const ids = new Set<string>();
+  const sessions = new Map<string, HostedTechnicalSession>();
+  for (const row of db
+    .prepare<[string], Row>('SELECT * FROM hosted_technical_session WHERE campaign_id=?')
+    .iterate(scope.campaignId)) {
+    const p = principal(s.object(s.checked(row))['principal']);
+    if (p.hostOwnerDeviceId !== scope.ownerDeviceId || p.campaignId !== scope.campaignId)
+      return s.fail('FOREIGN_OWNER');
+    const session = readSession(db, p, s.uuid(row['technical_session_id']));
+    if (ids.has(session.commandId)) return s.fail();
+    ids.add(session.commandId);
+    sessions.set(session.technicalSessionId, session);
+  }
+  for (const row of db
+    .prepare<[string], Row>(
+      "SELECT command_id FROM hosted_network_command WHERE campaign_id=? AND operation='OPEN'",
+    )
+    .iterate(scope.campaignId)) {
+    if (!ids.delete(s.text(row['command_id']))) return s.fail();
+  }
+  if (ids.size !== 0) return s.fail();
+  return sessions;
 }
 function readRequest(
   db: Database.Database,
@@ -1686,7 +1719,8 @@ export function commitHostedNetworkCommand(
                 schemaVersion === 28 ||
                 schemaVersion === 29 ||
                 schemaVersion === 30 ||
-                schemaVersion === 31) &&
+                schemaVersion === 31 ||
+                schemaVersion === 32) &&
               i.batch.schemaVersion !== 2
             )
               return s.fail('INVALID_INPUT');
@@ -1722,7 +1756,8 @@ export function commitHostedNetworkCommand(
               schemaVersion === 28 ||
               schemaVersion === 29 ||
               schemaVersion === 30 ||
-              schemaVersion === 31
+              schemaVersion === 31 ||
+              schemaVersion === 32
             ) {
               if (admissionRules === undefined) assertNoCampaignAdmissionEvidence(db);
               else {
@@ -1787,7 +1822,8 @@ export function commitHostedNetworkCommand(
                 schemaVersion === 28 ||
                 schemaVersion === 29 ||
                 schemaVersion === 30 ||
-                schemaVersion === 31
+                schemaVersion === 31 ||
+                schemaVersion === 32
                   ? !released.has(r.requestId) &&
                     ['PENDING', 'IN_REVIEW'].includes(
                       readCurrentRequest(db, p, r.requestId).requestStatus,
@@ -1828,6 +1864,8 @@ export function commitHostedNetworkCommand(
               };
         const record = { principal: p, input: i, receipt };
         if (s.hasRequestReviewSchema(db)) verifyViews(db, p.campaignId, validatePrivateOwner);
+        const saveVersion =
+          i.operation === 'OPEN' ? undefined : prepareCampaignBoundary(db, p.campaignId);
         const before = s.changes(db);
         let expected = 2;
         if (addPeer) {
@@ -1919,6 +1957,7 @@ export function commitHostedNetworkCommand(
         if (i.operation === 'SUBMIT')
           candidateBaselineGuard(db, campaign, i.batch, 'APPLY', validateCandidateBaseline);
         s.owner(db, p.hostOwnerDeviceId);
+        saveVersion?.();
         return verified;
       })
       .immediate(),

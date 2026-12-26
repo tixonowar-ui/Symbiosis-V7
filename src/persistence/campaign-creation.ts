@@ -690,7 +690,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 28 ||
     version === 29 ||
     version === 30 ||
-    version === 31
+    version === 31 ||
+    version === 32
       ? ([
           ['local_network_application_event', ['event_id', 'receipt_id']],
           ['hosted_network_command', ['command_id', 'receipt_id']],
@@ -722,7 +723,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 28 ||
     version === 29 ||
     version === 30 ||
-    version === 31
+    version === 31 ||
+    version === 32
       ? ([
           ['hosted_device_request_decision', ['command_id', 'receipt_id']],
           ['hosted_device_request_lane_binding', ['command_id', 'receipt_id']],
@@ -750,7 +752,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 28 ||
     version === 29 ||
     version === 30 ||
-    version === 31
+    version === 31 ||
+    version === 32
       ? [
           ...CAMPAIGN_ADMISSION_IDENTITIES,
           ...(version === 26 ||
@@ -758,18 +761,28 @@ function assertUnusedId(db: Database.Database, id: string): void {
           version === 28 ||
           version === 29 ||
           version === 30 ||
-          version === 31
+          version === 31 ||
+          version === 32
             ? LOCAL_SEAT_HANDOFF_IDENTITIES
             : []),
-          ...(version === 27 || version === 28 || version === 29 || version === 30 || version === 31
+          ...(version === 27 ||
+          version === 28 ||
+          version === 29 ||
+          version === 30 ||
+          version === 31 ||
+          version === 32
             ? GM_IMPORT_IDENTITIES
             : []),
-          ...(version === 28 || version === 29 || version === 30 || version === 31
+          ...(version === 28 || version === 29 || version === 30 || version === 31 || version === 32
             ? IMPORT_OWNER_IDENTITIES
             : []),
-          ...(version === 29 || version === 30 || version === 31 ? MASTER_IMPORT_IDENTITIES : []),
-          ...(version === 30 || version === 31 ? IMPORT_RECIPIENT_IDENTITIES : []),
-          ...(version === 31 ? CAMPAIGN_FINISH_IDENTITIES : []),
+          ...(version === 29 || version === 30 || version === 31 || version === 32
+            ? MASTER_IMPORT_IDENTITIES
+            : []),
+          ...(version === 30 || version === 31 || version === 32
+            ? IMPORT_RECIPIENT_IDENTITIES
+            : []),
+          ...(version === 31 || version === 32 ? CAMPAIGN_FINISH_IDENTITIES : []),
         ]
       : [];
   if (
@@ -791,7 +804,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 28 ||
     version === 29 ||
     version === 30 ||
-    version === 31
+    version === 31 ||
+    version === 32
   )
     for (const [table, columns] of [
       ...CAMPAIGN_LOBBY_IDENTITIES,
@@ -3277,7 +3291,8 @@ function queueSchema(db: Database.Database): void {
     row['version'] !== 28 &&
     row['version'] !== 29 &&
     row['version'] !== 30 &&
-    row['version'] !== 31
+    row['version'] !== 31 &&
+    row['version'] !== 32
   )
     return fail();
   for (const table of DEVICE_REQUEST_REVIEW_TABLES)
@@ -3302,7 +3317,8 @@ function queueSchema(db: Database.Database): void {
     row['version'] === 28 ||
     row['version'] === 29 ||
     row['version'] === 30 ||
-    row['version'] === 31
+    row['version'] === 31 ||
+    row['version'] === 32
   )
     for (const table of CAMPAIGN_ADMISSION_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();

@@ -20,6 +20,7 @@ import { migration0028 } from '../persistence/migrations/0028-import-owner-link.
 import { migration0029 } from '../persistence/migrations/0029-master-import-admission.js';
 import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
 import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
+import { migration0032 } from '../persistence/migrations/0032-campaign-checkpoint-history.js';
 import type { GmRequestReviewScope } from '../persistence/campaign-creation.js';
 import { readGmRequestReviewSourceWith } from '../persistence/network-device-request.js';
 import { loadLocalCharacterExportBaseline } from './local-character-export.js';
@@ -103,8 +104,14 @@ it.each([
       writeFileSync(filename, seed);
       const raw = new Database(filename, { readonly: true, fileMustExist: true });
       let before: ReturnType<typeof rows>;
+      let legacyCreationSha256: string;
       try {
         before = rows(raw);
+        legacyCreationSha256 = raw
+          .prepare<[string], { journal_sha256: string }>(
+            'SELECT journal_sha256 FROM campaign_creation_command WHERE campaign_id=?',
+          )
+          .get(metadata.scope.campaignId)!.journal_sha256;
       } finally {
         raw.close();
       }
@@ -129,6 +136,7 @@ it.each([
                   migration0029,
                   migration0030,
                   migration0031,
+                  migration0032,
                 ]
                   .filter((migration) => migration.version > fixture.schema)
                   .map((migration) => ({
@@ -158,6 +166,20 @@ it.each([
         { name: 'local_import_recipient_event', rows: [] },
         { name: 'local_import_recipient_head', rows: [] },
         { name: 'campaign_finish', rows: [] },
+        {
+          name: 'campaign_checkpoint_origin',
+          rows: [
+            {
+              campaign_id: metadata.scope.campaignId,
+              origin_kind: 'LEGACY',
+              legacy_creation_sha256: legacyCreationSha256,
+              legacy_evidence_json: null,
+              legacy_signature: null,
+            },
+          ],
+        },
+        { name: 'campaign_checkpoint_version', rows: [] },
+        { name: 'campaign_checkpoint_head', rows: [] },
       );
       expected.sort((left, right) =>
         Buffer.compare(Buffer.from(left.name), Buffer.from(right.name)),

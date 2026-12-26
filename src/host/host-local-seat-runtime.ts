@@ -93,11 +93,13 @@ import {
 } from '../persistence/host-local-seat.js';
 import type { CampaignConnection } from './campaign-creation.js';
 import { validateMasterSecretVerifier } from './campaign-secret.js';
-import type {
-  LocalNetworkClientMessage,
-  LocalNetworkHostMessage,
-  LocalNetworkConnection,
-  createLocalNetworkRuntime,
+import {
+  checkpointRefusal,
+  checkpointRelevant,
+  type LocalNetworkClientMessage,
+  type LocalNetworkHostMessage,
+  type LocalNetworkConnection,
+  type createLocalNetworkRuntime,
 } from './network-application.js';
 import {
   hostPlayerPayload,
@@ -245,6 +247,7 @@ type Dependencies = {
   network: ReturnType<typeof createLocalNetworkRuntime>;
   heldNetworkConfiguration: (id: string) => { hostAddress: string; hostPort: number } | null;
   conflictingOperationPending: (id: string) => boolean;
+  projectedOperationPending?: (id: string) => boolean;
   confirmsNativeGm?: (client: HostSeatClient, contextId: string) => boolean;
   readApplicant: (origin: HostSeatOrigin, requestId: string) => HostSeatRequest | null;
   readScene: (origin: HostSeatOrigin) => { sceneId: string; included: readonly string[] } | null;
@@ -255,6 +258,9 @@ type Dependencies = {
 export function createHostLocalSeatRuntime(d: Dependencies) {
   const db = d.db,
     owner = () => loadDeviceId(db);
+  // Match the native projection when showing actions. Handoff and every
+  // actual operation still check the full queue via conflictingOperationPending.
+  const projectedOperationPending = d.projectedOperationPending ?? d.conflictingOperationPending;
   let enabled = hostLocalSeatPresentAtStartup(db),
     epoch = 0;
   let state: HostLocalSeatHandoff | null = enabled ? readHostLocalSeatHandoff(db, owner()) : null;
@@ -1061,7 +1067,8 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     if (!c.trusted()) return null;
     if (b.last?.terminalResultReadOnly && !terminalResultReadOnly) return null;
     if (
-      view.presentation.assignment.reason === 'HOST_SYSTEM_EVENT' &&
+      (view.presentation.assignment.reason === 'HOST_SYSTEM_EVENT' ||
+        view.presentation.base.formId === 'CMP-010') &&
       b.last?.forms.some(
         (form) => form.id === 'CMP-009' || form.id === 'PLY-027' || form.id === 'PLY-028',
       )
@@ -1152,7 +1159,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       base.formId === 'NET-017' &&
       view.presentation.layers.length === 0 &&
       d.heldNetworkConfiguration(grant.campaignId) &&
-      !d.conflictingOperationPending(grant.campaignId)
+      !projectedOperationPending(grant.campaignId)
     )
       keys.add('NET-017::CTA::006');
     if (grant.role === 'LEGACY' || b.nativeGm) {
@@ -1161,7 +1168,11 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
         presentation: { ...view.presentation, base: { ...base, availableActionKeys: [...keys] } },
       };
       b.last =
-        gm && (b.nativeGm || base.formId === 'CMP-008' || base.formId === 'NET-017')
+        gm &&
+        (b.nativeGm ||
+          base.formId === 'CMP-008' ||
+          base.formId === 'CMP-010' ||
+          base.formId === 'NET-017')
           ? deliverySource(result)
           : null;
       return result;
@@ -1200,7 +1211,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     }
     if (gm && c.campaign.gmLocalContextId !== origin.gmContextId) return null;
     const boundary =
-      view.presentation.layers.length === 0 && !d.conflictingOperationPending(origin.campaignId);
+      view.presentation.layers.length === 0 && !projectedOperationPending(origin.campaignId);
     let applicants: HostSeatApplicant[] | undefined;
     let deliveries: ReturnType<NonNullable<typeof imports>['applicants']> = [];
     if (boundary) {
@@ -1858,7 +1869,7 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
             return false;
           const available =
             view.presentation.layers.length === 0 &&
-            !d.conflictingOperationPending(t.origin.campaignId);
+            !projectedOperationPending(t.origin.campaignId);
           return last.forms[0]?.actions.includes('NET-006::CTA::005') !== available;
         },
       );
@@ -2249,9 +2260,11 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       create = command?.workflowCommandId === HOST_OWNER_PROFILE_CREATE ? command : null,
       bind = command?.workflowCommandId === HOST_OWNER_BIND_FINALS ? command : null;
     if (!enabled && !control && !create && !bind && !nav) return false;
-    const key = nav?.actionKey;
+    const key = nav?.actionKey,
+      checkpoint = checkpointRelevant(m);
     if (
       !enabled &&
+      !checkpoint &&
       !control &&
       !create &&
       !bind &&
@@ -2263,6 +2276,22 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
     let completed = false;
     try {
       if (!c.trusted()) return denied();
+      if (checkpoint) {
+        // A virtual seat screen leaves the durable GM cursor at settings.
+        // Accept only a live settings/history delivery on this socket. The
+        // inspection owns exact replay, including across entry and return.
+        if (enabled) fresh();
+        const grant = authority(c);
+        if (
+          (grant.role !== 'LEGACY' && (grant.role !== 'GM' || grant.released)) ||
+          (b.last?.formId !== 'CMP-010' &&
+            !(
+              b.last?.formId === 'CMP-008' && b.last.forms[0]?.actions.includes('CMP-008::CTA::002')
+            ))
+        )
+          return denied();
+        return false;
+      }
       if (
         enabled &&
         m.messageType === 'campaign.local-context.resume' &&
@@ -3149,6 +3178,11 @@ export function createHostLocalSeatRuntime(d: Dependencies) {
       return false;
     } catch (error) {
       if (completed || error instanceof HostSeatPublicationError) throw error;
+      if (checkpoint) {
+        // The correlation includes the GM's signed parent and selected hash.
+        c.send(checkpointRefusal());
+        return true;
+      }
       const revisions = hostSeatVector(state?.revision ?? 0);
       if (command)
         c.send({

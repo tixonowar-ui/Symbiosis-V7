@@ -1,3 +1,9 @@
+import {
+  assertCampaignCheckpointHistory,
+  prepareCampaignBoundary,
+  saveCampaignBirth,
+} from './campaign-checkpoint-ledger.js';
+import { networkApplicationStorage as campaignStorage } from './network-local-application.js';
 import { assertNpcIdentityUnused } from './npc-identities.js';
 import { createHash } from 'node:crypto';
 
@@ -876,7 +882,7 @@ export const loadLocalCharacterCheckpoint = (
   return validateStoredDraftCheckpoint(row, buildDraftSnapshot(database, localCharacterId));
 };
 
-const validateCheckpointAdvance = (
+export const validateCheckpointAdvance = (
   previous: CampaignCheckpoint,
   current: CampaignCheckpoint,
 ): void => {
@@ -992,6 +998,7 @@ export const commitNewCampaignCheckpoint = <T>(
         if (isPromiseLike(result))
           throw new TypeError('new campaign checkpoint callbacks must be synchronous');
         const checkpoint = verifyCreated();
+        const priorChanges = campaignStorage.changes(database);
         const inserted = database
           .prepare<CampaignCheckpoint>(
             `INSERT INTO campaign_checkpoint
@@ -999,7 +1006,8 @@ export const commitNewCampaignCheckpoint = <T>(
          VALUES (@campaignId, @snapshotJson, @stateRevision, @projectionRevision, @actorVisibilityRevision)`,
           )
           .run(checkpoint);
-        if (inserted.changes !== 1) throw new Error(`${label} first checkpoint was not inserted`);
+        if (inserted.changes !== 1 || campaignStorage.changes(database) !== priorChanges + 1)
+          throw new Error(`${label} first checkpoint was not inserted`);
         if (isPromiseLike(validate?.(result, { ...checkpoint })))
           throw new TypeError('new campaign checkpoint callbacks must be synchronous');
         assertCreatorSucceeded();
@@ -1007,6 +1015,7 @@ export const commitNewCampaignCheckpoint = <T>(
         const stored = readCheckpointRow(database, campaignId);
         if (stored === undefined || !checkpointsMatch(checkpointFromRow(stored), current))
           throw new Error(`${label} first checkpoint does not match its created state`);
+        saveCampaignBirth(database, current);
         return { result, checkpoint: current };
       } finally {
         creatorActive = false;
@@ -1019,7 +1028,7 @@ export const commitCampaignCheckpoint = <T>(
   database: Database.Database,
   campaignId: string,
   write: () => T & (T extends PromiseLike<unknown> ? never : unknown),
-  validate?: (result: T, checkpoint: CampaignCheckpoint) => void,
+  validate?: (result: T, checkpoint: CampaignCheckpoint, saveVersion: () => void) => void,
 ): { result: T; checkpoint: CampaignCheckpoint } => {
   if (database.inTransaction) {
     throw new Error('campaign checkpoint requires a top-level transaction');
@@ -1039,6 +1048,7 @@ export const commitCampaignCheckpoint = <T>(
       if (previousRow !== undefined && !checkpointsMatch(checkpointFromRow(previousRow), before)) {
         throw new Error(`campaign ${JSON.stringify(campaignId)} checkpoint is already stale`);
       }
+      const append = prepareCampaignBoundary(database, campaignId);
       const result = write();
       if (isPromiseLike(result)) {
         throw new TypeError('campaign checkpoint callback must be synchronous');
@@ -1046,7 +1056,8 @@ export const commitCampaignCheckpoint = <T>(
       const checkpoint = currentCampaignCheckpoint(database, campaignId);
       validateCheckpointAdvance(before, checkpoint);
 
-      database
+      const priorChanges = campaignStorage.changes(database);
+      const savedRoot = database
         .prepare<{
           campaignId: string;
           snapshotJson: string;
@@ -1068,15 +1079,31 @@ export const commitCampaignCheckpoint = <T>(
              actorVisibilityRevision = excluded.actorVisibilityRevision`,
         )
         .run(checkpoint);
+      if (savedRoot.changes !== 1 || campaignStorage.changes(database) !== priorChanges + 1)
+        throw new Error('unexpected writes at campaign checkpoint UPSERT');
+      let active = true;
+      let persisted = false;
+      const saveVersion = () => {
+        if (!active || persisted || !database.inTransaction)
+          throw new Error('campaign version writer is no longer active');
+        append?.();
+        persisted = true;
+      };
       if (validate !== undefined) {
-        if (isPromiseLike(validate(result, { ...checkpoint })))
-          throw new TypeError('campaign checkpoint callbacks must be synchronous');
+        try {
+          if (isPromiseLike(validate(result, { ...checkpoint }, saveVersion)))
+            throw new TypeError('campaign checkpoint callbacks must be synchronous');
+        } finally {
+          active = false;
+        }
         if (
           !database.inTransaction ||
           !checkpointsMatch(checkpoint, loadCampaignCheckpoint(database, campaignId))
         )
           throw new Error('campaign checkpoint validation changed the saved state');
       }
+      if (!persisted) append?.();
+      else if (append) assertCampaignCheckpointHistory(database, checkpoint);
       return { result, checkpoint };
     })
     .immediate();

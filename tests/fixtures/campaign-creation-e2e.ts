@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 import WebSocket from 'ws';
 import { createHost, startHost } from '../../src/host/server.js';
+import { initializeNetworkInstallation } from '../../src/host/network-installation.js';
+import { CAMPAIGN_CHECKPOINT_HISTORY_TABLES } from '../../src/persistence/migrations/0032-campaign-checkpoint-history.js';
 import {
   bootstrapDeviceIdentity,
   openPersistenceDatabase,
@@ -54,6 +56,7 @@ export async function createCampaignBrowserHost() {
   let db = openPersistenceDatabase(databasePath),
     app: FastifyInstance | undefined;
   bootstrapDeviceIdentity(db);
+  initializeNetworkInstallation(db);
   let baseURL = '',
     listenPort = 0,
     receipts = 0;
@@ -149,6 +152,7 @@ export async function createCampaignBrowserHost() {
         'campaign_creation_command',
         'campaign',
         'campaign_checkpoint',
+        ...CAMPAIGN_CHECKPOINT_HISTORY_TABLES,
       ].some((table) =>
         JSON.stringify(db.prepare(`SELECT * FROM ${table}`).all()).includes(secret),
       ),

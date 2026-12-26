@@ -148,7 +148,7 @@ function withBatchHash(value: Omit<NetworkPreparedBatch, 'batchSha256'>): Networ
 }
 const open = (
   filename = ':memory:',
-  legacy: boolean | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 = false,
+  legacy: boolean | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 = false,
 ) => {
   const db = legacy ? new Database(filename) : openPersistenceDatabase(filename);
   if (legacy) {
@@ -194,7 +194,7 @@ const open = (
 };
 function setup(
   filename = ':memory:',
-  legacy: boolean | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 = false,
+  legacy: boolean | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 = false,
   existing?: { db: Database.Database; draftId: string },
   { gmLocalContextId, masterProfileId } = {
     gmLocalContextId: 'context',
@@ -205,6 +205,7 @@ function setup(
     owner = bootstrapDeviceIdentity(db),
     campaignId = randomUUID(),
     draftId = existing?.draftId ?? 'draft';
+  initializeNetworkInstallation(db);
   ensureLocalGmProfile(db, { ownerDeviceId: owner, masterProfileId }, allow);
   if (existing === undefined)
     createLocalGmContext(db, { ownerDeviceId: owner, masterProfileId, gmLocalContextId }, allow);
@@ -421,7 +422,8 @@ function submission(
     schemaVersion === 28 ||
     schemaVersion === 29 ||
     schemaVersion === 30 ||
-    schemaVersion === 31
+    schemaVersion === 31 ||
+    schemaVersion === 32
       ? { schemaVersion: 2 as const, localControllerSeatId: randomUUID() }
       : {}),
     requestId,
@@ -885,7 +887,7 @@ describe('CMP-013 terminal checkpoint and immutable archive', () => {
     expect(list).toThrow();
     expect(db.serialize().equals(damaged)).toBe(true);
   });
-  it.each([true, 30, false] as const)('checks the active empty MENU on schema %s', (schema) => {
+  it.each([true, 30, 31, false] as const)('checks the active empty MENU on schema %s', (schema) => {
     const db = open(':memory:', schema),
       ownerDeviceId = bootstrapDeviceIdentity(db),
       masterProfileId = randomUUID(),
@@ -3037,10 +3039,10 @@ describe('hosted network session and addressed request journal', () => {
       ),
     ).toThrow('STALE_REVISION');
   });
-  it.each([22, 23, 24, 25, 26, 27, 28, 29, 30, 31] as const)(
+  it.each([22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32] as const)(
     'rejects a v1 batch on schema %s without writes',
     (version) => {
-      const p = setup(':memory:', version === 31 ? false : version),
+      const p = setup(':memory:', version === 32 ? false : version),
         opening = connect(p),
         request = submission(p, opening);
       expect(p.db.prepare('SELECT MAX(version) AS version FROM schema_migration').get()).toEqual({

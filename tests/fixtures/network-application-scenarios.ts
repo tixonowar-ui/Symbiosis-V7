@@ -96,6 +96,11 @@ import {
   type AdmissionPeerResponse,
 } from '../../src/host/campaign-admission-peer-codec.js';
 import { campaignLifecycleGmAnchorValue } from '@shared/campaign-lifecycle.js';
+import {
+  campaignCheckpointHistoryValue,
+  checkpointNavigationId,
+  type CampaignCheckpointHistoryView,
+} from '@shared/campaign-checkpoint-history.js';
 import * as admissionPeerCodec from '../../src/host/campaign-admission-peer-codec.js';
 import * as campaignSecretModule from '../../src/host/campaign-secret.js';
 import {
@@ -115,6 +120,7 @@ import Database from 'better-sqlite3';
 import { encodeHostMessageV3 } from '../../src/shared/wire-v3-codec.js';
 import { configurePersistenceDatabase } from '../../src/persistence/database.js';
 import { applyMigrationSequence, applyMigrations } from '../../src/persistence/migrations/index.js';
+import { openSchema31 } from './empty-import-schema.js';
 import { migration0001 } from '../../src/persistence/migrations/0001-initial.js';
 import { migration0002 } from '../../src/persistence/migrations/0002-local-character-checkpoint.js';
 import { migration0003 } from '../../src/persistence/migrations/0003-device-identity.js';
@@ -127,6 +133,7 @@ import { migration0009 } from '../../src/persistence/migrations/0009-device-admi
 import { migration0010 } from '../../src/persistence/migrations/0010-network-application.js';
 import { migration0011 } from '../../src/persistence/migrations/0011-device-request-review.js';
 import { readCampaignAdmissionAvailability } from '../../src/persistence/campaign-admission-decision.js';
+import { verifiedCampaignFinish } from '../../src/persistence/campaign-finish.js';
 import { advanceRevisions, commitCampaignCheckpoint } from '../../src/persistence/store.js';
 import { createCampaignAdmissionRules } from '../../src/host/campaign-admission-service.js';
 import { randomUUID } from 'node:crypto';
@@ -1009,7 +1016,7 @@ async function submitConnectedPlayer(
         h.db.prepare('SELECT * FROM hosted_network_command WHERE command_id=?').get(commandId),
       ).toEqual(originalHostedSubmit);
       expect(h.db.prepare('SELECT MAX(version) AS version FROM schema_migration').get()).toEqual({
-        version: 31,
+        version: 32,
       });
     });
   if (loseFirstBindingAck)
@@ -1848,6 +1855,61 @@ const transportCases = () => {
     expect(requestCount()).toEqual({ n: 0 });
   });
 
+  it('checks a legacy REGISTER against OPEN before saving the first unrelated checkpoint', async () => {
+    const h = await host({ legacySchema: 31 });
+    const p = await connectedPlayer(h);
+    await p.send(
+      importBrowserCommand(
+        'NET-003::CTA::006',
+        randomUUID(),
+        vector(p.state()),
+        p.payload(),
+        'У окна',
+      ),
+    );
+    const address = recipientPresentationValue('NET-003', p.payload()).importedRecipient
+      .registration.address;
+    expect(address.campaignId).toBe(h.campaignId);
+    expect(h.db.prepare('SELECT * FROM hosted_device_request').all()).toEqual([]);
+    const bytes = h.db.serialize();
+    for (const variant of ['intact', 'receipt', 'signature'] as const) {
+      const db = new Database(Buffer.from(bytes));
+      try {
+        configurePersistenceDatabase(db);
+        if (variant === 'receipt')
+          expect(
+            db.prepare('UPDATE hosted_import_recipient SET receipt_id=?').run(randomUUID()).changes,
+          ).toBe(1);
+        if (variant === 'signature')
+          expect(
+            db.prepare("UPDATE hosted_import_recipient SET signature=printf('%088d',0)").run()
+              .changes,
+          ).toBe(1);
+        expect(applyMigrations(db)).toBe(32);
+        const before = db.serialize();
+        const advance = () =>
+          commitCampaignCheckpoint(db, h.campaignId, () =>
+            advanceRevisions(
+              db,
+              { entity: 'campaign', entityId: h.campaignId },
+              { stateChanged: false, projectionChanged: true, actorVisibilityChanged: false },
+            ),
+          );
+        if (variant === 'intact') {
+          advance();
+          expect(db.prepare('SELECT version_index FROM campaign_checkpoint_version').all()).toEqual(
+            [{ version_index: 1 }],
+          );
+        } else {
+          expect(advance).toThrow();
+          expect(db.serialize().equals(before)).toBe(true);
+        }
+      } finally {
+        db.close();
+      }
+    }
+  });
+
   it('recovers the exact OPEN and SESSION once if an idle channel closes during an import read', async () => {
     const h = await host(),
       p = await connectedPlayer(h);
@@ -2213,11 +2275,15 @@ const transportCases = () => {
           requestIdOrNull: null,
         },
       ]);
+      // Bind each action to the exact projection just checked. Read again
+      // after every intervening send, even a refused update.
+      type ReviewView = Awaited<ReturnType<typeof view>>;
       const edit = async (
         sourceFormId: 'NET-017' | 'NET-019' | 'NET-020' | 'NET-022' | 'GM-019',
         values: ImportedEdit,
+        checked?: ReviewView,
       ) => {
-        const { id, p: payload, revisions } = await view();
+        const { id, p: payload, revisions } = checked ?? (await view());
         expect(id).toBe(sourceFormId);
         const binding = importedBinding(
           sourceFormId === 'NET-017' ? (payload['importedReviews'] as JsonObject[])[0] : payload,
@@ -2242,8 +2308,9 @@ const transportCases = () => {
       const nav = async (
         sourceFormId: FormActionIntentV2Message['sourceFormId'],
         actionKey: FormActionIntentV2Message['actionKey'],
+        checked?: ReviewView,
       ) => {
-        const { id, revisions, actions } = await view();
+        const { id, revisions, actions } = checked ?? (await view());
         expect(id).toBe(sourceFormId);
         expect(actions).toContain(actionKey);
         await gm.send({
@@ -2256,14 +2323,16 @@ const transportCases = () => {
         });
         expect(gm.sent[0]?.messageType).toBe('projection.snapshot');
       };
-      await edit('NET-017', { kind: 'OPEN', actionKey: 'NET-017::CTA::001' });
+      await edit('NET-017', { kind: 'OPEN', actionKey: 'NET-017::CTA::001' }, queue);
       await nav('NET-018', 'NET-018::CTA::004');
-      expect((await view()).actions).not.toContain('NET-021::CTA::005');
+      const reviewPreview = await view();
+      expect(reviewPreview.actions).not.toContain('NET-021::CTA::005');
       if (outcome === 'GM_REJECTED') {
-        await nav('NET-021', 'NET-021::CTA::002');
-        expect((await view()).actions).not.toContain('NET-022::CTA::003');
+        await nav('NET-021', 'NET-021::CTA::002', reviewPreview);
+        const rejection = await view();
+        expect(rejection.actions).not.toContain('NET-022::CTA::003');
         const reason = 'Персонаж не подходит для этой кампании.';
-        await edit('NET-022', { kind: 'REASON', reason });
+        await edit('NET-022', { kind: 'REASON', reason }, rejection);
         const current = await view();
         expect(current.actions).toContain('NET-022::CTA::003');
         const reject = {
@@ -2307,12 +2376,13 @@ const transportCases = () => {
         ]);
         return;
       }
-      await nav('NET-021', 'NET-021::CTA::001');
+      await nav('NET-021', 'NET-021::CTA::001', reviewPreview);
       await edit('NET-017', { kind: 'OPEN', actionKey: 'NET-017::CTA::001' });
       await nav('NET-018', 'NET-018::CTA::003');
-      const draft = admissionReviewInputsValue((await view()).p['reviewDraft']);
+      let groupView = await view();
+      const draft = admissionReviewInputsValue(groupView.p['reviewDraft']);
       if (outcome === 'ACTIVE') {
-        const before = await view();
+        const before = groupView;
         const changes = () => h.db.prepare('SELECT total_changes() AS n').get();
         const count = changes();
         await gm.send({
@@ -2336,41 +2406,52 @@ const transportCases = () => {
         });
         expect(gm.sent[0]?.messageType).toBe('network.admission-draft.refusal');
         expect(changes()).toEqual(count);
-        expect(await view()).toEqual(before);
+        groupView = await view();
+        expect(groupView).toEqual(before);
       }
-      await edit('NET-020', {
-        kind: 'EDIT',
-        inputs: {
-          ...draft,
-          groupAssignmentOrNull: { kind: 'START' },
-          locationAssignmentOrNull: { location: 'Лагерь', subLocationOrNull: null },
+      await edit(
+        'NET-020',
+        {
+          kind: 'EDIT',
+          inputs: {
+            ...draft,
+            groupAssignmentOrNull: { kind: 'START' },
+            locationAssignmentOrNull: { location: 'Лагерь', subLocationOrNull: null },
+          },
         },
-      });
+        groupView,
+      );
       await nav('NET-020', 'NET-020::CTA::002');
       await nav('NET-018', 'NET-018::CTA::002');
-      const inputs = admissionReviewInputsValue((await view()).p['reviewDraft']);
-      await edit('NET-019', {
-        kind: 'EDIT',
-        inputs: {
-          ...inputs,
-          massReview: {
-            ...inputs.massReview,
-            decision: blocked ? 'PENDING_MASTER_APPROVAL' : 'APPROVED',
+      const inventoryView = await view();
+      const inputs = admissionReviewInputsValue(inventoryView.p['reviewDraft']);
+      await edit(
+        'NET-019',
+        {
+          kind: 'EDIT',
+          inputs: {
+            ...inputs,
+            massReview: {
+              ...inputs.massReview,
+              decision: blocked ? 'PENDING_MASTER_APPROVAL' : 'APPROVED',
+            },
+            inventoryReview: {
+              ...inputs.inventoryReview,
+              status: 'FINAL',
+              unresolvedSourceEntryIds: [],
+            },
+            moneyReview: { status: 'FINAL', amountOrNull: 42 },
           },
-          inventoryReview: {
-            ...inputs.inventoryReview,
-            status: 'FINAL',
-            unresolvedSourceEntryIds: [],
-          },
-          moneyReview: { status: 'FINAL', amountOrNull: 42 },
         },
-      });
-      const weaponRequests = (await view()).p['validatedWeaponRequests'] as readonly {
+        inventoryView,
+      );
+      let weaponView = await view();
+      const weaponRequests = weaponView.p['validatedWeaponRequests'] as readonly {
         requestId: string;
         validationReceiptId: string;
       }[];
       for (const { requestId, validationReceiptId } of weaponRequests) {
-        await nav('NET-019', 'NET-019::CTA::004');
+        await nav('NET-019', 'NET-019::CTA::004', weaponView);
         const input = {
           weaponReviewInput: { kind: 'VALIDATED_REQUEST', requestId, validationReceiptId },
           decision: 'APPROVE',
@@ -2399,8 +2480,9 @@ const transportCases = () => {
           },
         });
         expect(gm.sent[0]?.messageType).toBe('command.result');
+        weaponView = await view();
       }
-      await nav('NET-019', 'NET-019::CTA::002');
+      await nav('NET-019', 'NET-019::CTA::002', weaponView);
       await nav('NET-018', 'NET-018::CTA::004');
       const ready = await view();
       expect(ready.p['missingRequiredFields']).toEqual([]);
@@ -4177,15 +4259,18 @@ async function host(
     campaignId?: string;
     capacity?: number;
     limits?: Partial<DeviceAdmissionPeerRuntimeLimits>;
-    legacySchema?: 10 | 11;
+    legacySchema?: 10 | 11 | 31;
   } = {},
 ) {
   const preparePhase = phaseDiagnostics.begin('host.prepare');
   const openPhase = phaseDiagnostics.begin('host.open-migrate');
-  const db = options.legacySchema
-    ? new Database(options.path ?? ':memory:')
-    : openPersistenceDatabase(options.path ?? ':memory:');
-  if (options.legacySchema) {
+  const db =
+    options.legacySchema === 31
+      ? openSchema31(options.path ?? ':memory:')
+      : options.legacySchema
+        ? new Database(options.path ?? ':memory:')
+        : openPersistenceDatabase(options.path ?? ':memory:');
+  if (options.legacySchema && options.legacySchema !== 31) {
     configurePersistenceDatabase(db);
     applyMigrationSequence(db, [
       migration0001,
@@ -4418,6 +4503,7 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
   type ManagedGm = NonNullable<Parameters<typeof createGmNetworkRuntime>[0]['managesHostLocalGm']>;
   let managesHostLocalGm: ManagedGm | undefined;
   const archiveAllowed = vi.fn(() => false);
+  const retireCheckpoint = vi.fn<(c: CampaignConnection) => void>();
   const conflictingOperationPending = vi.fn(() => false);
   const c: CampaignConnection = {
     archiveAllowed,
@@ -4456,6 +4542,7 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
   });
   const runtime = createGmNetworkRuntime({
     gmScheduler,
+    retireCheckpoint,
     managesHostLocalGm: (scope) => managesHostLocalGm?.(scope) ?? false,
     config,
     database: h.db,
@@ -4516,7 +4603,7 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
     await update();
     if (reason !== '' && view().values.decisionReason === '') await update();
   };
-  const campaignFrame = async (message: LocalNetworkClientMessage) => {
+  const campaignFrame = async (message: LocalNetworkClientMessage, connection = c) => {
     sent.length = 0;
     const shell = {
       formId: null,
@@ -4529,7 +4616,9 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
         throw new Error('No unrelated GM shell projection');
       },
     };
-    expect(await campaign.handle(message, c, shell, (value) => sent.push(value))).toBe(true);
+    expect(await campaign.handle(message, connection, shell, (value) => sent.push(value))).toBe(
+      true,
+    );
   };
   const resume = () =>
     campaignFrame({
@@ -4544,6 +4633,7 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
   return {
     c,
     archiveAllowed,
+    retireCheckpoint,
     conflictingOperationPending,
     runtime,
     campaign,
@@ -7139,6 +7229,14 @@ function createAdmissionScenario(
                       .all();
                   const before = originalCopies() as Record<string, unknown>[];
                   const users = h.db.prepare('SELECT * FROM campaign_peace_scene').all();
+                  const versionHashes = () =>
+                    h.db
+                      .prepare<[string], { version_hash: string }>(
+                        'SELECT version_hash FROM campaign_checkpoint_version WHERE campaign_id=? ORDER BY version_index',
+                      )
+                      .all(h.campaignId)
+                      .map((row) => row.version_hash);
+                  const preFinish = versionHashes();
                   h.db.exec(
                     "CREATE TEMP TRIGGER no_archive BEFORE UPDATE OF lifecycle_state ON campaign_character_copy WHEN NEW.lifecycle_state='ARCHIVED' BEGIN SELECT RAISE(ABORT,'archive fault'); END",
                   );
@@ -7146,6 +7244,7 @@ function createAdmissionScenario(
                   expect(gm.sent[0]).toMatchObject({ messageType: 'command.refusal' });
                   expect(originalCopies()).toEqual(before);
                   expect(h.db.prepare('SELECT * FROM campaign_finish').all()).toEqual([]);
+                  expect(versionHashes()).toEqual(preFinish);
                   expect(h.header().status).toBe('HOSTING');
                   h.db.exec('DROP TRIGGER no_archive');
                   await gm.send(request);
@@ -7157,6 +7256,33 @@ function createAdmissionScenario(
                   expect(archive.finalCheckpointHash).toBe(
                     preview.finalCheckpointPreview.finalCheckpointHash,
                   );
+                  const final = h.db
+                    .prepare<[string], { record_json: string; snapshot_json: string }>(
+                      'SELECT v.record_json, c.snapshot_json FROM campaign_checkpoint_head h ' +
+                        'JOIN campaign_checkpoint_version v USING(campaign_id, version_index, version_hash) ' +
+                        'JOIN campaign_checkpoint c USING(campaign_id) WHERE h.campaign_id=?',
+                    )
+                    .get(h.campaignId)!;
+                  const sealed = [...preFinish, postSaveSha256(final.record_json)];
+                  expect(versionHashes()).toEqual(sealed);
+                  expect(postSaveSha256(final.snapshot_json)).toBe(archive.finalCheckpointHash);
+                  expect(JSON.parse(final.record_json) as unknown).toMatchObject({
+                    versionIndex: sealed.length,
+                    previousVersionHashOrNull: preFinish.at(-1),
+                    checkpointIdOrNull: archive.checkpointId,
+                    checkpointHash: archive.finalCheckpointHash,
+                    checkpoint: {
+                      snapshotJson: final.snapshot_json,
+                      stateRevision: archive.campaignRevision,
+                    },
+                    state: {
+                      campaignStatus: 'IMMUTABLE_ARCHIVE',
+                      timeState: 'STARTED',
+                      campaignTimestamp: 2707,
+                      dayPhase: 'NIGHT',
+                      clockMode: 'STOPPED',
+                    },
+                  });
                   expect(originalCopies()).toEqual(
                     before.map((x) =>
                       x['lifecycle_state'] === 'ACTIVE' ? { ...x, lifecycle_state: 'ARCHIVED' } : x,
@@ -7175,6 +7301,7 @@ function createAdmissionScenario(
                     lifecycleState: 'IDEMPOTENT_REPLAY',
                   });
                   expect(h.db.serialize().equals(stored)).toBe(true);
+                  expect(versionHashes()).toEqual(sealed);
                   if (!submittedFinal) throw new Error('Missing submitted local FINAL');
                   await checkFinishedExport(h, gm, archive, p.db, submittedFinal);
                 }, 60000);
@@ -8555,6 +8682,503 @@ const gmLifecycleCases = () => {
     await nav('CMP-006', 'CMP-006::CTA::001');
     await nav('CMP-007', 'CMP-007::CTA::003');
   });
+  const checkpointRequest = (
+    p: Awaited<ReturnType<typeof current>> | CampaignCheckpointHistoryView,
+    hash?: string,
+  ): FormActionIntentV2Message => ({
+    messageType: 'navigation.form-action',
+    protocolVersion: 2,
+    sourceFormId: 'versions' in p ? 'CMP-010' : 'CMP-008',
+    actionKey:
+      'versions' in p ? (hash ? 'CMP-010::CTA::005' : 'CMP-010::CTA::001') : 'CMP-008::CTA::002',
+    navigationRequestId: checkpointNavigationId(p, randomUUID(), hash),
+    expectedProjectionRevision: p.projectionRevision,
+  });
+  const checkpointView = async (request: FormActionIntentV2Message) => {
+    const [frame] = await gm.send(request);
+    if (frame?.messageType !== 'projection.snapshot' || frame.protocolVersion !== 2)
+      throw new Error('Expected authorized CMP-010 snapshot');
+    expect(frame).toMatchObject({
+      projectionRole: 'gm',
+      presentation: {
+        assignment: { reason: 'FORM_ACTION', correlationId: request.navigationRequestId },
+        base: {
+          formId: 'CMP-010',
+          availableActionKeys: ['CMP-010::CTA::001', 'CMP-010::CTA::005'],
+          routeBindings: [{ parameterIndex: 0, source: 'inherited', value: h.campaignId }],
+        },
+        layers: [],
+      },
+    });
+    const { currentCampaignLifecycle, ...payload } = frame.presentation.base.roleFilteredPayload;
+    expect(campaignLifecycleGmAnchorValue(currentCampaignLifecycle)).toMatchObject(frame.revisions);
+    const p = campaignCheckpointHistoryValue(payload);
+    expect(p).toMatchObject({
+      ...frame.revisions,
+      campaignId: h.campaignId,
+      contextId: h.gmLocalContextId,
+      projectionRevision: request.expectedProjectionRevision,
+      replicas: [],
+    });
+    return p;
+  };
+  const expectCheckpointRefusal = (messages: readonly LocalNetworkHostMessage[]) => {
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      messageType: 'navigation.form-action.refusal',
+      presentationUnchanged: true,
+      refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+      revisions: zero,
+    });
+    expect(JSON.stringify(messages)).not.toMatch(
+      /roleFilteredPayload|versionHash|checkpointHash|receiptFrontier|privateOwner|masterProfileId|diagnostics/iu,
+    );
+  };
+  const expectPrivateCheckpointRefusal = (messages: readonly LocalNetworkHostMessage[]) => {
+    expect(messages).toEqual([
+      {
+        messageType: 'protocol.refusal',
+        protocolVersion: 1,
+        relatedCommandId: null,
+        refusal: { code: 'UNRECOGNIZED', path: '$.checkpointContext', value: null },
+      },
+    ]);
+  };
+  it('reads and replays current and historical CMP-010 versions without a single SQLite change', async () => {
+    const first = await current();
+    const change = campaignLifecycleGmRequest(first, 'CMP-008::CTA::008', randomUUID(), {
+      title: 'Вторая версия',
+      descriptionOrNull: null,
+      defaultFutureRollMode: 'MANUAL',
+      network: first.networkForNextLaunch,
+    });
+    expect((await gm.send(change))[0]?.messageType).toBe('command.result');
+    const parent = await gm.runtime.project(gm.c);
+    const p = lifecycleProjection(parent);
+    const bytes = h.db.serialize();
+    const entry = checkpointRequest(p);
+    const latest = await checkpointView(entry);
+    expect(await checkpointView(entry)).toEqual(latest);
+    expect(latest.selectedVersionOrNull).toEqual(latest.versions.at(-1));
+    expect(latest.selectedVersionOrNull).toMatchObject({
+      campaignStatus: 'PAUSED',
+      checkpointHash: p.checkpointPreview.checkpointSha256,
+      stateRevision: p.campaignRevision,
+      timeState: 'UNSET',
+      completeness: 'COMPLETE',
+    });
+    expect(latest.versions.length).toBeGreaterThan(1);
+    const oldest = latest.versions[0]!;
+    expect(oldest.checkpointHash).toBe(first.checkpointPreview.checkpointSha256);
+    const select = checkpointRequest(latest, oldest.versionHash);
+    const historical = await checkpointView(select);
+    expect(historical.versions).toEqual(latest.versions);
+    expect(historical.selectedVersionOrNull).toEqual(oldest);
+    expect(await checkpointView(select)).toEqual(historical);
+    expect((await gm.runtime.project(gm.c)).base.formId).toBe('CMP-010');
+    expect((await gm.send(change))[0]?.messageType).toBe('command.refusal');
+    expectCheckpointRefusal(await gm.send(entry));
+    expectCheckpointRefusal(await gm.send(checkpointRequest(latest)));
+    expectCheckpointRefusal(await gm.send(checkpointRequest(historical, '0'.repeat(64))));
+    const back = checkpointRequest(historical);
+    for (const request of [back, back]) {
+      const [message] = await gm.send(request);
+      expect(message).toMatchObject({
+        messageType: 'projection.snapshot',
+        revisions: parent.revisions,
+        presentation: { base: parent.base, layers: [] },
+      });
+    }
+    expectCheckpointRefusal(await gm.send(select));
+    expect(h.db.serialize().equals(bytes)).toBe(true);
+  });
+  it('binds CMP-010 to one live GM connection and refuses changed scope, source, proof and revisions', async () => {
+    const p = await current();
+    const entry = checkpointRequest(p);
+    const bytes = h.db.serialize();
+    const sibling = gmClient(h);
+    sibling.c.executableReview = [...gm.c.executableReview!];
+    const siblingParent = lifecycleProjection(await sibling.runtime.project(sibling.c));
+    expect(siblingParent.checkpointInspection).not.toBe(p.checkpointInspection);
+    expectPrivateCheckpointRefusal(await sibling.send(entry));
+    expectPrivateCheckpointRefusal(
+      await gm.send(checkpointRequest({ ...p, campaignId: randomUUID() })),
+    );
+    expectPrivateCheckpointRefusal(
+      await gm.send(checkpointRequest({ ...p, contextId: randomUUID() })),
+    );
+    expectPrivateCheckpointRefusal(
+      await gm.send(checkpointRequest({ ...p, checkpointInspection: '0'.repeat(64) })),
+    );
+    expectPrivateCheckpointRefusal(
+      await gm.send({ ...entry, expectedProjectionRevision: p.projectionRevision - 1 }),
+    );
+    expectPrivateCheckpointRefusal(await gm.send({ ...entry, sourceFormId: 'NET-024' }));
+    const view = await checkpointView(entry);
+    gm.runtime.unwatch(gm.c);
+    const after = await current();
+    expect(after.checkpointInspection).not.toBe(p.checkpointInspection);
+    expectPrivateCheckpointRefusal(await gm.send(checkpointRequest(view)));
+    expectPrivateCheckpointRefusal(await gm.send(entry));
+    const fresh = await checkpointView(checkpointRequest(after));
+    expect(fresh.versions).toEqual(view.versions);
+    expect(h.db.serialize().equals(bytes)).toBe(true);
+  });
+  it('keeps a passive poll immediately ahead of a queued checkpoint read from writing a GM event', async () => {
+    gm.runtime.close();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      gm = gmClient(h);
+      gm.c.executableReview = [
+        ...NETWORK_GM_REQUEST_REVIEW_WORKFLOW_IDS,
+        ...CAMPAIGN_LIFECYCLE_WORKFLOW_IDS,
+      ];
+      const request = checkpointRequest(await current());
+      const notices: LocalNetworkHostMessage[] = [];
+      gm.runtime.watch(gm.c, (notice) => notices.push(notice));
+      const bytes = h.db.serialize();
+      const count = () => h.db.prepare('SELECT COUNT(*) AS n FROM gm_request_queue_event').get();
+      const before = count();
+      // The tick schedules the real poll. Enqueue the wire frame before its
+      // microtask runs so both are visible in the scheduler at the same time.
+      vi.advanceTimersByTime(1000);
+      const pending = gm.send(request);
+      expect(gm.gmScheduler.pendingCounts(h.campaignId)).toEqual({
+        queuedCommandCount: 1,
+        executingCommandCount: 0,
+      });
+      const [reply] = await pending;
+      expect(count()).toEqual(before);
+      expect(h.db.serialize().equals(bytes)).toBe(true);
+      expect(notices).toEqual([]);
+      expect(reply).toMatchObject({
+        messageType: 'projection.snapshot',
+        presentation: { base: { formId: 'CMP-010' } },
+      });
+    } finally {
+      gm.runtime.close();
+      vi.useRealTimers();
+    }
+  });
+  it.each([
+    { cursor: 'CMP-008', withWork: false },
+    { cursor: 'CMP-008', withWork: true },
+    { cursor: 'CMP-007', withWork: false },
+    { cursor: 'NET-017', withWork: false },
+  ] as const)(
+    'keeps a sibling resume ahead of a checkpoint read consistent on $cursor with other queued GM work = $withWork',
+    async ({ cursor, withWork }) => {
+      gm.runtime.close();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        gm = gmClient(h);
+        gm.c.executableReview = [
+          ...NETWORK_GM_REQUEST_REVIEW_WORKFLOW_IDS,
+          ...CAMPAIGN_LIFECYCLE_WORKFLOW_IDS,
+        ];
+        const parent = await current();
+        const request = checkpointRequest(parent);
+        // A delayed request can still be queued after the shared GM cursor
+        // has left the signed settings. It must not change the new panel.
+        if (cursor !== 'CMP-008') await nav('CMP-008', 'CMP-008::CTA::009');
+        if (cursor === 'NET-017') {
+          gm.observeHostLocalGm(() => true);
+          await nav('CMP-007', 'CMP-007::CTA::006');
+          await nav('CMP-006', 'CMP-006::CTA::002');
+        }
+        const previous = cursor === 'CMP-008' ? null : await gm.runtime.project(gm.c);
+        const sibling = { ...gm.c };
+        const inspection: LocalNetworkHostMessage[] = [];
+        const bytes = h.db.serialize();
+        const count = () => h.db.prepare('SELECT COUNT(*) AS n FROM gm_request_queue_event').get();
+        const before = count();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const held = gm.gmScheduler.wire(gm.c, () => gate);
+        const reconnectRequestId = randomUUID();
+        const resume = gm.campaignFrame(
+          {
+            messageType: 'campaign.local-context.resume',
+            protocolVersion: 3,
+            gmLocalContextId: h.gmLocalContextId,
+            reconnectRequestId,
+            knownRevisions: vector(gm.view()),
+            supportedWorkflowCommandIds: gm.c.executableReview,
+            unacknowledgedCommandIds: [],
+          },
+          sibling,
+        );
+        const read = gm.runtime.handle(request, gm.c, (message) => inspection.push(message));
+        const work = withWork
+          ? gm.gmScheduler.wire(sibling, () => gm.runtime.project(sibling))
+          : null;
+        const pending = gm.gmScheduler.pendingCounts(h.campaignId);
+        release();
+        expect(pending).toEqual({ queuedCommandCount: withWork ? 4 : 3, executingCommandCount: 0 });
+        await Promise.all([held, resume, read, work]);
+        const resumed = gm.sent.at(-1);
+        expect(resumed).toMatchObject({
+          messageType: 'projection.snapshot',
+          projectionRole: 'gm',
+          presentation: {
+            assignment: { reason: 'RECONNECT', correlationId: reconnectRequestId },
+            base: { formId: cursor },
+          },
+        });
+        if (resumed?.messageType !== 'projection.snapshot' || resumed.protocolVersion !== 2)
+          throw new Error('Missing resumed GM panel');
+        const payload = resumed.presentation.base.roleFilteredPayload;
+        if (!previous) expect(payload['pendingOperationCount']).toBe(withWork ? 1 : 0);
+        if (withWork) {
+          expect(payload['safeBoundary']).toBe(false);
+          expect(payload['checkpointInspection']).toBeUndefined();
+          expect(count()).not.toEqual(before);
+          expectPrivateCheckpointRefusal(inspection);
+          return;
+        }
+        if (previous) {
+          expectPrivateCheckpointRefusal(inspection);
+          expect(resumed.revisions).toEqual(previous.revisions);
+          expect(resumed.presentation.base).toEqual(previous.base);
+        } else {
+          expect(resumed.revisions.projectionRevision).toBe(parent.projectionRevision);
+          expect(payload['checkpointInspection']).toMatch(/^[a-f0-9]{64}$/u);
+          expect(payload['checkpointInspection']).not.toBe(parent.checkpointInspection);
+          expect(inspection).toHaveLength(1);
+          expect(inspection[0]).toMatchObject({
+            messageType: 'projection.snapshot',
+            revisions: resumed.revisions,
+            presentation: {
+              assignment: { correlationId: request.navigationRequestId },
+              base: { formId: 'CMP-010' },
+            },
+          });
+        }
+        expect(count()).toEqual(before);
+        const notices: LocalNetworkHostMessage[] = [];
+        gm.runtime.watch(sibling, (message) => notices.push(message));
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(notices[0]).toMatchObject({
+          revisions: resumed.revisions,
+          presentation: { base: resumed.presentation.base },
+        });
+        expect(count()).toEqual(before);
+        expect(h.db.serialize().equals(bytes)).toBe(true);
+      } finally {
+        gm.runtime.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+  it.each([
+    { source: 'CMP-008', action: 'CMP-008::CTA::009', cancel: null },
+    { source: 'CMP-014', action: 'CMP-014::CTA::001', cancel: 'CMP-014::CTA::003' },
+    { source: 'CMP-015', action: 'CMP-015::CTA::001', cancel: 'CMP-015::CTA::004' },
+  ] as const)(
+    'counts a queued checkpoint read for a fresh $action without blocking Cancel or replay',
+    async ({ source, action, cancel }) => {
+      const sibling = { ...gm.c };
+      const parent = lifecycleProjection(await gm.runtime.project(sibling));
+      const inspection = checkpointRequest(parent);
+      if (source !== 'CMP-008')
+        await nav('CMP-008', source === 'CMP-014' ? 'CMP-008::CTA::005' : 'CMP-008::CTA::006');
+      const view = await gm.runtime.project(gm.c);
+      const active = view.layers?.at(-1) ?? view.base;
+      expect(active.formId).toBe(source);
+      expect(active.availableActionKeys).toContain(action);
+      const request: FormActionIntentV2Message = {
+        messageType: 'navigation.form-action',
+        protocolVersion: 2,
+        navigationRequestId: randomUUID(),
+        sourceFormId: source,
+        actionKey: action,
+        expectedProjectionRevision: view.revisions.projectionRevision,
+      };
+      const followedByInspection = async (intent: FormActionIntentV2Message) => {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const navigation: LocalNetworkHostMessage[] = [];
+        const reads: LocalNetworkHostMessage[] = [];
+        const held = gm.gmScheduler.wire(gm.c, () => gate);
+        const move = gm.runtime.handle(intent, gm.c, (message) => navigation.push(message));
+        const read = gm.runtime.handle(inspection, sibling, (message) => reads.push(message));
+        const pending = gm.gmScheduler.pendingCounts(h.campaignId);
+        release();
+        expect(pending).toEqual({ queuedCommandCount: 3, executingCommandCount: 0 });
+        await Promise.all([held, move, read]);
+        return { navigation, reads };
+      };
+      const bytes = h.db.serialize();
+      const refused = await followedByInspection(request);
+      expect(refused.navigation).toHaveLength(1);
+      expect(refused.navigation[0]).toMatchObject({
+        messageType: 'navigation.form-action.refusal',
+        navigationRequestId: request.navigationRequestId,
+        presentationUnchanged: true,
+        refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+      });
+      expect(h.db.serialize().equals(bytes)).toBe(true);
+      if (cancel !== null) {
+        // The signed inspection predates the dialog. Even a stale read is
+        // pending until dequeued, but the explicit Cancel remains available.
+        expectPrivateCheckpointRefusal(refused.reads);
+        const cancelled = await followedByInspection({
+          ...request,
+          navigationRequestId: randomUUID(),
+          actionKey: cancel,
+        });
+        expect(cancelled.navigation[0]).toMatchObject({
+          messageType: 'projection.snapshot',
+          presentation: { base: { formId: 'CMP-008' }, layers: [] },
+        });
+        expectPrivateCheckpointRefusal(cancelled.reads);
+        return;
+      }
+      expect(refused.reads[0]).toMatchObject({
+        messageType: 'projection.snapshot',
+        presentation: { base: { formId: 'CMP-010' } },
+      });
+      gm.runtime.unwatch(sibling);
+      const [committed] = await gm.send(request);
+      expect(committed).toMatchObject({
+        messageType: 'projection.snapshot',
+        presentation: { base: { formId: 'CMP-007' } },
+      });
+      const after = h.db.serialize();
+      const replay = await followedByInspection(request);
+      expect(replay.navigation).toEqual([committed]);
+      expectPrivateCheckpointRefusal(replay.reads);
+      expect(h.db.serialize().equals(after)).toBe(true);
+    },
+  );
+  it('resumes the authorized sibling poll after every refused checkpoint read', async () => {
+    gm.runtime.close();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      gm = gmClient(h);
+      gm.c.executableReview = [
+        ...NETWORK_GM_REQUEST_REVIEW_WORKFLOW_IDS,
+        ...CAMPAIGN_LIFECYCLE_WORKFLOW_IDS,
+      ];
+      const request = checkpointRequest(await current());
+      const stale = {
+        ...request,
+        expectedProjectionRevision: request.expectedProjectionRevision - 1,
+      };
+      const sibling = { ...gm.c };
+      const bytes = h.db.serialize();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const notices: LocalNetworkHostMessage[] = [];
+        gm.runtime.watch(sibling, (notice) => notices.push(notice));
+        vi.advanceTimersByTime(1000);
+        expectPrivateCheckpointRefusal(await gm.send(stale));
+        expect(notices).toHaveLength(1);
+        expect(notices[0]).toMatchObject({
+          messageType: 'projection.snapshot',
+          projectionRole: 'gm',
+          presentation: {
+            assignment: { reason: 'HOST_SYSTEM_EVENT' },
+            base: { formId: 'CMP-008', roleFilteredPayload: { pendingOperationCount: 0 } },
+          },
+        });
+        expect(h.db.serialize().equals(bytes)).toBe(true);
+      }
+    } finally {
+      gm.runtime.close();
+      vi.useRealTimers();
+    }
+  });
+  it.each(['WAITING', 'TRUST_ERROR', 'NESTED_TRUST_ERROR'] as const)(
+    'withdraws only the open checkpoint transport on a passive poll with %s',
+    async (fault) => {
+      gm.runtime.close();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        gm = gmClient(h);
+        gm.c.executableReview = [
+          ...NETWORK_GM_REQUEST_REVIEW_WORKFLOW_IDS,
+          ...CAMPAIGN_LIFECYCLE_WORKFLOW_IDS,
+        ];
+        const view = await checkpointView(checkpointRequest(await current()));
+        const bytes = h.db.serialize();
+        const sibling = { ...gm.c };
+        const notices: LocalNetworkHostMessage[] = [];
+        gm.runtime.watch(sibling, (message) => notices.push(message));
+        const send = vi.fn<(message: LocalNetworkHostMessage) => void>();
+        gm.runtime.watch(gm.c, send);
+        let checks = 0;
+        const trust = vi.spyOn(gm.c, 'trusted').mockImplementation(() => {
+          if (fault === 'WAITING') return false;
+          if (fault === 'NESTED_TRUST_ERROR' && ++checks === 1) return true;
+          throw new Error('GM origin unavailable');
+        });
+        try {
+          await vi.advanceTimersByTimeAsync(1000);
+          expect(gm.retireCheckpoint).toHaveBeenCalledTimes(1);
+          expect(gm.retireCheckpoint.mock.calls[0]?.[0]).toBe(gm.c);
+          expect(send).not.toHaveBeenCalled();
+          expect(notices[0]).toMatchObject({
+            messageType: 'projection.snapshot',
+            presentation: { base: { formId: 'CMP-008' } },
+          });
+          expect(JSON.stringify(notices)).not.toContain(view.versions[0]!.versionHash);
+          await vi.advanceTimersByTimeAsync(1000);
+          expect(gm.retireCheckpoint).toHaveBeenCalledTimes(1);
+        } finally {
+          trust.mockRestore();
+        }
+        expectPrivateCheckpointRefusal(await gm.send(checkpointRequest(view)));
+        expect((await current()).checkpointInspection).not.toBe(view.checkpointInspection);
+        expect(h.db.serialize().equals(bytes)).toBe(true);
+      } finally {
+        gm.runtime.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+  it('rechecks GM authority after waiting for the real scheduler before issuing a checkpoint', async () => {
+    const p = await current();
+    const entry = checkpointRequest(p);
+    const bytes = h.db.serialize();
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const held = gm.gmScheduler.wire(gm.c, () => wait);
+    const pending = gm.send(entry);
+    const trust = vi.spyOn(gm.c, 'trusted').mockReturnValue(false);
+    try {
+      release();
+      await held;
+      expectPrivateCheckpointRefusal(await pending);
+    } finally {
+      trust.mockRestore();
+    }
+    expect(h.db.serialize().equals(bytes)).toBe(true);
+  });
+  it('refuses a corrupted saved checkpoint on selection, replay and fresh entry without repair', async () => {
+    const p = await current();
+    const entry = checkpointRequest(p);
+    const view = await checkpointView(entry);
+    const version = view.versions[0]!;
+    expect(
+      h.db
+        .prepare(
+          "UPDATE campaign_checkpoint_version SET record_json=record_json || ' ' WHERE campaign_id=? AND version_index=?",
+        )
+        .run(h.campaignId, version.versionIndex).changes,
+    ).toBe(1);
+    const damaged = h.db.serialize();
+    expectCheckpointRefusal(await gm.send(checkpointRequest(view, version.versionHash)));
+    expectCheckpointRefusal(await gm.send(entry));
+    gm.runtime.unwatch(gm.c);
+    expectCheckpointRefusal(await gm.send(checkpointRequest(await current())));
+    expect(h.db.serialize().equals(damaged)).toBe(true);
+  });
   it.each(['RESOLVED', 'REJECTED'] as const)(
     'leaves a full GM polling interval after slow %s work and stops scheduling after close',
     async (outcome) => {
@@ -8784,8 +9408,11 @@ const gmLifecycleCases = () => {
     }
   });
   it('keeps read-only navigation usable while a real staged transfer blocks lifecycle writes', async () => {
+    const inspection = checkpointRequest(await current());
     const { p, peer } = await stageDeviceRequest(h);
     try {
+      expect((await current()).checkpointInspection).toBeUndefined();
+      expectPrivateCheckpointRefusal(await gm.send(inspection));
       await nav('CMP-008', 'CMP-008::CTA::005');
       const busy = await current();
       expect(busy).toMatchObject({ safeBoundary: false, pendingOperationCount: 1 });
@@ -10211,6 +10838,37 @@ const gmLifecycleCases = () => {
     if (reply?.messageType !== 'command.result') throw new Error('Missing Finish receipt');
     const archive = campaignArchiveConfirmationValue(reply.receipt.result);
     const finishedRows = witness();
+    // Keep the original Finish and the other archive corruption cases independent.
+    // Only the bytes of a non-head checkpoint change in this reopened copy.
+    const isolated = new Database(Buffer.from(saved));
+    try {
+      configurePersistenceDatabase(isolated);
+      expect(verifiedCampaignFinish(isolated, gm.scope)?.receipt.checkpointId).toBe(
+        archive.checkpointId,
+      );
+      const archiveRows = () => ({
+        finish: isolated.prepare('SELECT * FROM campaign_finish').all(),
+        head: isolated.prepare('SELECT * FROM campaign_checkpoint_head').all(),
+        root: isolated.prepare('SELECT * FROM campaign_checkpoint').all(),
+      });
+      const intact = archiveRows();
+      expect(
+        isolated
+          .prepare(
+            "UPDATE campaign_checkpoint_version SET record_json=record_json || ' ' " +
+              'WHERE campaign_id=? AND version_index=1 AND version_index < ' +
+              '(SELECT version_index FROM campaign_checkpoint_head WHERE campaign_id=?)',
+          )
+          .run(h.campaignId, h.campaignId).changes,
+      ).toBe(1);
+      const corrupted = isolated.serialize();
+      expect(() => verifiedCampaignFinish(isolated, gm.scope)).toThrow();
+      expect(archiveRows()).toEqual(intact);
+      expect(isolated.serialize().equals(corrupted)).toBe(true);
+    } finally {
+      isolated.close();
+    }
+    expect(h.db.serialize().equals(saved)).toBe(true);
     await gm.send({
       messageType: 'navigation.form-action',
       protocolVersion: 2,

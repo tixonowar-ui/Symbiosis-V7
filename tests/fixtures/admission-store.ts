@@ -1,3 +1,4 @@
+import { initializeNetworkInstallation } from '../../src/host/network-installation.js';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import type { AdmissionPublicationRules } from '../../src/persistence/campaign-admission-decision.js';
@@ -280,6 +281,7 @@ export function createAdmissionStoreFixture(
     zero = { stateRevision: 0, projectionRevision: 0, actorVisibilityRevision: 0 };
   try {
     const profileId = randomUUID();
+    initializeNetworkInstallation(db);
     ensureLocalGmProfile(db, { ownerDeviceId: owner, masterProfileId: profileId }, allow);
     createLocalGmContext(
       db,

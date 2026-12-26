@@ -22,6 +22,8 @@ import {
   campaignCreationHash,
 } from '../persistence/campaign-creation.js';
 import { CAMPAIGN_CREATION_TABLES } from '../persistence/migrations/0007-campaign-creation.js';
+import { CAMPAIGN_CHECKPOINT_HISTORY_TABLES } from '../persistence/migrations/0032-campaign-checkpoint-history.js';
+import { initializeNetworkInstallation } from './network-installation.js';
 import {
   BASELINE_FIXTURE_IDS,
   createBaselineLineageFixture,
@@ -111,9 +113,13 @@ const PASSWORD = 'Campaign-secret-123';
 const SECOND_PASSWORD = 'Different-secret-123';
 function storageSnapshot(db: Database.Database) {
   return Object.fromEntries(
-    [...CAMPAIGN_CREATION_TABLES, 'campaign', 'campaign_checkpoint', 'campaign_character_copy'].map(
-      (table) => [table, db.prepare(`SELECT * FROM ${table} ORDER BY 1`).all()],
-    ),
+    [
+      ...CAMPAIGN_CREATION_TABLES,
+      'campaign',
+      'campaign_checkpoint',
+      ...CAMPAIGN_CHECKPOINT_HISTORY_TABLES,
+      'campaign_character_copy',
+    ].map((table) => [table, db.prepare(`SELECT * FROM ${table} ORDER BY 1`).all()]),
   );
 }
 function shellContext(initialFormId: string | null = 'APP-001'): CampaignShell {
@@ -295,6 +301,7 @@ async function setup(root = projectRoot, runtimeBaseline = baseline) {
   const path = join(dir, 'state.sqlite');
   const db = open(path);
   bootstrapDeviceIdentity(db);
+  initializeNetworkInstallation(db);
   const h = harness(db, root, null, runtimeBaseline);
   await h.nav('APP-001::CTA::002');
   await h.resume();

@@ -1,3 +1,4 @@
+import { prepareCampaignBoundary } from '../persistence/campaign-checkpoint-ledger.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import type Database from 'better-sqlite3';
@@ -155,9 +156,11 @@ export function createLocalImportHandoff(db: Database.Database, d: HostImportDep
   });
   function offer(c: CampaignConnection, s: Seat, m: WorkflowCommandRequestMessage, guard: Verify) {
     if (s.active?.kind !== 'GM') return denied();
+    const campaignId = s.active.origin.campaignId;
     return db
       .transaction(() => {
         guard();
+        const saveVersion = prepareCampaignBoundary(db, campaignId);
         const { receiptId, ...link } = d.offer(c, m, randomUUID());
         beginHostImportHandoff(
           db,
@@ -173,6 +176,7 @@ export function createLocalImportHandoff(db: Database.Database, d: HostImportDep
           },
           guard,
         );
+        saveVersion?.();
         return receipt(
           { commandId: m.commandId, requestSha256: reconnectFingerprint(m) },
           receiptId,

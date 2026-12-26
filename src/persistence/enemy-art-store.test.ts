@@ -1,11 +1,11 @@
-import { removeEmptyImportSchema } from '../../tests/fixtures/empty-import-schema.js';
+import { openSchema31, removeEmptyImportSchema } from '../../tests/fixtures/empty-import-schema.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, expect, it } from 'vitest';
 import {
   appendGmRequestReviewEventInTransaction,
   readGmRequestReviewViewStateInTransaction,
@@ -26,16 +26,19 @@ const upload = {
   sha256: createHash('sha256').update(bytes).digest('hex'),
 } as const;
 
-beforeEach(() => {
+function openFixture(schema: 31 | 'CURRENT' = 'CURRENT') {
   directory = mkdtempSync(join(tmpdir(), 'symbiosis-art-closure-'));
   const filename = join(directory, 'campaign.sqlite');
   writeFileSync(
     filename,
     gunzipSync(readFileSync('tests/fixtures/enemy-versioned-v2/schema23-custom-v2.sqlite.gz')),
   );
-  db = new Database(filename, { fileMustExist: true });
-  configurePersistenceDatabase(db);
-  expect(applyMigrations(db)).toBe(31);
+  if (schema === 31) db = openSchema31(filename);
+  else {
+    db = new Database(filename, { fileMustExist: true });
+    configurePersistenceDatabase(db);
+    expect(applyMigrations(db)).toBe(32);
+  }
   const views = db
     .prepare<[], GmRequestReviewScope>(
       'SELECT owner_device_id AS ownerDeviceId, context_id AS gmLocalContextId, campaign_id AS campaignId FROM gm_request_queue_view',
@@ -44,7 +47,7 @@ beforeEach(() => {
   if (views.length !== 1 || views[0] === undefined)
     throw Error('Expected the historical GM campaign');
   scope = views[0];
-});
+}
 afterEach(() => {
   try {
     db.close();
@@ -61,6 +64,7 @@ function expectRefusalWithoutWrites() {
 }
 
 it('refuses a blob attached to a real queue operation with no corresponding upload', () => {
+  openFixture();
   verify();
   db.transaction(() => {
     const existing = state().events[0];
@@ -72,6 +76,7 @@ it('refuses a blob attached to a real queue operation with no corresponding uplo
 });
 
 it('refuses a missing blob for a stored upload on the open historical version attempt', () => {
+  openFixture();
   const eventId = randomUUID();
   db.transaction(() => {
     const history = state(),
@@ -128,6 +133,7 @@ it('refuses a missing blob for a stored upload on the open historical version at
 });
 
 it('refuses an unexpected empty upload table on an otherwise valid schema24 prefix', () => {
+  openFixture(31);
   removeEmptyImportSchema(db);
   db.exec('DROP TABLE local_seat_handoff_head');
   db.exec('DROP TABLE local_seat_handoff_event');

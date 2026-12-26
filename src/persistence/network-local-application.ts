@@ -1,3 +1,4 @@
+import { CAMPAIGN_CHECKPOINT_HISTORY_TABLES } from './migrations/0032-campaign-checkpoint-history.js';
 import { IMPORT_OWNER_IDENTITIES } from './migrations/0028-import-owner-link.js';
 import { MASTER_IMPORT_IDENTITIES } from './migrations/0029-master-import-admission.js';
 import { CAMPAIGN_FINISH_IDENTITIES } from './migrations/0031-campaign-finish.js';
@@ -953,7 +954,8 @@ function schema(db: Database.Database): void {
     row['version'] !== 28 &&
     row['version'] !== 29 &&
     row['version'] !== 30 &&
-    row['version'] !== 31
+    row['version'] !== 31 &&
+    row['version'] !== 32
   )
     return fail();
   if (
@@ -975,10 +977,12 @@ function schema(db: Database.Database): void {
     row['version'] === 28 ||
     row['version'] === 29 ||
     row['version'] === 30 ||
-    row['version'] === 31
+    row['version'] === 31 ||
+    row['version'] === 32
   )
     probeSchemaTables(db, CAMPAIGN_LOBBY_TABLES);
-  if (row['version'] === 31) probeSchemaTables(db, ['campaign_finish']);
+  if (row['version'] === 31 || row['version'] === 32) probeSchemaTables(db, ['campaign_finish']);
+  if (row['version'] === 32) probeSchemaTables(db, CAMPAIGN_CHECKPOINT_HISTORY_TABLES);
   if (db.prepare('SELECT 1 FROM schema_migration WHERE version=14').get() !== undefined)
     probeSchemaTables(db, CAMPAIGN_LIFECYCLE_TABLES);
   if (
@@ -998,7 +1002,8 @@ function schema(db: Database.Database): void {
     row['version'] === 28 ||
     row['version'] === 29 ||
     row['version'] === 30 ||
-    row['version'] === 31
+    row['version'] === 31 ||
+    row['version'] === 32
   )
     probeSchemaTables(db, NPC_TABLES);
   probeSchemaTables(db, NETWORK_APPLICATION_TABLES);
@@ -1023,7 +1028,8 @@ function schema(db: Database.Database): void {
     row['version'] === 28 ||
     row['version'] === 29 ||
     row['version'] === 30 ||
-    row['version'] === 31
+    row['version'] === 31 ||
+    row['version'] === 32
   )
     probeSchemaTables(db, DEVICE_REQUEST_REVIEW_TABLES);
   if (
@@ -1046,7 +1052,8 @@ function schema(db: Database.Database): void {
     row['version'] === 28 ||
     row['version'] === 29 ||
     row['version'] === 30 ||
-    row['version'] === 31
+    row['version'] === 31 ||
+    row['version'] === 32
   )
     probeSchemaTables(db, CAMPAIGN_ADMISSION_TABLES);
 }
@@ -1076,7 +1083,8 @@ function hasRequestReviewSchema(db: Database.Database): boolean {
     version !== 28 &&
     version !== 29 &&
     version !== 30 &&
-    version !== 31
+    version !== 31 &&
+    version !== 32
   )
     return fail();
   return (
@@ -1100,7 +1108,8 @@ function hasRequestReviewSchema(db: Database.Database): boolean {
     version === 28 ||
     version === 29 ||
     version === 30 ||
-    version === 31
+    version === 31 ||
+    version === 32
   );
 }
 function owner(db: Database.Database, id: string): void {
@@ -2569,7 +2578,8 @@ function readHistory(
     version === 28 ||
     version === 29 ||
     version === 30 ||
-    version === 31
+    version === 31 ||
+    version === 32
   ) {
     for (const [table, records, key] of [
       ['local_network_lane_binding', review.lanes, 'request_id'],

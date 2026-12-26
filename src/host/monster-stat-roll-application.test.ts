@@ -1,4 +1,4 @@
-import { removeEmptyImportSchema } from '../../tests/fixtures/empty-import-schema.js';
+import { openSchema31, removeEmptyImportSchema } from '../../tests/fixtures/empty-import-schema.js';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import type * as NodeCrypto from 'node:crypto';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -96,8 +96,12 @@ const attack = {
   additionalDamageDefinition: { mode: 'CONSTANT', value: 1 },
   penetrationDefinition: { mode: 'ZERO' },
 };
-function fixture(mode: 'AUTO' | 'MANUAL', authoringCatalog = catalog) {
-  const f = createEnemyLibraryFixture(librarySource, baseline, false, mode);
+function fixture(
+  mode: 'AUTO' | 'MANUAL',
+  authoringCatalog = catalog,
+  openDatabase?: typeof openSchema31,
+) {
+  const f = createEnemyLibraryFixture(librarySource, baseline, false, mode, openDatabase);
   const read: typeof f.readCurrent = (observe) =>
     f.readCurrent((source, state) => {
       validateEnemyLibrarySource(source, state, librarySource, baseline);
@@ -438,7 +442,7 @@ for (const mode of ['MANUAL', 'AUTO'] as const)
           W: null,
           C: null,
         });
-        expect(readAppliedMigrationVersion(f.db)).toBe(31);
+        expect(readAppliedMigrationVersion(f.db)).toBe(32);
         const initial = h.view().enemyAuthoring?.attemptOrNull;
         expect(initial?.kind === 'CUSTOM_MONSTER' && initial.statsOrNull).toBeNull();
         vi.mocked(randomInt).mockClear();
@@ -702,7 +706,15 @@ for (const mode of ['MANUAL', 'AUTO'] as const)
   );
 
 it('refuses stale and foreign AUTO requests before native RNG, rolls back reached ledger/cursor faults, and requires24 for persisted roll history', () => {
-  const h = fixture('AUTO'),
+  verifyAutoRollHistory('legacy');
+}, 120_000);
+
+it('checks stale and foreign AUTO, rollback and exact replay on the current checkpoint schema', () => {
+  verifyAutoRollHistory('current');
+}, 120_000);
+
+function verifyAutoRollHistory(variant: 'legacy' | 'current') {
+  const h = variant === 'current' ? fixture('AUTO') : fixture('AUTO', catalog, openSchema31),
     { f } = h;
   try {
     h.begin();
@@ -846,6 +858,10 @@ it('refuses stale and foreign AUTO requests before native RNG, rolls back reache
     ).toThrow('IDEMPOTENCY_CONFLICT');
     expect(f.db.serialize().equals(replayBytes)).toBe(true);
     expect(randomInt).toHaveBeenCalledTimes(expectedCalls);
+    if (variant === 'current') {
+      expect(readAppliedMigrationVersion(f.db)).toBe(32);
+      return;
+    }
     removeEmptyImportSchema(f.db);
     expect(f.db.prepare('SELECT * FROM local_seat_handoff_head').all()).toEqual([]);
     expect(f.db.prepare('SELECT * FROM local_seat_handoff_event').all()).toEqual([]);
@@ -865,7 +881,7 @@ it('refuses stale and foreign AUTO requests before native RNG, rolls back reache
   } finally {
     f.close();
   }
-}, 120_000);
+}
 
 it('refuses the channel for a real SENTIENT symbiotic monster and a currently selected system detail before RNG or writes', () => {
   const h = fixture('AUTO'),

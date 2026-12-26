@@ -184,6 +184,12 @@ import {
   type CampaignLifecycleGmRequest,
 } from '@shared/campaign-lifecycle.js';
 import {
+  campaignCheckpointActions,
+  campaignCheckpointHistoryValue,
+  checkpointNavigationId,
+  checkpointNavigationValue,
+} from '@shared/campaign-checkpoint-history.js';
+import {
   CAMPAIGN_FINISH,
   archiveMenuPrefix,
   campaignArchiveConfirmationValue,
@@ -778,6 +784,7 @@ export const WEB_PROTOCOL_VOCABULARY: ProtocolVocabulary & WireV3Vocabulary = {
     if (
       formId === 'CMP-013' ||
       formId === 'CMP-012' ||
+      formId === 'CMP-010' ||
       isCampaignLifecycleForm(formId) ||
       formId === 'CMP-009'
     ) {
@@ -2248,6 +2255,8 @@ export type ConfirmedProjectionSnapshot = (
   readonly hostSeat?: HostSeatView;
   readonly hostActive?: ActiveHostSeat;
   readonly hostSetupGm?: true;
+  /** Only the socket that entered CMP-010 may return to its exact settings parent. */
+  readonly checkpointParent?: { readonly live: string; readonly resume: string };
   /** The native decoder removes PLY-029. Keep its complete addressed lobby envelope comparable. */
   readonly hostLobbyPresentationFingerprint?: string;
 };
@@ -2313,6 +2322,7 @@ export type WebClientState =
       readonly detail: string;
       readonly kind: 'disconnected';
       readonly archiveWithdrawn?: boolean;
+      readonly checkpointWithdrawn?: boolean;
       readonly snapshot: ConfirmedProjectionSnapshot | null;
     }
   | {
@@ -2323,6 +2333,7 @@ export type WebClientState =
   | {
       readonly kind: 'host-refusal';
       readonly archiveWithdrawn?: boolean;
+      readonly checkpointWithdrawn?: boolean;
       readonly refusal: DecodeRefusal;
       readonly snapshot: ConfirmedProjectionSnapshot | null;
     }
@@ -5021,7 +5032,9 @@ function decodeConfirmedSnapshot(
             ]
           : [];
     if (
-      (base.formId === 'CMP-012' || layers.some((l) => l.formId === 'CMP-013')) &&
+      (base.formId === 'CMP-010' ||
+        base.formId === 'CMP-012' ||
+        layers.some((l) => l.formId === 'CMP-013')) &&
       base.availableActionKeys.some((key) => extras.includes(key))
     )
       return unrecognized('$.hostSeat.campaignFinish', null);
@@ -5103,6 +5116,7 @@ function decodeNativeSnapshot(
     isEnemyLibraryForm(raw.formId) ||
     isEnemyAuthoringForm(raw.formId) ||
     isNpcControlForm(raw.formId) ||
+    raw.formId === 'CMP-010' ||
     raw.formId === 'CMP-006' ||
     raw.formId === 'NET-017' ||
     isAdmissionGmForm(raw.formId) ||
@@ -5167,7 +5181,8 @@ function decodeNativeSnapshot(
   const expectedRole =
     base.formId === 'APP-001'
       ? null
-      : base.formId === 'CMP-012' ||
+      : base.formId === 'CMP-010' ||
+          base.formId === 'CMP-012' ||
           isGmImportForm(base.formId) ||
           isEnemyLibraryForm(base.formId) ||
           isEnemyAuthoringForm(base.formId) ||
@@ -5342,6 +5357,34 @@ function decodeNativeSnapshot(
     );
     if (!actions.ok) return actions;
     projection = { ok: true, value: p as unknown as JsonObject };
+  } else if (base.formId === 'CMP-010') {
+    try {
+      const p = campaignCheckpointHistoryValue(base.roleFilteredPayload);
+      const head = p.versions.at(-1) ?? p;
+      if (
+        !currentCampaignLifecycle ||
+        ('versionIndex' in head &&
+          head.stateRevision !== currentCampaignLifecycle.campaignRevision) ||
+        head.campaignStatus !== currentCampaignLifecycle.campaignStatus ||
+        (head.timeState === 'STARTED') !== currentCampaignLifecycle.firstStartCompleted ||
+        !executableWorkflowCommandIds.includes('UI-CMD-CAMPAIGN-SETTINGS-SET') ||
+        message.presentation.assignment.reason !== 'FORM_ACTION' ||
+        message.presentation.layers.length !== 0 ||
+        base.routeBindings.length !== 1 ||
+        base.routeBindings[0]?.value !== p.campaignId ||
+        !sameNetworkRevisions(message.revisions, p)
+      )
+        return unrecognized('$.checkpointHistory', null);
+      const actions = exactSymbiontActionKeys(
+        base.availableActionKeys,
+        campaignCheckpointActions(p),
+        '$.availableActionKeys',
+      );
+      if (!actions.ok) return actions;
+      projection = { ok: true, value: p as unknown as JsonObject };
+    } catch {
+      return unrecognized('$.checkpointHistory', null);
+    }
   } else if (isCampaignLifecycleForm(base.formId)) {
     try {
       const p = campaignLifecycleGmProjectionValue(base.roleFilteredPayload);
@@ -6683,6 +6726,72 @@ function activePresentedForm(snapshot: ConfirmedProjectionSnapshot): {
       (snapshot.hostActive || snapshot.hostSeat?.hostSeatView === 'ACTIVE'))
     ? snapshot
     : (layer ?? snapshot);
+}
+
+const checkpointAction = (key: ActionKey | undefined) =>
+  key === 'CMP-008::CTA::002' || key === 'CMP-010::CTA::005' || key === 'CMP-010::CTA::001';
+
+const checkpointParent = (s: ConfirmedProjectionSnapshot) =>
+  reconnectFingerprint([s.path, s.availableActionKeys, s.projection]);
+
+/** Reading the history leaves the live cursor unchanged. Never grant this
+ * exception to a queued navigation, system push, or reconnect. */
+function checkedCheckpointVisit(
+  previous: ConfirmedProjectionSnapshot,
+  next: ConfirmedProjectionSnapshot,
+  request: FormActionIntentV2Message,
+): ConfirmedProjectionSnapshot {
+  const { requestId, versionHashOrNull } = checkpointNavigationValue(request.navigationRequestId);
+  const opening = request.actionKey === 'CMP-008::CTA::002';
+  const returning = request.actionKey === 'CMP-010::CTA::001';
+  const source = opening
+    ? campaignLifecycleGmProjectionValue(previous.projection)
+    : campaignCheckpointHistoryValue(previous.projection);
+  if (
+    !checkpointAction(request.actionKey) ||
+    previous.formId !== (opening ? 'CMP-008' : 'CMP-010') ||
+    previous.formId !== request.sourceFormId ||
+    next.formId !== (returning ? 'CMP-008' : 'CMP-010') ||
+    !previous.availableActionKeys.includes(request.actionKey) ||
+    request.expectedProjectionRevision !== previous.revisions.projectionRevision ||
+    !sameCampaignRevisions(previous.revisions, next.revisions) ||
+    !previous.currentCampaignLifecycle ||
+    !next.currentCampaignLifecycle ||
+    !sameJson(
+      markerAsJson(previous.currentCampaignLifecycle),
+      markerAsJson(next.currentCampaignLifecycle),
+    ) ||
+    previous.layers.length !== 0 ||
+    next.layers.length !== 0 ||
+    reconnectFingerprint(previous.hostSeat ?? null) !==
+      reconnectFingerprint(next.hostSeat ?? null) ||
+    (versionHashOrNull !== null) !== (request.actionKey === 'CMP-010::CTA::005') ||
+    checkpointNavigationId(source, requestId, versionHashOrNull ?? undefined) !==
+      request.navigationRequestId
+  )
+    throw new Error('Unconfirmed checkpoint visit');
+  if (returning) {
+    if (previous.checkpointParent?.live !== checkpointParent(next))
+      throw new Error('Changed checkpoint parent');
+    return next;
+  }
+  const p = campaignCheckpointHistoryValue(next.projection);
+  const head = p.versions.at(-1);
+  const parent = opening
+    ? { live: checkpointParent(previous), resume: gmReconnectDigest(previous) }
+    : previous.checkpointParent;
+  if (
+    !parent ||
+    p.visitRequestId !== requestId ||
+    p.checkpointInspection !== source.checkpointInspection ||
+    p.selectedVersionOrNull?.versionHash !== (versionHashOrNull ?? head?.versionHash) ||
+    ('versions' in source
+      ? p.masterAuthorityRevision !== source.masterAuthorityRevision ||
+        !sameJson(next.projection['versions']!, previous.projection['versions']!)
+      : head && head.checkpointHash !== source.checkpointPreview.checkpointSha256)
+  )
+    throw new Error('Changed checkpoint boundary');
+  return { ...next, checkpointParent: parent };
 }
 
 function sameBasePresentation(
@@ -10516,6 +10625,7 @@ function gmQueueScope(
   if (browsing(s)) return null;
   const contextId =
     s.formId === 'NET-017' ||
+    s.formId === 'CMP-010' ||
     s.formId === 'CMP-012' ||
     isGmImportForm(s.formId) ||
     isAdmissionGmForm(s.formId) ||
@@ -10533,13 +10643,28 @@ function gmQueueScope(
     ? { contextId, campaignId }
     : null;
 }
+function gmReconnectDigest(s: ConfirmedProjectionSnapshot) {
+  // The host signs the same settings for each socket. Keep even the presence
+  // of the proof bound to this parent, but compare its value only on live return.
+  if (
+    s.formId === 'CMP-008' &&
+    s.layers.length === 0 &&
+    typeof s.projection['checkpointInspection'] === 'string'
+  )
+    return reconnectFingerprint([
+      s.path,
+      s.availableActionKeys,
+      { ...s.projection, checkpointInspection: true },
+    ]);
+  return reconnectFingerprint([s.projection, s.layers.map((l) => [l.formId, l.projection])]);
+}
 function gmReconnectSource(s: ConfirmedProjectionSnapshot) {
   const q = s.formId === 'NET-017' ? gmRequestProjection(s.projection) : null;
   return {
-    form: s.formId,
+    form: s.formId === 'CMP-010' ? ('CMP-008' as const) : s.formId,
     scope: gmQueueScope(s),
     revisions: s.revisions,
-    digest: reconnectFingerprint([s.projection, s.layers.map((l) => [l.formId, l.projection])]),
+    digest: s.formId === 'CMP-010' ? s.checkpointParent?.resume : gmReconnectDigest(s),
     lifecycle: s.currentCampaignLifecycle && {
       ...s.currentCampaignLifecycle,
       pauseReasonOrNull: reconnectFingerprint(s.currentCampaignLifecycle.pauseReasonOrNull),
@@ -10574,7 +10699,7 @@ function gmReconnectMatches(
 ): boolean {
   const scope = gmQueueScope(s);
   if (
-    !source ||
+    !source?.digest ||
     !scope ||
     !source.scope ||
     scope.contextId !== source.scope.contextId ||
@@ -10597,11 +10722,7 @@ function gmReconnectMatches(
   )
     return false;
   if (sameCampaignRevisions(s.revisions, source.revisions))
-    return (
-      s.formId === source.form &&
-      reconnectFingerprint([s.projection, s.layers.map((l) => [l.formId, l.projection])]) ===
-        source.digest
-    );
+    return s.formId === source.form && gmReconnectDigest(s) === source.digest;
   if (!source.queue) return true;
   const q = s.formId === 'NET-017' ? gmRequestProjection(s.projection) : null;
   if (
@@ -10632,6 +10753,29 @@ function gmReconnectMatches(
       return false;
   }
   return true;
+}
+/** A new socket signs the same settings again. Only that proof can rotate
+ * on an equal-vector reconnect, never on a live push or inside a dialog. */
+function gmQueueAfterResume(
+  next: ConfirmedProjectionSnapshot,
+  previous: ConfirmedProjectionSnapshot,
+) {
+  if (
+    next.formId === 'CMP-008' &&
+    previous.formId === 'CMP-008' &&
+    next.layers.length === 0 &&
+    previous.layers.length === 0 &&
+    typeof next.projection['checkpointInspection'] === 'string' &&
+    typeof previous.projection['checkpointInspection'] === 'string'
+  )
+    return gmQueueMonotonic(next, {
+      ...previous,
+      projection: {
+        ...previous.projection,
+        checkpointInspection: next.projection['checkpointInspection'],
+      },
+    });
+  return gmQueueMonotonic(next, previous);
 }
 function gmQueueMonotonic(
   next: ConfirmedProjectionSnapshot,
@@ -11755,6 +11899,7 @@ export function connectProjection(
     );
     if (
       isGmImportForm(snapshot.formId) ||
+      snapshot.formId === 'CMP-010' ||
       snapshot.formId === 'CMP-012' ||
       isAdmissionGmForm(snapshot.formId) ||
       snapshot.formId === 'NET-028' ||
@@ -12083,6 +12228,8 @@ export function connectProjection(
     campaignInputPending = false;
     publishCampaignDraft();
   };
+  const checkpointVisible = () =>
+    lastSnapshot?.formId === 'CMP-010' || checkpointAction(pendingFormAction?.actionKey);
   const archiveVisible = () =>
     lastSnapshot !== null &&
     (lastSnapshot.formId === 'CMP-012' ||
@@ -12099,7 +12246,7 @@ export function connectProjection(
     );
   };
   const visibleLast = () =>
-    lastSnapshot === null || archiveVisible()
+    lastSnapshot === null || archiveVisible() || checkpointVisible()
       ? null
       : visibleSnapshotBase(
           lastSnapshot,
@@ -12608,6 +12755,16 @@ export function connectProjection(
     lastSnapshot?.executableWorkflowCommandIds.includes(HOST_OWNER_PROFILE_CREATE) === true;
   const resetSeatTransport = (withdrawOrdinaryGm = false) => {
     pendingArchiveRead = null;
+    // The visit and the entry proof belong to the old socket. The durable
+    // cursor can only restore settings (or a newer authorized GM view).
+    const inspection = checkpointVisible();
+    if (inspection) {
+      pendingFormAction = null;
+      if (lastSnapshot) {
+        const source = gmReconnectSource(lastSnapshot);
+        suspendedGmImport = (next) => gmReconnectMatches(next, source);
+      }
+    }
     // A disconnected socket cannot settle an exit or creation intent. The
     // durable cursor, including either outcome of a Finish exit, decides resume.
     if (browsingAction(pendingFormAction?.actionKey) || archiveSurface()) pendingFormAction = null;
@@ -12666,6 +12823,7 @@ export function connectProjection(
     hostDraftFollowup = null;
     const ordinaryGm =
       ordinaryHostGm() ||
+      inspection ||
       archiveVisible() ||
       (gmLocalContextId !== null && lastSnapshot !== null && isGmImportForm(lastSnapshot.formId));
     const managed =
@@ -12682,6 +12840,7 @@ export function connectProjection(
       // its confirmed native screen may remain read-only while its window stays visible.
       if (
         !managed &&
+        !inspection &&
         !withdrawOrdinaryGm &&
         !terminal &&
         lastSnapshot &&
@@ -13250,6 +13409,7 @@ export function connectProjection(
       }
     } else if (
       next.formId === 'NET-017' ||
+      next.formId === 'CMP-010' ||
       next.formId === 'CMP-012' ||
       isGmImportForm(next.formId) ||
       isAdmissionGmForm(next.formId) ||
@@ -13260,25 +13420,27 @@ export function connectProjection(
       isCampaignLifecycleForm(next.formId)
     ) {
       const p =
-        next.formId === 'NET-017'
-          ? gmRequestProjection(next.projection)
-          : next.formId === 'CMP-012'
-            ? browsing(next)
-              ? campaignArchiveViewValue(next.projection)
-              : campaignArchiveConfirmationValue(next.projection)
-            : isGmImportForm(next.formId)
-              ? gmImportProjectionValue(next.projection)
-              : isEnemyAuthoringForm(next.formId)
-                ? enemyAuthoringProjectionValue(next.projection)
-                : isEnemyLibraryForm(next.formId)
-                  ? enemyLibraryProjectionValue(next.projection)
-                  : isNpcControlForm(next.formId)
-                    ? checkedNpc(next.formId, next.projection, next.revisions)
-                    : isCampaignLifecycleForm(next.formId)
-                      ? campaignLifecycleGmProjectionValue(next.projection)
-                      : isCampaignLobbyGmForm(next.formId)
-                        ? campaignLobbyGmProjectionValue(next.projection)
-                        : admissionGmProjectionValue(next.formId, next.projection);
+        next.formId === 'CMP-010'
+          ? campaignCheckpointHistoryValue(next.projection)
+          : next.formId === 'NET-017'
+            ? gmRequestProjection(next.projection)
+            : next.formId === 'CMP-012'
+              ? browsing(next)
+                ? campaignArchiveViewValue(next.projection)
+                : campaignArchiveConfirmationValue(next.projection)
+              : isGmImportForm(next.formId)
+                ? gmImportProjectionValue(next.projection)
+                : isEnemyAuthoringForm(next.formId)
+                  ? enemyAuthoringProjectionValue(next.projection)
+                  : isEnemyLibraryForm(next.formId)
+                    ? enemyLibraryProjectionValue(next.projection)
+                    : isNpcControlForm(next.formId)
+                      ? checkedNpc(next.formId, next.projection, next.revisions)
+                      : isCampaignLifecycleForm(next.formId)
+                        ? campaignLifecycleGmProjectionValue(next.projection)
+                        : isCampaignLobbyGmForm(next.formId)
+                          ? campaignLobbyGmProjectionValue(next.projection)
+                          : admissionGmProjectionValue(next.formId, next.projection);
       if (p === null || p.contextId !== gmLocalContextId) {
         failUnexpected('$.contextId', null, 'GM queue changed the owned ticket.');
         return;
@@ -14350,6 +14512,7 @@ export function connectProjection(
           return;
         }
         if (message.messageType === 'protocol.refusal') {
+          const checkpointWithdrawn = checkpointVisible();
           const archiveWithdrawn =
             archiveVisible() ||
             (message.refusal.path === '$.hostSeatContext' &&
@@ -14382,7 +14545,9 @@ export function connectProjection(
           onState({
             kind: 'host-refusal',
             archiveWithdrawn,
+            checkpointWithdrawn,
             refusal:
+              checkpointWithdrawn ||
               seatAuthorityKnown ||
               suspendedPlayerRevisions !== null ||
               disconnectedOrdinaryGm === 'WITHDRAWN'
@@ -15117,6 +15282,48 @@ export function connectProjection(
       }
       if (message.messageType === 'projection.snapshot') {
         const { base, layers, assignment } = message.presentation;
+        if (
+          base.formId === 'CMP-010' ||
+          (assignment.reason === 'FORM_ACTION' && checkpointAction(pendingFormAction?.actionKey))
+        ) {
+          try {
+            if (
+              !pendingFormAction ||
+              !lastSnapshot ||
+              assignment.reason !== 'FORM_ACTION' ||
+              assignment.correlationId !== pendingFormAction.navigationRequestId ||
+              expectingCapabilities ||
+              stagedCapabilities ||
+              hostIntent ||
+              deliveryBeforeGmResume ||
+              commandPending()
+            )
+              throw new Error('Unexpected checkpoint reply');
+            const decoded = decodeConfirmedSnapshot(
+              message,
+              lastSnapshot.executableWorkflowCommandIds,
+            );
+            if (!decoded.ok) throw new Error('Invalid checkpoint projection');
+            const next = checkedCheckpointVisit(lastSnapshot, decoded.value, pendingFormAction);
+            const seat = next.hostSeat;
+            if (
+              !ownGmQueue(next) ||
+              (next.formId === 'CMP-010' && next.projection['hostDeviceId'] !== deviceId) ||
+              (seat
+                ? seat.hostSeatView !== 'ACTIVE' ||
+                  seat.target.kind !== 'GM' ||
+                  seat.revision < hostRevision ||
+                  !matchesHostRecipient(hostDelivery, seat)
+                : hostDelivery !== null && !receiptlessGmScope(next))
+            )
+              throw new Error('Changed GM recipient');
+            pendingFormAction = null;
+            adoptSnapshot(next, false);
+          } catch {
+            failUnexpected('$.checkpointHistory', null, 'Не удалось подтвердить просмотр снимка.');
+          }
+          return;
+        }
         // A browse view is never a receipt, a reconnect destination or a system push.
         if (
           (base.formId === 'CMP-012' && base.roleFilteredPayload['mode'] === 'BROWSE') ||
@@ -16492,7 +16699,7 @@ export function connectProjection(
               pendingFormAction === null &&
               gmImportPeerNavigation(lastSnapshot, snapshot.value)
             ) &&
-            !gmQueueMonotonic(snapshot.value, lastSnapshot)
+            !gmQueueAfterResume(snapshot.value, lastSnapshot)
           )
             snapshot = unrecognized('$.revisions', null);
           if (snapshot.ok && npc.pending) {
@@ -16560,7 +16767,7 @@ export function connectProjection(
                     (pendingGmCommand.request.workflowCommandId === GM_IMPORT_COMMAND ||
                       (isLinkWorkflow(pendingGmCommand.request.workflowCommandId) &&
                         gmImportScopeMatches(source, snapshot.value)))) ||
-                  gmQueueMonotonic(snapshot.value, source)
+                  gmQueueAfterResume(snapshot.value, source)
                 : gmReconnectMatches(snapshot.value, suspendedGm)) ||
               (pendingGmCommand?.receipt !== null &&
                 pendingGmCommand?.receipt !== undefined &&
@@ -17107,6 +17314,18 @@ export function connectProjection(
         return;
       }
       if (message.messageType === 'navigation.form-action.refusal') {
+        if (checkpointVisible()) {
+          terminal = true;
+          resetSeatTransport();
+          onState({
+            kind: 'host-refusal',
+            checkpointWithdrawn: true,
+            refusal: { code: 'UNRECOGNIZED', path: '$.checkpointHistory', value: null },
+            snapshot: null,
+          });
+          closeAfterTerminalState();
+          return;
+        }
         // Even a refused Create can mean the host has revoked the whole offer.
         if (browsingAction(pendingFormAction?.actionKey) || archiveVisible()) {
           failUnexpected(
@@ -17210,6 +17429,7 @@ export function connectProjection(
     activeSocket.onerror = () => {
       if (disposed || terminal || socket !== activeSocket) return;
       const archiveWithdrawn = archiveVisible();
+      const checkpointWithdrawn = checkpointVisible();
       resetSeatTransport();
       socket = null;
       scheduleSeatReconnect();
@@ -17225,6 +17445,7 @@ export function connectProjection(
         code: null,
         detail: 'WebSocket transport reported an error.',
         archiveWithdrawn,
+        checkpointWithdrawn,
         kind: 'disconnected',
         snapshot: visibleLast(),
       });
@@ -17233,6 +17454,7 @@ export function connectProjection(
     activeSocket.onclose = (event) => {
       if (disposed || terminal || socket !== activeSocket) return;
       const archiveWithdrawn = archiveVisible();
+      const checkpointWithdrawn = checkpointVisible();
       resetSeatTransport();
       socket = null;
       scheduleSeatReconnect();
@@ -17248,6 +17470,7 @@ export function connectProjection(
       onState({
         code: event.code,
         archiveWithdrawn,
+        checkpointWithdrawn,
         detail: `WebSocket closed with code ${String(event.code)}: ${reason}.`,
         kind: 'disconnected',
         snapshot: visibleLast(),
@@ -17512,6 +17735,7 @@ export function connectProjection(
       terminal ||
       !(
         archiveSurface() ||
+        checkpointVisible() ||
         seatAuthorityKnown ||
         hostDelivery !== null ||
         (gmLocalContextId !== null &&
@@ -17524,6 +17748,7 @@ export function connectProjection(
       return;
     if (event.type === 'pagehide') suspendedPage = true;
     const archiveWithdrawn = archiveVisible();
+    const checkpointWithdrawn = checkpointVisible();
     cancelSeatReconnect();
     const old = socket;
     socket = null;
@@ -17535,6 +17760,7 @@ export function connectProjection(
       code: null,
       detail: 'Ожидание соединения с хостом.',
       archiveWithdrawn,
+      checkpointWithdrawn,
       snapshot: disconnectedOrdinaryGm === 'VISIBLE' ? visibleLast() : null,
     });
   };
@@ -17571,7 +17797,7 @@ export function connectProjection(
       snapshot: visibleSnapshotBase(
         lastSnapshot,
         identity,
-        commandPending(),
+        commandPending() || checkpointAction(pendingFormAction?.actionKey),
         creationChoiceDraft,
         creationRollDraft,
         statAssignmentDraft,
@@ -19800,6 +20026,41 @@ export function connectProjection(
         return { ok: false, detail: 'WebSocket is not open' };
       }
       const managedView = lastSnapshot.hostSeat;
+      if (checkpointAction(actionKey)) {
+        try {
+          const requestId = createNetworkCommandId();
+          if (!requestId || !ownGmQueue(lastSnapshot)) throw new Error('Missing GM scope');
+          const source =
+            activeForm.formId === 'CMP-008'
+              ? campaignLifecycleGmProjectionValue(activeForm.projection)
+              : campaignCheckpointHistoryValue(activeForm.projection);
+          const selected =
+            actionKey === 'CMP-010::CTA::005' && 'versions' in source
+              ? source.versions.find(
+                  (v) => String(v.versionIndex) === lifecycleInputs['versionIndex'],
+                )
+              : undefined;
+          if (actionKey === 'CMP-010::CTA::005' && !selected)
+            return { ok: false, detail: 'Выберите сохранённую версию снимка.' };
+          const request: FormActionIntentV2Message = {
+            actionKey,
+            expectedProjectionRevision: lastSnapshot.revisions.projectionRevision,
+            messageType: 'navigation.form-action',
+            navigationRequestId: checkpointNavigationId(source, requestId, selected?.versionHash),
+            protocolVersion: WIRE_PROTOCOL_V2_VERSION,
+            sourceFormId: activeForm.formId,
+          };
+          const encoded = encodeClientMessageV2(request, WEB_PROTOCOL_VOCABULARY);
+          if (!encoded.ok) throw new Error('Invalid checkpoint navigation');
+          pendingFormAction = request;
+          socket.send(encoded.text);
+          notifyReady();
+          return { ok: true };
+        } catch {
+          pendingFormAction = null;
+          return { ok: false, detail: 'Не удалось запросить снимок кампании.' };
+        }
+      }
       if (actionKey === 'CMP-012::CTA::003') {
         try {
           const id = createNetworkCommandId(),

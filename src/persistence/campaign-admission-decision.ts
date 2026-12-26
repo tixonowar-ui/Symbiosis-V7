@@ -1,3 +1,4 @@
+import { commitReceiptBoundary } from './campaign-checkpoint-ledger.js';
 import { campaignSourcesInUse } from './gm-character-import.js';
 import {
   importedCampaignStream,
@@ -631,6 +632,7 @@ function verifyCampaignHistory(
   db: Database.Database,
   source: GmRequestReviewSource,
   rules: AdmissionPublicationRules,
+  observeRoots?: (roots: ReadonlyMap<number, CampaignCheckpoint>) => void,
 ): AdmissionHistory {
   const result: { value?: AdmissionHistory } = {};
   // Every entry point, including historical receipt replay, owns this read-only callback fence.
@@ -640,7 +642,7 @@ function verifyCampaignHistory(
     db,
     () => {
       try {
-        result.value = rebuildCampaignHistory(db, source, rules);
+        result.value = rebuildCampaignHistory(db, source, rules, observeRoots);
       } catch (error: unknown) {
         failed = true;
         failure = error;
@@ -656,8 +658,9 @@ function rebuildCampaignHistory(
   db: Database.Database,
   source: GmRequestReviewSource,
   rules: AdmissionPublicationRules,
+  observeRoots?: (roots: ReadonlyMap<number, CampaignCheckpoint>) => void,
 ): AdmissionHistory {
-  const { history, npc } = rebuildCampaignStructure(db, source, rules);
+  const { history, npc, checkpoints } = rebuildCampaignStructure(db, source, rules);
   if (npc.commits.length !== 0 && rules.npc === undefined) return s.fail('UNAVAILABLE');
   if (rules.npc !== undefined) {
     const closure = verifyCurrentNpcAnchor(db, history.checkpoint, rules.npc);
@@ -669,6 +672,7 @@ function rebuildCampaignHistory(
     )
       return s.fail();
   }
+  observeRoots?.(checkpoints);
   return history;
 }
 /** Private phase 0: all existing mechanics/ledger checks, with NPC domain verification performed by the public wrapper. */
@@ -1155,7 +1159,8 @@ export function readCampaignAdmissionAvailability(
       version !== 28 &&
       version !== 29 &&
       version !== 30 &&
-      version !== 31
+      version !== 31 &&
+      version !== 32
     )
       return s.fail();
     return readGmRequestReviewSourceWith(db, scope, validate, (source) => {
@@ -1482,7 +1487,7 @@ export function commitAdmissionGmDecision(
     };
     return request.decision === 'ACCEPT'
       ? commitCampaignCheckpoint(db, scope.campaignId, write).result
-      : db.transaction(write).immediate();
+      : commitReceiptBoundary(db, scope.campaignId, write);
   });
 }
 
@@ -1496,6 +1501,7 @@ export const admissionDecisionStorage = {
       source: GmRequestReviewSource,
       state: GmRequestReviewViewState,
     ) => AdmissionPublicationRules | null,
+    observeRoots?: (roots: ReadonlyMap<number, CampaignCheckpoint>) => void,
   ): { source: GmRequestReviewSource; historyOrNull: AdmissionHistory | null } {
     const { source, observed } = readGmRequestReviewSourceWith(
       db,
@@ -1503,7 +1509,7 @@ export const admissionDecisionStorage = {
       validate,
       (current, state) => {
         const rules = rulesFor(current, state);
-        return rules === null ? null : verifyCampaignHistory(db, current, rules);
+        return rules === null ? null : verifyCampaignHistory(db, current, rules, observeRoots);
       },
     );
     return { source, historyOrNull: observed };

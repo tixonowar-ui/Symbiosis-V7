@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { JsonObject, CommandReceipt } from '@shared/wire-protocol.js';
 import { HOST_SEAT_ACK } from '@shared/host-seat.js';
 import { reconnectFingerprint } from '@shared/reconnect-fingerprint.js';
-import { hostSeatLayer } from '../../../host/host-local-seat-presentation.js';
+import { checkpointNavigationValue } from '@shared/campaign-checkpoint-history.js';
+import { hostSeatLayer, hostSeatSnapshot } from '../../../host/host-local-seat-presentation.js';
 import { HOST_DELIVERY_STORAGE, readHostDelivery } from '../ply/host-seat-client.js';
 import {
   CAMPAIGN_LIFECYCLE_WORKFLOW_IDS as caps,
@@ -1333,6 +1334,440 @@ describe('GM-002 Finish and terminal confirmation', () => {
     expect(h.socket.sent).toHaveLength(1);
     h.socket.message(dialog(poll, 0, 'HOST_SYSTEM_EVENT'));
     expect(h.states.at(-1)?.kind).toBe('protocol-error');
+  });
+});
+
+describe('checkpoint viewing is read-only', () => {
+  const settings = { ...p, checkpointInspection: '9'.repeat(64) };
+  const opening = 'CMP-008::CTA::002';
+  const choose = 'CMP-010::CTA::005';
+  const back = 'CMP-010::CTA::001';
+  const old = {
+    versionIndex: 1,
+    versionHash: '1'.repeat(64),
+    checkpointHash: '2'.repeat(64),
+    acceptedReceiptFrontierHash: '3'.repeat(64),
+    stateRevision: 1,
+    projectionRevision: 1,
+    actorVisibilityRevision: 1,
+    completeness: 'COMPLETE',
+    campaignStatus: 'PAUSED',
+    timeState: 'UNSET',
+  };
+  const head = {
+    ...old,
+    versionIndex: 2,
+    versionHash: '4'.repeat(64),
+    acceptedReceiptFrontierHash: '5'.repeat(64),
+    checkpointHash: p.checkpointPreview.checkpointSha256,
+    stateRevision: p.campaignRevision,
+    projectionRevision: 2,
+  };
+  const id = (socket: Socket) => String(last(socket)['navigationRequestId']);
+  function history(socket: Socket, selected: typeof old | null = head) {
+    const response = frame('CMP-008', settings, id(socket), 'FORM_ACTION');
+    return {
+      ...response,
+      presentation: {
+        ...response.presentation,
+        base: {
+          ...response.presentation.base,
+          formId: 'CMP-010',
+          routeTemplate: '/master/campaigns/:campaignId/campaign/cmp-010',
+          availableActionKeys: selected ? [back, choose] : [back],
+          roleFilteredPayload: {
+            formId: 'CMP-010',
+            ...response.revisions,
+            campaignId: CAMPAIGN,
+            contextId: CONTEXT,
+            hostDeviceId: DEVICE,
+            masterAuthorityRevision: 1,
+            currentCampaignLifecycle: anchorOf(settings),
+            visitRequestId: checkpointNavigationValue(id(socket)).requestId,
+            checkpointInspection: settings.checkpointInspection,
+            checkpointViewContext: 'GM_AUTHORIZED',
+            campaignStatus: 'PAUSED',
+            timeState: 'UNSET',
+            versions: selected ? [{ ...old }, { ...head }] : [],
+            readOnly: true,
+            selectedVersionOrNull: selected && { ...selected },
+            replicas: [],
+          },
+        },
+      },
+    };
+  }
+  async function enter() {
+    const h = await harness('CMP-008', settings);
+    expect(h.connection.requestFormAction(opening)).toEqual({ ok: true });
+    h.socket.message(history(h.socket));
+    expect(h.states.at(-1)).toMatchObject({
+      kind: 'ready',
+      snapshot: {
+        formId: 'CMP-010',
+        availableActionKeys: [back, choose],
+        projection: { selectedVersionOrNull: head },
+      },
+    });
+    return h;
+  }
+  it.each(['ACTIVE', 'SETUP', 'OTHER_RECIPIENT', 'ROLE_CHANGE'] as const)(
+    'limits inspection to the current GM seat (%s)',
+    async (mode) => {
+      stub();
+      const holder = { kind: 'GM' } as const;
+      const key = 'b'.repeat(64);
+      const revision = 4;
+      const grant =
+        mode === 'SETUP'
+          ? {
+              kind: 'SETUP',
+              key,
+              revision,
+              gmFingerprint: reconnectFingerprint([CAMPAIGN, CONTEXT]),
+            }
+          : {
+              kind: 'ACTIVE',
+              key,
+              revision,
+              receiptId: DEVICE,
+              targetFingerprint: reconnectFingerprint(holder),
+            };
+      sessionStorage.removeItem(GM_CONTEXT_STORAGE_KEY);
+      sessionStorage.setItem(HOST_DELIVERY_STORAGE, JSON.stringify(grant));
+      const states: WebClientState[] = [];
+      const connection = connectProjection((state) => states.push(state));
+      connections.push(connection);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const socket = Socket.instances.at(-1)!;
+      socket.open();
+      const resumeId = String(last(socket)['requestId']);
+      const parent = frame('CMP-008', settings, resumeId);
+      const deliver = (
+        snapshot: ReturnType<typeof frame> | ReturnType<typeof history>,
+        receiptId = DEVICE,
+      ) => {
+        const layers =
+          mode === 'SETUP'
+            ? []
+            : [
+                hostSeatLayer(
+                  'PLY-029',
+                  {
+                    hostSeatView: 'ACTIVE',
+                    revision,
+                    target: holder,
+                    receiptId,
+                    contextId: CONTEXT,
+                    networkScopeIdOrNull: null,
+                  },
+                  [],
+                ),
+              ];
+        socket.message({ ...snapshot, presentation: { ...snapshot.presentation, layers } });
+      };
+      socket.message({
+        messageType: 'session.reconnect.capabilities',
+        protocolVersion: 2,
+        executableWorkflowCommandIds: [...caps, HOST_SEAT_ACK],
+        revisions: parent.revisions,
+        reconnectRequestId: resumeId,
+      });
+      deliver(parent);
+      expect(states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'CMP-008' } });
+      expect(connection.requestFormAction(opening).ok).toBe(true);
+      deliver(history(socket), mode === 'OTHER_RECIPIENT' ? COMMAND : DEVICE);
+      if (mode === 'OTHER_RECIPIENT') {
+        expect(states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
+        expect(JSON.stringify(states)).not.toContain(head.versionHash);
+        return;
+      }
+      expect(states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'CMP-010' } });
+      if (mode === 'ROLE_CHANGE') {
+        expect(
+          connection.requestFormAction(choose, undefined, null, { versionIndex: '1' }).ok,
+        ).toBe(true);
+        const staleReply = history(socket, old);
+        const waiting = { hostSeatView: 'WAITING', revision: revision + 1 } as const;
+        const start = states.length;
+        socket.message(hostSeatSnapshot(waiting, COMMAND, 'HOST_SYSTEM_EVENT'));
+        const fresh = Socket.instances.at(-1)!;
+        expect(fresh).not.toBe(socket);
+        fresh.open();
+        expect(last(fresh)).toMatchObject({ operation: 'RESUME', deliveryKeyOrNull: null });
+        const requestId = String(last(fresh)['requestId']);
+        const neutral = hostSeatSnapshot(waiting, requestId, 'RECONNECT');
+        fresh.message({
+          messageType: 'session.reconnect.capabilities',
+          protocolVersion: 2,
+          executableWorkflowCommandIds: [],
+          revisions: neutral.revisions,
+          reconnectRequestId: requestId,
+        });
+        fresh.message(neutral);
+        deliver(staleReply);
+        expect(states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { hostSeat: waiting } });
+        expect(connection.requestFormAction(choose).ok).toBe(false);
+        for (const raw of [
+          JSON.stringify(states.slice(start)),
+          JSON.stringify(sessionStorage),
+          fresh.sent.join(''),
+        ])
+          for (const marker of [
+            'CMP-010',
+            old.versionHash,
+            head.versionHash,
+            settings.checkpointInspection,
+          ])
+            expect(raw).not.toContain(marker);
+        return;
+      }
+      expect(connection.requestFormAction(back).ok).toBe(true);
+      deliver(frame('CMP-008', settings, id(socket), 'FORM_ACTION'));
+      expect(states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'CMP-008' } });
+      expect(sessionStorage.getItem(HOST_DELIVERY_STORAGE)).not.toContain(head.versionHash);
+      expect(sessionStorage.getItem(GM_CONTEXT_STORAGE_KEY)).toBeNull();
+    },
+  );
+  it.each(['reconnect', 'changed parent', 'live push'] as const)(
+    'binds the inspection proof to one transport (%s)',
+    async (mode) => {
+      const h = await harness('CMP-008', settings);
+      const next = {
+        ...settings,
+        checkpointInspection: '8'.repeat(64),
+        title: mode === 'changed parent' ? 'Подмена' : settings.title,
+      };
+      if (mode === 'live push')
+        h.socket.message(
+          frame('CMP-008', next, 'network-gm-view:' + '7'.repeat(64), 'HOST_SYSTEM_EVENT'),
+        );
+      else {
+        h.socket.serverClose();
+        expect(h.connection.reconnect().ok).toBe(true);
+        resume(Socket.instances.at(-1)!, 'CMP-008', next);
+      }
+      expect(h.states.at(-1)?.kind).toBe(mode === 'reconnect' ? 'ready' : 'protocol-error');
+    },
+  );
+  it.each([
+    ['opening', 'rotated proof'],
+    ['opening', 'changed title'],
+    ['opening', 'changed hash'],
+    ['opening', 'rollback'],
+    ['history', 'rotated proof'],
+    ['history', 'changed title'],
+    ['history', 'changed hash'],
+    ['history', 'rollback'],
+    ['history', 'changed campaign without state'],
+    ['history', 'newer campaign'],
+    ['returning', 'changed title'],
+    ['returning', 'rotated proof'],
+  ] as const)(
+    'checks the durable settings parent on resume while %s (%s)',
+    async (step, change) => {
+      const h = step === 'opening' ? await harness('CMP-008', settings) : await enter();
+      if (step === 'opening') expect(h.connection.requestFormAction(opening).ok).toBe(true);
+      else {
+        expect(
+          h.connection.requestFormAction(choose, undefined, null, { versionIndex: '1' }).ok,
+        ).toBe(true);
+        h.socket.message(history(h.socket, old));
+        expect(h.states.at(-1)).toMatchObject({
+          kind: 'ready',
+          snapshot: { projection: { selectedVersionOrNull: old } },
+        });
+        if (step === 'returning') expect(h.connection.requestFormAction(back).ok).toBe(true);
+      }
+      h.socket.serverClose();
+      expect(h.states.at(-1)).toMatchObject({ kind: 'disconnected', snapshot: null });
+      expect(h.connection.reconnect().ok).toBe(true);
+      const socket = Socket.instances.at(-1)!;
+      const campaignRevision =
+        change === 'rollback'
+          ? settings.campaignRevision - 1
+          : change === 'newer campaign' || change === 'changed campaign without state'
+            ? settings.campaignRevision + 1
+            : settings.campaignRevision;
+      const fresh = {
+        ...settings,
+        checkpointInspection: '8'.repeat(64),
+        title: change === 'changed title' ? 'Подмена' : settings.title,
+        campaignRevision,
+        stateRevision:
+          settings.stateRevision + Number(change === 'newer campaign' || change === 'rollback'),
+        projectionRevision:
+          settings.projectionRevision + Number(campaignRevision !== settings.campaignRevision),
+        checkpointPreview: {
+          campaignRevision,
+          checkpointSha256:
+            change === 'changed hash' || campaignRevision !== settings.campaignRevision
+              ? '6'.repeat(64)
+              : settings.checkpointPreview.checkpointSha256,
+        },
+      };
+      resume(socket, 'CMP-008', fresh);
+      for (const field of [old.versionHash, head.versionHash, settings.checkpointInspection])
+        expect(socket.sent.join('')).not.toContain(field);
+      if (change === 'rotated proof' || change === 'newer campaign') {
+        expect(h.states.at(-1)).toMatchObject({
+          kind: 'ready',
+          snapshot: { formId: 'CMP-008', projection: fresh },
+        });
+        expect(h.connection.requestFormAction(opening).ok).toBe(true);
+        expect(checkpointNavigationValue(id(socket)).checkpointInspection).toBe(
+          fresh.checkpointInspection,
+        );
+      } else expect(h.states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
+    },
+  );
+  it('uses the exact version hash and visit while keeping the parent cursor unchanged', async () => {
+    const h = await enter();
+    const entryId = checkpointNavigationValue(id(h.socket)).requestId;
+    for (const action of ['CMP-010::CTA::002', 'CMP-010::CTA::003', 'CMP-010::CTA::004'] as const)
+      expect(h.connection.requestFormAction(action).ok).toBe(false);
+    const select = (versionIndex: string) =>
+      h.connection.requestFormAction(choose, undefined, null, { versionIndex });
+    expect(select('3').ok).toBe(false);
+    expect(select('1')).toEqual({ ok: true });
+    expect(select('2').ok).toBe(false);
+    const selection = checkpointNavigationValue(id(h.socket));
+    expect(selection).toMatchObject({
+      visitRequestIdOrNull: entryId,
+      versionHashOrNull: old.versionHash,
+    });
+    h.socket.message(history(h.socket, old));
+    expect(h.states.at(-1)).toMatchObject({
+      kind: 'ready',
+      snapshot: { projection: { selectedVersionOrNull: old } },
+    });
+    expect(h.connection.requestFormAction(back).ok).toBe(true);
+    expect(checkpointNavigationValue(id(h.socket))).toMatchObject({
+      visitRequestIdOrNull: selection.requestId,
+      versionHashOrNull: null,
+    });
+    h.socket.message(frame('CMP-008', settings, id(h.socket), 'FORM_ACTION'));
+    expect(h.states.at(-1)).toMatchObject({
+      kind: 'ready',
+      snapshot: { formId: 'CMP-008', projection: settings },
+    });
+    const sent = h.socket.sent.slice(1).map((text) => JSON.parse(text) as Record<string, unknown>);
+    expect(sent.map((v) => v['actionKey'])).toEqual([opening, choose, back]);
+    for (const intent of sent)
+      expect(intent).toMatchObject({
+        messageType: 'navigation.form-action',
+        expectedProjectionRevision: p.projectionRevision,
+      });
+  });
+
+  it.each([
+    'other host',
+    'other visit',
+    'changed history',
+    'live head',
+    'extra action',
+    'raw data',
+    'player',
+    'push',
+    'different settings',
+    'rotated proof on live return',
+  ] as const)('withdraws the previous selection on an invalid reply (%s)', async (change) => {
+    const h = await enter();
+    const secret = 'private checkpoint bytes';
+    if (change === 'different settings' || change === 'rotated proof on live return') {
+      expect(h.connection.requestFormAction(back).ok).toBe(true);
+      const parent =
+        change === 'different settings'
+          ? { ...settings, title: secret }
+          : { ...settings, checkpointInspection: '8'.repeat(64) };
+      h.socket.message(frame('CMP-008', parent, id(h.socket), 'FORM_ACTION'));
+    } else {
+      expect(
+        h.connection.requestFormAction(choose, undefined, null, { versionIndex: '1' }).ok,
+      ).toBe(true);
+      const reply = history(h.socket, change === 'live head' ? head : old);
+      const payload = reply.presentation.base.roleFilteredPayload;
+      if (change === 'other host') payload.hostDeviceId = COMMAND;
+      if (change === 'other visit') payload.visitRequestId = COMMAND;
+      if (change === 'changed history')
+        payload.versions[1]!.acceptedReceiptFrontierHash = '6'.repeat(64);
+      if (change === 'extra action')
+        reply.presentation.base.availableActionKeys.push('CMP-010::CTA::003');
+      if (change === 'raw data') Object.assign(payload, { snapshotJson: secret });
+      if (change === 'player') reply.projectionRole = 'player';
+      if (change === 'push') reply.presentation.assignment.reason = 'HOST_SYSTEM_EVENT';
+      h.socket.message(reply);
+    }
+    expect(h.states.at(-1)).toMatchObject({ kind: 'protocol-error', snapshot: null });
+    expect(JSON.stringify(h.states.at(-1))).not.toContain(secret);
+    expect(h.socket.sent.join('')).not.toContain(secret);
+  });
+
+  it.each(['close', 'offline', 'pagehide', 'refusal', 'revoked'] as const)(
+    'erases GM evidence if a selection cannot be confirmed (%s)',
+    async (mode) => {
+      const h = await enter();
+      expect(
+        h.connection.requestFormAction(choose, undefined, null, { versionIndex: '1' }).ok,
+      ).toBe(true);
+      if (mode === 'close') h.socket.serverClose();
+      else if (mode === 'refusal')
+        h.socket.message({
+          messageType: 'navigation.form-action.refusal',
+          protocolVersion: 2,
+          navigationRequestId: id(h.socket),
+          presentationUnchanged: true,
+          revisions: frame('CMP-008').revisions,
+          refusal: { code: 'NAVIGATION_UNAVAILABLE' },
+        });
+      else if (mode === 'revoked')
+        h.socket.message({
+          messageType: 'protocol.refusal',
+          protocolVersion: 1,
+          relatedCommandId: null,
+          refusal: { code: 'UNRECOGNIZED', path: '$.checkpointContext', value: null },
+        });
+      else window.dispatchEvent(new Event(mode));
+      expect(h.states.at(-1)).toMatchObject({
+        kind: mode === 'refusal' || mode === 'revoked' ? 'host-refusal' : 'disconnected',
+        checkpointWithdrawn: true,
+        snapshot: null,
+      });
+      for (const storage of [window.localStorage, window.sessionStorage])
+        for (const field of [old.versionHash, head.versionHash, settings.checkpointInspection])
+          expect(JSON.stringify(storage)).not.toContain(field);
+      if (mode === 'close') {
+        expect(h.connection.reconnect().ok).toBe(true);
+        const next = Socket.instances.at(-1)!;
+        resume(next, 'CMP-008', { ...settings, checkpointInspection: '7'.repeat(64) });
+        expect(h.states.at(-1)).toMatchObject({ kind: 'ready', snapshot: { formId: 'CMP-008' } });
+        expect(next.sent).toHaveLength(1);
+        expect(next.sent[0]).not.toContain(old.versionHash);
+      }
+    },
+  );
+
+  it('explains an incomplete legacy history without a fabricated row or selector', async () => {
+    stub();
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<App />);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const socket = Socket.instances.at(-1)!;
+    act(() => resume(socket, 'CMP-008', settings));
+    const action = (key: string) =>
+      container.querySelector<HTMLButtonElement>(`[data-atlas-action-key="${key}"]`);
+    act(() => action(opening)!.click());
+    act(() => socket.message(history(socket, null)));
+    expect(container.textContent).toContain('Полная версия ещё не сохранена');
+    expect(container.textContent).toContain('Подтверждённых реплик нет');
+    expect(container.querySelector('code, select')).toBeNull();
+    expect(action(choose)).toBeNull();
+    expect(action(back)).not.toBeNull();
   });
 });
 

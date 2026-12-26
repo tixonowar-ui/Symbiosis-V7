@@ -1,3 +1,4 @@
+import { initializeNetworkInstallation } from '../../src/host/network-installation.js';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -39,8 +40,9 @@ export function createEnemyLibraryFixture(
   baseline: LocalCharacterExportBaseline,
   legacy = false,
   mode: 'AUTO' | 'MANUAL' = 'MANUAL',
+  openDatabase = openPersistenceDatabase,
 ) {
-  let db = openPersistenceDatabase(':memory:');
+  let db = openDatabase(':memory:');
   const ownedDirectories: string[] = [];
   const ownerDeviceId = bootstrapDeviceIdentity(db),
     masterProfileId = randomUUID(),
@@ -49,6 +51,7 @@ export function createEnemyLibraryFixture(
     campaignDraftId = randomUUID();
   const scope = { ownerDeviceId, gmLocalContextId, campaignId };
   const allow = () => undefined;
+  initializeNetworkInstallation(db);
   ensureLocalGmProfile(db, { ownerDeviceId, masterProfileId }, allow);
   createLocalGmContext(db, { ownerDeviceId, masterProfileId, gmLocalContextId }, allow);
   createCampaignDraft(
@@ -209,10 +212,10 @@ export function createEnemyLibraryFixture(
         filename = join(directory, 'store.sqlite');
         writeFileSync(filename, db.serialize());
         db.close();
-        const first = openPersistenceDatabase(filename);
+        const first = openDatabase(filename);
         first.close();
       } else db.close();
-      db = openPersistenceDatabase(filename);
+      db = openDatabase(filename);
       return filename;
     },
     close() {

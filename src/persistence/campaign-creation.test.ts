@@ -3,12 +3,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { initializeNetworkInstallation } from '../host/network-installation.js';
 import type { CampaignDraftFormId, CampaignCreateRequest } from '../shared/campaign-creation.js';
 import type { JsonObject } from '../shared/wire-protocol.js';
 import { openPersistenceDatabase } from './database.js';
 import { bootstrapDeviceIdentity, resetDeviceIdentity } from './device-identity.js';
-import { loadCampaignCheckpoint } from './store.js';
+import {
+  advanceRevisions,
+  commitCampaignCheckpoint,
+  loadCampaignCheckpoint,
+  type CampaignCheckpoint,
+} from './store.js';
+import { assertCampaignCheckpointHistory } from './campaign-checkpoint-ledger.js';
 import { CAMPAIGN_CREATION_TABLES } from './migrations/0007-campaign-creation.js';
+import { CAMPAIGN_CHECKPOINT_HISTORY_TABLES } from './migrations/0032-campaign-checkpoint-history.js';
 import {
   campaignCreationHash,
   readGmRequestReviewViewStateInTransaction,
@@ -70,6 +78,7 @@ const canonicalJson = (value: unknown): string =>
 function setup(path = ':memory:') {
   const db = open(path);
   const device = bootstrapDeviceIdentity(db);
+  initializeNetworkInstallation(db);
   const profile = ensureLocalGmProfile(
     db,
     { ownerDeviceId: device, masterProfileId: 'profile' },
@@ -208,9 +217,13 @@ function cancellation(db: Database.Database): CampaignDraftCancelInput {
 }
 function snapshot(db: Database.Database) {
   return Object.fromEntries(
-    [...CAMPAIGN_CREATION_TABLES, 'campaign', 'campaign_checkpoint', 'campaign_character_copy'].map(
-      (table) => [table, db.prepare(`SELECT * FROM ${table} ORDER BY 1`).all()],
-    ),
+    [
+      ...CAMPAIGN_CREATION_TABLES,
+      'campaign',
+      'campaign_checkpoint',
+      'campaign_character_copy',
+      ...CAMPAIGN_CHECKPOINT_HISTORY_TABLES,
+    ].map((table) => [table, db.prepare(`SELECT * FROM ${table} ORDER BY 1`).all()]),
   );
 }
 function fileSetup() {
@@ -736,6 +749,46 @@ describe('private secret update journal', () => {
   });
 });
 
+function verifyHistory(db: Database.Database, checkpoint: CampaignCheckpoint) {
+  db.transaction(() => assertCampaignCheckpointHistory(db, checkpoint)).deferred();
+}
+
+function expectInitialHistory(db: Database.Database, checkpoint: CampaignCheckpoint) {
+  const before = db.serialize();
+  verifyHistory(db, checkpoint);
+  expect(db.prepare('SELECT * FROM campaign_checkpoint_origin').all()).toEqual([
+    {
+      campaign_id: checkpoint.campaignId,
+      origin_kind: 'CREATED',
+      legacy_creation_sha256: null,
+      legacy_evidence_json: null,
+      legacy_signature: null,
+    },
+  ]);
+  const version = db
+    .prepare<[], { campaign_id: string; version_index: number; version_hash: string }>(
+      'SELECT campaign_id,version_index,version_hash FROM campaign_checkpoint_version',
+    )
+    .all();
+  expect(version).toMatchObject([{ campaign_id: checkpoint.campaignId, version_index: 1 }]);
+  expect(version[0]?.version_hash).toMatch(/^[a-f0-9]{64}$/u);
+  expect(
+    db.prepare('SELECT campaign_id,version_index,version_hash FROM campaign_checkpoint_head').all(),
+  ).toEqual(version);
+  expect(db.pragma('foreign_key_check')).toEqual([]);
+  expect(db.serialize().equals(before)).toBe(true);
+}
+
+function advanceProjection(db: Database.Database) {
+  return commitCampaignCheckpoint(db, 'campaign', () =>
+    advanceRevisions(
+      db,
+      { entity: 'campaign', entityId: 'campaign' },
+      { stateChanged: false, projectionChanged: true, actorVisibilityChanged: false },
+    ),
+  ).checkpoint;
+}
+
 describe('atomic paused campaign creation', () => {
   it('creates one PAUSED zero-copy full checkpoint at zero, seals the draft, keeps only campaign credentials and reopens exact receipt/cursor', () => {
     const p = fileSetup();
@@ -766,6 +819,7 @@ describe('atomic paused campaign creation', () => {
     });
     const checkpoint = loadCampaignCheckpoint(p.db, 'campaign');
     expect(checkpoint).toMatchObject(zero);
+    expectInitialHistory(p.db, checkpoint);
     expect(p.db.prepare('SELECT * FROM campaign_character_copy').all()).toEqual([]);
     expect(checkpoint.snapshotJson).not.toContain('private-verifier');
     expect(checkpoint.snapshotJson).not.toContain('verifier');
@@ -787,9 +841,12 @@ describe('atomic paused campaign creation', () => {
         .all(),
     ).toEqual(journal);
     expect(readCampaignDraftUpdate(p.db, 'context', 'draft', 'secret-A')?.verifier).toBeNull();
+    const persisted = snapshot(p.db);
     p.db.close();
     const db = open(p.path);
     const before = snapshot(db);
+    expect(before).toEqual(persisted);
+    expectInitialHistory(db, checkpoint);
     expect(readCampaignCreationCursor(db, 'context')).toMatchObject({
       kind: 'CAMPAIGN',
       targetId: 'campaign',
@@ -813,19 +870,162 @@ describe('atomic paused campaign creation', () => {
   it.each([
     'campaign',
     'campaign_checkpoint',
+    ...CAMPAIGN_CHECKPOINT_HISTORY_TABLES,
     'campaign_private_owner',
     'campaign_creation_command',
     'campaign_creation_cursor',
   ] as const)('rolls every aggregate back if %s insertion fails', (table) => {
     const { db } = setup();
     ready(db);
+    const input = creationInput(db);
     const before = snapshot(db);
     db.exec(
       `CREATE TRIGGER fail_creation BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT,'creation failed'); END`,
     );
-    expect(() => commitCampaignCreation(db, creationInput(db), allow)).toThrow('creation failed');
+    const bytes = db.serialize();
+    expect(() => commitCampaignCreation(db, input, allow)).toThrow('creation failed');
+    expect(db.inTransaction).toBe(false);
+    expect(db.serialize().equals(bytes)).toBe(true);
+    expect(snapshot(db)).toEqual(before);
+    if (table === 'campaign_checkpoint_head') {
+      db.exec('DROP TRIGGER fail_creation');
+      commitCampaignCreation(db, input, allow);
+      expectInitialHistory(db, loadCampaignCheckpoint(db, input.campaignId));
+    }
+  });
+  it('rolls back a surplus version appended by a head trigger, then accepts the same creation once', () => {
+    const { db } = setup();
+    ready(db);
+    const input = creationInput(db);
+    let injected = 0;
+    db.function('witness_extra_version', () => ++injected);
+    db.exec(`CREATE TEMP TRIGGER extra_version AFTER INSERT ON campaign_checkpoint_head BEGIN
+      INSERT INTO campaign_checkpoint_version
+        (campaign_id,version_index,record_json,version_hash,signature)
+        SELECT campaign_id,version_index+1,record_json,version_hash,signature
+        FROM campaign_checkpoint_version
+        WHERE campaign_id=NEW.campaign_id AND version_index=NEW.version_index;
+      SELECT witness_extra_version() WHERE changes()=1;
+    END`);
+    const before = db.serialize();
+    expect(() => commitCampaignCreation(db, input, allow)).toThrow();
+    expect(injected).toBe(1);
+    expect(db.inTransaction).toBe(false);
+    expect(db.serialize().equals(before)).toBe(true);
+    db.exec('DROP TRIGGER extra_version');
+    const created = commitCampaignCreation(db, input, allow);
+    expect(commitCampaignCreation(db, input, allow)).toEqual(created);
+    expectInitialHistory(db, loadCampaignCheckpoint(db, input.campaignId));
+  });
+  it('records a changed projection exactly once and preserves the first signed version', () => {
+    const { db } = setup();
+    ready(db);
+    commitCampaignCreation(db, creationInput(db), allow);
+    const initial = loadCampaignCheckpoint(db, 'campaign');
+    const versions = db.prepare('SELECT * FROM campaign_checkpoint_version ORDER BY version_index');
+    const first = versions.get();
+    const next = advanceProjection(db);
+    expect(next).toEqual({ ...initial, projectionRevision: initial.projectionRevision + 1 });
+    const history = versions.all();
+    expect(history).toHaveLength(2);
+    expect(history[0]).toEqual(first);
+    expect(history[1]).toMatchObject({ version_index: 2 });
+    expect(db.prepare('SELECT version_index FROM campaign_checkpoint_head').all()).toEqual([
+      { version_index: 2 },
+    ]);
+    verifyHistory(db, next);
+    const before = snapshot(db);
+    expect(commitCampaignCheckpoint(db, 'campaign', allow).checkpoint).toEqual(next);
     expect(snapshot(db)).toEqual(before);
   });
+  it.each(['same root', 'new revision'])(
+    'rolls back earlier version corruption on the root UPSERT (%s)',
+    (mode) => {
+      const { db } = setup();
+      ready(db);
+      commitCampaignCreation(db, creationInput(db), allow);
+      let attempts = 0;
+      db.function('witness_rewrite', () => ++attempts);
+      db.exec(`CREATE TEMP TRIGGER rewrite_history AFTER UPDATE ON campaign_checkpoint BEGIN
+      UPDATE campaign_checkpoint_version SET record_json=record_json || ' ' WHERE version_index=1;
+      SELECT witness_rewrite() WHERE changes()=1;
+    END`);
+      const before = db.serialize();
+      expect(() =>
+        mode === 'same root'
+          ? commitCampaignCheckpoint(db, 'campaign', allow)
+          : advanceProjection(db),
+      ).toThrow();
+      expect(attempts).toBe(1);
+      expect(db.serialize().equals(before)).toBe(true);
+    },
+  );
+  it.each(['missing creation hash', 'copied creation hash'] as const)(
+    'refuses relabelling a new campaign as pre-migration after erasing all its versions (%s)',
+    (mode) => {
+      const { db } = setup();
+      ready(db);
+      commitCampaignCreation(db, creationInput(db), allow);
+      const root = loadCampaignCheckpoint(db, 'campaign');
+      db.exec(`DELETE FROM campaign_checkpoint_head;
+      DELETE FROM campaign_checkpoint_version;
+      UPDATE campaign_checkpoint_origin SET origin_kind='LEGACY';`);
+      if (mode === 'copied creation hash')
+        db.exec(`UPDATE campaign_checkpoint_origin SET
+      legacy_creation_sha256=(SELECT journal_sha256 FROM campaign_creation_command),
+      legacy_evidence_json='[]', legacy_signature=printf('%088d',0)`);
+      const before = db.serialize();
+      expect(() => verifyHistory(db, root)).toThrow();
+      expect(() => advanceProjection(db)).toThrow();
+      expect(db.serialize().equals(before)).toBe(true);
+    },
+  );
+  it('does not adopt a campaign with an erased history as an unversioned legacy root', () => {
+    const { db } = setup();
+    ready(db);
+    commitCampaignCreation(db, creationInput(db), allow);
+    const root = loadCampaignCheckpoint(db, 'campaign');
+    expectInitialHistory(db, root);
+    db.exec(`DELETE FROM campaign_checkpoint_head;
+      DELETE FROM campaign_checkpoint_version;
+      DELETE FROM campaign_checkpoint_origin;`);
+    expect(db.pragma('foreign_key_check')).toEqual([]);
+    const damaged = db.serialize();
+    expect(() => verifyHistory(db, root)).toThrow();
+    expect(() => advanceProjection(db)).toThrow();
+    expect(db.serialize().equals(damaged)).toBe(true);
+  });
+  it.each([
+    "UPDATE campaign_checkpoint_version SET record_json='{}' WHERE version_index=1",
+    'DELETE FROM campaign_checkpoint_version WHERE version_index=1',
+    "UPDATE campaign_checkpoint_version SET signature=printf('%088d',0) WHERE version_index=2",
+    "UPDATE campaign_checkpoint_head SET version_hash=printf('%064d',0)",
+    'DELETE FROM campaign_checkpoint_head',
+    "UPDATE campaign_checkpoint_origin SET origin_kind='LEGACY'",
+    'DELETE FROM campaign_checkpoint_origin',
+  ])(
+    'refuses confirmed reads and a new checkpoint after damage without rewriting it: %s',
+    (sql) => {
+      const { db } = setup();
+      ready(db);
+      commitCampaignCreation(db, creationInput(db), allow);
+      const currentRoot = advanceProjection(db);
+      verifyHistory(db, currentRoot);
+      // Break only the selected row even if it is the target of an intact foreign key.
+      db.pragma('foreign_keys=OFF');
+      try {
+        expect(db.prepare(sql).run().changes).toBe(1);
+      } finally {
+        db.pragma('foreign_keys=ON');
+      }
+      const damaged = db.serialize();
+      expect(() => verifyHistory(db, currentRoot)).toThrow();
+      expect(db.serialize().equals(damaged)).toBe(true);
+      expect(() => advanceProjection(db)).toThrow();
+      expect(db.inTransaction).toBe(false);
+      expect(db.serialize().equals(damaged)).toBe(true);
+    },
+  );
   it('refuses missing source facts, conflicting ID, changed retry and lost trusted authority without writes', () => {
     const { db } = setup();
     const before = snapshot(db);

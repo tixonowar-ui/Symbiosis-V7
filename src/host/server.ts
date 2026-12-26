@@ -7836,7 +7836,13 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
       receipt: (c, id) => gmNetwork.receipt(c, id),
     },
   });
+  const gmSockets = new WeakMap<CampaignConnection, WebSocket>();
   const gmNetwork: ReturnType<typeof createGmNetworkRuntime> = createGmNetworkRuntime({
+    retireCheckpoint(c) {
+      const socket = gmSockets.get(c);
+      if (socket && socket.readyState === socket.OPEN)
+        socket.close(1008, 'Local authority unavailable');
+    },
     canOfferLocalImport: (campaign) => hostSeat.canOfferLocalImport(campaign),
     managesHostLocalGm: (scope): boolean => hostSeat.managesGmOrigin(scope),
     enemyCatalog,
@@ -7870,6 +7876,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
     readScene: (origin) => gmNetwork.hostSeatScene(origin),
     heldNetworkConfiguration: (campaignId) => campaignNetwork.heldNetworkConfiguration(campaignId),
     conflictingOperationPending,
+    projectedOperationPending: gmNetwork.projectedOperationPending,
   });
   const ownerSessions = new Map<
     string,
@@ -7983,6 +7990,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
       executableWorkflowCommandIds: new Set(),
       sessionEstablished: false,
     };
+    gmSockets.set(connection.campaign, socket);
     function scopedNavigation(): { nav: NavigationDependencies; commands: CommandJournal } {
       const grant = authority();
       if (grant.role !== 'CANDIDATE') return { nav: dependencies, commands: commandJournal };
@@ -8285,6 +8293,7 @@ export async function createHost(config: HostServerConfig): Promise<FastifyInsta
     });
     let frames = Promise.resolve();
     socket.once('close', () => {
+      gmSockets.delete(connection.campaign);
       hostSeat.forget(client);
       gmNetwork.unwatch(connection.campaign);
       dependencies.network.disconnect(connection.network);

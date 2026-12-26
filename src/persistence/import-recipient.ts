@@ -1,8 +1,10 @@
+import { prepareCampaignBoundary } from './campaign-checkpoint-ledger.js';
 import type Database from 'better-sqlite3';
 import { createPrivateKey, createPublicKey, randomUUID, sign, verify } from 'node:crypto';
 import type { CampaignPrivateOwnerValidator } from './campaign-creation.js';
 import {
   type HostedNetworkPrincipal,
+  type HostedTechnicalSession,
   readHostedTechnicalSession,
 } from './network-device-request.js';
 import {
@@ -97,14 +99,49 @@ function journalKey(db: Db, deviceId: string) {
   };
 }
 
+/** Validate registrations against the verified OPEN receipts without requiring
+ * a live session. A pending player registration need not have an import yet. */
+export function verifyCheckpointRegistrations(
+  db: Db,
+  campaignId: string,
+  sessions: ReadonlyMap<string, HostedTechnicalSession>,
+) {
+  if (!db.inTransaction) invalidRecipient();
+  for (const row of db
+    .prepare<[string, string], Row>(
+      `SELECT r.technical_session_id, r.tab_id FROM hosted_import_recipient r
+      LEFT JOIN hosted_technical_session t USING(technical_session_id)
+      WHERE r.campaign_id=? OR t.campaign_id=?`,
+    )
+    .iterate(campaignId, campaignId)) {
+    const technicalSessionId = s.uuid(row['technical_session_id']);
+    const session = sessions.get(technicalSessionId) ?? invalidRecipient();
+    const binding = {
+      technicalSessionId,
+      receiptId: session.receiptId,
+      controllerSeat: s.uuid(row['tab_id']),
+    };
+    if (!checkedRegistration(db, session.principal, binding, session)) invalidRecipient();
+  }
+}
+
 export function readRegisteredRecipient(
   db: Db,
   principal: HostedNetworkPrincipal,
   binding: Session,
   validate: CampaignPrivateOwnerValidator,
 ): ImportRegistration | null {
+  const session = readHostedTechnicalSession(db, principal, binding.technicalSessionId, validate);
+  return checkedRegistration(db, principal, binding, session);
+}
+
+function checkedRegistration(
+  db: Db,
+  principal: HostedNetworkPrincipal,
+  binding: Session,
+  session: HostedTechnicalSession,
+): ImportRegistration | null {
   const { technicalSessionId, controllerSeat } = binding;
-  const session = readHostedTechnicalSession(db, principal, technicalSessionId, validate);
   const deviceId = principal.peerIdentity.ownerDeviceId;
   if (
     principal.hostOwnerDeviceId === deviceId ||
@@ -199,6 +236,7 @@ export function registerImportRecipient(
         registration: reg,
       });
       const signature = journalKey(db, principal.hostOwnerDeviceId).seal(json);
+      const saveVersion = prepareCampaignBoundary(db, principal.campaignId);
       const before = s.changes(db);
       db.prepare('INSERT INTO hosted_import_recipient VALUES(?,?,?,?,?,?,?,?,?)').run(
         binding.technicalSessionId,
@@ -217,6 +255,7 @@ export function registerImportRecipient(
         !s.same(readRegisteredRecipient(db, principal, binding, validate), reg)
       )
         invalidRecipient();
+      saveVersion?.();
       return reg;
     })
     .immediate();
