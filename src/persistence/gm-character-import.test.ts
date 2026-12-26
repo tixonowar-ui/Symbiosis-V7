@@ -94,14 +94,16 @@ function openImport(owner = store()) {
   };
   return { owner, panel, picker, request };
 }
-function openFixture(schema: 31 | 'CURRENT' = 'CURRENT') {
+function openFixture(schema: 31 | 'CURRENT' | 'LATE_IDENTITY' = 'CURRENT') {
   directory = mkdtempSync(join(tmpdir(), 'symbiosis-gm-import-'));
   filename = join(directory, 'campaign.sqlite');
   writeFileSync(
     filename,
     gunzipSync(readFileSync('tests/fixtures/enemy-custom-v1/schema22-custom-v1.sqlite.gz')),
   );
-  db = schema === 31 ? openSchema31(filename) : openPersistenceDatabase(filename);
+  // The archived schema-22 fixture predates installation setup. A writable
+  // upgrade needs the same installation on both sides of migration 32.
+  db = schema === 'LATE_IDENTITY' ? openPersistenceDatabase(filename) : openSchema31(filename);
   const scope = db
     .prepare<[], GmRequestReviewScope>(
       'SELECT owner_device_id AS ownerDeviceId,context_id AS gmLocalContextId,campaign_id AS campaignId FROM gm_request_queue_view',
@@ -109,6 +111,8 @@ function openFixture(schema: 31 | 'CURRENT' = 'CURRENT') {
     .get()!;
   const profile = readLocalGmProfile(db, scope.ownerDeviceId)!;
   initializeNetworkInstallation(db);
+  if (schema === 'CURRENT') reopen();
+  expect(readAppliedMigrationVersion(db)).toBe(schema === 31 ? 31 : 32);
   authority = {
     ...scope,
     masterProfileId: profile.masterProfileId,
@@ -181,11 +185,49 @@ it('binds the private picker before file selection, returns to its confirmed con
   expect(domainRows()).toEqual(before);
 });
 
+it('cannot certify an old campaign by initializing the installation after migration 32', () => {
+  openFixture('LATE_IDENTITY');
+  const { owner, picker, request } = openImport();
+  const marker = () =>
+    db
+      .prepare('SELECT * FROM campaign_checkpoint_origin WHERE campaign_id=?')
+      .get(authority.campaignId);
+  expect(marker()).toMatchObject({
+    origin_kind: 'LEGACY',
+    legacy_evidence_json: null,
+    legacy_signature: null,
+  });
+  const original = marker();
+  const checkRefusal = (current: ReturnType<typeof store>) => {
+    expect(current.readPanel()).toEqual(picker);
+    const before = db.serialize();
+    const validate = vi.fn(verified);
+    expect(() => current.commit(request, validate, picker.revision)).toThrow('CORRUPT_STORAGE');
+    expect(validate).not.toHaveBeenCalled();
+    expect(current.committed(request.commandId)).toBeNull();
+    expect(marker()).toEqual(original);
+    expect(db.serialize().equals(before)).toBe(true);
+  };
+  checkRefusal(owner);
+  reopen();
+  checkRefusal(store());
+});
+
 it('restores a signed candidate, exact bytes and receipt after cold reopen and replays without reopening the old picker', () => {
   openFixture();
   const before = domainRows();
   const { owner, picker, request } = openImport();
   const receipt = owner.commit(request, verified, picker.revision);
+  expect(
+    db
+      .prepare('SELECT origin_kind FROM campaign_checkpoint_origin WHERE campaign_id=?')
+      .get(authority.campaignId),
+  ).toEqual({ origin_kind: 'MIGRATED' });
+  expect(
+    db
+      .prepare('SELECT version_index FROM campaign_checkpoint_version WHERE campaign_id=?')
+      .all(authority.campaignId),
+  ).toEqual([{ version_index: 1 }]);
   expect(receipt).toMatchObject({
     status: 'PENDING_OWNER_LINK',
     importId: request.origin.importId,
