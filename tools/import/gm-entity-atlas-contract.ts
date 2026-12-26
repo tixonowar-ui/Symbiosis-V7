@@ -519,19 +519,19 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'atlasVersion',
-    sha256: '3c813332b54345b83cd4a773583424bf232bdc3b6adfcc726d85f845c8e39094',
+    sha256: '1c3b575af436aebfafe887efd0af3be2e2c5136075778eca731feb12491d4cb5',
   },
   {
     key: 'releaseDate',
-    sha256: 'b84da9b0610b1d93da9433fc87eebe79f93facac78296ae7af88b739d83672dd',
+    sha256: '1cf8e4e95785b0585fa02e0b6530c820d44e9140c14ed41329466e5c4c6293d5',
   },
   {
     key: 'counts',
-    sha256: '40e67039ce85632b7afe3d5394d423d8b68431912e46c1d8b9de299557ddfd2d',
+    sha256: '44ed533c5ac2ecae38461e962220c7b55ec1bca6852b46272e2874e2f257459e',
   },
   {
     key: 'transitions',
-    sha256: 'c5f7af811648103abafdf2e6d7b0421376185d36d01a56a06eb7bc4cb129e404',
+    sha256: 'b16f80aecae94680c1f0325eef633fad44aaafbb70af1495743abc9fbfd32098',
   },
   {
     key: 'entityLifecycles',

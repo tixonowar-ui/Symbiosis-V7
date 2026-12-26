@@ -7,6 +7,10 @@ import {
   readFixtureAtlas,
 } from '../../tests/fixtures/baseline-atlas-patch.js';
 import {
+  assertAdr0099ImportOwner,
+  assertAdr0099ImportOwnerMarkdown,
+} from './import-owner-atlas-contract.js';
+import {
   assertAdr0096HostLocalHandoff,
   assertAdr0096HostLocalMarkdown,
 } from './host-local-handoff-atlas-contract.js';
@@ -249,10 +253,19 @@ describe('ADR 0097 re-entry through a newly signed device handoff', () => {
     expect(() => assertAdr0097ExistingOwnerLibraryMarkdown(changed, source)).toThrow('Markdown');
   });
 
-  it('validates exact B18–B20 predecessors and rejects a substituted release version', () => {
+  it('refuses to infer compatibility with an unreviewed successor', () => {
+    const future = { ...source, atlasVersion: '1.28' };
+    expect(() => assertAdr0095LocalOwnerBinding(future)).toThrow('unrecognized Atlas version');
+    expect(() => assertAdr0096HostLocalHandoff(future)).toThrow('absent from this release');
+    expect(() => assertAdr0097ExistingOwnerLibrary(future)).toThrow('atlasVersion');
+    expect(() => assertAdr0099ImportOwner(future)).toThrow('atlasVersion');
+  });
+
+  it('validates exact B18–B21 predecessors and rejects a substituted release version', () => {
     const [jsonPath, markdownPath] = FIXTURE_ATLAS_PATHS;
     let bytes = readFixtureAtlas(REPO_ROOT);
     for (const [patch, version] of [
+      ['272', '1.26'],
       ['309', '1.25'],
       ['300', '1.24'],
       ['297', '1.23'],
@@ -267,11 +280,19 @@ describe('ADR 0097 re-entry through a newly signed device handoff', () => {
       expect(historical['atlasVersion']).toBe(version);
       assertAdr0095LocalOwnerBinding(historical);
       assertAdr0095LocalOwnerMarkdown(companion);
-      if (version === '1.25') {
+      if (version === '1.25' || version === '1.26') {
         assertAdr0096HostLocalHandoff(historical);
         assertAdr0096HostLocalMarkdown(companion, historical);
         assertAdr0097ExistingOwnerLibrary(historical);
         assertAdr0097ExistingOwnerLibraryMarkdown(companion, historical);
+        if (version === '1.26') {
+          assertAdr0099ImportOwner(historical, version);
+          assertAdr0099ImportOwnerMarkdown(companion, version);
+          expect(() => assertAdr0099ImportOwner(historical)).toThrow('atlasVersion');
+          expect(() => assertAdr0099ImportOwnerMarkdown(companion)).toThrow('Markdown');
+          expect(() => assertAdr0099ImportOwnerMarkdown(md, version)).toThrow('Markdown');
+          continue;
+        }
         const relabelled = { ...historical, atlasVersion: '1.26' };
         expect(() => assertAdr0095LocalOwnerBinding(relabelled)).toThrow('PLY-030');
         expect(() =>

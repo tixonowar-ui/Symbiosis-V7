@@ -61,6 +61,10 @@ const ownerLibraryReentryManifestUrl = new URL(
   './baselines/atlas-v1.25.checksums.sha256',
   import.meta.url,
 );
+const importOwnerClaimManifestUrl = new URL(
+  './baselines/atlas-v1.26.checksums.sha256',
+  import.meta.url,
+);
 const atlasPaths = new Set(Object.keys(BASELINE_LINEAGE_SEALS.successorAtlas));
 
 /** Explicit forward pairs only; no semantic-version comparison or inferred transitivity. */
@@ -88,6 +92,7 @@ export function isApprovedBaselineLineagePair(stored: string, current: string): 
     hostLocalLobbyBaselineVersion: b19,
     ownerLibraryReentryBaselineVersion: b20,
     importOwnerClaimBaselineVersion: b21,
+    checkpointAuditBaselineVersion: b22,
   } = BASELINE_LINEAGE_SEALS;
   return (
     (stored === b0 &&
@@ -268,12 +273,19 @@ export function isApprovedBaselineLineagePair(stored: string, current: string): 
         current === b18 ||
         current === b19 ||
         current === b20 ||
-        current === b21)) ||
+        current === b21 ||
+        current === b22)) ||
     (stored === b18 &&
-      (current === b18 || current === b19 || current === b20 || current === b21)) ||
-    (stored === b19 && (current === b19 || current === b20 || current === b21)) ||
-    (stored === b20 && (current === b20 || current === b21)) ||
-    (stored === b21 && current === b21)
+      (current === b18 ||
+        current === b19 ||
+        current === b20 ||
+        current === b21 ||
+        current === b22)) ||
+    (stored === b19 &&
+      (current === b19 || current === b20 || current === b21 || current === b22)) ||
+    (stored === b20 && (current === b20 || current === b21 || current === b22)) ||
+    (stored === b21 && (current === b21 || current === b22)) ||
+    (stored === b22 && current === b22)
   );
 }
 
@@ -395,7 +407,10 @@ export function verifyHistoricalBaselineLineage(
                                             : storedBaselineVersion ===
                                                 BASELINE_LINEAGE_SEALS.ownerLibraryReentryBaselineVersion
                                               ? readFileSync(ownerLibraryReentryManifestUrl)
-                                              : currentManifest;
+                                              : storedBaselineVersion ===
+                                                  BASELINE_LINEAGE_SEALS.importOwnerClaimBaselineVersion
+                                                ? readFileSync(importOwnerClaimManifestUrl)
+                                                : currentManifest;
   if (`sha256:${sha256(historicalBytes)}` !== storedBaselineVersion)
     fail('historical manifest seal differs');
   const historical = entries(historicalBytes);
@@ -417,7 +432,8 @@ export function verifyHistoricalBaselineLineage(
       currentId === BASELINE_LINEAGE_SEALS.localOwnerBindingBaselineVersion ||
       currentId === BASELINE_LINEAGE_SEALS.hostLocalLobbyBaselineVersion ||
       currentId === BASELINE_LINEAGE_SEALS.ownerLibraryReentryBaselineVersion ||
-      currentId === BASELINE_LINEAGE_SEALS.importOwnerClaimBaselineVersion) &&
+      currentId === BASELINE_LINEAGE_SEALS.importOwnerClaimBaselineVersion ||
+      currentId === BASELINE_LINEAGE_SEALS.checkpointAuditBaselineVersion) &&
     storedBaselineVersion !== BASELINE_LINEAGE_SEALS.gmSourceBaselineVersion &&
     storedBaselineVersion !== BASELINE_LINEAGE_SEALS.queueSourceBaselineVersion &&
     storedBaselineVersion !== BASELINE_LINEAGE_SEALS.normalTransferBaselineVersion &&
@@ -434,7 +450,8 @@ export function verifyHistoricalBaselineLineage(
     storedBaselineVersion !== BASELINE_LINEAGE_SEALS.localOwnerBindingBaselineVersion &&
     storedBaselineVersion !== BASELINE_LINEAGE_SEALS.hostLocalLobbyBaselineVersion &&
     storedBaselineVersion !== BASELINE_LINEAGE_SEALS.ownerLibraryReentryBaselineVersion &&
-    storedBaselineVersion !== BASELINE_LINEAGE_SEALS.importOwnerClaimBaselineVersion
+    storedBaselineVersion !== BASELINE_LINEAGE_SEALS.importOwnerClaimBaselineVersion &&
+    storedBaselineVersion !== BASELINE_LINEAGE_SEALS.checkpointAuditBaselineVersion
       ? Object.keys(BASELINE_LINEAGE_SEALS.gmSourceAddedArtifacts)
       : [];
   const expectedPaths = new Set([...historical.keys(), ...additions]);
@@ -566,6 +583,13 @@ export function verifyHistoricalBaselineLineage(
     }))
       if (current.get(path) !== digest)
         fail('approved import owner claim source bytes differ: ' + path);
+  if (currentId === BASELINE_LINEAGE_SEALS.checkpointAuditBaselineVersion)
+    for (const [path, digest] of Object.entries({
+      ...BASELINE_LINEAGE_SEALS.checkpointAuditAtlas,
+      ...BASELINE_LINEAGE_SEALS.gmSourceAddedArtifacts,
+    }))
+      if (current.get(path) !== digest)
+        fail('approved checkpoint audit source bytes differ: ' + path);
   const expected = BASELINE_LINEAGE_SEALS.replayCatalogDigests;
   if (
     Object.keys(catalogDigests).length !== Object.keys(expected).length ||

@@ -193,10 +193,10 @@ describe('generated atlas spec', () => {
   });
 
   it('matches the counts the audit states about the atlas', () => {
-    expect(spec('transitions.json')).toHaveLength(1770);
+    expect(spec('transitions.json')).toHaveLength(1774);
     expect(spec('journeys.json')).toHaveLength(66);
     expect(spec('requirements.json')).toHaveLength(91);
-    expect(spec('qa-scenarios.json')).toHaveLength(2482);
+    expect(spec('qa-scenarios.json')).toHaveLength(2490);
     expect(spec('lifecycles.json')).toHaveLength(19);
     expect(spec('diagrams.json')).toHaveLength(11);
   });
@@ -254,7 +254,7 @@ describe('generated atlas spec', () => {
     ).toEqual(source);
   });
 
-  it('pins the historical base-v1.2 semantic digests carried by Atlas v1.26', () => {
+  it('pins the historical base-v1.2 semantic digests carried by Atlas v1.27', () => {
     const meta = spec('meta.json') as { graphDigest: string; contentDigest: string };
     expect(meta.graphDigest).toBe(
       '693910e40ffca85b30d9eafd05c2bb7d59934da966c10afdafa5afe6e51fe7df',
@@ -384,6 +384,14 @@ describe('global contract export guards', () => {
     );
   });
 
+  it('rejects a missing or altered checkpoint audit declaration before export', () => {
+    const contracts = clonedGlobalContracts();
+    delete contracts['checkpointAudit'];
+    expect(() => extractGlobalContracts(contracts)).toThrow(/checkpointAudit/u);
+    contracts['checkpointAudit'] = { allowRollback: true };
+    expect(() => extractGlobalContracts(contracts)).toThrow(/checkpointAudit/u);
+  });
+
   it('preserves intentionally empty soundtrack entry-track lists', () => {
     expect(() => extractGlobalContracts(clonedGlobalContracts())).not.toThrow();
   });
@@ -420,7 +428,14 @@ describe('generated atlas types', () => {
     const known: ActionKey = 'APP-002::CTA::007';
     // @ts-expect-error Exact Atlas union excludes a well-formed but absent key.
     const absent: ActionKey = 'APP-002::CTA::999';
-    expect(members).toHaveLength(1_316);
+    expect(members).toHaveLength(1_320);
+    const auditKeys: ActionKey[] = [
+      'CMP-010::CTA::005',
+      'CMP-011::CTA::004',
+      'CMP-011::CTA::005',
+      'CMP-012::CTA::004',
+    ];
+    expect(members).toEqual(expect.arrayContaining(auditKeys));
     expect(members).toEqual(extractActionKeys(clonedForms()));
     expect(members).toContain(known);
     expect(members).not.toContain(absent);
@@ -439,8 +454,8 @@ describe('action key export guards', () => {
     [rows[0], rows[1]] = [rows[1]!, rows[0]!];
     const actionKeys = extractActionKeys(forms);
 
-    expect(actionKeys).toHaveLength(1_316);
-    expect(new Set(actionKeys).size).toBe(1_316);
+    expect(actionKeys).toHaveLength(1_320);
+    expect(new Set(actionKeys).size).toBe(1_320);
     expect(actionKeys.slice(0, 4)).toEqual([
       'APP-001::CTA::002',
       'APP-001::CTA::001',
@@ -488,7 +503,7 @@ describe('action key export guards', () => {
     const forms = clonedForms();
     firstFormActionRows(forms).pop();
 
-    expect(() => extractActionKeys(forms)).toThrow(/expected 1316 action keys, got 1315/u);
+    expect(() => extractActionKeys(forms)).toThrow(/expected 1320 action keys, got 1319/u);
   });
 });
 
@@ -687,7 +702,7 @@ describe('ADR 0049 missing decision channels', () => {
     expect(() => assertAdr0049MissingChannels(root)).toThrow();
   };
 
-  it('accepts the exact v1.26 delivery', () => {
+  it('accepts the exact v1.27 delivery', () => {
     expect(() => assertAdr0049MissingChannels(clonedAtlas())).not.toThrow();
   });
 
@@ -1129,7 +1144,7 @@ describe('ADR 0052 advisor intelligence floor channel', () => {
     expect(() => assertAdr0052AdvisorIntelligenceFloor(root)).toThrow();
   };
 
-  it('accepts the exact v1.26 delivery', () => {
+  it('accepts the exact v1.27 delivery', () => {
     expect(() => assertAdr0052AdvisorIntelligenceFloor(clonedAtlas())).not.toThrow();
   });
 
@@ -1275,13 +1290,23 @@ describe('ADR 0069 request-level review source boundary', () => {
       });
     }
   }
-  it('accepts the complete real v1.26 delivery and preserves both older semantic guards', () => {
+  it('accepts the complete real v1.27 delivery and preserves both older semantic guards', () => {
     const root = clonedAtlas();
     expect(() => {
       assertAdr0069RequestReview(root);
       assertAdr0049MissingChannels(root);
       assertAdr0052AdvisorIntelligenceFloor(root);
     }).not.toThrow();
+  });
+  it('rejects dropping replica wait while retaining every earlier reconnect state', () => {
+    const root = clonedAtlas();
+    const requirement = row(root, 'coverageRequirements', 'REQ-031');
+    const deltas = atlasObject(requirement['expectedStateDeltas']);
+    const terminal = atlasObject(deltas['terminalStatesByForm']);
+    const states = terminal['NET-010'] as string[];
+    expect(states).toContain('REPLICA_WAIT');
+    terminal['NET-010'] = states.filter((state) => state !== 'REPLICA_WAIT');
+    expect(() => assertAdr0069RequestReview(root)).toThrow('REQ-031.expectedStateDeltas');
   });
   const contracts = [
     {

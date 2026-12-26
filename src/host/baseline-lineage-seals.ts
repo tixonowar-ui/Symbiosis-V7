@@ -189,6 +189,15 @@ export const BASELINE_LINEAGE_SEALS = {
     'atlas/Symbiosis_V7_Web_UI_Screen_Atlas_v1.2.md':
       '99febc08a30f9ff55c3c9cfffa9937a51a640b554edebfa59fadb84e4372d44b',
   },
+  // #272: campaign audit, archive and checkpoint contracts, with unchanged mechanics.
+  checkpointAuditBaselineVersion:
+    'sha256:311cc0ce6446d5c5d7986c127d9ff64f892a51ecb09920e295441ee3e60bb813',
+  checkpointAuditAtlas: {
+    'atlas/Symbiosis_V7_Web_UI_Screen_Atlas_v1.2.json':
+      '806e2ac44ac8262db86c05ad2bf90e119c0c61f573e8efa78c1786c9c7ec82d3',
+    'atlas/Symbiosis_V7_Web_UI_Screen_Atlas_v1.2.md':
+      '6c936b85667265c1a403b7577da4b63cf51551c731c969adc42fab87093a0df1',
+  },
   gmSourceAddedArtifacts: {
     'gm-entity-portraits/manifest.json':
       '30b4df3f3bc7ffeff017fc28538dcf09f98c1e032ff94cd1e9cfc141c4714554',

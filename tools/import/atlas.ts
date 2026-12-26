@@ -1,8 +1,8 @@
 /**
  * Web UI Screen Atlas v1.2 → generated/spec/atlas + generated/types/atlas.ts.
  *
- * The atlas is the UI contract (ADR 0003): 376 forms across 16 domains, 1770
- * transitions, 66 journeys, 91 requirements, 2482 QA scenarios. Nothing is
+ * The atlas is the UI contract (ADR 0003): 376 forms across 16 domains, 1774
+ * transitions, 66 journeys, 91 requirements, 2490 QA scenarios. Nothing is
  * inferred here — the importer reads what the artifact declares and refuses to
  * continue when the artifact disagrees with itself.
  */
@@ -11,6 +11,11 @@ import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { banner, tsUnion, writeJson, writeText } from './lib/emit.js';
 import { expectCount, fail } from './lib/fail.js';
+import {
+  assertCheckpointAuditAtlasContract,
+  assertCheckpointAuditDeclaration,
+  assertCheckpointAuditMarkdown,
+} from './checkpoint-audit-atlas-contract.js';
 import {
   assertAdr0099ImportOwner,
   assertAdr0099ImportOwnerMarkdown,
@@ -105,11 +110,11 @@ import {
 const WHERE = 'atlas';
 const SCHEMA_URI = 'urn:symbiosis:v7:web-ui-screen-atlas:1.2';
 const SCHEMA_VERSION = '1.2.0';
-const ATLAS_VERSION = '1.26';
+const ATLAS_VERSION = '1.27';
 /** `counts.byOrigin` preserves the release that introduced each form. */
 const CURRENT_ATLAS_FORM_ORIGIN = 'v1.2-web';
-/** Atlas v1.26 has 1,316 `forms[*].actions.ctaAvailabilityByAction` rows and keys. */
-const EXPECTED_ACTION_KEY_COUNT = 1_316;
+/** Atlas v1.27 has 1,320 `forms[*].actions.ctaAvailabilityByAction` rows and keys. */
+const EXPECTED_ACTION_KEY_COUNT = 1_320;
 
 type SectionVerdict = { readonly output: string } | { readonly reason: string };
 
@@ -173,6 +178,7 @@ const GLOBAL_CONTRACT_VERDICTS = {
   hostLocalHandoff: output('generated/spec/atlas/global-contracts.json'),
   existingOwnerLibraryReentry: output('generated/spec/atlas/global-contracts.json'),
   importedOwnerClaim: output('generated/spec/atlas/global-contracts.json'),
+  checkpointAudit: output('generated/spec/atlas/global-contracts.json'),
 } as const satisfies Readonly<Record<string, SectionVerdict>>;
 
 /**
@@ -637,10 +643,12 @@ export function extractGlobalContracts(globalContracts: JsonObject): JsonObject[
     hostLocalHandoff,
     existingOwnerLibraryReentry,
     importedOwnerClaim,
+    checkpointAudit,
     ...otherContracts
   } = globalContracts;
   assertExistingOwnerLibraryDeclaration(existingOwnerLibraryReentry);
   assertImportOwnerDeclaration(importedOwnerClaim);
+  assertCheckpointAuditDeclaration(checkpointAudit);
   assertHostLocalHandoffDeclaration(hostLocalHandoff);
   assertLocalOwnerBindingDeclaration(localOwnerBinding);
   assertContractValue(otherContracts, 'globalContracts');
@@ -1703,18 +1711,18 @@ function adr0049CheckQnaChannels(
 
 /** ADR 0049 pins every new channel and every independent JSON mirror. */
 export function assertAdr0049MissingChannels(root: JsonObject): void {
-  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-17');
+  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-25');
   const forms = adr0049Rows(root['forms'], 'forms');
   const transitions = adr0049Rows(root['transitions'], 'transitions');
   const requirements = adr0049Rows(root['coverageRequirements'], 'coverageRequirements');
   const qaScenarios = adr0049Rows(root['qaScenarios'], 'qaScenarios');
   const counts = asObject(root['counts'], WHERE, 'counts');
-  expectCount(WHERE, 'ADR 0049 transitions', transitions.length, 1_770);
+  expectCount(WHERE, 'ADR 0049 transitions', transitions.length, 1_774);
   expectCount(
     WHERE,
     'ADR 0049 declared transitions',
     asNumber(counts['transitions'], WHERE, 'counts.transitions'),
-    1_770,
+    1_774,
   );
 
   for (const expected of ADR0049_ROUTES) {
@@ -1916,19 +1924,19 @@ export function assertAdr0049MissingChannels(root: JsonObject): void {
 
 /** ADR 0052 adds the separate future-minimum B-roll and every independent mirror. */
 export function assertAdr0052AdvisorIntelligenceFloor(root: JsonObject): void {
-  expectString(root['atlasVersion'], WHERE, 'atlasVersion', '1.26');
-  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-17');
+  expectString(root['atlasVersion'], WHERE, 'atlasVersion', '1.27');
+  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-25');
   const forms = adr0049Rows(root['forms'], 'forms');
   const transitions = adr0049Rows(root['transitions'], 'transitions');
   const requirements = adr0049Rows(root['coverageRequirements'], 'coverageRequirements');
   const qaScenarios = adr0049Rows(root['qaScenarios'], 'qaScenarios');
   const counts = asObject(root['counts'], WHERE, 'counts');
-  expectCount(WHERE, 'ADR 0052 transitions', transitions.length, 1_770);
+  expectCount(WHERE, 'ADR 0052 transitions', transitions.length, 1_774);
   expectCount(
     WHERE,
     'ADR 0052 declared transitions',
     asNumber(counts['transitions'], WHERE, 'counts.transitions'),
-    1_770,
+    1_774,
   );
 
   const advisor = adr0049Form(forms, 'CHR-041');
@@ -3374,6 +3382,12 @@ const ADR0069_CONTRACTS = [
         workflowCommandIds: ['UI-CMD-MASTER-TRANSFER-RECONNECT'],
       },
       {
+        formId: 'NET-010',
+        primaryActions: ['Открыть «Снимки и синхронизация кампании»'],
+        executableOperationIds: [],
+        workflowCommandIds: [],
+      },
+      {
         formId: 'NET-011',
         primaryActions: [
           'Повторить прерванную сессию по тому же адресу',
@@ -3425,6 +3439,12 @@ const ADR0069_CONTRACTS = [
         'NET-012': ['hidden', 'visible'],
         'NET-013': ['hidden', 'visible'],
         'NET-009': ['TRANSFER_PROOF_PENDING', 'TRANSFER_RECONNECT_READY', 'TRANSFER_PROOF_REFUSED'],
+        'NET-010': [
+          'SERVER_CONFIRMED',
+          'IDEMPOTENT_RECEIPT',
+          'LOCAL_UNCONFIRMED_REJECTED',
+          'REPLICA_WAIT',
+        ],
       },
       mutationBoundary:
         'Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.',
@@ -3708,9 +3728,9 @@ const ADR0069_CONTRACTS = [
       qaId: 'QA-REQ-031',
       scope: 'REQ-031',
       scenario:
-        'Требование «Waiting/connect/reconnect/connection-lost states». Preconditions: Роль и authority соответствуют player/gm.; Загружены current server/local stateRevision, projectionRevision и все guards перечисленных форм.; Player/effective-controller projection содержит только CTA, для которых per-action guard=true. Happy: Выполнить J-RECONNECT, J-JOIN-REVIEW через формы NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-CONNECTION-OPEN, UI-CMD-DEVICE-REQUEST-CANCEL, UI-CMD-DEVICE-REQUEST-SUBMIT; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Отдельная transfer-ветвь NET-009 использует UI-CMD-MASTER-TRANSFER-RECONNECT только после verified common transfer proof и явного подтверждения; обычный reconnect неизменён. Error/offline: Для NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. Verified complete checkpoint is compatible with every accepted receipt; conflicting or insufficient history, unresolved authority fencing or partition keeps the campaign frozen. Password knowledge alone never grants authority; no unilateral recovery, automatic merge or loss of committed history.',
+        'Требование «Waiting/connect/reconnect/connection-lost states». Preconditions: Роль и authority соответствуют player/gm.; Загружены current server/local stateRevision, projectionRevision и все guards перечисленных форм.; Player/effective-controller projection содержит только CTA, для которых per-action guard=true. Happy: Выполнить J-RECONNECT, J-JOIN-REVIEW через формы NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013; использовать только primaryActions каждой actionSteps-записи и команды UI-CMD-CONNECTION-OPEN, UI-CMD-DEVICE-REQUEST-CANCEL, UI-CMD-DEVICE-REQUEST-SUBMIT; проверить перечисленные terminalStatesByForm и ровно один audit/receipt на mutation boundary. Отдельная transfer-ветвь NET-009 использует UI-CMD-MASTER-TRANSFER-RECONNECT только после verified common transfer proof и явного подтверждения; обычный reconnect неизменён. Error/offline: Для NET-004, NET-005, NET-008, NET-009, NET-010, NET-011, NET-012, NET-013 проверить invalid field/failed guard, stale revision, disconnect before commit, disconnect after commit-before-ack и idempotent replay: до commit — zero write, после commit — прежний receipt без повторного эффекта. Verified complete checkpoint is compatible with every accepted receipt; conflicting or insufficient history, unresolved authority fencing or partition keeps the campaign frozen. Password knowledge alone never grants authority; no unilateral recovery, automatic merge or loss of committed history. Проверить REPLICA_WAIT, отсутствие resume и повторов, ограничение диагностики мастером и сохранение блокировки после перезапуска при расхождении.',
       expected:
-        'Terminal states/deltas: {"terminalStatesByForm":{"NET-004":["DRAFT_REQUEST","SUBMITTED"],"NET-005":["WAITING_GM","READY_TO_CANCEL","CANCELLED","DECISION_WON_RACE","IN_REVIEW","REJECTED"],"NET-011":["UNAVAILABLE","RETRY_READY","RETRYING","EXITED_TO_LOCAL"],"NET-012":["hidden","visible"],"NET-013":["hidden","visible"],"NET-009":["TRANSFER_PROOF_PENDING","TRANSFER_RECONNECT_READY","TRANSFER_PROOF_REFUSED"]},"mutationBoundary":"Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.","audit":"Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision."} Reconnect assertions: Uncommitted local input may restore as draft but never as confirmed state.; Committed command restores by commandId with the same receipt/random result and no duplicate side effect.; Fresh server projection recomputes allowed CTA/targets and omits stale or forbidden actions from payload/DOM/a11y/hotkeys/cache.; Preliminary accept/reject and owner cancel serialize by requestRevision; exact replay keeps the original receipt while the current view may be newer; no duplicate request, campaign copy, seat or capacity reservation.; REJECTED safe-return changes only the local cursor; the owning historical request and immutable receipt survive return/reconnect, and a new submit requires a fresh explicit command.; CANCELLED requests and their immutable receipts remain in durable history but are excluded from the current requests[] queue. If a selected request becomes CANCELLED, the next authoritative queue snapshot clears selectedRequestIdOrNull to null; replay/reconnect does not restore the removed selection. REJECTED rows remain displayable under the closed row enum. This projection update does not delete or reset any request.; Transfer proof не создаёт admission/copies и не повторяет gameplay receipts; без него прежний pin неизменен. NET-008 открывает только frozen recovery evidence, не GM authority.',
+        'Terminal states/deltas: {"terminalStatesByForm":{"NET-004":["DRAFT_REQUEST","SUBMITTED"],"NET-005":["WAITING_GM","READY_TO_CANCEL","CANCELLED","DECISION_WON_RACE","IN_REVIEW","REJECTED"],"NET-011":["UNAVAILABLE","RETRY_READY","RETRYING","EXITED_TO_LOCAL"],"NET-012":["hidden","visible"],"NET-013":["hidden","visible"],"NET-009":["TRANSFER_PROOF_PENDING","TRANSFER_RECONNECT_READY","TRANSFER_PROOF_REFUSED"],"NET-010":["SERVER_CONFIRMED","IDEMPOTENT_RECEIPT","LOCAL_UNCONFIRMED_REJECTED","REPLICA_WAIT"]},"mutationBoundary":"Only listed executableOperationIds/workflowCommandIds may write; all other routes are navigation/read-only.","audit":"Every committed mutation records author/target/timestamp/before/after/reason/source and resulting revision."} Reconnect assertions: Uncommitted local input may restore as draft but never as confirmed state.; Committed command restores by commandId with the same receipt/random result and no duplicate side effect.; Fresh server projection recomputes allowed CTA/targets and omits stale or forbidden actions from payload/DOM/a11y/hotkeys/cache.; Preliminary accept/reject and owner cancel serialize by requestRevision; exact replay keeps the original receipt while the current view may be newer; no duplicate request, campaign copy, seat or capacity reservation.; REJECTED safe-return changes only the local cursor; the owning historical request and immutable receipt survive return/reconnect, and a new submit requires a fresh explicit command.; CANCELLED requests and their immutable receipts remain in durable history but are excluded from the current requests[] queue. If a selected request becomes CANCELLED, the next authoritative queue snapshot clears selectedRequestIdOrNull to null; replay/reconnect does not restore the removed selection. REJECTED rows remain displayable under the closed row enum. This projection update does not delete or reset any request.; Transfer proof не создаёт admission/copies и не повторяет gameplay receipts; без него прежний pin неизменен. NET-008 открывает только frozen recovery evidence, не GM authority.',
     },
   },
   {
@@ -4454,8 +4474,8 @@ function adr0069Row(root: JsonObject, target: string, id: string): JsonObject {
   );
 }
 export function assertAdr0069RequestReview(root: JsonObject): void {
-  expectString(root['atlasVersion'], WHERE, 'atlasVersion', '1.26');
-  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-17');
+  expectString(root['atlasVersion'], WHERE, 'atlasVersion', '1.27');
+  expectString(root['releaseDate'], WHERE, 'releaseDate', '2026-12-25');
   for (const expected of ADR0069_AUTHORITY_CONTRACTS) {
     const form = adr0069Row(root, 'forms', expected.id);
     for (const [key, value] of Object.entries(expected.fields))
@@ -4469,9 +4489,9 @@ export function assertAdr0069RequestReview(root: JsonObject): void {
   const counts = asObject(root['counts'], WHERE, 'counts');
   for (const [key, count] of Object.entries({
     forms: 376,
-    transitions: 1770,
+    transitions: 1774,
     workflowCommands: 123,
-    qaScenarios: 2482,
+    qaScenarios: 2490,
   })) {
     adr0069Expect(counts[key], count, 'counts.' + key);
   }
@@ -4611,6 +4631,8 @@ export async function importAtlas(): Promise<AtlasImport> {
   assertAdr0096HostLocalHandoff(root);
   assertAdr0099ImportOwner(root);
   assertAdr0099ImportOwnerMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'));
+  assertCheckpointAuditAtlasContract(root);
+  assertCheckpointAuditMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'));
   assertAdr0097ExistingOwnerLibrary(root);
   assertAdr0097ExistingOwnerLibraryMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'), root);
   assertAdr0096HostLocalMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'), root);

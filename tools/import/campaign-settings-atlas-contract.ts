@@ -36,7 +36,7 @@ const OBJECT_SEALS = [
     target: 'forms',
     key: 'id',
     id: 'CMP-008',
-    sha256: 'c0b304dced72f846552644ddd1b529ac8d954f5a478bc80384a6b7c5360b1578',
+    sha256: '7270341d27e4acdc3d319ff5686903f852181fdf05e7c186db5fe4e382226134',
   },
   {
     target: 'journeys',
@@ -48,7 +48,7 @@ const OBJECT_SEALS = [
     target: 'journeys',
     key: 'id',
     id: 'J-RECONNECT',
-    sha256: '49967269ebad7d06f85e28da6ad4b8f564c4831957f7120511c7738fb7f68883',
+    sha256: '787331cccdc6d39a8afb749dc9da00257c19e85efdd9ffc76044fda8b8eb57d3',
   },
   {
     target: 'journeys',
@@ -60,7 +60,7 @@ const OBJECT_SEALS = [
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-008',
-    sha256: '4943ceef53ee2cafd6d87ebc8b5cf86f8dde7615e033d081708801cb79085eca',
+    sha256: '854a7776410333d99b257a6151bbd4785aa802e22d5fecef0f21f906c2509c39',
   },
   {
     target: 'coverageRequirements',
@@ -102,13 +102,13 @@ const OBJECT_SEALS = [
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-REQ-008',
-    sha256: 'cfc7d01bf9f99f901f2744a17a4506dd47198fc51d91d761622ceffa3e36517d',
+    sha256: '882864db1441f327724b0e32e77c5eb7e3cbad05258859f2a53f1d22883b89bf',
   },
   {
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-REQ-031',
-    sha256: 'e779f1bb2ee5d51724c470454dd16bb27878e0f37e1af54cfdf3ff165d9a4111',
+    sha256: '0c76a47c29427861107c5bcc412e5b923acc9710309b7c99841c415c4cd4a4d8',
   },
   {
     target: 'qaScenarios',
@@ -132,11 +132,11 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'counts',
-    sha256: '40e67039ce85632b7afe3d5394d423d8b68431912e46c1d8b9de299557ddfd2d',
+    sha256: '44ed533c5ac2ecae38461e962220c7b55ec1bca6852b46272e2874e2f257459e',
   },
   {
     key: 'transitions',
-    sha256: 'c5f7af811648103abafdf2e6d7b0421376185d36d01a56a06eb7bc4cb129e404',
+    sha256: 'b16f80aecae94680c1f0325eef633fad44aaafbb70af1495743abc9fbfd32098',
   },
 ] as const;
 const MARKDOWN_SECTIONS = [
@@ -154,7 +154,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### CMP-008 —',
-    sha256: '31856cd2d64ca388f6f57fe30ea058a32bf4ba05a1c190558c4a0710cbf4a297',
+    sha256: '402e8139cb00fe06f4ecf3d86208f74e530436dafad511cf618eb1ce6a69d4e3',
   },
   {
     prefix: '### J-CAMPAIGN-LIFECYCLE —',
@@ -162,7 +162,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### J-RECONNECT —',
-    sha256: '9fdce05998ad3cbed4c0c7eff834ad47da4b2f8a4b71f9cbd3b297a4b11be48f',
+    sha256: 'aef14fda407c1fb09dd0952cb81719b0474470d1cf7d973ffdf5b8bd86bf46eb',
   },
   {
     prefix: '### J-HOST-PUBLISH-SETTINGS —',
@@ -172,7 +172,7 @@ const MARKDOWN_SECTIONS = [
 const MARKDOWN_LINES = [
   {
     prefix: '| REQ-008 | Пауза, checkpoint, состав, завершение и immutable archive |',
-    sha256: '627ac6e92eaaa42f0306567dce3184c41ca28721238ee58fc00a4145663adf66',
+    sha256: '5b955a22741511b76529086f70edb5611cf559b3095135ef574e22e6d9a5dc11',
   },
   {
     prefix:
@@ -201,11 +201,11 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| QA-REQ-008 | REQ-008 |',
-    sha256: 'e358e8af408077e01bfbc409a50586ad943fa99e44f638c2fe6dea1330edeb98',
+    sha256: '1acb19f87b8244390a19594bb6788e3f25fbfcc33cd435ec1a2cd0ce6ce4d245',
   },
   {
     prefix: '| QA-REQ-031 | REQ-031 |',
-    sha256: '385a1979cbcedbbb66a9f34a6383cc44e5dd58a086d5f86df0a6f6bf844c50c8',
+    sha256: 'c222ed093cc6d7e76711a781be6f36997ab0a734098773734a4030c232bf591b',
   },
   {
     prefix: '| QA-REQ-055 | REQ-055 |',

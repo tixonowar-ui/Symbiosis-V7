@@ -229,6 +229,7 @@ import { isNetworkApplicationProjection } from '../../src/shared/network-applica
 import { validateFinalAdmissionCandidate } from '../../src/host/device-admission-candidate.js';
 
 let phaseDiagnostics: ReturnType<typeof createTestPhaseDiagnostics>;
+let networkProjectRoot = process.cwd();
 
 let baseline: LocalCharacterExportBaseline,
   config: NetworkApplicationConfig,
@@ -455,7 +456,7 @@ function client(twoSources = false, transportClosed?: () => boolean) {
       dropPeer = () => peer.current(c.networkScopeId!)?.close();
       runtime = createLocalNetworkRuntime({
         database: db,
-        projectRoot: process.cwd(),
+        projectRoot: networkProjectRoot,
         baseline,
         config,
         postSave: {
@@ -1995,6 +1996,7 @@ const transportCases = () => {
     async run(
       outcome: (typeof importOutcomes)[number] | 'OVER_LIMIT' | 'BLOCKED_SIBLING',
       ordinary?: Awaited<ReturnType<ReturnType<typeof createAdmissionScenario>['importSite']>>,
+      upgradeAfterExport?: () => void,
     ) {
       const resize = outcome === 'PLAYER_DECLINED_AFTER_CAPACITY_CHANGE';
       const blocked = outcome === 'PROPOSED' || outcome === 'BLOCKED_SIBLING';
@@ -3019,6 +3021,7 @@ const transportCases = () => {
           (await gm.runtime.project(gm.c)).layers?.at(-1)?.roleFilteredPayload,
         );
         expect(dialog.finalCheckpointPreview.activeCopyCount).toBe(1);
+        expect(h.header().baselineVersion).toBe(baseline.baselineVersion);
         await gm.send(campaignFinishRequest(dialog, randomUUID(), 'Valid fixture secret'));
         const result = gm.sent[0];
         if (result?.messageType !== 'command.result')
@@ -3030,6 +3033,7 @@ const transportCases = () => {
           archive,
           authorDatabase,
           JSON.parse(documentText) as JsonObject,
+          upgradeAfterExport,
         );
       }
     },
@@ -3037,6 +3041,35 @@ const transportCases = () => {
   it.each(importOutcomes)(
     'preserves a MASTER_IMPORT claim through review, receipt loss and restart: %s',
     (outcome) => importFlow.run(outcome),
+    120000,
+  );
+  // Both peers use this suite's module-scoped installation inputs. Switch only
+  // after saving the original export, before constructing the new connections.
+  it.sequential(
+    'reopens a nonempty B21 Finish and proves its original export on the current installation',
+    async () => {
+      const { createBaselineLineageFixture, BASELINE_FIXTURE_IDS } =
+        await import('./baseline-lineage.js');
+      const current = baseline;
+      const root = networkProjectRoot;
+      const previous = createBaselineLineageFixture('B21');
+      try {
+        networkProjectRoot = previous.projectRoot;
+        baseline = await loadLocalCharacterExportBaseline(networkProjectRoot);
+        expect(baseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B21);
+        expect(current.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B22);
+        const upgrade = vi.fn(() => {
+          baseline = current;
+          networkProjectRoot = root;
+        });
+        await importFlow.run('ACTIVE', undefined, upgrade);
+        expect(upgrade).toHaveBeenCalledTimes(1);
+      } finally {
+        baseline = current;
+        networkProjectRoot = root;
+        previous.close();
+      }
+    },
     120000,
   );
   describe.each(['MIXED', 'TWO_ACTIVE'] as const)(
@@ -4410,7 +4443,7 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
     gmScheduler,
     database: h.db,
     maxWitnessBytes: config.transfer.maxWitnessBytes,
-    projectRoot: process.cwd(),
+    projectRoot: networkProjectRoot,
     baseline,
     bind: h.bind,
     requestReview: {
@@ -4578,6 +4611,7 @@ async function checkArchiveConsent(
     return { database, gm, peer };
   };
   const receiver = await host();
+  expect(receiver.header().baselineVersion).toBe(baseline.baselineVersion);
   const { database, peer } = open(snapshot);
   const { campaignId, port } = receiver;
   const { candidateId, challenge } = challengeExport(
@@ -4713,6 +4747,7 @@ async function checkFinishedExport(
   archive: ReturnType<typeof campaignArchiveConfirmationValue>,
   author: Database.Database,
   original: JsonObject,
+  upgradeAfterExport?: () => void,
 ) {
   const { db, campaignId } = h;
   const { archiveId, finalCheckpointHash } = archive;
@@ -4877,6 +4912,9 @@ async function checkFinishedExport(
   expect(text).toBe(canonicalPostSaveJson(file.document) + '\n');
   expect(download['bytesSha256']).toBe(postSaveSha256(text));
   expect(file.checksum).toBe(preview['checksum']);
+  expect(file.baselineVersion).toBe(baseline.baselineVersion);
+  expect(original['baselineVersion']).toBe(file.baselineVersion);
+  expect(preview['baselineVersion']).toBe(file.baselineVersion);
   const {
     groupAssignmentOrNull,
     locationAssignmentOrNull,
@@ -4933,6 +4971,13 @@ async function checkFinishedExport(
   expect(db.serialize().equals(committed)).toBe(true);
 
   // Rebuild the GM connection and its in-memory visits from a separate SQLite handle.
+  if (upgradeAfterExport) {
+    upgradeAfterExport();
+    expect(baseline.baselineVersion).not.toBe(file.baselineVersion);
+    expect(
+      validateGmImportBytes(Buffer.from(text), baseline, (id) => id === copy.source_uuid),
+    ).toEqual(file);
+  }
   const reopened = new Database(committed);
   configurePersistenceDatabase(reopened);
   cleaners.push(() => {
@@ -4968,7 +5013,12 @@ async function checkFinishedExport(
     db.prepare('SELECT command_id, receipt_id FROM local_character_post_save_command').all(),
   ).toEqual([{ command_id: request.commandId, receipt_id: result.receipt.receiptId }]);
   expect(unchanged()).toEqual(saved);
-  if (Object.hasOwn(JSON.parse(copy.payload_json) as JsonObject, 'ownerProvenance')) {
+  const canProveOrigin = Object.hasOwn(
+    JSON.parse(copy.payload_json) as JsonObject,
+    'ownerProvenance',
+  );
+  if (upgradeAfterExport) expect(canProveOrigin).toBe(true);
+  if (canProveOrigin) {
     await checkArchiveConsent(
       h,
       committed,

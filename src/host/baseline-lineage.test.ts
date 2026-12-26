@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { FIXTURE_ATLAS_PATHS } from '../../tests/fixtures/baseline-atlas-patch.js';
 import {
   baselineFixtureManifest,
   createBaselineLineageFixture,
@@ -271,6 +272,28 @@ describe('verified baseline lineage', () => {
       ['B18', 'B21'],
       ['B19', 'B21'],
       ['B20', 'B21'],
+      ['B0', 'B22'],
+      ['B1', 'B22'],
+      ['B2', 'B22'],
+      ['B3', 'B22'],
+      ['B4', 'B22'],
+      ['B5', 'B22'],
+      ['B6', 'B22'],
+      ['B7', 'B22'],
+      ['B8', 'B22'],
+      ['B9', 'B22'],
+      ['B10', 'B22'],
+      ['B11', 'B22'],
+      ['B12', 'B22'],
+      ['B13', 'B22'],
+      ['B14', 'B22'],
+      ['B15', 'B22'],
+      ['B16', 'B22'],
+      ['B17', 'B22'],
+      ['B18', 'B22'],
+      ['B19', 'B22'],
+      ['B20', 'B22'],
+      ['B21', 'B22'],
     ] as const) {
       expect(isApprovedBaselineLineagePair(ids[from], ids[to])).toBe(true);
       expect(() =>
@@ -295,26 +318,50 @@ describe('verified baseline lineage', () => {
     expect(isApprovedBaselineLineagePair('sha256:unknown', ids.B2)).toBe(false);
   });
 
-  it('preserves each original release under the B21 import owner claim Atlas and changes only its two mirrors', async () => {
+  it('preserves the B20 to B21 import owner claim change in the historical manifests', () => {
     const historicalManifest = new URL('./baselines/atlas-v1.25.checksums.sha256', import.meta.url);
     const original = readFileSync(historicalManifest);
     expect(original.equals(baselineFixtureManifest('B20'))).toBe(true);
-    const root = fileURLToPath(new URL('../../', import.meta.url));
-    const delivered = readFileSync(join(root, 'artifacts/CHECKSUMS.sha256'));
-    expect(delivered.equals(baselineFixtureManifest('B21'))).toBe(true);
+    const successor = readFileSync(
+      new URL('./baselines/atlas-v1.26.checksums.sha256', import.meta.url),
+    );
+    expect(successor.equals(baselineFixtureManifest('B21'))).toBe(true);
+    expectOnlyAtlasChanges(original, successor, seals.importOwnerClaimAtlas);
+  });
+
+  function expectOnlyAtlasChanges(
+    original: Buffer,
+    delivered: Buffer,
+    atlas: Readonly<Record<string, string>>,
+  ) {
     const lines = (bytes: Buffer) => bytes.toString('utf8').trimEnd().split('\n');
     const previous = lines(original);
     const next = lines(delivered);
     expect(next.map((line) => line.slice(66))).toEqual(previous.map((line) => line.slice(66)));
     expect(
       next.filter((line, index) => line !== previous[index]).map((line) => line.slice(66)),
-    ).toEqual(Object.keys(seals.importOwnerClaimAtlas));
+    ).toEqual(Object.keys(atlas));
+  }
+
+  it('preserves each original release under B22 and changes only its two Atlas mirrors', async () => {
+    const historicalManifest = new URL('./baselines/atlas-v1.26.checksums.sha256', import.meta.url);
+    const original = readFileSync(historicalManifest);
+    expect(original.equals(baselineFixtureManifest('B21'))).toBe(true);
+    const root = fileURLToPath(new URL('../../', import.meta.url));
+    const delivered = readFileSync(join(root, 'artifacts/CHECKSUMS.sha256'));
+    expect(delivered.equals(baselineFixtureManifest('B22'))).toBe(true);
+    expectOnlyAtlasChanges(original, delivered, seals.checkpointAuditAtlas);
     const baseline = await loadLocalCharacterExportBaseline(root);
-    expect(baseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B21);
-    expect(isApprovedBaselineLineagePair(BASELINE_FIXTURE_IDS.B21, baseline.baselineVersion)).toBe(
+    expect(baseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B22);
+    expect(isApprovedBaselineLineagePair(BASELINE_FIXTURE_IDS.B22, baseline.baselineVersion)).toBe(
       true,
     );
     expect(isApprovedBaselineLineagePair('sha256:unknown', baseline.baselineVersion)).toBe(false);
+    const foreign = 'sha256:' + '0'.repeat(64);
+    expect(isStoredLocalCharacterExportBaselineCompatible(baseline, foreign)).toBe(false);
+    expect(() => resolveStoredLocalCharacterExportBaseline(baseline, foreign)).toThrow(
+      'unknown stored baseline',
+    );
     for (const id of Object.values(BASELINE_FIXTURE_IDS)) {
       const stored = resolveStoredLocalCharacterExportBaseline(baseline, id);
       expect(stored.baselineVersion).toBe(id);
@@ -323,6 +370,30 @@ describe('verified baseline lineage', () => {
     }
     expect(readFileSync(historicalManifest).equals(original)).toBe(true);
     expect(readFileSync(join(root, 'artifacts/CHECKSUMS.sha256')).equals(delivered)).toBe(true);
+  });
+
+  it('rejects mixed B21 and B22 mirrors, changed replay sources and runtime contracts', () => {
+    const manifest = baselineFixtureManifest('B22');
+    const id = BASELINE_FIXTURE_IDS.B21;
+    for (const path of FIXTURE_ATLAS_PATHS) {
+      const digest = seals.checkpointAuditAtlas[path];
+      const historical = seals.importOwnerClaimAtlas[path];
+      const mixed = Buffer.from(manifest.toString('utf8').replace(digest, historical));
+      expect(() =>
+        verifyHistoricalBaselineLineage(mixed, seals.replayCatalogDigests, seals.runtimeTuple, id),
+      ).toThrow('not an approved');
+    }
+    expect(() => verifyHistoricalBaselineLineage(manifest, {}, seals.runtimeTuple, id)).toThrow(
+      'catalog source seal',
+    );
+    expect(() =>
+      verifyHistoricalBaselineLineage(
+        manifest,
+        seals.replayCatalogDigests,
+        { ...seals.runtimeTuple, catalogVersion: 'unapproved' },
+        id,
+      ),
+    ).toThrow('runtime contract tuple');
   });
 
   it('registers immutable B0 and B1 views under real B2 bytes without rewriting either manifest', async () => {
