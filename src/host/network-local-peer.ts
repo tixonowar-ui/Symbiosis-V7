@@ -2,7 +2,6 @@ import {
   encodeCampaignLobbyCheckCommand,
   decodeCampaignLobbyCheckResponse,
 } from './campaign-connection-peer.js';
-import { assertReplicaParticipation } from '../persistence/campaign-replica-journal.js';
 import { localLobbyState } from '../persistence/local-campaign-admission.js';
 import type { CampaignLobbyOwnerObservation } from '@shared/campaign-lobby-presentation.js';
 import { randomUUID } from 'node:crypto';
@@ -278,34 +277,6 @@ export function createLocalNetworkPeer(d: {
     // Once bytes arrived, a later close cannot prove their correlation, validity or checksum.
     return !(handoffRead === 'HANDOFF_READ' && channel.closed) && live(scope) === channel;
   }
-  function send(
-    channel: CampaignPeerClientChannel,
-    operation:
-      | DeviceAdmissionPeerCommand['operation']
-      | AdmissionPeerCommand['operation']
-      | CampaignConnectionPeerCommand['operation'],
-    request: string,
-  ): Promise<string> {
-    // A prepared intent or an earlier transfer chunk can predate the local veto.
-    // Keep reconciliation available without resending the original mutation.
-    if (
-      operation === 'CONNECTION_RECOVER' ||
-      operation === 'DEVICE_REQUEST_RECOVER' ||
-      operation === 'ADMISSION_PLAYER_RECOVER' ||
-      operation === 'ADMISSION_PUBLICATION_BEGIN' ||
-      operation === 'ADMISSION_LOBBY_BEGIN' ||
-      operation === 'ADMISSION_PUBLICATION_CHUNK' ||
-      operation === 'CAMPAIGN_CONNECTION_READ'
-    )
-      return channel.call(request);
-    const check = () => assertReplicaParticipation(d.database, channel.campaign.campaignId);
-    try {
-      check();
-    } catch {
-      return fail('UNCONFIRMED_OUTCOME');
-    }
-    return channel.call(request, check);
-  }
   async function call(
     scope: LocalNetworkScope,
     command: DeviceAdmissionPeerCommand,
@@ -321,7 +292,7 @@ export function createLocalNetworkPeer(d: {
     try {
       const request = encodeDeviceAdmissionPeerCommand(command, limits);
       awaitingReply = true;
-      const wire = await send(channel, command.operation, request);
+      const wire = await channel.call(request);
       awaitingReply = false;
       const response = decodeDeviceAdmissionPeerResponse(wire);
       owned(scope);
@@ -346,7 +317,7 @@ export function createLocalNetworkPeer(d: {
     try {
       const request = encodeAdmissionPeerCommand(command);
       awaitingPeer = true;
-      const wire = await send(channel, command.operation, request);
+      const wire = await channel.call(request);
       awaitingPeer = false;
       const response = decodeAdmissionPeerResponse(wire, admissionLimits);
       owned(scope);
@@ -374,7 +345,7 @@ export function createLocalNetworkPeer(d: {
       target = channels.get(scope.networkScopeId)!.target,
       before = readLocalCampaignConnection(d.database, scope);
     const response = decodeCampaignConnectionPeerResponse(
-      await send(channel, command.operation, encodeCampaignConnectionPeerCommand(command)),
+      await channel.call(encodeCampaignConnectionPeerCommand(command)),
     );
     owned(scope);
     if (live(scope) !== channel || response.operation !== command.operation)

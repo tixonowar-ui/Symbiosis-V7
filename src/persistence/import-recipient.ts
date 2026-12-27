@@ -1,4 +1,5 @@
 import { prepareCampaignBoundary } from './campaign-checkpoint-ledger.js';
+import { assertReplicaParticipation } from './campaign-replica-journal.js';
 import type Database from 'better-sqlite3';
 import { createPrivateKey, createPublicKey, randomUUID, sign, verify } from 'node:crypto';
 import type { CampaignPrivateOwnerValidator } from './campaign-creation.js';
@@ -512,7 +513,14 @@ export function commitLocalRecipient(
       const { app, origin } = anchor(db, scope);
       const id = eventId(event);
       if (id !== null) s.assertUnused(db, id);
-      guard();
+      const guardApply = () => {
+        guard();
+        // A local veto can appear in either callback without changing the SQL journal.
+        // Keep ACK and proof of absence available to settle an earlier intent.
+        if (event.kind === 'INTENT')
+          assertReplicaParticipation(db, origin.session.campaignProof.campaignId);
+      };
+      guardApply();
       const json = s.canonical({
         purpose: 'LOCAL_IMPORT_RECIPIENT',
         origin,
@@ -535,7 +543,7 @@ export function commitLocalRecipient(
       ON CONFLICT(network_scope_id) DO UPDATE SET revision=excluded.revision,signature=excluded.signature`,
       ).run(scope.networkScopeId, state.revision, signature);
       const verified = readLocalRecipient(db, scope);
-      guard();
+      guardApply();
       if (s.changes(db) !== before + 2 || verified.signature !== signature) invalidRecipient();
       return verified;
     })

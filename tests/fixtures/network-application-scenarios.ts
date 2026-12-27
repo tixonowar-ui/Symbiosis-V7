@@ -147,7 +147,6 @@ import {
 } from '../../src/persistence/store.js';
 import { createCampaignAdmissionRules } from '../../src/host/campaign-admission-service.js';
 import { randomUUID } from 'node:crypto';
-import WebSocket from 'ws';
 import { createServer } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -3083,6 +3082,31 @@ const transportCases = () => {
         expect(p.sent[0]).toMatchObject({ messageType: 'command.replay', receipt });
         expect((await waitFor('NET-006')).importedRecipient).toEqual(afterCancel);
         expect(ledger()).toEqual(cancelled);
+        if (replica) {
+          // The host still accepts changes. Only the recipient has learned of the conflict.
+          const next = importBrowserCommand(
+            'NET-006::CTA::003',
+            randomUUID(),
+            vector(recipientPresentationValue('NET-006', p.payload())),
+            p.payload(),
+          );
+          const before = local();
+          expect(fenceReplicaFailure(p.db, h.campaignId)).toBe(true);
+          await p.send(next);
+          expect(p.sent).toMatchObject([
+            {
+              messageType: 'command.refusal',
+              commandId: next.commandId,
+              refusal: { code: 'GUARD_REJECTED' },
+            },
+          ]);
+          expect(local()).toEqual(before);
+          await p.send(ready);
+          expect(p.sent[0]).toMatchObject({ messageType: 'command.replay', receipt });
+          expect((await waitFor('NET-006')).importedRecipient).toEqual(afterCancel);
+          expect(local()).toEqual(before);
+          expect(ledger()).toEqual(cancelled);
+        }
       }
       expect(copies()).toEqual(terminal);
       expect(h.db.prepare('SELECT * FROM master_admission_controller').all()).toHaveLength(1);
@@ -9974,41 +9998,34 @@ const gmLifecycleCases = () => {
         expect(h.db.serialize().equals(before)).toBe(true);
         expect(p.state().requestOrNull).toEqual(request);
       });
-      it('blocks a prepared NET009 retry at the holder while keeping status reads available', async () => {
-        const scope = p.scope();
-        // Stop the browser polls so every frame belongs to the resumed peer.
-        p.disconnect();
-        gm.runtime.close();
-        const saved = readLocalCampaignConnection(p.db, scope);
-        const disconnect = saved.statusOrNull?.disconnectOrNull;
-        if (!disconnect) throw Error('Missing authenticated GM disconnect');
-        const intent = {
-          commandId: attempt,
-          expectedConnectionRevision: saved.revision,
-          canonicalOrigin: saved.lastAuthenticatedEndpoint,
-          disconnectCommandIdOrNull: disconnect.disconnectCommandId,
-        };
-        prepareLocalCampaignReconnect(p.db, scope, intent, () => {});
-        fenceReplicaFailure(p.db, h.campaignId);
-        const peer = createLocalNetworkPeer({ database: p.db, baseline, config });
-        const writes = vi.spyOn(WebSocket.prototype, 'send');
-        try {
-          await peer.reconnect(scope, intent.canonicalOrigin, h.campaignId);
-          const before = h.db.serialize();
-          writes.mockClear();
-          await expect(peer.retryConnection(scope, intent, () => {})).rejects.toMatchObject({
-            code: 'UNCONFIRMED_OUTCOME',
-          });
-          expect(writes).not.toHaveBeenCalled();
-          expect(await peer.readConnection(scope, () => {})).toEqual(saved.statusOrNull);
-          expect(writes).toHaveBeenCalled();
-          expect(readLocalCampaignConnection(p.db, scope).pendingOrNull).toEqual(intent);
-          expect(h.db.serialize().equals(before)).toBe(true);
-        } finally {
-          writes.mockRestore();
-          peer.close();
-        }
-      });
+      it.each(['before', 'last guard'] as const)(
+        'rejects new NET009 intents when the holder detects divergence %s',
+        (when) => {
+          p.disconnect();
+          gm.runtime.close();
+          const scope = p.scope();
+          const saved = readLocalCampaignConnection(p.db, scope);
+          const disconnect = saved.statusOrNull?.disconnectOrNull;
+          if (!disconnect) throw Error('Missing authenticated GM disconnect');
+          const intent = {
+            commandId: attempt,
+            expectedConnectionRevision: saved.revision,
+            canonicalOrigin: saved.lastAuthenticatedEndpoint,
+            disconnectCommandIdOrNull: disconnect.disconnectCommandId,
+          };
+          if (when === 'before') fenceReplicaFailure(p.db, h.campaignId);
+          const bytes = p.db.serialize();
+          let calls = 0;
+          expect(() =>
+            prepareLocalCampaignReconnect(p.db, scope, intent, () => {
+              if (++calls === 2) fenceReplicaFailure(p.db, h.campaignId);
+            }),
+          ).toThrow();
+          expect(calls).toBe(when === 'before' ? 1 : 2);
+          expect(readLocalCampaignConnection(p.db, scope)).toEqual(saved);
+          expect(p.db.serialize().equals(bytes)).toBe(true);
+        },
+      );
       it('uses real NET009 controls for a pinned pre-Start retry', async () => {
         await p.send(retry);
         expect(state()).toMatchObject({

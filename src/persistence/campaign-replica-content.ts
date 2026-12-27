@@ -21,7 +21,12 @@ import {
   immutableEvidenceFamily,
   type CampaignEvidence,
 } from './campaign-checkpoint-evidence.js';
-import { gmRequestReviewRefreshEventId, type GmRequestReviewScope } from './campaign-creation.js';
+import {
+  campaignCreationHash,
+  gmRequestReviewRefreshEventId,
+  type GmLobbySourceCause,
+  type GmRequestReviewScope,
+} from './campaign-creation.js';
 import {
   networkApplicationStorage as s,
   validatePeerLaneBindingReceipt,
@@ -554,12 +559,24 @@ const materializedKeys = new Map([
 // These writers commit one version per position. Navigation in mixed
 // journals can instead share a version with the operation that follows it.
 const separateVersions = new Set([
+  'campaign_admission_event',
+  'campaign_admission_gm_decision',
+  'campaign_checkpoint',
+  'hosted_device_request',
   'campaign_lobby_event',
   'campaign_lifecycle_event',
   'gm_import_link_event',
   'npc_attempt_event',
   'npc_version',
+  'npc_library_checkpoint',
+  'campaign_enemy_version',
 ]);
+
+type PhaseSource = 'LOBBY_SOURCE' | 'LIFECYCLE_SOURCE';
+interface PhaseLink {
+  scope?: GmRequestReviewScope;
+  source?: { kind: PhaseSource; cause: GmLobbySourceCause };
+}
 
 function refreshIdentity(event: CheckedFact, scope: GmRequestReviewScope) {
   const mutation = s.object(event.fact['mutation']);
@@ -577,14 +594,16 @@ function refreshIdentity(event: CheckedFact, scope: GmRequestReviewScope) {
 // arrives later or never arrives. Never compare two versions of a cursor.
 export function partialReplicaEvidence(campaignId: string): (body: Fields, first: number) => void {
   const known = new Map<string, string>();
-  const chains = new Map<string, { index: number; offset: number }[]>();
+  const chains = new Map<string, { index: number; offset: number; last: boolean }[]>();
+  const phaseLinks = new Map<number, PhaseLink>();
+  const reviewLimits = new Map<string, { index: number; offset: number }>();
   function bind(value: string, ...position: unknown[]) {
     const key = s.canonical(position);
     const previous = known.get(key);
     if (previous !== undefined && previous !== value) return s.fail('SOURCE_CHANGED');
     known.set(key, value);
   }
-  function order(stream: string, scope: unknown, index: number, first: number) {
+  function order(stream: string, scope: unknown, index: number, first: number, last = false) {
     const key = s.canonical([stream, scope]);
     const chain = chains.get(key) ?? [];
     // Keep room for missing positions even if neither neighbour survived.
@@ -598,11 +617,21 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
       else high = mid;
     }
     const before = chain[low - 1];
-    const after = chain[low];
-    if (after?.index === index) return; // introduced() already checked this slot.
-    if ((before && before.offset > offset) || (after && after.offset < offset))
+    const same = chain[low]?.index === index;
+    const after = chain[same ? low + 1 : low];
+    // In a mixed journal NAV can precede a writer in the same version,
+    // but no later entry can follow the final head in that version.
+    if (
+      (before && (before.offset > offset || (before.last && before.offset === offset))) ||
+      (after && (after.offset < offset || (last && after.offset === offset)))
+    )
       return s.fail('SOURCE_CHANGED');
-    chain.splice(low, 0, { index, offset });
+    if (same) {
+      if (chain[low]!.offset !== offset) return s.fail('SOURCE_CHANGED');
+      if (last) chain[low]!.last = true;
+      return;
+    }
+    chain.splice(low, 0, { index, offset, last });
     chains.set(key, chain);
   }
   return (body, first) => {
@@ -650,8 +679,15 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
     function position(stream: string, scope: unknown, index: number, hash: unknown, start = 1) {
       if (index < start) return s.fail();
       bind(s.hash(hash), 'chain', stream, scope, index);
-      introduced(stream, scope, index);
-      order(stream, scope, index, first);
+      const last =
+        mixed.includes(stream) &&
+        (family !== stream ||
+          acceptedFact(family, fields, fact) ||
+          kind === 'LOBBY_SOURCE' ||
+          kind === 'LIFECYCLE_SOURCE' ||
+          kind === 'NPC_SOURCE' ||
+          kind === 'REQUEST_REFRESH');
+      order(stream, scope, index, first, last);
       if (stream === 'npc_attempt_event' || stream === 'npc_version')
         bind(String(index), 'npcHead', stream, scope, first);
     }
@@ -661,16 +697,36 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
       position(family, scope, index, record, start);
       if (index > start) bind(s.hash(fact[previous]), 'chain', family, scope, index - 1);
     }
+    // Both views carry the scope needed to reproduce the queue ID. A lost
+    // queue event leaves this direct link from a phase to its final cursor.
+    function phaseLink(proof: PhaseLink) {
+      const link = { ...phaseLinks.get(first), ...proof };
+      phaseLinks.set(first, link);
+      if (!link.scope || !link.source) return;
+      const prefix =
+        link.source.kind === 'LOBBY_SOURCE' ? 'gm-lobby-source:' : 'gm-lifecycle-source:';
+      const id = prefix + campaignCreationHash({ scope: link.scope, cause: link.source.cause });
+      bind(id, 'queueHead', first);
+      bind('gm-admission-view-source:' + id, 'admissionHead', first);
+    }
     function cursor(stream: string, id: unknown) {
-      bind(s.text(fields['owner_device_id']), 'gmOwner');
+      const ownerDeviceId = s.text(fields['owner_device_id']);
+      bind(ownerDeviceId, 'gmOwner');
+      const gmLocalContextId = s.text(fields['context_id']);
+      phaseLink({ scope: { campaignId, ownerDeviceId, gmLocalContextId } });
       introduced(stream, 'eventId', s.text(id));
     }
-    function mirror(stream: string, id: unknown, hash: unknown) {
+    function mirror(stream: PhaseSource | 'NPC_SOURCE', id: unknown, hash: unknown) {
       bind(s.hash(hash), stream, s.text(id));
       bind(s.text(id), 'operation', stream, first);
       introduced(stream, id);
+      if (stream !== 'NPC_SOURCE') {
+        bind(stream, 'phase', first);
+        const cause = { commandId: s.text(id), recordSha256: s.hash(hash) };
+        phaseLink({ source: { kind: stream, cause } });
+      }
     }
-    function phase(stream: 'LOBBY_SOURCE' | 'LIFECYCLE_SOURCE', event: string) {
+    function phase(stream: PhaseSource, event: string) {
       const index = s.integer(fields['event_index']);
       if (!index || index >= first) return s.fail();
       if (family !== event) position(event, null, index, record);
@@ -678,21 +734,45 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
       bind(String(index), 'index', event, command);
       mirror(stream, command, record);
     }
+    function checkReviewEnd() {
+      const last = chains.get(s.canonical(['campaign_admission_event', batch]))?.at(-1);
+      const limit = reviewLimits.get(s.text(batch));
+      if (last && limit && (last.index > limit.index || last.offset >= limit.offset))
+        return s.fail('SOURCE_CHANGED');
+    }
     function reviewAt(index: number, id: unknown, hash: unknown, terminal = false) {
       if (index >= first - 1) return s.fail();
       bind(s.text(id), 'reviewCommand', batch, index);
       bind(s.hash(hash), 'review', batch, index);
       // The terminal flag changes without another review edit.
-      if (!terminal) introduced('review', batch, index);
+      if (!terminal) {
+        order('campaign_admission_event', batch, index, first);
+        checkReviewEnd();
+      }
     }
     function terminalAt(index: number, id: unknown, hash: unknown) {
       bind(digest([index, s.text(id), s.hash(hash)]), 'gmDecision', batch);
+      // The update to the GM row belongs to the player's later decision.
+      const player =
+        family === 'campaign_admission_gm_decision' && fields['player_command_id'] !== null;
+      order('campaign_admission_gm_decision', batch, Number(player), first);
+      // The decision follows even a lost final edit. A surviving player
+      // pointer gives only an upper bound on the GM decision's version.
+      const offset = first - Number(player) - index;
+      const prior = reviewLimits.get(s.text(batch));
+      if (!prior || offset < prior.offset) reviewLimits.set(s.text(batch), { index, offset });
+      checkReviewEnd();
     }
     // A request can predate the first GM view. If a refresh survives, it
     // identifies the same receipt and first version as its writer.
     function refreshAt(id: unknown, receipt: unknown, current = true) {
       bind(s.text(receipt), 'refreshReceipt', s.text(id));
       if (current) introduced('refresh', id);
+    }
+    function requestAt(id: string, revision: number, writer: unknown) {
+      if (revision >= first - 1) return s.fail();
+      bind(s.text(writer), 'requestWriter', id, revision);
+      order('hosted_device_request', id, revision, first);
     }
     function submissionAt(request: Fields) {
       const id = s.text(request['requestId']);
@@ -721,21 +801,34 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
         bind(cancel, 'networkReceipt', cancellation);
         bind(id, 'networkRequest', cancel);
         refreshAt(cancel, cancellation);
-      }
+        requestAt(id, 1, cancel);
+      } else requestAt(id, 0, submit);
       const submitted = { ...request, requestRevision: 0, closureOrNull: null };
       bind(digest([fields['peer_device_id'], submitted]), 'submission', id);
       bind(digest(request), 'request', id, closed);
-      introduced('request', id, closed);
+      if (request['requestRevision'] !== Number(closed)) return s.fail();
       return closed;
     }
     function claim(receipt: unknown, character: unknown, admissionBatch: unknown) {
       bind(digest([receipt, character, admissionBatch]), 'claim', candidate);
+      if (family !== 'master_admission_event' || s.object(fact['operation'])['kind'] === 'CLAIM')
+        introduced('claim', candidate);
     }
-    function enemyHead() {
-      const version = s.text(fields['version_id']);
-      bind(s.text(template), 'enemyTemplate', version);
-      bind(version, 'enemyHead', template, first);
-      introduced('enemy', version);
+    function enemyHead(templateId: unknown, versionId: unknown) {
+      const id = s.text(versionId);
+      bind(s.text(templateId), 'enemyTemplate', id);
+      bind(id, 'enemyHead', templateId, first);
+      introduced('enemy', id);
+    }
+    function enemyVersion(templateId: unknown, versionId: unknown, version: number) {
+      if (!version || version >= first) return s.fail();
+      enemyHead(templateId, versionId);
+      bind(s.text(versionId), 'enemy', templateId, version);
+      order('campaign_enemy_version', templateId, version, first);
+    }
+    function library(revision: number) {
+      if (!revision || revision >= first) return s.fail();
+      order('npc_library_checkpoint', null, revision, first);
     }
     function checkpoint(revision: unknown) {
       const index = s.integer(revision);
@@ -743,6 +836,7 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
       if (!index || index >= first) return s.fail();
       bind(source, 'write', index);
       bind(source, 'writeVersion', first);
+      order('campaign_checkpoint', null, index, first);
       if (Object.hasOwn(fact, 'beforeCheckpointSha256')) {
         bind(s.hash(fact['beforeCheckpointSha256']), 'checkpoint', index - 1);
         bind(s.hash(fact['afterCheckpointSha256']), 'checkpoint', index);
@@ -807,7 +901,11 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
           const committed = s.object(mutation['cause'])['committedVersionOrNull'];
           if (committed !== null) {
             const identity = s.object(committed);
-            bind(s.text(identity['versionId']), 'enemyHead', identity['templateId'], first);
+            enemyVersion(
+              identity['templateId'],
+              identity['versionId'],
+              s.integer(identity['version']),
+            );
           }
         }
         break;
@@ -857,6 +955,7 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
             result['requestId'] !== id
           )
             return s.fail();
+          requestAt(id, s.integer(fields['request_revision']), command);
         } else if (kind === 'SUBMITTED_BATCH') {
           const request = s.object(receipt['request']);
           if (
@@ -983,6 +1082,7 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
       case 'campaign_admission_checkpoint_event':
         checkpoint(fields['state_revision']);
         introduced('admission', command);
+        order('campaign_admission_gm_decision', batch, Number(kind !== 'GM_ACCEPT'), first);
         if (kind === 'GM_ACCEPT') bind(s.text(command), 'gmWrite', batch);
         else if (kind === 'PLAYER_ACCEPT' || kind === 'PLAYER_DECLINE') {
           bind(s.text(command), 'playerWrite', batch);
@@ -1008,12 +1108,17 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
           const player = [fields['player_command_id'], fields['player_record_sha256']];
           bind(digest(player), 'playerDecision', batch);
           introduced('admission', fields['player_command_id']);
+        } else if (fields['decision'] === 'ACCEPT') {
+          const prior = s.integer(s.object(fact['request'])['expectedCampaignRevision']);
+          order('campaign_checkpoint', null, s.increment(prior), first);
         }
         break;
       }
       case 'campaign_admission_player_decision': {
         const revision = s.integer(s.object(fact['receipt'])['campaignRevision']);
         if (!revision || revision >= first) return s.fail();
+        order('campaign_checkpoint', null, revision, first);
+        order('campaign_admission_gm_decision', batch, 1, first);
         bind(s.text(command), 'playerWrite', batch);
         bind(String(revision), 'playerRevision', batch);
         bind('PLAYER_' + s.text(fields['decision']), 'decisionKind', batch, command);
@@ -1036,7 +1141,7 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
           bind(s.text(receipt['sourceUuid']), 'importSource', id);
           bind(s.text(fields['request_id']), 'importCommand', id);
           bind(s.text(receipt['receiptId']), 'importReceipt', id);
-          introduced('candidate', id);
+          order('gm_import_link_event', id, 0, first);
         }
         break;
       }
@@ -1044,7 +1149,7 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
         bind(s.text(fields['source_uuid']), 'importSource', candidate);
         bind(s.text(command), 'importCommand', candidate);
         bind(s.text(fields['receipt_id']), 'importReceipt', candidate);
-        introduced('candidate', candidate);
+        order('gm_import_link_event', candidate, 0, first);
         break;
       case 'gm_import_link': {
         const revision = s.integer(fields['revision']);
@@ -1054,7 +1159,7 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
         if (revision) position('gm_import_link_event', candidate, revision, fields['digest']);
         else {
           if (status !== 'WAITING') return s.fail();
-          introduced('candidate', candidate);
+          order('gm_import_link_event', candidate, 0, first);
         }
         bind(status, 'linkStatus', candidate, revision);
         if (status !== 'CLOSED' && status !== 'DECLINE')
@@ -1128,6 +1233,7 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
         bind(s.hash(fact['attemptEventSha256']), 'attempt', fields['operation_id']);
         if (fact['versionOrNull'] !== null) {
           checkpoint(fact['afterRevision']);
+          library(s.integer(s.object(fact['anchorOrNull'])['libraryRevision']));
           const ref = s.object(fact['versionOrNull']);
           position('npc_version', ref['npcUuid'], s.integer(ref['version']), ref['sha256']);
         }
@@ -1139,35 +1245,33 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
         break;
       case 'npc_version': {
         const revision = s.integer(fields['library_revision']);
-        if (revision >= first || revision < s.integer(fields['version'])) return s.fail();
+        if (revision < s.integer(fields['version'])) return s.fail();
         link('version', 'previousVersionSha256OrNull', 1, npc);
-        introduced('library', revision);
+        library(revision);
         introduced('NPC_SOURCE', fields['operation_id']);
         break;
       }
       case 'npc_library_checkpoint': {
         const block = npcLibraryBlockValue(fact);
-        if (block.libraryRevision >= first || block.libraryRevision !== fields['library_revision'])
-          return s.fail();
-        introduced('library', block.libraryRevision);
+        if (block.libraryRevision !== fields['library_revision']) return s.fail();
+        library(block.libraryRevision);
         for (const ref of [...block.versions, ...block.heads])
           bind(ref.sha256, 'chain', 'npc_version', ref.npcUuid, ref.version);
         break;
       }
       case 'campaign_enemy_current_version':
-        enemyHead();
+        enemyHead(template, fields['version_id']);
+        break;
+      case 'campaign_enemy_template':
+        order('campaign_enemy_version', template, 1, first);
         break;
       case 'campaign_enemy_version':
-        enemyHead();
-        if (s.integer(fields['version']) >= first) return s.fail();
-        bind(s.text(fields['version_id']), 'enemy', fields['template_id'], fields['version']);
+        enemyVersion(template, fields['version_id'], s.integer(fields['version']));
         break;
       case 'campaign_enemy_history': {
-        enemyHead();
         const version = s.integer(s.object(s.object(fact['after'])['identity'])['version']);
-        bind(s.text(fields['version_id']), 'enemy', fields['template_id'], version);
-        if (!version || version >= first || (version === 1) !== (fact['before'] === null))
-          return s.fail();
+        enemyVersion(template, fields['version_id'], version);
+        if ((version === 1) !== (fact['before'] === null)) return s.fail();
         if (version > 1) {
           const previous = s.object(fact['before']);
           if (previous['version'] !== version - 1) return s.fail();

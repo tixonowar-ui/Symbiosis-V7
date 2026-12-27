@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3';
+import { assertReplicaParticipation } from './campaign-replica-journal.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import {
   campaignConnectionGate,
   campaignConnectionStatusValue,
@@ -413,6 +415,8 @@ function append(
         }
         const next = fold(prior.state, payload, scope, prior.pin);
         s.guarded(db, guard, prior.state, 'APPLY');
+        // Observations and settlement must remain possible for an earlier lost reply.
+        if (payload.kind === 'RETRY_INTENT') assertReplicaParticipation(db, next.campaignId);
         // Quiet authenticated polls do not grow the journal; endpoint/status changes still do.
         if (
           payload.kind === 'OBSERVATION' &&
@@ -454,6 +458,7 @@ function append(
         if (s.changes(db) !== before + 2 || !s.same(history(db, scope).state, next))
           return s.fail('SOURCE_CHANGED');
         s.guarded(db, guard, next, 'APPLY');
+        if (payload.kind === 'RETRY_INTENT') assertNoReplicaFailure(db, next.campaignId);
         return next;
       })
       .immediate(),

@@ -22,6 +22,7 @@ import {
   type RedactedCampaignDraftRequest,
 } from './campaign-creation.js';
 import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
+import { commitCampaignLifecycleCommand } from './campaign-lifecycle.js';
 import {
   assertReplicaContent,
   buildReplicaContent,
@@ -167,6 +168,50 @@ function confirmedPair(root?: string) {
   return pair;
 }
 
+function changeCapacity(p: ReturnType<typeof paired>) {
+  const { db } = p.host;
+  const { scope, rules } = p.server;
+  const allow = () => undefined;
+  const steps = ['NET-016::CTA::001', 'CMP-007::CTA::003', 'CMP-008::CTA::005'] as const;
+  for (const actionKey of steps) {
+    const cursor = readCampaignCreationCursor(db, scope.gmLocalContextId);
+    commitGmRequestReviewNavigation(
+      db,
+      scope,
+      {
+        messageType: 'navigation.form-action',
+        protocolVersion: 2,
+        navigationRequestId: randomUUID(),
+        sourceFormId: cursor.formId,
+        actionKey,
+        expectedProjectionRevision: cursor.revisions.projectionRevision,
+      },
+      allow,
+      allow,
+    );
+  }
+  return commitCampaignLifecycleCommand(
+    db,
+    scope,
+    {
+      workflowCommandId: 'UI-CMD-CAMPAIGN-CAPACITY-SET',
+      campaignId: p.campaignId,
+      commandId: randomUUID(),
+      expectedCampaignRevision: 0,
+      newCapacity: 4,
+    },
+    {
+      receiptId: randomUUID(),
+      checkpointId: randomUUID(),
+      committedAt: '2026-12-27T02:00:00.000Z',
+    },
+    null,
+    allow,
+    rules,
+    allow,
+  ).receipt;
+}
+
 function inspectLocal(p: ReturnType<typeof paired>) {
   const { db } = p.local;
   return db
@@ -179,7 +224,7 @@ function inspectLocal(p: ReturnType<typeof paired>) {
 
 function expectPeerConflict(p: ReturnType<typeof paired>) {
   const rows = p.local.db.prepare<[], { first_version: number; body_json: string }>(
-    "SELECT first_version,body_json FROM replica_content_part WHERE side='peer' AND first_version>1 ORDER BY part_hash",
+    "SELECT * FROM replica_content_part WHERE side='peer' AND first_version>1 ORDER BY part_hash",
   );
   const surviving = rows.all();
   expect(surviving).toHaveLength(2);
@@ -381,29 +426,32 @@ describe('campaign-scoped replica evidence', () => {
   it.each([
     ['campaign_lobby_event', 'campaign_lobby_head'],
     ['gm_request_queue_event', 'gm_request_queue_view'],
+    ['campaign_lobby_event', 'gm_request_queue_view'],
+    ['campaign_lifecycle_event', 'gm_request_queue_view'],
   ] as const)('compares a surviving %s to a genuine %s from a fork', (event, head) => {
     const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-orphan-head-'));
     directories.push(temp);
     const p = confirmedPair(temp.path);
     const restore = snapshot(p.host);
-    const other = p.time();
+    const commit = () => (event === 'campaign_lifecycle_event' ? changeCapacity(p) : p.time());
+    const other = commit();
     const replacement = p
       .source()
       .versions[1]!.parts.find((part) => s.parseCanonicalObject(part)['family'] === head)!;
     restore();
     p.reopen();
-    expect(p.time().commandId).not.toBe(other.commandId);
+    expect(commit().commandId).not.toBe(other.commandId);
     p.exchange('STORE');
     p.exchange('CONFIRMED');
     const { db } = p.local;
     db.exec('DELETE FROM replica_retained_version WHERE version_index=2');
-    // Keep only the materialized row and the event it references. No later
-    // predecessor, mirror or manifest can explain a conflict in this pair.
+    // Keep only the cursor and the event. When these belong to different
+    // ledgers the intermediate queue event is lost as well.
     db.prepare(
       `DELETE FROM replica_content_part WHERE first_version=2 AND
        NOT (json_extract(body_json,'$.family')=? OR
          (json_extract(body_json,'$.family')=? AND
-          json_extract(body_json,'$.fields.kind') IN ('TIME','LOBBY_SOURCE')))`,
+          json_extract(body_json,'$.fields.kind') IN ('TIME','LOBBY_SOURCE','CAPACITY')))`,
     ).run(head, event);
     const rows = db.prepare('SELECT * FROM replica_content_part WHERE first_version=2');
     expect(rows.all()).toHaveLength(2);
@@ -415,12 +463,7 @@ describe('campaign-scoped replica evidence', () => {
         )
         .run(s.sha(replacement), replacement, head).changes,
     ).toBe(1);
-    const conflict = rows.all();
-    expect(inspectLocal(p).status).toBe('DIVERGENT');
-    expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'peer' } } });
-    expect(rows.all()).toEqual(conflict);
-    p.reopen();
-    expect(p.time).toThrow();
+    expectPeerConflict(p);
   });
 
   it.each([

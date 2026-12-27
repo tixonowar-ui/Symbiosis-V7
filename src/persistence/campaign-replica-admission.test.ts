@@ -1,6 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
+import { admissionReviewStateValue } from '@shared/campaign-admission-review.js';
 import { createAdmissionStoreFixture } from '../../tests/fixtures/admission-store.js';
+import { paired } from '../../tests/fixtures/replica-sites.js';
+import {
+  commitAdmissionReviewEdit,
+  commitAdmissionReviewOpen,
+  type AdmissionReviewRules,
+} from './campaign-admission-review.js';
+import { commitAdmissionGmDecision } from './campaign-admission-decision.js';
+import { inspectRetainedReplica } from './campaign-replica-history.js';
+import { readReplicaJournal } from './campaign-replica-journal.js';
 import { replicaProgress } from './campaign-replica-version.js';
 import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
 import { gmRequestReviewRefreshEventId, readLocalGmProfile } from './campaign-creation.js';
@@ -12,7 +22,13 @@ import {
   type ReplicaEntry,
 } from './campaign-replica-content.js';
 import { createGmImportStore } from './gm-character-import.js';
-import { commitHostedNetworkCommand, type HostedNetworkInput } from './network-device-request.js';
+import {
+  commitGmDeviceRequestDecision,
+  commitGmRequestReviewDraft,
+  commitGmRequestReviewNavigation,
+  commitHostedNetworkCommand,
+  type HostedNetworkInput,
+} from './network-device-request.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 import { loadCampaignCheckpoint } from './store.js';
 
@@ -42,6 +58,274 @@ function candidates() {
 function setup() {
   return createAdmissionStoreFixture(randomUUID(), 'baseline', candidates());
 }
+
+// Exercise the real network, review and checkpoint writers. As in the
+// admission store fixture, candidate mechanics are outside this test.
+function reviewPair() {
+  const allow = () => undefined;
+  const pair = paired(undefined, false);
+  const { decide } = pair.propose();
+  pair.exchange('OFFER');
+  decide('ACCEPT');
+  pair.exchange('STORE');
+  pair.exchange('CONFIRMED');
+  const { db } = pair.host;
+  const { principal, scope, technicalSessionId } = pair.server;
+  const { campaignId, gmLocalContextId } = scope;
+  const requestId = randomUUID();
+  const commandId = randomUUID();
+  const body = {
+    schemaVersion: 2 as const,
+    requestId,
+    technicalSessionId,
+    localControllerSeatId: randomUUID(),
+    connectionRevision: 0,
+    campaignProof: pair.sitesAndSession.receipt.session.campaignProof,
+    candidates: candidates(),
+  };
+  commitHostedNetworkCommand(
+    db,
+    principal,
+    {
+      operation: 'SUBMIT',
+      commandId,
+      receiptId: randomUUID(),
+      requestId,
+      technicalSessionId,
+      expectedConnectionRevision: 0,
+      batch: { ...body, batchSha256: s.sha(s.canonical(body)) },
+      semanticBodyJson: s.canonical({ requestId, commandId, candidates: body.candidates }),
+    },
+    allow,
+    allow,
+  );
+  const queue = commitGmRequestReviewNavigation(
+    db,
+    scope,
+    {
+      messageType: 'navigation.form-action',
+      protocolVersion: 2,
+      navigationRequestId: randomUUID(),
+      sourceFormId: 'CMP-006',
+      actionKey: 'CMP-006::CTA::002',
+      expectedProjectionRevision: 0,
+    },
+    allow,
+    allow,
+  ).current;
+  const selected = commitGmRequestReviewDraft(
+    db,
+    scope,
+    {
+      messageType: 'network.gm-request-draft.replace',
+      protocolVersion: 3,
+      draftUpdateId: randomUUID(),
+      scope: { gmLocalContextId, campaignId, sourceFormId: 'NET-017' },
+      expectedRevisions: s.vectorOf(queue),
+      expectedRequestQueueRevision: queue.requestQueueRevision,
+      values: { selectedRequestIdOrNull: requestId, decisionReason: '' },
+    },
+    allow,
+    allow,
+  ).current;
+  const timestamp = '2026-12-27T02:00:00.000Z';
+  const gm = {
+    messageType: 'command.request',
+    protocolVersion: 1,
+    commandKind: 'workflow-command',
+    role: 'gm',
+  } as const;
+  const preliminary = commitGmDeviceRequestDecision(
+    db,
+    scope,
+    {
+      request: {
+        ...gm,
+        commandId: randomUUID(),
+        workflowCommandId: 'UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW',
+        expectedRevisions: s.vectorOf(selected),
+        payload: { campaignId, requestId, requestRevision: 0 },
+      },
+      receiptId: randomUUID(),
+      timestamp,
+    },
+    allow,
+    allow,
+  );
+  const admissionBatchId = randomUUID();
+  const initial = admissionReviewStateValue({
+    schemaVersion: 1,
+    admissionBatchId,
+    requestId,
+    reviewRevision: 0,
+    groupDraftIds: [],
+    copies: body.candidates.map(({ descriptor }) => ({
+      reviewCopyId: randomUUID(),
+      sourceUuid: descriptor.sourceUuid,
+      sourceSnapshotId: descriptor.sourceSnapshotId,
+      snapshotChecksum: descriptor.sourceChecksum,
+      reviewItemIdentities: [],
+      weaponDecisions: [],
+      inputs: {
+        statAdjustments: { S: 0, D: 0, M: 0, Z: 0, I: 0, W: 0, C: 0 },
+        startingSkills: { entries: [] },
+        massReview: { massKg: 75, decision: 'PENDING_MASTER_APPROVAL' },
+        inventoryReview: { status: 'PENDING', entries: [], unresolvedSourceEntryIds: [] },
+        moneyReview: { status: 'PENDING', amountOrNull: null },
+        weaponDecisionRefs: [],
+        groupAssignmentOrNull: null,
+        locationAssignmentOrNull: null,
+      },
+    })),
+  });
+  const review: AdmissionReviewRules = {
+    verifyInitial: (_request, state) => {
+      expect(state).toEqual(initial);
+    },
+    reduce: (_request, before, mutation) => {
+      if (mutation.kind !== 'ALLOCATE_GROUP') throw new Error('Unexpected review edit');
+      return admissionReviewStateValue({
+        ...before,
+        reviewRevision: before.reviewRevision + 1,
+        groupDraftIds: [...before.groupDraftIds, mutation.groupDraftId],
+      });
+    },
+  };
+  // The host must replay these same edits when sealing and delivering the prefix.
+  const rules = Object.assign(pair.server.rules, review);
+  commitAdmissionReviewOpen(
+    db,
+    scope,
+    {
+      request: {
+        ...gm,
+        commandId: randomUUID(),
+        workflowCommandId: 'UI-CMD-ADMISSION-REVIEW-OPEN',
+        expectedRevisions: s.vectorOf(preliminary.current),
+        payload: { campaignId, requestId, requestRevision: 1 },
+      },
+      receiptId: randomUUID(),
+      timestamp,
+    },
+    allow,
+    rules,
+    () => initial,
+    allow,
+  );
+  for (const expectedReviewRevision of [0, 1]) {
+    commitAdmissionReviewEdit(
+      db,
+      scope,
+      {
+        request: {
+          commandId: randomUUID(),
+          admissionBatchId,
+          expectedReviewRevision,
+          intent: { kind: 'ALLOCATE_GROUP' },
+        },
+        receiptId: randomUUID(),
+        timestamp,
+      },
+      allow,
+      rules,
+      () => ({ kind: 'ALLOCATE_GROUP', groupDraftId: randomUUID() }),
+      allow,
+    );
+  }
+  commitAdmissionGmDecision(
+    db,
+    scope,
+    {
+      request: {
+        commandId: randomUUID(),
+        campaignId,
+        admissionBatchId,
+        reviewRevision: 2,
+        expectedCampaignRevision: 0,
+        decision: 'REJECT',
+        previewChecksumOrNull: null,
+        reasonOrNull: 'Decline the reviewed request',
+      },
+      receiptId: randomUUID(),
+      timestamp,
+    },
+    allow,
+    rules,
+    randomUUID,
+    allow,
+  );
+  pair.exchange('STORE');
+  pair.exchange('CONFIRMED');
+  return pair;
+}
+
+it('retains the order of two review edits even after losing every post-birth header', () => {
+  const pair = reviewPair();
+  const { db } = pair.local;
+  const inspect = () =>
+    db
+      .transaction(() => {
+        const [assignment] = readReplicaJournal(db).assignments.values();
+        return inspectRetainedReplica(db, assignment!, pair.client.acceptBaseline);
+      })
+      .deferred();
+  const rows = db.prepare<[], { first_version: number; body_json: string }>(
+    `SELECT first_version,body_json FROM replica_content_part
+     WHERE side='peer' AND first_version>1 ORDER BY first_version,part_hash`,
+  );
+  db.exec('DELETE FROM replica_retained_version WHERE version_index>1');
+  // The terminal flag repeats the final review index in a later version.
+  // The earlier nonterminal head, the terminal head and both edits agree.
+  expect(inspect()).toEqual({ status: 'UNVERIFIED' });
+  const parts = rows.all().map(({ first_version, body_json }) => ({
+    first: first_version,
+    body: s.parseCanonicalObject(body_json),
+  }));
+  const batch = parts.find((p) => p.body['family'] === 'campaign_admission_batch')!;
+  const edits = parts.filter((p) => p.body['family'] === 'campaign_admission_event');
+  expect(edits.map((p) => s.object(p.body['fields'])['event_index'])).toEqual([1, 2]);
+  const one = edits[0]!;
+  const two = edits[1]!;
+  const terminal = parts.find(
+    (p) =>
+      p.body['family'] === 'campaign_admission_head' &&
+      s.object(p.body['fields'])['terminal_command_id'] !== null,
+  )!;
+  expect(one.first).toBe(batch.first + 1);
+  expect(two.first).toBe(one.first + 1);
+  expect(terminal.first).toBe(two.first + 1);
+  for (const [earlier, later] of [
+    [batch, two],
+    [one, two],
+    [two, terminal],
+  ] as const) {
+    // OPEN must also leave room for a missing edit 1.
+    const moved = { ...earlier, first: earlier.first + 1 };
+    for (const [left, right] of [
+      [moved, later],
+      [later, moved],
+    ] as const) {
+      const check = partialReplicaEvidence(pair.campaignId);
+      check(left.body, left.first);
+      expect(() => check(right.body, right.first)).toThrow('SOURCE_CHANGED');
+    }
+  }
+  db.exec(`
+    DELETE FROM replica_content_part WHERE first_version>1
+      AND json_extract(body_json,'$.family')<>'campaign_admission_event';
+  `);
+  expect(rows.all()).toHaveLength(2);
+  expect(inspect()).toEqual({ status: 'UNVERIFIED' });
+  expect(
+    db
+      .prepare('UPDATE replica_content_part SET first_version=? WHERE first_version=?')
+      .run(two.first, one.first).changes,
+  ).toBe(1);
+  const damaged = rows.all();
+  expect(inspect().status).toBe('DIVERGENT');
+  expect(pair.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'peer' } } });
+  expect(rows.all()).toEqual(damaged);
+});
 
 function capture({ db, scope: { campaignId } }: ReturnType<typeof setup>) {
   return db
@@ -114,6 +398,30 @@ function refreshFor(content: ReplicaContent, id: string) {
   return event;
 }
 
+function checkRequestOrder(snapshot: ReturnType<typeof capture>, submitId: string, id: string) {
+  const { content, first } = snapshot;
+  const submitted = content.entries.find(
+    (e) => e.family === 'hosted_network_command' && e.fields['command_id'] === submitId,
+  )!;
+  const next = content.entries.find(
+    (e) =>
+      (e.family === 'hosted_network_command' || e.family === 'hosted_device_request_decision') &&
+      e.fields['command_id'] === id,
+  )!;
+  const later = first.get(next.family + '/' + next.sourceHash)!;
+  expect(first.get(submitted.family + '/' + submitted.sourceHash)).toBeLessThan(later);
+  for (const [left, right] of [
+    [submitted, next],
+    [next, submitted],
+  ] as const) {
+    const check = partialReplicaEvidence(content.campaignId);
+    const test = ({ family, sourceHash, fields, fact }: ReplicaEntry) =>
+      check({ family, sourceHash, fields, fact }, later);
+    test(left);
+    expect(() => test(right)).toThrow('SOURCE_CHANGED');
+  }
+}
+
 function replaceRefresh(
   content: ReplicaContent,
   id: string,
@@ -184,6 +492,7 @@ it('keeps SUBMIT and the preliminary GM decision separate from OPEN and the loca
     );
     expect(canonical).toContain(site.preliminary.command.receipt.receiptId);
     const gm = site.preliminary.command.receipt;
+    checkRequestOrder(snapshot, site.submitted.receipt.commandId, gm.commandId);
     const swappedReceipt = { commandId: gm.commandId, receiptId: site.submitted.receipt.receiptId };
     const changed = replaceRefresh(content, gm.commandId, swappedReceipt);
     expect(() => check(changed)).toThrow();
@@ -276,6 +585,7 @@ it('matches SUBMIT and CANCEL after the GM opens the queue and excludes OPEN as 
     });
     const snapshot = capture(site);
     const { content, check } = snapshot;
+    checkRequestOrder(snapshot, submit.commandId, cancel.commandId);
     for (const [command, other] of [
       [submit, cancel],
       [cancel, submit],
@@ -374,6 +684,39 @@ it('binds a MASTER_IMPORT candidate to its exact COMMIT result without transferr
     ).toThrow();
     expect(() => check(prior.content)).toThrow();
     prior.check(prior.content);
+    // OPEN and BEGIN shared the COMMIT boundary. A later RETURN cannot.
+    const revision = s.integer(commit.fields['revision']);
+    const returned = imports.returnToPanel(randomUUID(), receipt.importId, revision)!;
+    const next = imports.beginImport(randomUUID(), returned.revision)!;
+    const otherText = s.canonical({ private: 'another document' });
+    const other = { sourceUuid: randomUUID(), documentChecksum: s.sha(otherText) };
+    imports.commit(
+      {
+        ...request,
+        ...other,
+        origin: next.origin!,
+        commandId: randomUUID(),
+        documentText: otherText,
+      },
+      () => other,
+      next.revision,
+    );
+    const current = capture(site);
+    const navigation = current.content.entries.find(
+      (e) => e.family === 'gm_import_event' && e.fields['revision'] === returned.revision,
+    )!;
+    const at = current.first.get(commit.family + '/' + commit.sourceHash)!;
+    expect(current.first.get(navigation.family + '/' + navigation.sourceHash)).toBeGreaterThan(at);
+    for (const [left, right] of [
+      [commit, navigation],
+      [navigation, commit],
+    ] as const) {
+      const checkPart = partialReplicaEvidence(scope.campaignId);
+      const add = ({ family, sourceHash, fields, fact }: ReplicaEntry) =>
+        checkPart({ family, sourceHash, fields, fact }, at);
+      add(left);
+      expect(() => add(right)).toThrow('SOURCE_CHANGED');
+    }
   } finally {
     db.close();
   }
