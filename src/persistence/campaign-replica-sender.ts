@@ -156,6 +156,7 @@ export function assignReplica(
       const { assignmentId, commandId, target, binding } = old.offer.body;
       if (!s.same(cmd, { assignmentId, commandId, binding, target }))
         return s.fail('INVALID_INPUT');
+      assertNoReplicaFailure(db, campaignId);
       return { result: old.offer };
     }
     verifyReplicaReport(report, parties.peer, challengeId, binding);
@@ -375,8 +376,10 @@ export function answerReplicaReport(
       // Neither compatibility nor an independently restored receipt grants
       // permission to recreate an obligation, decision or withdrawn assignment.
       if (ahead || (!pending && !confirmed) || !s.same(a.decision, decision)) return unavailable;
-      assertNoReplicaFailure(db, c.scope.campaignId);
     }
+    // Source callbacks can fence the campaign without changing SQLite. Replaying
+    // OFFER or STORE writes no event, so the journal cannot recheck it for us.
+    assertNoReplicaFailure(db, binding.pair.campaignId);
     if (!pending && !confirmed) {
       if (!s.same(binding, offer.body.binding) || !s.same(source.target, offer.body.target))
         return withdraw(db, a);

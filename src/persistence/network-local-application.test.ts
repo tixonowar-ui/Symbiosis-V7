@@ -159,7 +159,7 @@ function update(
   };
   return commitLocalNetworkMutation(db, input, allow);
 }
-function connected(p: ReturnType<typeof setup>) {
+function openIntent(p: ReturnType<typeof setup>) {
   const planned = randomUUID(),
     campaignId = randomUUID();
   let state = readLocalNetworkApplication(p.db, p.scope);
@@ -172,35 +172,47 @@ function connected(p: ReturnType<typeof setup>) {
   state = update(p.db, state, { kind: 'ADDRESS', addressOrQrPayload: '127.0.0.1:30111' }).current;
   const commandId = randomUUID(),
     body = canonical({ operation: 'CONNECTION_OPEN', attemptId: planned, commandId });
-  state = update(p.db, state, {
-    kind: 'INTENT',
-    intent: {
-      operation: 'OPEN',
-      clientRequestJson: canonical({ contextId: 'fixture-context', sourceFormId: 'NET-002' }),
-      commandId,
-      attemptId: planned,
-      canonicalOrigin: 'http://127.0.0.1:30111',
-      campaignId,
-      semanticBodyJson: body,
-    },
-  }).current;
-  state = update(p.db, state, {
+  const intent = {
+    operation: 'OPEN',
+    clientRequestJson: canonical({ contextId: 'fixture-context', sourceFormId: 'NET-002' }),
+    commandId,
+    attemptId: planned,
+    canonicalOrigin: 'http://127.0.0.1:30111',
+    campaignId,
+    semanticBodyJson: body,
+  } as const;
+  return { state, intent };
+}
+function acknowledgeOpen(
+  db: Database.Database,
+  state: LocalNetworkApplication,
+  intent: Extract<LocalNetworkIntent, { operation: 'OPEN' }>,
+) {
+  return update(db, state, {
     kind: 'ACKNOWLEDGE',
     acknowledgement: {
       operation: 'OPEN',
-      commandId,
-      semanticBodySha256: sha(body),
+      commandId: intent.commandId,
+      semanticBodySha256: sha(intent.semanticBodyJson),
       session: {
         technicalSessionId: randomUUID(),
-        attemptId: planned,
-        campaignProof: { campaignId, revisions: zero, checkpointSha256: 'a'.repeat(64) },
+        attemptId: intent.attemptId,
+        campaignProof: {
+          campaignId: intent.campaignId,
+          revisions: zero,
+          checkpointSha256: 'a'.repeat(64),
+        },
         connectionRevision: 0,
         receiptId: randomUUID(),
       },
       verifiedReceipt: { kind: 'verified-open-fixture' },
     },
-  }).current;
-  return state;
+  });
+}
+function connected(p: ReturnType<typeof setup>) {
+  const { state, intent } = openIntent(p);
+  const saved = update(p.db, state, { kind: 'INTENT', intent });
+  return acknowledgeOpen(p.db, saved.current, intent).current;
 }
 function prepared(p: ReturnType<typeof setup>) {
   let state = connected(p);
@@ -924,8 +936,30 @@ describe('owner request review enrichment and delivery', () => {
 });
 
 describe('holder request intents', () => {
-  function requestIntent(operation: 'SUBMIT' | 'CANCEL') {
+  function intentInput(
+    state: LocalNetworkApplication,
+    intent: LocalNetworkIntent,
+  ): LocalNetworkMutationInput {
+    return {
+      ownerDeviceId: state.ownerDeviceId,
+      networkScopeId: state.networkScopeId,
+      expectedRevisions: vector(state),
+      expectedDraftRevision: state.draftRevision,
+      eventId: intent.commandId,
+      receiptId: randomUUID(),
+      clientRequestJsonOrNull: intent.clientRequestJson,
+      mutation: { kind: 'INTENT', intent },
+    };
+  }
+
+  function requestIntent(operation: LocalNetworkIntent['operation']) {
     const p = setup();
+    if (operation === 'OPEN') {
+      const { state, intent } = openIntent(p);
+      expect(state.sessionOrNull).toBeNull();
+      const input = intentInput(state, intent);
+      return { ...p, state, input, intent, campaignId: intent.campaignId };
+    }
     const origin = operation === 'SUBMIT' ? prepared(p) : submittedForReview(p);
     const { batch } = origin;
     const state =
@@ -950,19 +984,11 @@ describe('holder request intents', () => {
             reason: state.cancelReason,
             semanticBodyJson: canonical({ commandId, reason: state.cancelReason }),
           };
-    const input: LocalNetworkMutationInput = {
-      ...p.scope,
-      expectedRevisions: vector(state),
-      expectedDraftRevision: state.draftRevision,
-      eventId: commandId,
-      receiptId: randomUUID(),
-      clientRequestJsonOrNull: clientRequestJson,
-      mutation: { kind: 'INTENT', intent },
-    };
+    const input = intentInput(state, intent);
     return { ...p, state, input, intent, campaignId: batch.campaignProof.campaignId };
   }
 
-  describe.each(['SUBMIT', 'CANCEL'] as const)('%s', (operation) => {
+  describe.each(['OPEN', 'SUBMIT', 'CANCEL'] as const)('%s', (operation) => {
     it.each(['before the command', 'in the first guard', 'in the final guard'] as const)(
       'leaves revisions, journal and outbox unchanged when fenced %s',
       (timing) => {
@@ -988,6 +1014,94 @@ describe('holder request intents', () => {
         expect(readLocalNetworkOutbox(db, scope, input.eventId)).toBeNull();
       },
     );
+  });
+
+  it('replays and acknowledges an existing OPEN after its campaign is fenced', () => {
+    const p = setup();
+    const { db, scope } = p;
+    const { state, intent } = openIntent(p);
+    const input = intentInput(state, intent);
+    fenceReplicaFailure(db, randomUUID());
+    const saved = commitLocalNetworkMutation(db, input, allow);
+    fenceReplicaFailure(db, intent.campaignId);
+    const before = db.serialize();
+    expect(commitLocalNetworkMutation(db, input, allow)).toEqual(saved);
+    expect(readLocalNetworkOutbox(db, scope, intent.commandId)?.intent).toEqual(intent);
+    expect(db.serialize().equals(before)).toBe(true);
+    const ack = acknowledgeOpen(db, saved.current, intent);
+    expect(ack.current.pendingCommandIdOrNull).toBeNull();
+    expect(ack.current.sessionOrNull?.campaignProof.campaignId).toBe(intent.campaignId);
+    expect(readLocalNetworkAcknowledgementEvent(db, scope, intent.commandId)).toEqual(ack);
+  });
+
+  it('keeps diagnostics available but refuses a fresh NET-011 OPEN for the fenced campaign', () => {
+    const p = setup();
+    const { state, intent } = openIntent(p);
+    fenceReplicaFailure(p.db, intent.campaignId);
+    const failed = update(p.db, state, {
+      kind: 'DIAGNOSTIC',
+      code: 'PEER_UNAVAILABLE',
+      attemptIdOrNull: intent.attemptId,
+    });
+    const commandId = randomUUID();
+    const attemptId = randomUUID();
+    const retry = update(p.db, failed.current, {
+      kind: 'NAVIGATE',
+      targetFormId: 'NET-011',
+      plannedAttemptIdOrNull: attemptId,
+      singleCandidateOrNull: null,
+    });
+    const input = intentInput(retry.current, {
+      ...intent,
+      commandId,
+      attemptId,
+      clientRequestJson: canonical({ contextId: 'fixture-context', sourceFormId: 'NET-011' }),
+      semanticBodyJson: canonical({ operation: 'CONNECTION_OPEN', attemptId, commandId }),
+    });
+    const before = p.db.serialize();
+    const guard = vi.fn(allow);
+    expect(() => commitLocalNetworkMutation(p.db, input, guard)).toThrow('UNAVAILABLE');
+    expect(guard).toHaveBeenCalledOnce();
+    expect(p.db.serialize().equals(before)).toBe(true);
+    expect(readLocalNetworkOutbox(p.db, p.scope, commandId)).toBeNull();
+  });
+
+  it.each([1, 2])('rolls back a new lane binding when fenced in guard %i', (index) => {
+    const p = setup();
+    const { db, scope } = p;
+    const { batch, current } = submittedForReview(p);
+    const commandId = randomUUID();
+    const before = db.serialize();
+    let calls = 0;
+    expect(() =>
+      prepareLocalRequestLaneBinding(db, scope, batch.requestId, commandId, () => {
+        if (++calls === index) fenceReplicaFailure(db, batch.campaignProof.campaignId);
+      }),
+    ).toThrow('UNAVAILABLE');
+    expect(calls).toBe(index);
+    expect(db.serialize().equals(before)).toBe(true);
+    expect(readLocalNetworkApplication(db, scope)).toEqual(current);
+    expect(readLocalNetworkApplicationEvent(db, scope, commandId)).toBeNull();
+    expect(readLocalRequestLaneBinding(db, scope, batch.requestId)).toBeNull();
+  });
+
+  it('replays and acknowledges an existing lane binding after its campaign is fenced', () => {
+    const p = setup();
+    const { db, scope } = p;
+    const { batch } = submittedForReview(p);
+    const commandId = randomUUID();
+    fenceReplicaFailure(db, randomUUID());
+    const prepare = () =>
+      prepareLocalRequestLaneBinding(db, scope, batch.requestId, commandId, allow);
+    const saved = prepare();
+    const receipt = bindingReceipt(p, saved);
+    fenceReplicaFailure(db, batch.campaignProof.campaignId);
+    const before = db.serialize();
+    expect(prepare()).toEqual(saved);
+    expect(db.serialize().equals(before)).toBe(true);
+    const ack = acknowledgeLocalRequestLaneBinding(db, scope, commandId, receipt, allow);
+    expect(ack.outbox).toEqual({ ...saved, receiptOrNull: receipt });
+    expect(readLocalRequestLaneBinding(db, scope, batch.requestId)).toEqual(ack.outbox);
   });
 
   it('replays and acknowledges an existing CANCEL after its campaign is fenced', () => {

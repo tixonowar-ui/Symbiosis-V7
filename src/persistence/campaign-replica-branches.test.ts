@@ -371,6 +371,40 @@ describe('authenticated overlap is independent of the delivery cursor', () => {
     expect(p.prior()).toEqual(original);
   });
 
+  it.each(['assignment', 'OFFER', 'STORE'] as const)(
+    'blocks %s replay when a callback fences the campaign without changing SQLite',
+    (route) => {
+      const p = setup();
+      const { cmd, decide } = p.propose();
+      if (route === 'STORE') {
+        p.exchange('OFFER');
+        decide('ACCEPT');
+      }
+      // Drop the reply before it reaches the recipient.
+      if (route !== 'assignment') expect(p.answer().kind).toBe(route);
+      const { challengeId, report } = p.poll();
+      expect(report.body.receipt).toBeNull();
+      if (route === 'STORE') expect(report.body.decision?.body.kind).toBe('ACCEPT');
+      const db = p.host.db;
+      const original = db.serialize();
+      const fence = () => {
+        fenceReplicaFailure(db, p.campaignId);
+      };
+      const acceptBaseline = (version: string) => {
+        fence();
+        return p.server.acceptBaseline(version);
+      };
+      expect(() =>
+        route === 'assignment'
+          ? assignReplica(db, p.server, cmd, challengeId, report, fence)
+          : answerReplicaReport(db, { ...p.server, acceptBaseline }, challengeId, report),
+      ).toThrow('UNAVAILABLE');
+      expect(db.serialize().equals(original)).toBe(true);
+      p.reopen();
+      expect(() => assertNoReplicaFailure(p.host.db, p.campaignId)).toThrow('UNAVAILABLE');
+    },
+  );
+
   it.each(['host', 'peer'] as const)(
     'rolls back a new %s decision if its callback fences the campaign',
     (side) => {

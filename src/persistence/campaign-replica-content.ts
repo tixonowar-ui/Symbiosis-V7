@@ -38,6 +38,7 @@ import {
   checkedAttachment,
   type Fields,
 } from './campaign-replica-facts.js';
+import type { replicaProgress, ReplicaOrigin } from './campaign-replica-version.js';
 import { captureReplicaParts } from './campaign-replica-parts.js';
 import { npcLibraryBlockValue } from './npc-library-records.js';
 
@@ -592,7 +593,15 @@ function refreshIdentity(event: CheckedFact, scope: GmRequestReviewScope) {
 
 // Each surviving link constrains a specific slot even if the linked row
 // arrives later or never arrives. Never compare two versions of a cursor.
-export function partialReplicaEvidence(campaignId: string): (body: Fields, first: number) => void {
+export function partialReplicaEvidence(
+  campaignId: string,
+  surviving?: {
+    headers: readonly ReturnType<typeof replicaProgress>[];
+    through: number;
+    host: ReplicaOrigin['host'];
+    authorityRevisions: readonly number[];
+  },
+): (body: Fields, first: number) => void {
   const known = new Map<string, string>();
   const chains = new Map<string, { index: number; offset: number; last: boolean }[]>();
   const phaseLinks = new Map<number, PhaseLink>();
@@ -634,6 +643,47 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
     chain.splice(low, 0, { index, offset, last });
     chains.set(key, chain);
   }
+  // A checkpoint version can advance either counter by zero or one.
+  // Both the counter and the number of skipped increments are monotone.
+  function observe(axis: 'state' | 'lobby', version: number, revision: number) {
+    if (revision < 0 || revision >= version) return s.fail('SOURCE_CHANGED');
+    order('progress', axis, version, revision);
+    order('skipped', axis, version, version - revision);
+  }
+  let through = surviving?.through ?? 0;
+  let terminal: number | undefined;
+  function observeVersion(version: number, archived: boolean) {
+    through = Math.max(through, version);
+    if (archived) {
+      if (terminal !== undefined && terminal !== version) return s.fail('SOURCE_CHANGED');
+      terminal = version;
+    }
+    if (terminal !== undefined && terminal < through) return s.fail('SOURCE_CHANGED');
+  }
+  if (surviving) {
+    bind(surviving.host.ownerDeviceId, 'gmOwner');
+    for (const rev of surviving.authorityRevisions) bind(String(rev), 'authorityRevision');
+    for (const header of surviving.headers) {
+      const { versionIndex, authority, state, lobby } = header;
+      observeVersion(versionIndex, header.archived);
+      observe('state', versionIndex, state);
+      observe('lobby', versionIndex, lobby);
+      // The event links cover the entire checkpoint. START and Finish also
+      // name the narrower snapshot digest carried in the same signed record.
+      bind(header.rootHash, 'checkpoint', state);
+      bind(header.checkpointHash, 'snapshot', state);
+      bind(digest(header.checkpointId), 'checkpointId', state);
+      bind(s.text(authority['masterProfileId']), 'gmProfile');
+      bind(String(s.integer(authority['masterAuthorityRevision'])), 'authorityRevision');
+      const ownerDeviceId = s.text(authority['ownerDeviceId']);
+      const gmLocalContextId = s.text(authority['gmLocalContextId']);
+      bind(ownerDeviceId, 'gmOwner');
+      bind(gmLocalContextId, 'gmContext');
+      if (authority['installationFingerprint'] !== surviving.host.keyFingerprintSha256)
+        return s.fail();
+      phaseLinks.set(versionIndex, { scope: { campaignId, ownerDeviceId, gmLocalContextId } });
+    }
+  }
   return (body, first) => {
     const { fields, fact } = readReplicaPart(body, campaignId);
     const family = s.text(body['family']);
@@ -647,6 +697,7 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
     const npc = fields['npc_uuid'];
     const template = fields['template_id'];
     if (!s.integer(first) || birthFamilies.has(family) !== (first === 1)) return s.fail();
+    observeVersion(first, family === 'campaign_finish');
     if (immutableEvidenceFamily(family)) {
       for (const key of immutableKeys.get(family) ?? s.fail()) {
         const values = key.split(' ').map((name) => fields[name]);
@@ -667,7 +718,10 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
     if (family === 'campaign_draft_update' && fact['changed'] === true)
       bind(source, 'draftRevision', s.integer(fact['appliedDraftRevision']));
     if (Object.hasOwn(fields, 'context_id')) bind(s.text(fields['context_id']), 'gmContext');
-    if (family === 'campaign_private_owner') bind(s.text(fact['ownerDeviceId']), 'gmOwner');
+    if (family === 'campaign_private_owner') {
+      bind(s.text(fact['ownerDeviceId']), 'gmOwner');
+      bind(s.text(fields['profile_id']), 'gmProfile');
+    }
     if (Object.hasOwn(fields, 'host_owner_device_id'))
       bind(s.text(fields['host_owner_device_id']), 'gmOwner');
 
@@ -834,6 +888,8 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
       const index = s.integer(revision);
       // The CREATED root has revision zero. A version adds at most one write.
       if (!index || index >= first) return s.fail();
+      observe('state', first - 1, index - 1);
+      observe('state', first, index);
       bind(source, 'write', index);
       bind(source, 'writeVersion', first);
       order('campaign_checkpoint', null, index, first);
@@ -842,6 +898,21 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
         bind(s.hash(fact['afterCheckpointSha256']), 'checkpoint', index);
       }
       if (family === 'npc_operation') bind(s.hash(fact['afterDigest']), 'checkpoint', index);
+      if (family === 'campaign_lobby_event') {
+        const receipt = s.object(fact['receipt']);
+        bind(s.hash(receipt['checkpointSha256']), 'snapshot', index);
+        bind(digest(s.text(s.object(receipt['scene'])['checkpointId'])), 'checkpointId', index);
+      } else if (family === 'campaign_lifecycle_event' || family === 'campaign_finish') {
+        const receipt = s.object(fact['receipt']);
+        const request = s.object(fact['request']);
+        if (
+          receipt['checkpointId'] !== fields['checkpoint_id'] ||
+          (Object.hasOwn(request, 'expectedCampaignRevision') &&
+            request['expectedCampaignRevision'] !== index - 1)
+        )
+          return s.fail();
+        bind(digest(s.text(receipt['checkpointId'])), 'checkpointId', index);
+      } else bind(digest(null), 'checkpointId', index);
     }
     switch (family) {
       case 'campaign_creation_command': {
@@ -1010,9 +1081,19 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
         break;
       }
       case 'campaign_lobby_head':
+        observe('lobby', first, s.integer(fields['event_index']));
+        observe('lobby', first - 1, s.integer(fields['event_index']) - 1);
         phase('LOBBY_SOURCE', 'campaign_lobby_event');
         break;
-      case 'campaign_lobby_event':
+      case 'campaign_lobby_event': {
+        const authority = s.object(fact['authority']);
+        if (authority['kind'] === 'GM') {
+          bind(s.text(authority['ownerDeviceId']), 'gmOwner');
+          bind(s.text(authority['gmLocalContextId']), 'gmContext');
+        }
+        observe('lobby', first, s.integer(fields['event_index']));
+        observe('lobby', first - 1, s.integer(fields['event_index']) - 1);
+        observe('state', first - 1, s.integer(fact['campaignRevision']));
         link('event_index', 'previousSha256OrNull', 1);
         phase('LOBBY_SOURCE', family);
         // Earlier lobby events are READY/TIME. None writes a root before START.
@@ -1026,8 +1107,9 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
           bind(digest(receipt['scene']), 'scene');
           introduced('scene');
           checkpoint(receipt['campaignRevision']);
-        }
+        } else observe('state', first, s.integer(fact['campaignRevision']));
         break;
+      }
       case 'campaign_peace_scene':
         bind(s.text(fields['start_command_id']), 'start');
         bind(s.hash(record), 'scene');
@@ -1046,9 +1128,22 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
           return s.fail();
         checkpoint(fields['state_revision']);
         break;
-      case 'campaign_finish':
-        checkpoint(s.object(fact['receipt'])['campaignRevision']);
+      case 'campaign_finish': {
+        const receipt = s.object(fact['receipt']);
+        const revision = s.integer(receipt['campaignRevision']);
+        checkpoint(revision);
+        if (
+          fields['archive_id'] !== receipt['archiveId'] ||
+          fields['completed_at'] !== receipt['completedAt'] ||
+          fields['final_checkpoint_hash'] !== receipt['finalCheckpointHash'] ||
+          s.object(fact['request'])['finalCheckpointHash'] !== receipt['finalCheckpointHash']
+        )
+          return s.fail();
+        bind(s.hash(receipt['finalCheckpointHash']), 'snapshot', revision);
+        bind(s.text(fact['masterProfileId']), 'gmProfile');
+        bind(String(s.integer(fact['masterAuthorityRevision'])), 'authorityRevision');
         break;
+      }
       case 'campaign_admission_batch': {
         const open = fields['open_command_id'];
         bind(s.text(fields['owner_device_id']), 'gmOwner');

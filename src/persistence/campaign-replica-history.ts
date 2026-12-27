@@ -86,7 +86,10 @@ export interface ReplicaComparison {
 // rule out that particular contradiction, never establish a complete prefix.
 function sealedPositions(proof: ReplicaComparison) {
   const values = new Map<string, string>();
+  // A signed delivery or head can outlive every row at that position.
+  let through = 0;
   function bind(index: number, field: string, value: string) {
+    through = Math.max(through, index);
     const key = index + '/' + field;
     const known = values.get(key);
     if (known !== undefined && known !== value) return s.fail('SOURCE_CHANGED');
@@ -102,7 +105,7 @@ function sealedPositions(proof: ReplicaComparison) {
     bind(pos.index, 'source', pos.sourceHash);
     if (pos.previousSourceHash !== null) bind(pos.index - 1, 'source', pos.previousSourceHash);
   }
-  return bind;
+  return { bind, through: () => through };
 }
 
 function committed(a: ReplicaAssignment) {
@@ -151,7 +154,7 @@ function intactFragments(
       // both ends of every available link, even when the previous item is
       // known only from an obligation or the next row's predecessor field.
       const progress = new Map<number, ReturnType<typeof replicaProgress>>();
-      const bind = sealedPositions(proof);
+      const { bind, through } = sealedPositions(proof);
       if (head) {
         const { campaignId } = origin;
         const versionIndex = s.integer(head['version_index']);
@@ -188,8 +191,14 @@ function intactFragments(
         );
       for (const { index, recordJson } of proof.headers ?? [])
         record(index, recordJson, s.sha(recordJson));
-      const checkIntroduction = checkReplicaProgress([...progress.values()]);
-      const checkPart = partialReplicaEvidence(origin.campaignId);
+      const headers = [...progress.values()];
+      const checkIntroduction = checkReplicaProgress(headers);
+      const checkPart = partialReplicaEvidence(origin.campaignId, {
+        headers,
+        through: through(),
+        host: origin.host,
+        authorityRevisions: proof.targets.map(({ point }) => point.masterAuthorityRevision),
+      });
       for (const [first, body] of parts) {
         checkPart(body, first);
         checkIntroduction(first, s.text(body['family']), s.hash(body['sourceHash']));

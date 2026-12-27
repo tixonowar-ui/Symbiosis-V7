@@ -179,7 +179,12 @@ function readFrontier(value: unknown): CampaignEvidence {
 export function replicaProgress(record: Row) {
   const frontier = readFrontier(record['acceptedReceiptFrontier']);
   const root = s.object(record['checkpoint']);
-  if (record['acceptedReceiptFrontierHash'] !== s.sha(s.canonical(frontier))) return s.fail();
+  if (
+    root['campaignId'] !== record['campaignId'] ||
+    record['checkpointHash'] !== s.sha(s.text(root['snapshotJson'])) ||
+    record['acceptedReceiptFrontierHash'] !== s.sha(s.canonical(frontier))
+  )
+    return s.fail();
   return {
     versionIndex: s.integer(record['versionIndex']),
     authority: s.object(record['authority']),
@@ -190,6 +195,9 @@ export function replicaProgress(record: Row) {
     visibility: s.integer(root['actorVisibilityRevision']),
     lobby: s.integer(record['lobbyLength']),
     checkpointHash: s.hash(record['checkpointHash']),
+    rootHash: s.sha(s.canonical(root)),
+    checkpointId:
+      record['checkpointIdOrNull'] === null ? null : s.text(record['checkpointIdOrNull']),
     frontier,
   };
 }

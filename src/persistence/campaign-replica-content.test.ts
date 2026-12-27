@@ -2,9 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempDisposableSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { ActionKey } from '@generated/types/atlas.js';
 import type Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
-import { directories, paired, snapshot } from '../../tests/fixtures/replica-sites.js';
+import { directories, paired, sites, snapshot } from '../../tests/fixtures/replica-sites.js';
 import { initializeNetworkInstallation } from '../host/network-installation.js';
 import { createNpcHostSupport } from '../host/npc-application.js';
 import { loadNpcArtCatalog } from '../host/npc-art.js';
@@ -22,6 +23,7 @@ import {
   type RedactedCampaignDraftRequest,
 } from './campaign-creation.js';
 import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
+import { commitCampaignFinish, readCampaignFinishPreview } from './campaign-finish.js';
 import { commitCampaignLifecycleCommand } from './campaign-lifecycle.js';
 import {
   assertReplicaContent,
@@ -39,6 +41,7 @@ import { storedReplicaParts } from './campaign-replica-parts.js';
 import { createReplicaReport } from './campaign-replica-receiver.js';
 import { openPersistenceDatabase } from './database.js';
 import { bootstrapDeviceIdentity } from './device-identity.js';
+import { createGmImportStore } from './gm-character-import.js';
 import {
   commitGmRequestReviewNavigation,
   readGmRequestReviewSource,
@@ -168,28 +171,31 @@ function confirmedPair(root?: string) {
   return pair;
 }
 
+function navigateGm(p: ReturnType<typeof paired>, actionKey: ActionKey, id = randomUUID()) {
+  const { db } = p.host;
+  const { scope, validate: allow } = p.server;
+  const cursor = readCampaignCreationCursor(db, scope.gmLocalContextId);
+  return commitGmRequestReviewNavigation(
+    db,
+    scope,
+    {
+      messageType: 'navigation.form-action',
+      protocolVersion: 2,
+      navigationRequestId: id,
+      sourceFormId: cursor.formId,
+      actionKey,
+      expectedProjectionRevision: cursor.revisions.projectionRevision,
+    },
+    allow,
+    allow,
+  ).current;
+}
+
 function changeCapacity(p: ReturnType<typeof paired>) {
   const { db } = p.host;
-  const { scope, rules } = p.server;
-  const allow = () => undefined;
+  const { scope, rules, validate: allow } = p.server;
   const steps = ['NET-016::CTA::001', 'CMP-007::CTA::003', 'CMP-008::CTA::005'] as const;
-  for (const actionKey of steps) {
-    const cursor = readCampaignCreationCursor(db, scope.gmLocalContextId);
-    commitGmRequestReviewNavigation(
-      db,
-      scope,
-      {
-        messageType: 'navigation.form-action',
-        protocolVersion: 2,
-        navigationRequestId: randomUUID(),
-        sourceFormId: cursor.formId,
-        actionKey,
-        expectedProjectionRevision: cursor.revisions.projectionRevision,
-      },
-      allow,
-      allow,
-    );
-  }
+  for (const actionKey of steps) navigateGm(p, actionKey);
   return commitCampaignLifecycleCommand(
     db,
     scope,
@@ -212,6 +218,55 @@ function changeCapacity(p: ReturnType<typeof paired>) {
   ).receipt;
 }
 
+function finishPart(p: ReturnType<typeof paired>) {
+  const { db } = p.host;
+  const { scope, rules, validate: allow } = p.server;
+  const completedAt = '2026-12-27T02:00:00.000Z';
+  navigateGm(p, 'NET-016::CTA::001');
+  const parentEntryIdOrNull = randomUUID();
+  const revisions = s.vectorOf(navigateGm(p, 'CMP-007::CTA::004', parentEntryIdOrNull));
+  const child = createGmImportStore(
+    db,
+    () => ({
+      ...scope,
+      revisions,
+      masterProfileId: p.sitesAndSession.masterProfileId,
+      masterAuthorityRevision: 0,
+      parentEntryIdOrNull,
+    }),
+    () => completedAt,
+  );
+  const panel = child.openPanel(randomUUID())!;
+  const dialog = child.openFinish(randomUUID(), panel.revision)!;
+  const preview = readCampaignFinishPreview(db, scope, allow, rules);
+  expect(preview.totalCopyCount).toBe(0);
+  commitCampaignFinish(
+    db,
+    scope,
+    {
+      campaignId: p.campaignId,
+      commandId: randomUUID(),
+      expectedRevisions: {
+        ...revisions,
+        projectionRevision: revisions.projectionRevision + dialog.revision,
+      },
+      expectedCampaignRevision: preview.campaignRevision,
+      finalCheckpointHash: preview.finalCheckpointHash,
+    },
+    { completedAt, archiveId: randomUUID(), checkpointId: randomUUID(), receiptId: randomUUID() },
+    allow,
+    rules,
+    allow,
+  );
+  const { versions } = p.source();
+  expect(versions).toHaveLength(2);
+  const parts = versions[1]!.parts.filter(
+    (part) => s.parseCanonicalObject(part)['family'] === 'campaign_finish',
+  );
+  expect(parts).toHaveLength(1);
+  return parts[0]!;
+}
+
 function inspectLocal(p: ReturnType<typeof paired>) {
   const { db } = p.local;
   return db
@@ -222,20 +277,20 @@ function inspectLocal(p: ReturnType<typeof paired>) {
     .deferred();
 }
 
-function expectPeerConflict(p: ReturnType<typeof paired>) {
+function expectPeerConflict(p: ReturnType<typeof paired>, count: 1 | 2 = 2) {
   const rows = p.local.db.prepare<[], { first_version: number; body_json: string }>(
     "SELECT * FROM replica_content_part WHERE side='peer' AND first_version>1 ORDER BY part_hash",
   );
   const surviving = rows.all();
-  expect(surviving).toHaveLength(2);
-  for (const parts of [surviving, surviving.toReversed()]) {
+  expect(surviving).toHaveLength(count);
+  for (const parts of count === 2 ? [surviving, surviving.toReversed()] : [surviving]) {
     const verify = partialReplicaEvidence(p.campaignId);
     const check = (i: number) => {
       const { first_version, body_json } = parts[i]!;
       verify(s.parseCanonicalObject(body_json), first_version);
     };
     check(0);
-    expect(() => check(1)).toThrow('SOURCE_CHANGED');
+    if (count === 2) expect(() => check(1)).toThrow('SOURCE_CHANGED');
   }
   expect(inspectLocal(p).status).toBe('DIVERGENT');
   const stopped = p.exchange('DIVERGENT');
@@ -465,6 +520,93 @@ describe('campaign-scoped replica evidence', () => {
     ).toBe(1);
     expectPeerConflict(p);
   });
+
+  it('checks a lone CAPACITY predecessor against signed v1 after header loss', () => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-capacity-predecessor-'));
+    directories.push(temp);
+    const p = confirmedPair(temp.path);
+    const first = s.parseCanonicalObject(p.source().versions[0]!.recordJson);
+    changeCapacity(p);
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    const { db } = p.local;
+    db.exec(`
+      DELETE FROM replica_retained_version WHERE version_index=2;
+      DELETE FROM replica_content_part WHERE side='peer' AND first_version=2
+        AND json_extract(body_json,'$.family')<>'campaign_lifecycle_event';
+    `);
+    const remaining = db
+      .prepare<[], string>(
+        "SELECT body_json FROM replica_content_part WHERE side='peer' AND first_version=2",
+      )
+      .pluck()
+      .all();
+    expect(remaining).toHaveLength(1);
+    const body = s.parseCanonicalObject(remaining[0]!);
+    expect(body).toMatchObject({
+      fields: { kind: 'CAPACITY', state_revision: 1 },
+      fact: { beforeCheckpointSha256: s.sha(s.canonical(first['checkpoint'])) },
+    });
+    expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+
+    // Both roots have revision zero. Only the signed one can precede this write.
+    const other = sites();
+    const checkpoint = loadCampaignCheckpoint(other.host.db, other.principal.campaignId);
+    const beforeCheckpointSha256 = s.sha(s.canonical(checkpoint));
+    const changed = s.canonical({
+      ...body,
+      fact: { ...s.object(body['fact']), beforeCheckpointSha256 },
+    });
+    expect(
+      db
+        .prepare(
+          "UPDATE replica_content_part SET part_hash=?,body_json=? WHERE side='peer' AND first_version=2",
+        )
+        .run(s.sha(changed), changed).changes,
+    ).toBe(1);
+    expectPeerConflict(p, 1);
+  });
+
+  it.each(['TIME event', 'signed receipt alone'] as const)(
+    'rejects Finish v2 contradicted by a v3 %s after header loss',
+    (evidence) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-terminal-part-'));
+      directories.push(temp);
+      const p = confirmedPair(temp.path);
+      const restore = snapshot(p.host);
+      const finish = finishPart(p);
+      restore();
+      p.reopen();
+      p.time();
+      p.time();
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const { db } = p.local;
+      const withEvent = evidence === 'TIME event';
+      db.exec('DELETE FROM replica_retained_version WHERE version_index IN (2,3)');
+      db.prepare(
+        `DELETE FROM replica_content_part WHERE side='peer' AND first_version>1 AND
+         (json_extract(body_json,'$.family')<>'campaign_lobby_event' OR first_version>?)`,
+      ).run(withEvent ? 3 : 2);
+      expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+      expect(
+        db
+          .prepare(
+            "UPDATE replica_content_part SET part_hash=?,body_json=? WHERE side='peer' AND first_version=2",
+          )
+          .run(s.sha(finish), finish).changes,
+      ).toBe(1);
+      // The journal still proves v3 even when none of its parts survived.
+      const receipt = db
+        .transaction(() => {
+          const [assignment] = readReplicaJournal(db).assignments.values();
+          return assignment!.confirmed;
+        })
+        .deferred();
+      expect(receipt?.body.target.point.versionIndex).toBe(3);
+      expectPeerConflict(p, withEvent ? 2 : 1);
+    },
+  );
 
   it.each([
     [2, 1],
