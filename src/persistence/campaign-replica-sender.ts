@@ -19,6 +19,8 @@ import {
   makeReplicaProof,
   proofHash,
   verifyReplicaObservation,
+  detachedReplicaEvidence,
+  type ReplicaParties,
   verifyReplicaReport,
   verifyReplicaConfirmation,
   type ReplicaOffer,
@@ -104,13 +106,23 @@ function address(db: Db, c: HostedReplicaScope, journal: ReplicaJournal) {
 
 /** A fresh challenge per authenticated poll prevents an earlier absence report
  * from authorizing delivery after the recipient has acquired an obligation. */
-export function readReplicaChallenge(db: Db, c: HostedReplicaScope, challengeId: string) {
+export function readReplicaChallenge(
+  db: Db,
+  c: HostedReplicaScope,
+  challengeId: string,
+  previous?: ReplicaReport,
+) {
   return s.read(db, c.scope.ownerDeviceId, () => {
     const journal = readReplicaJournal(db);
-    const { binding, active, addressed } = address(db, c, journal);
-    // A restored host may only remember the closed offer. Request a signed
-    // row for any known assignment, without treating this index as evidence.
-    const tip = addressed.length
+    const { binding, parties, active, addressed } = address(db, c, journal);
+    // Reveal a comparison index only to a pair with a known assignment or
+    // a verified retained receipt. Never rely on the index as evidence.
+    let compare = addressed.length > 0;
+    if (!compare && previous?.body.original && previous.body.receipt) {
+      verifyReplicaReport(previous, parties.peer, previous.body.challengeId, binding);
+      compare = !!detachedReplicaEvidence(previous, parties, journal.witness).observed;
+    }
+    const tip = compare
       ? s.at(db, 'campaign_checkpoint_head', 'campaign_id', c.scope.campaignId)
       : undefined;
     return {
@@ -187,6 +199,56 @@ function store(
   };
 }
 
+function compareHistory(
+  source: ReplicaHistory,
+  observed: NonNullable<ReturnType<typeof verifyReplicaObservation>>,
+) {
+  const { target, boundary } = observed;
+  const ahead = target.point.versionIndex > source.versions.length;
+  const overlap = boundary ? source.versions[boundary.index - 1] : undefined;
+  const divergent =
+    !!(boundary && overlap && boundary.sourceHash !== overlap.sourceHash) ||
+    (!ahead && !isReplicaPrefix(source.versions, target));
+  return { ahead, divergent };
+}
+
+// The original signed proposal only explains an observation. Never insert an
+// OPEN or reuse the offer, command or decision IDs in this installation.
+function detachedAnswer(
+  db: Db,
+  c: HostedReplicaScope,
+  journal: ReplicaJournal,
+  parties: ReplicaParties,
+  report: ReplicaReport,
+): Answer {
+  const { offer, observed } = detachedReplicaEvidence(report, parties, journal.witness);
+  const known = journal.observedConflicts.get(proofHash(offer));
+  if (known) return { result: { kind: 'DIVERGENT', conflict: known } };
+  if (!report.body.conflict) {
+    if (!observed || journal.frozen.has(c.scope.campaignId))
+      return { result: { kind: 'UNVERIFIED' } };
+    const source = readVerifiedReplicaSource(db, c);
+    const { ahead, divergent } = compareHistory(source, observed);
+    const initial = offer.body.target;
+    const differentStart =
+      initial.point.versionIndex <= source.versions.length &&
+      !isReplicaPrefix(source.versions, initial);
+    if (!divergent && !differentStart) {
+      if (ahead && !observed.boundary) return { result: { kind: 'RECHECK' } };
+      return { result: { kind: 'UNVERIFIED' } };
+    }
+  }
+  const { conflict } = blockReplica(
+    db,
+    { offer, parties, side: 'host' },
+    report.body.conflict ?? proofHash(report),
+  );
+  return {
+    result: { kind: 'DIVERGENT', conflict },
+    event: { kind: 'OBSERVED_CONFLICT', parties, report, conflict },
+  };
+}
+
 /** This runs in the same executor as campaign changes. A second version may
  * already exist while we are waiting for an earlier receiver acknowledgement. */
 export function answerReplicaReport(
@@ -200,6 +262,7 @@ export function answerReplicaReport(
     verifyReplicaReport(report, parties.peer, challengeId, binding);
     const { offerHash, decision, receipt, conflict, witness } = report.body;
     const known = addressed.find((x) => proofHash(x.offer) === offerHash);
+    if (!known && report.body.original) return detachedAnswer(db, c, journal, parties, report);
     const a = known ?? active;
     if (!a) return { result: { kind: offerHash === null ? 'NO_OFFER' : 'UNVERIFIED' } };
     const { offer, pending, confirmed } = a;
@@ -264,11 +327,8 @@ export function answerReplicaReport(
     if (observed) {
       // The requested boundary is historical. A new checkpoint between poll
       // and answer cannot invalidate the proof at the earlier index.
-      const { target, boundary } = observed;
-      const peerAhead = target.point.versionIndex > source.versions.length;
-      const overlap = boundary ? source.versions[boundary.index - 1] : undefined;
-      const different = boundary && overlap && boundary.sourceHash !== overlap.sourceHash;
-      if (peerAhead ? different : !isReplicaPrefix(source.versions, target)) {
+      const { ahead, divergent } = compareHistory(source, observed);
+      if (divergent) {
         const blocked = blockReplica(db, a, proofHash(report));
         return {
           result: { kind: 'DIVERGENT', conflict: blocked.conflict },
@@ -277,8 +337,7 @@ export function answerReplicaReport(
       }
       // Neither compatibility nor an independently restored receipt grants
       // permission to recreate an obligation, decision or withdrawn assignment.
-      if (peerAhead || different || (!pending && !confirmed) || !s.same(a.decision, decision))
-        return unavailable;
+      if (ahead || (!pending && !confirmed) || !s.same(a.decision, decision)) return unavailable;
       assertNoReplicaFailure(db, c.scope.campaignId);
     }
     if (!pending && !confirmed) {

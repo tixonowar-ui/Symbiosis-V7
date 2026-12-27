@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
-import type { mkdtempDisposableSync } from 'node:fs';
+import { readFileSync, writeFileSync, type mkdtempDisposableSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   assignReplica,
@@ -367,6 +367,18 @@ export function connected(
   const readLocal = () => readLocalReplicaPeer(db, scope, host.identity, campaignId);
   const readHosted = () => readHostedReplicaPeer(host.db, principal, technicalSessionId, allow);
   return { ...source, scope, technicalSessionId, readLocal, readHosted, receipt };
+}
+
+// Each backup includes the independent witness of this installation.
+export function snapshot(node: ReturnType<typeof installation>) {
+  const path = node.db.name;
+  const database = node.db.serialize();
+  const witness = readFileSync(path + '.witness');
+  return () => {
+    node.db.close();
+    writeFileSync(path, database);
+    writeFileSync(path + '.witness', witness);
+  };
 }
 
 export function paired(root?: string, openSettings = true) {

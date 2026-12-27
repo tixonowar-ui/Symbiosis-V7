@@ -1,0 +1,206 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtempDisposableSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { directories, paired, snapshot } from '../../tests/fixtures/replica-sites.js';
+import { readReplicaJournal } from './campaign-replica-journal.js';
+import { answerReplicaReport, readReplicaChallenge } from './campaign-replica-sender.js';
+import { createReplicaReport } from './campaign-replica-receiver.js';
+import { networkApplicationStorage as s } from './network-local-application.js';
+
+function setup() {
+  const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-versions-'));
+  directories.push(temp);
+  return paired(temp.path);
+}
+
+type Pair = ReturnType<typeof paired>;
+
+function store(p: Pair) {
+  const { cmd, decide } = p.propose();
+  p.exchange('OFFER');
+  decide('ACCEPT');
+  p.exchange('STORE');
+  p.exchange('CONFIRMED');
+  return cmd;
+}
+
+function readJournal(p: Pair) {
+  return p.host.db.transaction(() => readReplicaJournal(p.host.db)).deferred();
+}
+
+function followUp(p: Pair, prior: ReturnType<Pair['poll']>) {
+  const { challengeId, offerHash, comparisonIndex } = readReplicaChallenge(
+    p.host.db,
+    p.server,
+    randomUUID(),
+    prior.report,
+  );
+  expect(comparisonIndex).toBe(2);
+  const report = createReplicaReport(p.local.db, p.client, challengeId, offerHash, comparisonIndex);
+  const reply = answerReplicaReport(p.host.db, p.server, challengeId, report);
+  p.receive(reply);
+  return reply;
+}
+
+describe('retained evidence after losing an assignment', () => {
+  it.each(['declined', 'absent', 'shorter', 'damaged'] as const)(
+    'freezes the divergent pair without recreating a missing assignment (%s)',
+    (phase) => {
+      const p = setup();
+      if (phase === 'declined') {
+        const first = p.propose();
+        p.exchange('OFFER');
+        first.decide('DECLINE');
+        p.exchange('DECLINED');
+      }
+      const previous = [...readJournal(p).assignments];
+      const restore = snapshot(p.host);
+      p.time();
+      if (phase !== 'shorter') p.time();
+      const cmd = store(p);
+      if (phase === 'damaged')
+        p.local.db.exec(
+          "UPDATE replica_content_part SET body_json=body_json||' ' WHERE first_version=2",
+        );
+      restore();
+      p.reopen();
+      p.time();
+      const before = p.prior();
+      const first = p.poll();
+      expect(first.report.body.original?.body.assignmentId).toBe(cmd.assignmentId);
+      expect(first.report.body.retained?.boundary?.index ?? null).toBe(
+        phase === 'declined' ? 2 : null,
+      );
+      let reply = answerReplicaReport(p.host.db, p.server, first.challengeId, first.report);
+      if (phase === 'absent') {
+        expect(reply.kind).toBe('RECHECK');
+        expect([...readJournal(p).assignments]).toEqual(previous);
+        reply = followUp(p, first);
+      } else p.receive(reply);
+      expect(reply).toMatchObject({
+        kind: 'DIVERGENT',
+        conflict: { body: { side: phase === 'damaged' ? 'peer' : 'host' } },
+      });
+      expect(p.time).toThrow();
+      p.reopen();
+      const journal = readJournal(p);
+      expect([...journal.assignments]).toEqual(previous);
+      expect(journal.commands.has(cmd.commandId)).toBe(false);
+      expect(journal.frozen.has(p.campaignId)).toBe(true);
+      expect(p.exchange('DIVERGENT')).toEqual(reply);
+      expect(p.time).toThrow();
+      expect(p.prior()).toEqual(before);
+    },
+  );
+
+  it.each(['equal', 'ahead'] as const)(
+    'leaves a compatible %s copy unverified when only the recipient remembers the assignment',
+    (phase) => {
+      const p = setup();
+      p.time();
+      const restore = snapshot(p.host);
+      store(p);
+      if (phase === 'ahead') {
+        p.time();
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
+      }
+      restore();
+      p.reopen();
+      const host = p.host.db.serialize();
+      const peer = p.local.db.serialize();
+      const first = p.poll();
+      const answer = answerReplicaReport(p.host.db, p.server, first.challengeId, first.report);
+      if (phase === 'ahead') {
+        expect(answer.kind).toBe('RECHECK');
+        expect(followUp(p, first).kind).toBe('UNVERIFIED');
+      } else expect(answer.kind).toBe('UNVERIFIED');
+      expect(p.host.db.serialize().equals(host)).toBe(true);
+      expect(p.local.db.serialize().equals(peer)).toBe(true);
+      expect(readJournal(p).assignments.size).toBe(0);
+      expect(p.propose).toThrow();
+      expect(p.time).not.toThrow();
+    },
+  );
+});
+
+describe('evidence without the last manifest', () => {
+  it.each(['host', 'peer'] as const)(
+    'recognizes a foreign committed draft even without any %s headers',
+    (side) => {
+      const p = setup();
+      const cmd = store(p);
+      const db = side === 'host' ? p.host.db : p.local.db;
+      if (side === 'host') {
+        db.exec(
+          'DELETE FROM campaign_checkpoint_head;DELETE FROM campaign_replica_source;DELETE FROM campaign_checkpoint_version',
+        );
+        p.exchange('UNVERIFIED');
+      } else {
+        db.exec('DELETE FROM replica_retained_version');
+        expect(p.poll).toThrow();
+      }
+      const original = p.prior();
+      const other = paired();
+      const part = other
+        .source()
+        .versions[0]!.parts.find(
+          (json) => s.parseCanonicalObject(json)['family'] === 'campaign_draft',
+        )!;
+      expect(s.object(s.parseCanonicalObject(part)['fact'])['committedCampaignId']).toBe(
+        other.campaignId,
+      );
+      db.prepare('INSERT INTO replica_content_part VALUES (?,?,?,1,?)').run(
+        side,
+        side === 'host' ? p.campaignId : cmd.assignmentId,
+        s.sha(part),
+        part,
+      );
+      expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side } } });
+      p.reopen();
+      expect(p.time).toThrow();
+      expect(p.prior()).toEqual(original);
+    },
+  );
+
+  it.each(['same position', 'different predecessor'] as const)(
+    'rejects a conflicting lobby history on the peer with %s and no later signature',
+    (fault) => {
+      const p = setup();
+      const restore = snapshot(p.host);
+      p.time();
+      const other = p
+        .source()
+        .versions[1]!.parts.find(
+          (json) => s.parseCanonicalObject(json)['family'] === 'campaign_lobby_event',
+        )!;
+      restore();
+      p.reopen();
+      p.time();
+      if (fault === 'different predecessor') p.time();
+      const cmd = store(p);
+      const db = p.local.db;
+      db.exec('DELETE FROM replica_retained_version WHERE version_index>=2');
+      if (fault === 'different predecessor')
+        expect(
+          db
+            .prepare(
+              "DELETE FROM replica_content_part WHERE first_version=2 AND json_extract(body_json,'$.family')='campaign_lobby_event'",
+            )
+            .run().changes,
+        ).toBe(1);
+      expect(p.poll).toThrow();
+      db.prepare("INSERT INTO replica_content_part VALUES ('peer',?,?,2,?)").run(
+        cmd.assignmentId,
+        s.sha(other),
+        other,
+      );
+      expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'peer' } } });
+      p.reopen();
+      expect(p.time).toThrow();
+      p.exchange('DIVERGENT');
+    },
+  );
+});

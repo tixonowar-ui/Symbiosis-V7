@@ -1,26 +1,14 @@
-import { mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempDisposableSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
-import { directories, paired } from '../../tests/fixtures/replica-sites.js';
+import { directories, paired, snapshot } from '../../tests/fixtures/replica-sites.js';
 import { answerReplicaReport } from './campaign-replica-sender.js';
 import { replicaVersionHeader } from './campaign-replica-parts.js';
 import { readReplicaJournal } from './campaign-replica-journal.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 
 type Pair = ReturnType<typeof paired>;
-
-// Each backup includes the independent witness of this installation.
-function snapshot(node: Pair['host']) {
-  const path = node.db.name;
-  const database = node.db.serialize();
-  const witness = readFileSync(path + '.witness');
-  return () => {
-    node.db.close();
-    writeFileSync(path, database);
-    writeFileSync(path + '.witness', witness);
-  };
-}
 
 function assignment({ db }: Pair['host'], id: string) {
   const a = db.transaction(() => readReplicaJournal(db).assignments.get(id)).deferred();

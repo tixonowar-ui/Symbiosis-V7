@@ -2,6 +2,7 @@ import {
   encodeCampaignLobbyCheckCommand,
   decodeCampaignLobbyCheckResponse,
 } from './campaign-connection-peer.js';
+import { assertReplicaParticipation } from '../persistence/campaign-replica-journal.js';
 import { localLobbyState } from '../persistence/local-campaign-admission.js';
 import type { CampaignLobbyOwnerObservation } from '@shared/campaign-lobby-presentation.js';
 import { randomUUID } from 'node:crypto';
@@ -316,6 +317,13 @@ export function createLocalNetworkPeer(d: {
     let awaitingPeer = false;
     try {
       const request = encodeAdmissionPeerCommand(command);
+      // A prepared intent can predate the local veto. Recovering a receipt is
+      // still allowed; transmitting a fresh decision or readiness is not.
+      if (
+        command.operation === 'ADMISSION_LOBBY_READY' ||
+        command.operation === 'ADMISSION_PLAYER_DECIDE'
+      )
+        assertReplicaParticipation(d.database, channel.campaign.campaignId);
       awaitingPeer = true;
       const wire = await channel.call(request);
       awaitingPeer = false;

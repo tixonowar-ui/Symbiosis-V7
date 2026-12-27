@@ -2571,7 +2571,7 @@ describe('NET-027 whole-batch decision from a real immutable FINAL', () => {
         await app.close();
       }
     });
-    it('reopens an addressed two-seat handoff, replays its lost ACK and rolls back a failed delivery', () => {
+    function prepareOrdinaryHandoff() {
       const db = owner.db,
         device = owner.scope.ownerDeviceId;
       const receipt = accepted.playerDecisionOrNull!.receipt;
@@ -2610,6 +2610,43 @@ describe('NET-027 whole-batch decision from a real immutable FINAL', () => {
         activeProofOrNull: null,
       };
       const targetProof = postSaveSha256(randomUUID());
+      return { db, device, receipt, sourceSeat, targetSeat, begin, targetProof };
+    }
+    it('keeps an ordinary handoff pending when its campaign freezes before the ACK', () => {
+      const { db, device, receipt, targetSeat, begin, targetProof } = prepareOrdinaryHandoff();
+      fenceReplicaFailure(db, randomUUID());
+      const first = commitOrdinarySeatHandoff(db, device, begin, f.allow);
+      expect(first.replayed).toBe(false);
+      const waiting = readOrdinarySeatHandoff(db, device);
+      const ack: OrdinarySeatCommand = {
+        kind: 'ACK',
+        commandId: randomUUID(),
+        targetSeatId: targetSeat,
+        expectedRevision: 1,
+        handoffId: first.receipt.handoffId,
+        decision: 'ACTIVATE_TARGET',
+        signedReturnContext: waiting.pendingOrNull!.signedReturnContext,
+        recipientProof: targetProof,
+      };
+      fenceReplicaFailure(db, receipt.campaignId);
+      const file = db.name;
+      db.close();
+      const restored = openPersistenceDatabase(file);
+      admissionDatabases.push(restored);
+      const before = restored.serialize();
+      expect(commitOrdinarySeatHandoff(restored, device, begin, f.allow)).toEqual({
+        replayed: true,
+        receipt: first.receipt,
+      });
+      const activate = () => commitOrdinarySeatHandoff(restored, device, ack, f.allow);
+      expect(activate).toThrow('UNAVAILABLE');
+      expect(readOrdinarySeatHandoff(restored, device)).toEqual(waiting);
+      expect(readOrdinaryActiveSeat(restored, device, targetProof)).toBeNull();
+      expect(restored.serialize().equals(before)).toBe(true);
+    });
+    it('reopens an addressed two-seat handoff, replays its lost ACK and rolls back a failed delivery', () => {
+      const { db, device, receipt, sourceSeat, targetSeat, begin, targetProof } =
+        prepareOrdinaryHandoff();
       const blank = db.serialize();
       expect(ordinaryHandoffPresentAtStartup(db)).toBe(false);
       expect(() =>

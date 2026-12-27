@@ -90,6 +90,8 @@ interface Report {
   readonly receipt: ReplicaConfirmation | null;
   readonly conflict: ReplicaConflict | null;
   readonly withdrawal?: ReplicaWithdrawal;
+  /** A restored host may no longer have this offer. Only for diagnosis. */
+  readonly original?: ReplicaOffer;
   /** A receipt alone identifies an obligation by hash only. Preserve the
    * assignment proof and the signed boundary for comparing unequal tips. */
   readonly retained?: {
@@ -163,6 +165,7 @@ export function verifyReplicaReport(
     'conflict',
     ...(value.body.receipt !== null ? ['retained'] : []),
     ...(Object.hasOwn(value.body, 'withdrawal') ? ['withdrawal'] : []),
+    ...(Object.hasOwn(value.body, 'original') ? ['original'] : []),
   ]);
   verifyReplicaStorageWitness(b.witness, peer);
   if (b.kind !== 'REPORT' || b.challengeId !== s.uuid(challengeId) || !s.same(b.binding, binding))
@@ -175,6 +178,8 @@ export function verifyReplicaReport(
       b.receipt !== null ||
       b.conflict !== null)
   )
+    return s.fail();
+  if (Object.hasOwn(b, 'original') && (!b.original || !b.offerHash || (!b.receipt && !b.conflict)))
     return s.fail();
   if (b.offerHash === null) {
     if (b.decision !== null || b.receipt !== null || b.conflict !== null) return s.fail();
@@ -335,6 +340,7 @@ export function verifyReplicaObservation(
     !s.same(witness.registration, offer.body.peerStorage.registration)
   )
     return s.fail('FOREIGN_OWNER');
+  if (report.body.original && !s.same(report.body.original, offer)) return s.fail();
   if (report.body.withdrawal) verifyReplicaWithdrawal(report.body.withdrawal, offer, parties.host);
   if (decision !== null) verifyReplicaDecision(decision, offer, parties.peer);
   if (conflict !== null) {
@@ -358,6 +364,22 @@ export function verifyReplicaObservation(
     target,
     boundary: { index: boundary.index, sourceHash: verifiedBoundaryHash(origin, boundary) },
   };
+}
+
+// The recipient may have retained a delivery from after the backup point.
+// It can establish a conflict but can never reopen the missing assignment.
+export function detachedReplicaEvidence(
+  report: ReplicaReport,
+  parties: ReplicaParties,
+  witness: ReplicaStorageWitness,
+) {
+  const offer = report.body.original ?? s.fail();
+  verifyReplicaOffer(offer, parties);
+  if (!s.same(offer.body.hostStorage.registration, witness.registration))
+    return s.fail('FOREIGN_OWNER');
+  const observed = verifyReplicaObservation(report, offer, parties);
+  if (!observed && !report.body.conflict) return s.fail();
+  return { offer, observed };
 }
 
 export function verifyReplicaConflict(

@@ -26,7 +26,7 @@ import {
   type ReplicaOrigin,
   type ReplicaVersion,
 } from './campaign-replica-version.js';
-import { readReplicaPart } from './campaign-replica-content.js';
+import { partialReplicaEvidence } from './campaign-replica-content.js';
 import { storedReplicaParts, replicaVersionHash } from './campaign-replica-parts.js';
 import { targetFor, type ReplicaTarget } from './campaign-replica-claims.js';
 import { readReplicaStorageWitness } from './replica-storage-witness.js';
@@ -118,8 +118,9 @@ function intactFragments(
           verifyReplicaRecord(key, origin.campaignId, index, json, signature).versionHash,
         );
       const checkIntroduction = checkReplicaProgress(progress);
+      const checkPart = partialReplicaEvidence(origin.campaignId);
       for (const [first, body] of parts) {
-        readReplicaPart(body, origin.campaignId);
+        checkPart(body);
         checkIntroduction(first, s.text(body['family']), s.hash(body['sourceHash']));
       }
       return true;

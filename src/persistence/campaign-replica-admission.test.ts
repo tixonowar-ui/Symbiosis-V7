@@ -5,6 +5,7 @@ import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
 import { gmRequestReviewRefreshEventId, readLocalGmProfile } from './campaign-creation.js';
 import {
   assertReplicaContent,
+  partialReplicaEvidence,
   buildReplicaContent,
   type ReplicaContent,
 } from './campaign-replica-content.js';
@@ -47,6 +48,9 @@ function capture({ db, scope: { campaignId } }: ReturnType<typeof setup>) {
       const { frontier, link } = verifiedCheckpointVersions(db, checkpoint);
       const versionIndex = link!.versionIndex;
       const content = buildReplicaContent(db, campaignId, versionIndex, frontier);
+      const fragment = partialReplicaEvidence(campaignId);
+      for (const { family, sourceHash, fields, fact } of content.entries.toReversed())
+        fragment({ family, sourceHash, fields, fact });
       const check = (v: unknown) =>
         assertReplicaContent(v, campaignId, versionIndex, frontier, checkpoint);
       const canonical = s.canonical(content);

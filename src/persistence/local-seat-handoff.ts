@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { assertReplicaParticipation } from './campaign-replica-journal.js';
 import { readDeviceIdentityState } from './device-identity.js';
 import { appendSeatEvent, readSeatEvents } from './seat-event-journal.js';
 import { readAppliedMigrationVersion } from './migrations/index.js';
@@ -463,6 +464,8 @@ export function commitOrdinarySeatHandoff(
             ? (ledger.state.pendingOrNull?.sourceSeatIdOrNull ?? null)
             : c.sourceSeatIdOrNull;
         const sourceOrNull = source === null ? null : binding(source);
+        // A player can hold a replica, but a freeze can arrive between BEGIN and ACK.
+        assertReplicaParticipation(db, target.campaignId);
         const r: OrdinarySeatReceipt = {
           commandId: c.commandId,
           kind: c.kind,

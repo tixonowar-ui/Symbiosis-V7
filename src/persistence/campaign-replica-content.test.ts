@@ -22,7 +22,11 @@ import {
   type RedactedCampaignDraftRequest,
 } from './campaign-creation.js';
 import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
-import { assertReplicaContent, buildReplicaContent } from './campaign-replica-content.js';
+import {
+  assertReplicaContent,
+  buildReplicaContent,
+  partialReplicaEvidence,
+} from './campaign-replica-content.js';
 import { replicaFact } from './campaign-replica-facts.js';
 import { inspectPromisedReplica, readVerifiedReplicaSource } from './campaign-replica-history.js';
 import { assertReplicaWritable, readReplicaJournal } from './campaign-replica-journal.js';
@@ -490,6 +494,9 @@ describe('campaign-scoped replica evidence', () => {
           return { checkpoint, frontier, versionIndex, content };
         })
         .deferred();
+      const fragment = partialReplicaEvidence(campaignId);
+      for (const { family, sourceHash, fields, fact } of content.entries.toReversed())
+        fragment({ family, sourceHash, fields, fact });
       const operation = content.entries.find((e) => e.family === 'npc_operation')!;
       const manifest = db
         .prepare<[number], string>(

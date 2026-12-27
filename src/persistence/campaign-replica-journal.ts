@@ -8,6 +8,7 @@ import {
   verifyReplicaOffer,
   verifyReplicaReport,
   verifyReplicaObservation,
+  detachedReplicaEvidence,
   verifyReplicaDecision,
   verifyReplicaWithdrawal,
   verifyReplicaObligation,
@@ -55,6 +56,12 @@ export interface ReplicaAssignment {
 
 export type ReplicaChange =
   | { kind: 'OPEN'; parties: ReplicaParties; offer: ReplicaOffer }
+  | {
+      kind: 'OBSERVED_CONFLICT';
+      parties: ReplicaParties;
+      report: ReplicaReport;
+      conflict: ReplicaConflict;
+    }
   | { kind: 'DECIDE'; assignmentId: string; decision: ReplicaDecision }
   | { kind: 'WITHDRAW'; assignmentId: string; withdrawal: ReplicaWithdrawal }
   | { kind: 'SEND'; assignmentId: string; decision: ReplicaDecision; obligation: ReplicaObligation }
@@ -73,6 +80,7 @@ export type ReplicaJournal = {
   readonly assignments: Map<string, ReplicaAssignment>;
   readonly commands: Set<string>;
   readonly frozen: Set<string>;
+  readonly observedConflicts: Map<string, ReplicaConflict>;
   length: number;
 };
 
@@ -133,6 +141,30 @@ function open(journal: ReplicaJournal, event: Extract<ReplicaChange, { kind: 'OP
 function reduce(journal: ReplicaJournal, event: ReplicaChange) {
   journal.length = s.increment(journal.length);
   if (event.kind === 'OPEN') return open(journal, event);
+  if (event.kind === 'OBSERVED_CONFLICT') {
+    s.object(event, ['kind', 'parties', 'report', 'conflict']);
+    const { report, parties, conflict } = event;
+    verifyReplicaReport(report, parties.peer, report.body.challengeId, report.body.binding);
+    const { offer, observed } = detachedReplicaEvidence(report, parties, journal.witness);
+    const hash = proofHash(offer);
+    if (
+      journal.observedConflicts.has(hash) ||
+      [...journal.assignments.values()].some((a) => proofHash(a.offer) === hash)
+    )
+      return s.fail();
+    verifyReplicaConflict(conflict, offer, parties);
+    if (report.body.conflict) {
+      if (!s.same(report.body.conflict, conflict)) return s.fail();
+    } else if (
+      !observed ||
+      conflict.body.side !== 'host' ||
+      conflict.body.evidenceHash !== proofHash(report)
+    )
+      return s.fail();
+    journal.observedConflicts.set(hash, conflict);
+    journal.frozen.add(offer.body.binding.pair.campaignId);
+    return;
+  }
   const a = journal.assignments.get(s.uuid(event.assignmentId)) ?? s.fail();
   const { parties, offer, decision, pending, confirmed, side } = a;
   const { campaignId } = offer.body.binding.pair;
@@ -231,6 +263,7 @@ export function readReplicaJournal(db: Db): ReplicaJournal {
     assignments: new Map(),
     commands: new Set(),
     frozen: new Set(),
+    observedConflicts: new Map(),
     length: 0,
   };
   let previousHash = replicaStorageGenesis(registration);
@@ -327,6 +360,8 @@ export function changeReplicaJournal<T>(
     if (event.kind === 'FREEZE') {
       const a = now.assignments.get(event.assignmentId) ?? s.fail();
       fenceReplicaFailure(db, a.offer.body.binding.pair.campaignId);
+    } else if (event.kind === 'OBSERVED_CONFLICT') {
+      fenceReplicaFailure(db, event.report.body.binding.pair.campaignId);
     }
     const sequence = now.length;
     const body = {
@@ -374,8 +409,18 @@ export function changeReplicaJournal<T>(
 /** Earlier schemas have no replica history. A partial registration or a broken
  * independent seal cannot be treated as an empty ledger after a restart. */
 export function assertReplicaWritable(db: Db, campaignId: string): void {
+  checkAccess(db, campaignId, true);
+}
+
+// The holder can still use its own seat while the game is healthy. This
+// check never grants a right to mutate the replicated campaign itself.
+export function assertReplicaParticipation(db: Db, campaignId: string): void {
+  checkAccess(db, campaignId, false);
+}
+
+function checkAccess(db: Db, campaignId: string, writing: boolean): void {
   if (!db.inTransaction)
-    return db.transaction(() => assertReplicaWritable(db, campaignId)).deferred();
+    return db.transaction(() => checkAccess(db, campaignId, writing)).deferred();
   assertNoReplicaFailure(db, campaignId);
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='replica_storage_registration'").get()) {
     if (
@@ -390,7 +435,10 @@ export function assertReplicaWritable(db: Db, campaignId: string): void {
     if (journal.frozen.has(campaignId)) return s.fail('UNAVAILABLE');
     for (const a of journal.assignments.values()) {
       if (a.offer.body.binding.pair.campaignId !== campaignId || !replicaActive(a)) continue;
-      if (a.side === 'peer') return s.fail('UNAVAILABLE');
+      if (a.side === 'peer') {
+        if (writing) return s.fail('UNAVAILABLE');
+        continue;
+      }
       if (!a.writes.length) continue;
       const { status } = inspectPromisedReplica(db, a);
       // The enclosing campaign transaction must roll back. Preserve a proven

@@ -67,7 +67,11 @@ export type ReplicaDelivery =
   | { kind: 'DIVERGENT'; conflict: ReplicaConflict }
   | { kind: 'CONFIRMED' | 'NO_OFFER' | 'DECLINED' | 'UNVERIFIED' | 'RECHECK' };
 
-export function blockReplica(db: Db, a: ReplicaAssignment, evidence: string | ReplicaConflict) {
+export function blockReplica(
+  db: Db,
+  a: Pick<ReplicaAssignment, 'offer' | 'parties' | 'side'>,
+  evidence: string | ReplicaConflict,
+) {
   const { offer, parties, side } = a;
   let conflict: ReplicaConflict;
   if (typeof evidence === 'string') {
@@ -206,6 +210,9 @@ export function createReplicaReport(
         receipt: a?.confirmed ?? null,
         conflict: a?.conflict ?? null,
         ...(retained ? { retained } : {}),
+        ...(a && (a.confirmed || a.conflict) && proofHash(a.offer) !== requestedOfferHash
+          ? { original: a.offer }
+          : {}),
       });
     })
     .deferred();

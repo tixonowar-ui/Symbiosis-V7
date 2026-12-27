@@ -39,6 +39,7 @@ import {
   type LocalNetworkTabCloseInput,
 } from './network-local-tab.js';
 import { admissionReviewStorage } from './campaign-admission-review.js';
+import { assertReplicaParticipation } from './campaign-replica-journal.js';
 import type { RevisionTriple } from './store.js';
 import { readAppliedMigrationVersion } from './migrations/index.js';
 import {
@@ -1262,6 +1263,7 @@ export function prepareLocalAdmissionDecision(
         if (original.tabId !== current.record.originalTabId) return s.fail('SOURCE_CHANGED');
         const pointer = decisionPointer(db, loaded);
         s.guarded(db, guard, current, 'APPLY');
+        assertReplicaParticipation(db, proposal.campaignId);
         s.assertUnused(db, commandId);
         let preparation = current.preparationOrNull;
         const additional: LocalNetworkTabEntryInput[] = [],
@@ -1329,6 +1331,8 @@ export function prepareLocalAdmissionDecision(
             proposalChecksum: proposal.proposalChecksum,
             controllerBindings: bindings,
           });
+          // An allocator can trip the independent fence without changing SQLite's write count.
+          assertReplicaParticipation(db, proposal.campaignId);
         }
         const request = admissionPlayerDecisionRequestValue({
           commandId,
@@ -1965,6 +1969,8 @@ export function commitLocalLobbyEvent(
         )
           return s.fail('STALE_REVISION');
         s.guarded(db, guard, current, 'APPLY');
+        if (payload.kind === 'READY_INTENT')
+          assertReplicaParticipation(db, current.record.publication.gmDecision.campaignId);
         const changes = s.changes(db);
         append(db, current, id, payload);
         if (s.changes(db) !== changes + 2) return s.fail('SOURCE_CHANGED');
