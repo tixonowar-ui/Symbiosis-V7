@@ -451,6 +451,22 @@ export function assertCampaignCheckpointHistory(db: Db, checkpoint: CampaignChec
   if (enabled(db)) verifiedCheckpointVersions(db, checkpoint);
 }
 
+// Finish must seal the archive before a seat can be released. A release
+// or a trigger can still change its source rows before the outer commit.
+export function assertSealedCampaignBoundary(db: Db, checkpoint: CampaignCheckpoint): void {
+  const { origin, link, authority } = verifiedCheckpointVersions(db, checkpoint);
+  if (origin === 'CREATED' && readAppliedMigrationVersion(db) === 33) {
+    if (!link) return s.fail('SOURCE_CHANGED');
+    assertReplicaSourcePrefix(
+      db,
+      checkpoint.campaignId,
+      authority.ownerDeviceId,
+      link.versionIndex,
+    );
+  }
+  assertReplicaWritable(db, checkpoint.campaignId);
+}
+
 function append(
   db: Db,
   checkpoint: CampaignCheckpoint,

@@ -323,7 +323,7 @@ function disconnectAndRetry(p: ReturnType<typeof paired>) {
   return receipt;
 }
 
-function finishPart(p: ReturnType<typeof paired>) {
+function prepareFinish(p: ReturnType<typeof paired>) {
   const { db } = p.host;
   const { scope, rules, validate: allow } = p.server;
   const completedAt = '2026-12-27T02:00:00.000Z';
@@ -345,24 +345,30 @@ function finishPart(p: ReturnType<typeof paired>) {
   const dialog = child.openFinish(randomUUID(), panel.revision)!;
   const preview = readCampaignFinishPreview(db, scope, allow, rules);
   expect(preview.totalCopyCount).toBe(0);
-  commitCampaignFinish(
-    db,
-    scope,
-    {
-      campaignId: p.campaignId,
-      commandId: randomUUID(),
-      expectedRevisions: {
-        ...revisions,
-        projectionRevision: revisions.projectionRevision + dialog.revision,
+  return (afterCheckpoint?: () => void) =>
+    commitCampaignFinish(
+      db,
+      scope,
+      {
+        campaignId: p.campaignId,
+        commandId: randomUUID(),
+        expectedRevisions: {
+          ...revisions,
+          projectionRevision: revisions.projectionRevision + dialog.revision,
+        },
+        expectedCampaignRevision: preview.campaignRevision,
+        finalCheckpointHash: preview.finalCheckpointHash,
       },
-      expectedCampaignRevision: preview.campaignRevision,
-      finalCheckpointHash: preview.finalCheckpointHash,
-    },
-    { completedAt, archiveId: randomUUID(), checkpointId: randomUUID(), receiptId: randomUUID() },
-    allow,
-    rules,
-    allow,
-  );
+      { completedAt, archiveId: randomUUID(), checkpointId: randomUUID(), receiptId: randomUUID() },
+      allow,
+      rules,
+      allow,
+      afterCheckpoint,
+    );
+}
+
+function finishPart(p: ReturnType<typeof paired>) {
+  prepareFinish(p)();
   const { versions } = p.source();
   expect(versions).toHaveLength(2);
   const parts = versions[1]!.parts.filter(
@@ -429,6 +435,44 @@ function expectPeerConflict(p: ReturnType<typeof paired>, count: 1 | 2 = 2, afte
 }
 
 describe('campaign-scoped replica evidence', () => {
+  it.each(['source', 'part', 'previous'] as const)(
+    'rolls back Finish if a seat release changes the %s after sealing the archive',
+    (damage) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'replica-archive-transaction-'));
+      directories.push(temp);
+      const p = damage === 'part' ? confirmedPair(temp.path) : paired(temp.path);
+      const { db } = p.host;
+      const finish = prepareFinish(p);
+      const before = db.serialize();
+      let affected = 0;
+      expect(() =>
+        finish(() => {
+          affected =
+            damage === 'part'
+              ? db
+                  .prepare(
+                    `DELETE FROM replica_content_part WHERE side='host' AND owner_id=?
+             AND first_version=2 AND json_extract(body_json,'$.family')='campaign_finish'`,
+                  )
+                  .run(p.campaignId).changes
+              : db
+                  .prepare(
+                    'DELETE FROM campaign_replica_source WHERE campaign_id=? AND version_index=?',
+                  )
+                  .run(p.campaignId, damage === 'previous' ? 1 : 2).changes;
+        }),
+      ).toThrow();
+      expect(affected).toBe(1);
+      expect(db.serialize().equals(before)).toBe(true);
+      expect(finish().replayed).toBe(false);
+      expect(p.source().versions).toHaveLength(2);
+      if (damage === 'part') {
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
+      }
+    },
+  );
+
   it.each(['lost part', 'prior source', 'latest source'] as const)(
     'refuses a second introduction or a broken chain before first assignment (%s)',
     (phase) => {
