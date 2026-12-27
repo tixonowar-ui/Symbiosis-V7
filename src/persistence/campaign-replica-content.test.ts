@@ -237,6 +237,53 @@ describe('campaign-scoped replica evidence', () => {
     },
   );
 
+  it.each([
+    ['host', 'earlier'],
+    ['peer', 'earlier'],
+    ['host', 'future'],
+    ['peer', 'future'],
+  ] as const)(
+    'compares %s part placement to surviving references when moved into a missing %s version',
+    (side, placement) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-part-placement-'));
+      directories.push(temp);
+      const p = confirmedPair(temp.path);
+      p.time();
+      p.time();
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const db = side === 'host' ? p.host.db : p.local.db;
+      const manifests = p.source().versions.map((v) => v.contentJson);
+      const later = placement === 'future';
+      const source = later ? 1 : 2;
+      const destination = later ? 3 : 1;
+      const hash = db
+        .prepare<[number, string], string>(
+          'SELECT part_hash FROM replica_content_part WHERE first_version=? AND instr(?,part_hash)>0 LIMIT 1',
+        )
+        .pluck()
+        .get(source, manifests[1]!)!;
+      expect(hash).toMatch(/^[a-f0-9]{64}$/u);
+      const headers = side === 'host' ? 'campaign_replica_source' : 'replica_retained_version';
+      db.exec('DELETE FROM ' + headers + ' WHERE version_index=1');
+      if (later) db.exec('DELETE FROM ' + headers + ' WHERE version_index=3');
+      if (side === 'host') p.exchange('UNVERIFIED');
+      else expect(p.poll).toThrow();
+      expect(
+        db
+          .prepare('UPDATE replica_content_part SET first_version=? WHERE part_hash=?')
+          .run(destination, hash).changes,
+      ).toBe(1);
+      const snapshot = db.prepare('SELECT * FROM replica_content_part').all();
+      const stopped = p.exchange('DIVERGENT');
+      expect(stopped).toMatchObject({ conflict: { body: { side } } });
+      expect(db.prepare('SELECT * FROM replica_content_part').all()).toEqual(snapshot);
+      p.reopen();
+      expect(p.time).toThrow();
+      expect(p.exchange('DIVERGENT')).toEqual(stopped);
+    },
+  );
+
   it('rolls back both the retained version and the journal if a part cannot be stored', () => {
     const p = confirmedPair();
     p.time();

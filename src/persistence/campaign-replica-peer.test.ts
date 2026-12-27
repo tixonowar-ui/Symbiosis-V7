@@ -693,15 +693,23 @@ describe('replica custody across separate installations', () => {
     expect(p.prior()).toEqual(original);
   });
 
-  it.each([false, true])(
-    'freezes both journals on a retained row after ACCEPT before SEND, lost withdrawal=%s',
-    (lost) => {
+  it.each(['before send', 'lost withdrawal', 'reused command', 'reused assignment'] as const)(
+    'freezes both journals on a retained row after ACCEPT before SEND (%s)',
+    (phase) => {
+      const lost = phase === 'lost withdrawal';
       const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-pre-send-'));
       directories.push(temp);
       const p = paired(temp.path);
+      let command: string | undefined;
+      if (phase === 'reused command' || phase === 'reused assignment') {
+        const first = p.propose().cmd;
+        p.time();
+        p.exchange('WITHDRAW');
+        command = phase === 'reused command' ? first.commandId : first.assignmentId;
+      }
       const { cmd, decide } = p.propose();
       p.exchange('OFFER');
-      decide('ACCEPT');
+      const accepted = decide('ACCEPT', command);
       if (lost) {
         p.time();
         expect(p.answer().kind).toBe('WITHDRAW');
@@ -712,12 +720,15 @@ describe('replica custody across separate installations', () => {
         .run(cmd.assignmentId);
       const original = p.prior();
       const peer = p.poll().report.body;
-      expect(peer.decision?.body.kind).toBe('ACCEPT');
+      expect(peer.decision).toEqual(accepted);
       expect(peer.conflict?.body.side).toBe('peer');
       expect(peer.receipt).toBeNull();
       p.reopen();
-      const result = p.exchange('DIVERGENT');
+      const previous = assignment(p.host, cmd.assignmentId);
+      const { challengeId, report } = p.poll();
+      const result = answerReplicaReport(p.host.db, p.server, challengeId, report);
       expect(result).toEqual({ kind: 'DIVERGENT', conflict: peer.conflict });
+      p.receive(result);
       p.reopen();
       expect(p.time).toThrow();
       expect(p.exchange('DIVERGENT')).toEqual(result);
@@ -728,13 +739,20 @@ describe('replica custody across separate installations', () => {
         )
         .all()
         .map((row) => s.object(s.parseCanonicalObject(row.record_json)['event']));
-      expect(history.map((e) => e['kind'])).toEqual(
-        lost ? ['OPEN', 'WITHDRAW', 'FREEZE'] : ['OPEN', 'FREEZE'],
-      );
+      expect(history.map((e) => e['kind'])).toEqual([
+        ...(command ? ['OPEN', 'WITHDRAW'] : []),
+        'OPEN',
+        ...(lost ? ['WITHDRAW'] : []),
+        'FREEZE',
+      ]);
+      expect(assignment(p.host, cmd.assignmentId)).toEqual({
+        ...previous,
+        conflict: peer.conflict,
+      });
       expect(history.at(-1)).toEqual({
         kind: 'FREEZE',
         assignmentId: cmd.assignmentId,
-        acceptance: peer.decision,
+        report,
         conflict: peer.conflict,
       });
     },

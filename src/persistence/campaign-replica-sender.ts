@@ -210,12 +210,12 @@ export function answerReplicaReport(
     const observed = known ? verifyReplicaObservation(report, offer, parties) : null;
     if (conflict) {
       if (!known || decision?.body.kind !== 'ACCEPT') return unavailable;
-      const preSend = !a.decision && !receipt && conflict.body.side === 'peer';
-      if (preSend && journal.commands.has(decision.body.commandId)) return unavailable;
+      // A peer may not have received an earlier withdrawn offer. Its evidence
+      // must survive even if the decision ID names a different local command.
       const blocked = blockReplica(db, a, conflict);
       return {
         result: { kind: 'DIVERGENT', conflict },
-        event: preSend ? { ...blocked.event, acceptance: decision } : { ...blocked.event, report },
+        event: { ...blocked.event, report },
       };
     }
     if (journal.frozen.has(c.scope.campaignId)) return unavailable;

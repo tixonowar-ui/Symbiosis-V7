@@ -115,6 +115,7 @@ export function retainReplicaParts(db: Db, id: string, index: number, v: Replica
 // missing row cannot prove divergence. A substituted row or placement can.
 export function storedReplicaParts(db: Db, side: Side, id: string) {
   const byVersion = new Map<number, Map<string, string>>();
+  const location = new Map<string, number>();
   for (const row of db
     .prepare<[Side, string], Row>(
       'SELECT CAST(first_version AS TEXT) AS n,part_hash,body_json FROM replica_content_part WHERE side=? AND owner_id=? ORDER BY first_version,part_hash',
@@ -130,13 +131,22 @@ export function storedReplicaParts(db: Db, side: Side, id: string) {
       byVersion.set(index, found);
     }
     found.set(hash, json);
+    location.set(hash, index);
   }
   return {
     indices: byVersion.keys(),
     forVersion(index: number, contentJson: string) {
-      const { introduced } = manifest(contentJson);
+      const { introduced, entries } = manifest(contentJson);
       const parts = byVersion.get(index) ?? new Map<string, string>();
       const expected = new Set(introduced);
+      // An absent manifest at the recorded location cannot hide a contradiction
+      // with another surviving manifest. Introductions are exact; a reference
+      // to a previously retained item also bounds its latest possible origin.
+      for (const { partHash } of entries) {
+        const first = location.get(partHash);
+        if (first !== undefined && (first > index || (first === index) !== expected.has(partHash)))
+          return s.fail('SOURCE_CHANGED');
+      }
       for (const hash of parts.keys()) if (!expected.has(hash)) return s.fail('SOURCE_CHANGED');
       return { parts: [...parts.values()], complete: parts.size === expected.size };
     },

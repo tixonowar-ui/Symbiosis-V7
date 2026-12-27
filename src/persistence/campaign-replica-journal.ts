@@ -64,7 +64,6 @@ export type ReplicaChange =
       kind: 'FREEZE';
       assignmentId: string;
       conflict: ReplicaConflict;
-      acceptance?: ReplicaDecision;
       report?: ReplicaReport;
     };
 
@@ -139,10 +138,7 @@ function reduce(journal: ReplicaJournal, event: ReplicaChange) {
   const { campaignId } = offer.body.binding.pair;
   // A restored peer may have stored a different branch of a closed offer.
   // The only late transition is a permanent veto, never reactivation.
-  const lateConflict =
-    event.kind === 'FREEZE' &&
-    side === 'host' &&
-    (event.report !== undefined || (a.withdrawal && !decision));
+  const lateConflict = event.kind === 'FREEZE' && side === 'host' && event.report !== undefined;
   if (
     (!replicaActive(a) && !lateConflict) ||
     a.conflict ||
@@ -210,20 +206,6 @@ function reduce(journal: ReplicaJournal, event: ReplicaChange) {
           conflict.body.evidenceHash !== proofHash(report)
         )
           return s.fail();
-      } else if (side === 'host' && !decision) {
-        // Preserve the original pre-SEND receiver conflict format.
-        s.object(event, [...keys, 'conflict', 'acceptance']);
-        const acceptance = event.acceptance ?? s.fail();
-        if (
-          pending ||
-          confirmed ||
-          event.conflict.body.side !== 'peer' ||
-          acceptance.body.kind !== 'ACCEPT'
-        )
-          return s.fail();
-        verifyReplicaDecision(acceptance, offer, parties.peer);
-        unique(journal, acceptance.body.commandId);
-        a.decision = acceptance;
       } else {
         s.object(event, [...keys, 'conflict']);
         if (decision?.body.kind !== 'ACCEPT') return s.fail();
