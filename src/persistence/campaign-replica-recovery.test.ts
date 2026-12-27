@@ -125,6 +125,88 @@ describe('replica recovery across independent backups', () => {
     expect(p.prior()).toHaveLength(0);
   });
 
+  it.each(['earlier', 'later'] as const)(
+    'checks a part moved %s against signed records when both manifests are lost',
+    (direction) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-record-only-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      p.time();
+      const { decide } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const db = p.host.db;
+      db.exec('DELETE FROM campaign_replica_source');
+      expectUnverified(p);
+      const earlier = direction === 'earlier';
+      const family = earlier ? 'campaign_lobby_event' : 'campaign_creation_command';
+      expect(
+        db
+          .prepare(
+            `UPDATE replica_content_part SET first_version=? WHERE side='host'
+      AND first_version=? AND json_extract(body_json,'$.family')=?`,
+          )
+          .run(earlier ? 1 : 2, earlier ? 2 : 1, family).changes,
+      ).toBe(1);
+      const retained = p.prior();
+      expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'host' } } });
+      p.reopen();
+      expect(p.time).toThrow();
+      expect(p.prior()).toEqual(retained);
+    },
+  );
+
+  it.each(['record only', 'missing host record', 'missing peer record'] as const)(
+    'compares a surviving TIME part to the first possible signed frontier (%s)',
+    (hole) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-first-time-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const restore = snapshot(p.host);
+      p.time();
+      const different = p
+        .source()
+        .versions[1]!.parts.find(
+          (json) => s.parseCanonicalObject(json)['family'] === 'campaign_lobby_event',
+        )!;
+      restore();
+      p.reopen();
+      p.time();
+      p.time();
+      expect(p.source().versions[1]!.parts).not.toContain(different);
+      const { decide, cmd } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const side = hole === 'missing peer record' ? 'peer' : 'host';
+      const db = side === 'peer' ? p.local.db : p.host.db;
+      if (side === 'peer') {
+        db.exec('DELETE FROM replica_retained_version WHERE version_index=2');
+        expect(p.poll).toThrow();
+      } else {
+        db.exec('DELETE FROM campaign_replica_source WHERE version_index=2');
+        if (hole === 'missing host record')
+          db.exec('DELETE FROM campaign_checkpoint_version WHERE version_index=2');
+        expectUnverified(p);
+      }
+      const owner = side === 'peer' ? cmd.assignmentId : p.campaignId;
+      db.prepare('INSERT INTO replica_content_part VALUES (?,?,?,2,?)').run(
+        side,
+        owner,
+        s.sha(different),
+        different,
+      );
+      const prior = p.prior();
+      expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side } } });
+      p.reopen();
+      expect(p.time).toThrow();
+      expect(p.prior()).toEqual(prior);
+    },
+  );
+
   it.each(['peer', 'host'] as const)(
     'compares immutable receipts across a missing version on the %s',
     (side) => {

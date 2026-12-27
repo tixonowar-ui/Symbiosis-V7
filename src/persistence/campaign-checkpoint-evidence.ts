@@ -176,6 +176,10 @@ const CURSORS = new Set([
   'master_admission_head',
 ]);
 
+export function immutableEvidenceFamily(name: string) {
+  return !CURSORS.has(name) && !REPLACEABLE.has(name);
+}
+
 export function assertEvidencePrefix(
   previous: CampaignEvidence,
   current: CampaignEvidence,
@@ -185,7 +189,7 @@ export function assertEvidencePrefix(
   for (const [index, [name, hashes]] of previous.entries()) {
     const [nextName, next] = current[index] ?? s.fail();
     if (name !== nextName) return s.fail();
-    if (CURSORS.has(name) || (!atHead && REPLACEABLE.has(name))) continue;
+    if (atHead ? CURSORS.has(name) : !immutableEvidenceFamily(name)) continue;
     if (atHead && !AUXILIARY.has(name) && hashes.length !== next.length) return s.fail();
     // Digests are sorted. Count equal entries individually.
     let cursor = 0;

@@ -116,6 +116,13 @@ export function retainReplicaParts(db: Db, id: string, index: number, v: Replica
 export function storedReplicaParts(db: Db, side: Side, id: string) {
   const byVersion = new Map<number, Map<string, string>>();
   const location = new Map<string, number>();
+  const rowHashes = new Map<string, string>();
+  function bind(family: string, sourceHash: string, partHash: string) {
+    const key = family + '/' + sourceHash;
+    const previous = rowHashes.get(key);
+    if (previous !== undefined && previous !== partHash) return s.fail('SOURCE_CHANGED');
+    rowHashes.set(key, partHash);
+  }
   for (const row of db
     .prepare<[Side, string], Row>(
       'SELECT CAST(first_version AS TEXT) AS n,part_hash,body_json FROM replica_content_part WHERE side=? AND owner_id=? ORDER BY first_version,part_hash',
@@ -136,7 +143,13 @@ export function storedReplicaParts(db: Db, side: Side, id: string) {
   return {
     indices: byVersion.keys(),
     *bodies() {
-      for (const rows of byVersion.values()) yield* rows.values();
+      for (const [first, rows] of byVersion) {
+        for (const [hash, json] of rows) {
+          const body = s.parseCanonicalObject(json);
+          bind(s.text(body['family']), s.hash(body['sourceHash']), hash);
+          yield [first, body] as const;
+        }
+      }
     },
     forVersion(index: number, contentJson: string) {
       const { introduced, entries } = manifest(contentJson);
@@ -145,7 +158,8 @@ export function storedReplicaParts(db: Db, side: Side, id: string) {
       // An absent manifest at the recorded location cannot hide a contradiction
       // with another surviving manifest. Introductions are exact; a reference
       // to a previously retained item also bounds its latest possible origin.
-      for (const { partHash } of entries) {
+      for (const { partHash, family, sourceHash } of entries) {
+        bind(family, sourceHash, partHash);
         const first = location.get(partHash);
         if (first !== undefined && (first > index || (first === index) !== expected.has(partHash)))
           return s.fail('SOURCE_CHANGED');

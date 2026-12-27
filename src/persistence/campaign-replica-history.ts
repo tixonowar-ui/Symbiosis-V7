@@ -73,7 +73,7 @@ function intactFragments(
   assignment: ReplicaAssignment,
   prefix: readonly ReplicaVersion[],
   tail: readonly Fragment[],
-  parts: Iterable<string>,
+  parts: Iterable<readonly [number, Row]>,
   records: readonly RecordOnly[] = [],
 ) {
   const key = replicaPublicKey(origin.host);
@@ -117,8 +117,11 @@ function intactFragments(
           json,
           verifyReplicaRecord(key, origin.campaignId, index, json, signature).versionHash,
         );
-      checkReplicaProgress(progress);
-      for (const json of parts) readReplicaPart(s.parseCanonicalObject(json), origin.campaignId);
+      const checkIntroduction = checkReplicaProgress(progress);
+      for (const [first, body] of parts) {
+        readReplicaPart(body, origin.campaignId);
+        checkIntroduction(first, s.text(body['family']), s.hash(body['sourceHash']));
+      }
       return true;
     });
   } catch (error) {
@@ -174,10 +177,13 @@ function readOriginalVersions(
     if (complete && index === versions.length + 1) versions.push(item);
     else tail.push([index, item]);
   }
-  const contiguous = tail.length === 0 && records.length === 0;
-  const last = versions.length + tail.length + records.length;
-  if (contiguous && [...stored.indices].some((index) => index > last))
-    return s.fail('SOURCE_CHANGED');
+  // A lost suffix can leave its original parts behind, including versions
+  // written after the last SEND. Check those bytes below. Their mere presence
+  // proves neither a competing history nor a complete source.
+  const contiguous =
+    tail.length === 0 &&
+    records.length === 0 &&
+    ![...stored.indices].some((index) => index > versions.length);
   if (promised) {
     // The campaign transaction may already have changed the live root. Inspect
     // only sealed rows here, including those created since the last SEND.

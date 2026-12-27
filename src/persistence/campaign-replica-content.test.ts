@@ -24,7 +24,8 @@ import {
 import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
 import { assertReplicaContent, buildReplicaContent } from './campaign-replica-content.js';
 import { replicaFact } from './campaign-replica-facts.js';
-import { readVerifiedReplicaSource } from './campaign-replica-history.js';
+import { inspectPromisedReplica, readVerifiedReplicaSource } from './campaign-replica-history.js';
+import { assertReplicaWritable, readReplicaJournal } from './campaign-replica-journal.js';
 import { createReplicaReport } from './campaign-replica-receiver.js';
 import { openPersistenceDatabase } from './database.js';
 import { bootstrapDeviceIdentity } from './device-identity.js';
@@ -34,7 +35,7 @@ import {
 } from './network-device-request.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 import { loadCampaignCheckpoint } from './store.js';
-import { initializeReplicaStorage } from './replica-storage-witness.js';
+import { assertNoReplicaFailure, initializeReplicaStorage } from './replica-storage-witness.js';
 
 const cover = {
   kind: 'local-file',
@@ -328,6 +329,51 @@ describe('campaign-scoped replica evidence', () => {
       expect(p.host.db.prepare('SELECT * FROM campaign_checkpoint_version').all()).toHaveLength(2);
       expect(p.host.db.prepare('SELECT * FROM campaign_lobby_event').all()).toHaveLength(1);
       expect(p.prior()).toEqual(retained);
+    },
+  );
+
+  it.each([
+    ['unsent', 'missing'],
+    ['confirmed', 'missing'],
+    ['unsent', 'intact'],
+  ] as const)(
+    'blocks writes without fencing when %s host version headers are lost and the head is %s',
+    (delivery, head) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-host-tail-'));
+      directories.push(temp);
+      const p = confirmedPair(temp.path);
+      p.time();
+      if (delivery === 'confirmed') {
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
+      }
+      const { db } = p.host;
+      const versions = p.source().versions;
+      expect(versions[1]!.parts.length).toBeGreaterThan(0);
+      const parts = db.prepare('SELECT * FROM replica_content_part ORDER BY part_hash');
+      const before = parts.all();
+      db.exec('BEGIN');
+      try {
+        // Keep a genuine head pointing at the missing version until rollback.
+        if (head === 'intact') db.pragma('defer_foreign_keys = ON');
+        else expect(db.prepare('DELETE FROM campaign_checkpoint_head').run().changes).toBe(1);
+        for (const table of ['campaign_replica_source', 'campaign_checkpoint_version']) {
+          const remove = db.prepare('DELETE FROM ' + table + ' WHERE version_index=2');
+          expect(remove.run().changes).toBe(1);
+        }
+        expect(() => assertReplicaWritable(db, p.campaignId)).toThrow('UNAVAILABLE');
+        const [assignment] = readReplicaJournal(db).assignments.values();
+        expect(inspectPromisedReplica(db, assignment!)).toEqual({ status: 'UNVERIFIED' });
+        assertNoReplicaFailure(db, p.campaignId);
+        expect(parts.all()).toEqual(before);
+      } finally {
+        // Restores the exact headers but cannot undo an independent failure marker.
+        db.exec('ROLLBACK');
+      }
+      p.reopen();
+      expect(p.source().versions).toEqual(versions);
+      p.time();
+      expect(p.source().versions).toHaveLength(3);
     },
   );
 

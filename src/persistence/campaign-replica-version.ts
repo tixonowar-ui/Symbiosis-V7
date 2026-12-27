@@ -1,7 +1,11 @@
 import { createPublicKey } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { campaignDayPhase } from '@shared/campaign-lobby.js';
-import { assertEvidencePrefix, type CampaignEvidence } from './campaign-checkpoint-evidence.js';
+import {
+  assertEvidencePrefix,
+  immutableEvidenceFamily,
+  type CampaignEvidence,
+} from './campaign-checkpoint-evidence.js';
 import { saveReplicaContent, checkReplicaEntries } from './campaign-replica-content.js';
 import { replicaPartReader } from './campaign-replica-parts.js';
 import { checkPublicImportSeal, sealImport } from './gm-character-import.js';
@@ -192,7 +196,14 @@ export function replicaProgress(record: Row) {
 
 export function checkReplicaProgress(records: readonly ReturnType<typeof replicaProgress>[]) {
   let previous: ReturnType<typeof replicaProgress> | undefined;
-  for (const current of [...records].sort((a, b) => a.versionIndex - b.versionIndex)) {
+  const ordered = [...records].sort((a, b) => a.versionIndex - b.versionIndex);
+  const first = new Map<string, number>();
+  for (const current of ordered) {
+    for (const [family, hashes] of current.frontier)
+      for (const hash of hashes) {
+        const key = family + '/' + hash;
+        if (!first.has(key)) first.set(key, current.versionIndex);
+      }
     if (previous) {
       const distance = current.versionIndex - previous.versionIndex;
       const state = current.state - previous.state;
@@ -213,6 +224,20 @@ export function checkReplicaProgress(records: readonly ReturnType<typeof replica
     }
     previous = current;
   }
+  // With the manifest missing, the checkpoint still signs the row hashes.
+  // An immutable receipt must also be present in the next surviving record.
+  // A materialized head can already have been replaced at that point.
+  return (index: number, family: string, hash: string) => {
+    const seen = first.get(family + '/' + hash);
+    if (seen !== undefined && seen < index) return s.fail('SOURCE_CHANGED');
+    const next = ordered.find((item) => item.versionIndex >= index);
+    if (
+      next &&
+      (next.versionIndex === index || immutableEvidenceFamily(family)) &&
+      seen !== next.versionIndex
+    )
+      return s.fail('SOURCE_CHANGED');
+  };
 }
 
 function readRoot(campaignId: string, value: unknown, baselineVersion: string, state: Row) {
