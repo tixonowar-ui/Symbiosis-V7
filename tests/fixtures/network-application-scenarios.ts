@@ -20,7 +20,10 @@ import { GM_LINK_COMMANDS, gmImportProjectionValue } from '@shared/gm-import.js'
 import { importedBinding, type ImportedEdit } from '../../src/shared/campaign-admission-review.js';
 import { importedOwnerAdmissionValue } from '../../src/shared/campaign-admission-import.js';
 import { processImportedAdmission } from '../../src/persistence/campaign-admission-import.js';
-import { initializeReplicaStorage } from '../../src/persistence/replica-storage-witness.js';
+import {
+  fenceReplicaFailure,
+  initializeReplicaStorage,
+} from '../../src/persistence/replica-storage-witness.js';
 import { assertReplicaContent } from '../../src/persistence/campaign-replica-content.js';
 import type { CampaignEvidence } from '../../src/persistence/campaign-checkpoint-evidence.js';
 import { planPlacement } from '../../src/persistence/campaign-admission-player.js';
@@ -9943,6 +9946,18 @@ const gmLifecycleCases = () => {
           reads.mockRestore();
           recovery.mockRestore();
         }
+      });
+      it('never restores ordinary access through NET009 after a replica conflict', async () => {
+        const id = state().campaignId;
+        fenceReplicaFailure(h.db, id);
+        const before = h.db.serialize();
+        await p.send(retry);
+        expect(state().retryOutcome).not.toBe('CONFIRMED');
+        expect(h.db.prepare('SELECT COUNT(*) AS n FROM campaign_disconnect_retry').get()).toEqual({
+          n: 0,
+        });
+        expect(h.db.serialize().equals(before)).toBe(true);
+        expect(p.state().requestOrNull).toEqual(request);
       });
       it('uses real NET009 controls for a pinned pre-Start retry', async () => {
         await p.send(retry);

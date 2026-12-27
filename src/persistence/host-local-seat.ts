@@ -5,6 +5,7 @@ import {
 } from './local-campaign-admission.js';
 import type Database from 'better-sqlite3';
 import { loadDeviceId } from './device-identity.js';
+import { assertReplicaWritable } from './campaign-replica-journal.js';
 import {
   networkApplicationStorage as s,
   type NetworkStoreGuard,
@@ -2195,6 +2196,16 @@ function commit(db: Db, device: string, c: Command, guard: Guard) {
           s.guarded(db, guard, h.state, 'REPLAY');
           return { receipt: h.found.receipt, replayed: true };
         }
+        // SETUP may leave a finished campaign. All later grants belong to
+        // the signed seat history, even while the curtain hides both roles.
+        const origin =
+          c.operation === 'SETUP'
+            ? c.origin
+            : (h.state.pending?.target.origin ??
+              h.state.setupOrNull?.origin ??
+              h.state.active?.origin ??
+              s.fail('FOREIGN_OWNER'));
+        assertReplicaWritable(db, origin.campaignId);
         if (c.operation === 'SETUP' && c.releaseFrom !== undefined) {
           const prior = campaignRelease(db, device, h, c.releaseFrom.origin);
           if (!prior || !s.same(prior, c.releaseFrom)) return s.fail('FOREIGN_OWNER');

@@ -1,6 +1,7 @@
 import { CampaignArchiveIntegrityError } from './network-local-application.js';
 import { hasFinishedExportIdentity } from './identity-existence.js';
 import { verifiedCampaignFinish } from './campaign-finish.js';
+import { assertReplicaWritable } from './campaign-replica-journal.js';
 import { IMPORT_OWNER_IDENTITIES } from './migrations/0028-import-owner-link.js';
 import { MASTER_IMPORT_IDENTITIES } from './migrations/0029-master-import-admission.js';
 import { CAMPAIGN_FINISH_IDENTITIES } from './migrations/0031-campaign-finish.js';
@@ -3704,6 +3705,8 @@ export function appendGmRequestReviewEventInTransaction(
     if (!same(known.mutation, mutation)) return fail('IDEMPOTENCY_CONFLICT');
     return { event: known, view: state.viewOrNull ?? fail(), rowWrites: 0 };
   }
+  // Selection and navigation can move the durable cursor without a checkpoint.
+  assertReplicaWritable(db, scope.campaignId);
   if (
     db.prepare('SELECT 1 FROM gm_request_queue_event WHERE event_id=?').get(eventId) !== undefined
   )
@@ -4842,6 +4845,7 @@ export function appendGmAdmissionViewEventInTransaction(
     if (!same(old.mutation, mutation)) return fail('IDEMPOTENCY_CONFLICT');
     return { event: old, current: state.viewOrNull ?? fail(), replayed: true };
   }
+  assertReplicaWritable(db, scope.campaignId);
   assertUnusedId(db, eventId);
   const openCommandId =
     mutation.kind === 'ENTER' ? admissionEnterRequest(mutation.clientRequestJson).commandId : null;

@@ -3,10 +3,12 @@ import { enemyAuthoringMutationValue, enemyVersionIdentityValue } from '@shared/
 import { localImageMediaType } from '@shared/local-image.js';
 import type { CheckedFact, Facts } from './campaign-replica-content.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
+import { npcSourceCauseValue, npcSourceEventId } from './npc-gm-source.js';
 import {
   npcArtBlobValue,
   npcAttemptEventEnvelopeValue,
   npcLibraryBlockValue,
+  npcScopeValue,
 } from './npc-library-records.js';
 
 function indexBy(rows: CheckedFact[], column: string) {
@@ -89,7 +91,7 @@ function verifyEnemies(campaignId: string, all: Facts) {
     if (pointers.get(id)?.fields['version_id'] !== current) return s.fail();
 }
 
-function verifyNpcOperations(campaignId: string, all: Facts) {
+function verifyNpcOperations(campaignId: string, all: Facts, queue: CheckedFact[]) {
   const operations = indexBy(all('npc_operation'), 'operation_id');
   const attempts = indexBy(all('npc_attempt_event'), 'operation_id');
   const heads = indexBy(all('npc_attempt_head'), 'draft_id');
@@ -147,12 +149,35 @@ function verifyNpcOperations(campaignId: string, all: Facts) {
     const source = attempts.get(s.text(fields['origin_operation_id'])) ?? s.fail();
     if (source.fields['draft_id'] !== fields['origin_draft_id']) return s.fail();
   }
+  // Every operation, including an uncommitted draft edit, owns the event
+  // immediately after its recorded GM prefix. A version has no pending writes.
+  for (const [index, event] of queue.entries()) {
+    if (event.fields['kind'] !== 'NPC_SOURCE') continue;
+    const cause = npcSourceCauseValue(s.object(event.fact['mutation'])['cause']);
+    const operation = operations.get(cause.operationId) ?? s.fail();
+    const scope = npcScopeValue(operation.fact['scope']);
+    const previous = queue[index - 1] ?? s.fail();
+    const prefix = s.object(operation.fact['beforeGmSource'])['queuePrefix'];
+    if (
+      cause.recordSha256 !== operation.fields['record_sha256'] ||
+      scope.gmLocalContextId !== event.fields['context_id'] ||
+      scope.ownerDeviceId !== event.fields['owner_device_id'] ||
+      npcSourceEventId(scope, cause) !== event.fields['event_id'] ||
+      !s.same(prefix, {
+        eventId: previous.fields['event_id'],
+        recordSha256: previous.fields['record_sha256'],
+      })
+    )
+      return s.fail();
+    operations.delete(cause.operationId);
+  }
+  if (operations.size) return s.fail();
   return commits;
 }
 
-export function assertReplicaAssets(campaignId: string, all: Facts) {
+export function assertReplicaAssets(campaignId: string, all: Facts, queue: CheckedFact[]) {
   verifyEnemies(campaignId, all);
-  const commits = verifyNpcOperations(campaignId, all);
+  const commits = verifyNpcOperations(campaignId, all, queue);
   const art = indexBy(all('npc_art'), 'asset_sha256');
   for (const [hash, { fact }] of art) if (npcArtBlobValue(fact).sha256 !== hash) return s.fail();
   const used = new Set<string>();

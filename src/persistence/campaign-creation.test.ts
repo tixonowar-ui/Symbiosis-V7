@@ -15,6 +15,7 @@ import {
   type CampaignCheckpoint,
 } from './store.js';
 import { assertCampaignCheckpointHistory } from './campaign-checkpoint-ledger.js';
+import { fenceReplicaFailure } from './replica-storage-witness.js';
 import { CAMPAIGN_CREATION_TABLES } from './migrations/0007-campaign-creation.js';
 import { CAMPAIGN_CHECKPOINT_HISTORY_TABLES } from './migrations/0032-campaign-checkpoint-history.js';
 import { CAMPAIGN_REPLICA_TABLES } from './migrations/0033-campaign-replica.js';
@@ -1137,6 +1138,20 @@ describe('GM queue structural journal and cursor boundary', () => {
       )
       .immediate();
   }
+  it('blocks new GM queue events only for the frozen campaign and still replays its entry', () => {
+    const p = queuedSetup();
+    fenceReplicaFailure(p.db, 'another-campaign');
+    const entry = enter(p);
+    fenceReplicaFailure(p.db, p.scope.campaignId);
+    const before = p.db.serialize();
+    const replay = p.db
+      .transaction(() => appendGmRequestReviewEventInTransaction(p.db, p.scope, entry.input))
+      .immediate();
+    expect(replay).toEqual({ ...entry.delivery, rowWrites: 0 });
+    expect(() => back(p)).toThrow('UNAVAILABLE');
+    expect(state(p).viewOrNull).toEqual(entry.delivery.view);
+    expect(p.db.serialize().equals(before)).toBe(true);
+  });
   it('preserves birth/checkpoint bytes and keeps QUEUE revisions through safe return and exact entry replay', () => {
     const p = queuedSetup();
     const old = {

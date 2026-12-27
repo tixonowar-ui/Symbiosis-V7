@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { initializeNetworkInstallation } from '../host/network-installation.js';
+import { createNpcHostSupport } from '../host/npc-application.js';
+import { loadNpcArtCatalog } from '../host/npc-art.js';
+import { loadNpcAuthoringSourceCatalog } from '../host/npc-catalog.js';
+import { readNpcCalendarContextInTransaction } from './campaign-admission-decision.js';
 import {
   createCampaignDraft,
   createLocalGmContext,
@@ -9,6 +13,7 @@ import {
   commitCampaignCreation,
   commitCampaignDraftUpdate,
   readCampaignDraft,
+  readCampaignCreationCursor,
   navigateCampaignDraft,
   type RedactedCampaignDraftRequest,
 } from './campaign-creation.js';
@@ -17,6 +22,10 @@ import { assertReplicaContent, buildReplicaContent } from './campaign-replica-co
 import { replicaFact } from './campaign-replica-facts.js';
 import { openPersistenceDatabase } from './database.js';
 import { bootstrapDeviceIdentity } from './device-identity.js';
+import {
+  commitGmRequestReviewNavigation,
+  readGmRequestReviewSource,
+} from './network-device-request.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 import { loadCampaignCheckpoint } from './store.js';
 import { initializeReplicaStorage } from './replica-storage-witness.js';
@@ -128,10 +137,103 @@ function birth(db: Database.Database) {
     },
     allow,
   );
-  return { campaignId, creation };
+  const gmScope = { campaignId, gmLocalContextId: scope.gmLocalContextId, ownerDeviceId };
+  return { campaignId, creation, gmScope };
 }
 
 describe('campaign-scoped replica evidence', () => {
+  it('links NPC_SOURCE to CREATE before the first NPC commit', async () => {
+    const catalog = await loadNpcAuthoringSourceCatalog(process.cwd());
+    const art = await loadNpcArtCatalog(process.cwd());
+    const db = openPersistenceDatabase(':memory:');
+    try {
+      const { campaignId, gmScope } = birth(db);
+      const allow = () => undefined;
+      const source = () => readGmRequestReviewSource(db, gmScope, allow);
+      for (const actionKey of [
+        'CMP-006::CTA::001',
+        'CMP-007::CTA::004',
+        'GM-001::CTA::004',
+      ] as const) {
+        const cursor = readCampaignCreationCursor(db, gmScope.gmLocalContextId);
+        commitGmRequestReviewNavigation(
+          db,
+          gmScope,
+          {
+            messageType: 'navigation.form-action',
+            protocolVersion: 2,
+            navigationRequestId: randomUUID(),
+            sourceFormId: cursor.formId,
+            actionKey,
+            expectedProjectionRevision:
+              source().viewOrNull?.projectionRevision ?? cursor.revisions.projectionRevision,
+          },
+          allow,
+          allow,
+        );
+      }
+      const noAdmission = (): never => {
+        throw new Error('No admission candidate in the NPC campaign');
+      };
+      const support = createNpcHostSupport(db, catalog, art, () =>
+        readNpcCalendarContextInTransaction(db, gmScope, allow, {
+          verifyInitial: noAdmission,
+          reduce: noAdmission,
+          buildProposal: noAdmission,
+        }),
+      );
+      const operationId = randomUUID();
+      const app = support.connect(
+        gmScope,
+        source,
+        (checkpoint, closure) => {
+          expect(closure.calendarContext?.checkpoint).toEqual(checkpoint);
+        },
+        allow,
+      );
+      app.navigation({
+        messageType: 'navigation.form-action',
+        protocolVersion: 2,
+        sourceFormId: 'NPC-001',
+        actionKey: 'NPC-001::CTA::001',
+        navigationRequestId: operationId,
+        expectedProjectionRevision: source().viewOrNull!.projectionRevision,
+      });
+      const { checkpoint, frontier, versionIndex, content } = db
+        .transaction(() => {
+          const checkpoint = loadCampaignCheckpoint(db, campaignId);
+          const { frontier, link } = verifiedCheckpointVersions(db, checkpoint);
+          const versionIndex = link!.versionIndex;
+          const content = buildReplicaContent(db, campaignId, versionIndex, frontier);
+          return { checkpoint, frontier, versionIndex, content };
+        })
+        .deferred();
+      const operation = content.entries.find((e) => e.family === 'npc_operation')!;
+      const mirror = content.entries.find(
+        (e) => e.family === 'gm_request_queue_event' && e.fields['kind'] === 'NPC_SOURCE',
+      )!;
+      const mutation = s.object(mirror.fact?.['mutation']);
+      const cause = s.object(mutation['cause']);
+      expect(cause).toEqual({ operationId, recordSha256: operation.fields['record_sha256'] });
+      const { family, fields, sourceHash } = mirror;
+      for (const change of [
+        { recordSha256: s.sha('other operation') },
+        { operationId: randomUUID() },
+      ]) {
+        const fact = { ...mirror.fact, mutation: { ...mutation, cause: { ...cause, ...change } } };
+        const body = { family, fields, sourceHash, fact };
+        const factHash = s.sha(s.canonical({ campaignId, versionIndex, ...body }));
+        const entries = content.entries.map((e) => (e === mirror ? { ...body, factHash } : e));
+        const changed = { ...content, entries };
+        expect(() =>
+          assertReplicaContent(changed, campaignId, versionIndex, frontier, checkpoint),
+        ).toThrow();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
   it('round-trips an actual CREATE after the source closes and rejects missing or substituted evidence', () => {
     const db = openPersistenceDatabase(':memory:');
     const capture = () => {

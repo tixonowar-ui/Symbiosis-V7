@@ -201,12 +201,26 @@ function readRoot(campaignId: string, value: unknown, baselineVersion: string, s
   };
 }
 
-function verifyOne(
+export function verifyReplicaRecord(
+  key: ReturnType<typeof replicaPublicKey>,
+  campaignId: string,
+  versionIndex: number,
+  recordJson: string,
+  signature: string,
+) {
+  const signed = { campaignId, versionIndex, versionHash: s.sha(s.text(recordJson)) };
+  checkPublicImportSeal(key, 'CAMPAIGN-CHECKPOINT-VERSION/v1', signed, s.text(signature));
+  return signed;
+}
+
+// A surviving row has its own seals. They can prove a mismatch across a
+// gap, but on their own they cannot authorize accepting a prefix.
+export function verifyReplicaRow(
   key: ReturnType<typeof replicaPublicKey>,
   origin: ReplicaOrigin,
+  versionIndex: number,
   item: ReplicaVersion,
-  previous: VerifiedVersion | null,
-): VerifiedVersion {
+) {
   s.object(item, [
     'recordJson',
     'versionSignature',
@@ -216,22 +230,38 @@ function verifyOne(
     'sourceHash',
     'sourceSignature',
   ]);
-  const { campaignId, host } = origin;
-  const versionIndex = s.increment(previous?.point.versionIndex ?? 0);
-  const versionHash = s.sha(s.text(item.recordJson));
-  const signed = { campaignId, versionIndex, versionHash };
-  checkPublicImportSeal(
+  const signed = verifyReplicaRecord(
     key,
-    'CAMPAIGN-CHECKPOINT-VERSION/v1',
-    signed,
-    s.text(item.versionSignature),
+    origin.campaignId,
+    versionIndex,
+    item.recordJson,
+    item.versionSignature,
   );
   checkPublicImportSeal(key, 'CAMPAIGN-CHECKPOINT-HEAD/v1', signed, s.text(item.headSignature));
-  const prior = previous?.point.sourceHash ?? null;
-  const body = sourceCommitment(origin, versionIndex, versionHash, prior, s.text(item.contentJson));
+  const prior = versionIndex === 1 ? null : s.hash(item.previousSourceHash);
+  const body = sourceCommitment(
+    origin,
+    versionIndex,
+    signed.versionHash,
+    prior,
+    s.text(item.contentJson),
+  );
   if (item.previousSourceHash !== prior || item.sourceHash !== s.sha(s.canonical(body)))
     return s.fail();
   checkPublicImportSeal(key, PURPOSE, body, s.text(item.sourceSignature));
+  return signed.versionHash;
+}
+
+function verifyOne(
+  key: ReturnType<typeof replicaPublicKey>,
+  origin: ReplicaOrigin,
+  item: ReplicaVersion,
+  previous: VerifiedVersion | null,
+): VerifiedVersion {
+  const { campaignId, host } = origin;
+  const versionIndex = s.increment(previous?.point.versionIndex ?? 0);
+  const versionHash = verifyReplicaRow(key, origin, versionIndex, item);
+  if (item.previousSourceHash !== (previous?.point.sourceHash ?? null)) return s.fail();
   const record = s.parseCanonicalObject(item.recordJson);
   s.object(record, [
     'schemaVersion',

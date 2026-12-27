@@ -9,6 +9,7 @@ import * as importAdmission from './campaign-admission-import.js';
 import type { ImportOwnerReceipt, LocalImportCurrent } from '@shared/import-recipient.js';
 import { readHostLocalRoster } from './local-seat-roster.js';
 import { openPersistenceDatabase } from './database.js';
+import { fenceReplicaFailure } from './replica-storage-witness.js';
 import { bootstrapDeviceIdentity, resetDeviceIdentity } from './device-identity.js';
 import { ordinaryHandoffPresentAtStartup } from './local-seat-handoff.js';
 import {
@@ -110,6 +111,61 @@ function installSeatIdentity(db: ReturnType<typeof openPersistenceDatabase>) {
   );
   return device;
 }
+
+it('preserves a pending curtain and its BEGIN receipt when the campaign freezes before ACK', () => {
+  const db = openPersistenceDatabase(':memory:');
+  try {
+    const device = installSeatIdentity(db);
+    const origin = {
+      gmContextId: randomUUID(),
+      campaignId: randomUUID(),
+      returnFormId: 'CMP-009',
+      gmDeliveryProof: sha('gm'),
+    };
+    const profile = { targetLocalOwnerId: randomUUID(), targetProfileLabel: 'Один стол' };
+    const state = () => readHostLocalSeatHandoff(db, device);
+    const next = () => ({
+      commandId: randomUUID(),
+      expectedRevision: state().revision,
+      activeProof: state().activeProof,
+    });
+    fenceReplicaFailure(db, randomUUID());
+    openHostLocalSeatSetup(db, device, { ...next(), origin, setupProof: sha('setup') }, allow);
+    createHostSeatProfile(db, device, { ...next(), origin, profile }, allow);
+    const begin = {
+      ...next(),
+      target: {
+        kind: 'CANDIDATE' as const,
+        origin,
+        profile,
+        networkScopeIdOrNull: null,
+        requestOrNull: null,
+      },
+    };
+    const started = beginHostLocalSeatHandoff(db, device, begin, allow);
+    const pending = state().pending!;
+    const ack = {
+      commandId: randomUUID(),
+      expectedRevision: state().revision,
+      role: 'player' as const,
+      handoffId: pending.handoffId,
+      signedReturnContext: pending.signedReturnContext,
+      recipientProof: sha('candidate'),
+      decision: 'ACTIVATE_TARGET' as const,
+    };
+    fenceReplicaFailure(db, origin.campaignId);
+    const before = db.serialize();
+    expect(beginHostLocalSeatHandoff(db, device, begin, allow)).toEqual({
+      ...started,
+      replayed: true,
+    });
+    expect(() => ackHostLocalSeatHandoff(db, device, ack, allow)).toThrow('UNAVAILABLE');
+    expect(state()).toMatchObject({ active: null, pending });
+    expect(db.serialize().equals(before)).toBe(true);
+  } finally {
+    db.close();
+  }
+});
 
 it.each([1, 2, 3])(
   'binds %i existing FINALs atomically and resumes the original grant across a file reopen',

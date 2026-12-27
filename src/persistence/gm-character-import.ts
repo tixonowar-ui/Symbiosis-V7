@@ -1,4 +1,5 @@
 import { prepareCampaignBoundary, commitReceiptBoundary } from './campaign-checkpoint-ledger.js';
+import { assertReplicaWritable } from './campaign-replica-journal.js';
 import type Database from 'better-sqlite3';
 import {
   importRecipientAddressValue,
@@ -1352,6 +1353,7 @@ export function createGmImportStore(
           equal(old.operation, operation);
           return state.cursor;
         }
+        assertReplicaWritable(db, a.campaignId);
         s.uuid(requestId);
         s.assertUnused(db, requestId);
         if (a.parentEntryIdOrNull === null || (state.cursor?.revision ?? null) !== expectedRevision)

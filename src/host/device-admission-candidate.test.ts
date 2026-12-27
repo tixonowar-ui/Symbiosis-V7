@@ -152,6 +152,7 @@ import {
 import type { FormActionIntentV2Message } from '@shared/wire-v2-protocol.js';
 import { deviceAdmissionSubmitSemanticBody } from './device-admission-peer-response.js';
 import { loadCampaignCheckpoint, readRevisions } from '../persistence/store.js';
+import { fenceReplicaFailure } from '../persistence/replica-storage-witness.js';
 import {
   createCreationFinalizationSetup,
   creationPropertySummaryRequest,
@@ -2214,6 +2215,43 @@ describe('NET-027 whole-batch decision from a real immutable FINAL', () => {
     });
     const enter = (value = request()) =>
       enterPublishedAdmissionView(f.db, f.scope, value, f.allow, f.rules, f.allow);
+    it('replays an earlier standalone OPEN on a frozen campaign without moving the GM cursor', () => {
+      const nav = request();
+      expect(f.published.gmDecisionOrNull?.request.decision).toBe('ACCEPT');
+      const { receiptId, timestamp } = f.review.open.receipt;
+      const retry = (open = f.openRequest) =>
+        [
+          f.db,
+          f.scope,
+          { request: open, receiptId, timestamp },
+          f.allow,
+          f.rules,
+          () => {
+            throw new Error('replay cannot allocate');
+          },
+          f.allow,
+        ] as const;
+      fenceReplicaFailure(f.db, f.scope.campaignId);
+      const before = f.db.serialize();
+      const replay = commitAdmissionReviewOpen(...retry());
+      expect(replay.kind).toBe('REPLAYED');
+      expect(replay.review.open.receipt).toEqual(f.review.open.receipt);
+      expect(commitAdmissionReviewOpenWithView(...retry())).toEqual({
+        ...replay,
+        entryOrNull: null,
+        viewOrNull: null,
+      });
+      const changed = { ...f.openRequest.payload, requestId: randomUUID() };
+      expect(() =>
+        commitAdmissionReviewOpen(...retry({ ...f.openRequest, payload: changed })),
+      ).toThrow('IDEMPOTENCY_CONFLICT');
+      expect(() =>
+        commitAdmissionReviewOpen(...retry({ ...f.openRequest, commandId: randomUUID() })),
+      ).toThrow('UNAVAILABLE');
+      expect(() => enter(nav)).toThrow('UNAVAILABLE');
+      expect(state().viewOrNull).toBeNull();
+      expect(f.db.serialize().equals(before)).toBe(true);
+    });
     it.each([
       ['NET-017::CTA::001', 'NET-018'],
       ['NET-017::CTA::002', 'NET-019'],

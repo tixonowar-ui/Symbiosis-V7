@@ -2,20 +2,21 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { createAdmissionStoreFixture } from '../../tests/fixtures/admission-store.js';
 import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
-import { readLocalGmProfile } from './campaign-creation.js';
+import { gmRequestReviewRefreshEventId, readLocalGmProfile } from './campaign-creation.js';
 import {
   assertReplicaContent,
   buildReplicaContent,
   type ReplicaContent,
 } from './campaign-replica-content.js';
 import { createGmImportStore } from './gm-character-import.js';
+import { commitHostedNetworkCommand, type HostedNetworkInput } from './network-device-request.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 import { loadCampaignCheckpoint } from './store.js';
 
-function setup() {
+function candidates() {
   // The persistence fixture starts after host-side FINAL verification.
   const witness = s.canonical({ private: 'player-local witness', id: randomUUID() });
-  return createAdmissionStoreFixture(randomUUID(), 'baseline', [
+  return [
     {
       descriptor: {
         sourceUuid: randomUUID(),
@@ -32,7 +33,11 @@ function setup() {
       witnessSha256: s.sha(witness),
       byteLength: Buffer.byteLength(witness),
     },
-  ]);
+  ];
+}
+
+function setup() {
+  return createAdmissionStoreFixture(randomUUID(), 'baseline', candidates());
 }
 
 function capture({ db, scope: { campaignId } }: ReturnType<typeof setup>) {
@@ -65,6 +70,33 @@ function replaceFact(content: ReplicaContent, family: string, values: Record<str
   return { ...content, entries };
 }
 
+function replaceRefresh(
+  content: ReplicaContent,
+  id: string,
+  replacement: { commandId: string; receiptId: string },
+  eventId?: string,
+) {
+  const { campaignId, versionIndex } = content;
+  const original = content.entries.find(
+    (e) =>
+      e.family === 'gm_request_queue_event' &&
+      e.fields['kind'] === 'REQUEST_REFRESH' &&
+      s.object(e.fact?.['mutation'])['causeCommandId'] === id,
+  );
+  if (!original) throw new Error('Missing request refresh');
+  const { family, sourceHash } = original;
+  const fields = eventId ? { ...original.fields, event_id: eventId } : original.fields;
+  const mutation = {
+    kind: 'REQUEST_REFRESH',
+    causeCommandId: replacement.commandId,
+    causeReceiptId: replacement.receiptId,
+  };
+  const body = { family, sourceHash, fields, fact: { ...original.fact, mutation } };
+  const factHash = s.sha(s.canonical({ campaignId, versionIndex, ...body }));
+  const entries = content.entries.map((e) => (e === original ? { ...body, factHash } : e));
+  return { ...content, entries };
+}
+
 it('keeps SUBMIT and the preliminary GM decision separate from OPEN and the local witness', () => {
   const site = setup();
   try {
@@ -73,6 +105,10 @@ it('keeps SUBMIT and the preliminary GM decision separate from OPEN and the loca
       /player-local|canonicalWitnessText|exportDocument|publicKeySpkiBase64/u,
     );
     expect(canonical).toContain(site.preliminary.command.receipt.receiptId);
+    const gm = site.preliminary.command.receipt;
+    const swappedReceipt = { commandId: gm.commandId, receiptId: site.submitted.receipt.receiptId };
+    const changed = replaceRefresh(content, gm.commandId, swappedReceipt);
+    expect(() => check(changed)).toThrow();
     const commands = content.entries.filter((e) => e.family === 'hosted_network_command');
     const hash = (op: string) => commands.find((e) => e.fields['operation'] === op)!.sourceHash;
     const accepted = 'hosted_network_command.accepted';
@@ -98,6 +134,102 @@ it('keeps SUBMIT and the preliminary GM decision separate from OPEN and the loca
         stateRevision: checkpoint.stateRevision + 1,
       }),
     ).toThrow();
+  } finally {
+    site.db.close();
+  }
+});
+
+it('matches SUBMIT and CANCEL after the GM opens the queue and excludes OPEN as a cause', () => {
+  const site = setup();
+  const { db, principal, allow, scope } = site;
+  try {
+    const send = (input: HostedNetworkInput) =>
+      commitHostedNetworkCommand(db, principal, input, allow, allow).receipt;
+    const technicalSessionId = randomUUID();
+    const commandId = randomUUID();
+    const attemptId = randomUUID();
+    const campaignProof = site.batch.campaignProof;
+    const open = send({
+      operation: 'OPEN',
+      commandId,
+      receiptId: randomUUID(),
+      attemptId,
+      technicalSessionId,
+      campaignProof,
+      semanticBodyJson: s.canonical({ operation: 'CONNECTION_OPEN', commandId, attemptId }),
+    });
+    const requestId = randomUUID();
+    const body = {
+      schemaVersion: 2 as const,
+      requestId,
+      technicalSessionId,
+      localControllerSeatId: randomUUID(),
+      connectionRevision: 0,
+      campaignProof,
+      candidates: candidates(),
+    };
+    const submitId = randomUUID();
+    const submit = send({
+      operation: 'SUBMIT',
+      commandId: submitId,
+      receiptId: randomUUID(),
+      requestId,
+      technicalSessionId,
+      expectedConnectionRevision: 0,
+      batch: { ...body, batchSha256: s.sha(s.canonical(body)) },
+      semanticBodyJson: s.canonical({
+        requestId,
+        commandId: submitId,
+        candidates: body.candidates,
+      }),
+    });
+    const reason = 'Withdraw the second request';
+    const cancel = send({
+      operation: 'CANCEL',
+      commandId: randomUUID(),
+      receiptId: randomUUID(),
+      requestId,
+      technicalSessionId,
+      expectedRequestRevision: 0,
+      reason,
+      semanticBodyJson: s.canonical({ reason }),
+    });
+    const { content, check } = capture(site);
+    for (const [command, other] of [
+      [submit, cancel],
+      [cancel, submit],
+    ] as const) {
+      const wrong = { commandId: command.commandId, receiptId: other.receiptId };
+      const changed = replaceRefresh(content, command.commandId, wrong);
+      expect(() => check(changed)).toThrow();
+    }
+    // Even a consistent event ID cannot turn a connection into a queue operation.
+    const eventId = gmRequestReviewRefreshEventId(scope, open.commandId, open.receiptId);
+    const unrelated = replaceRefresh(content, submitId, open, eventId);
+    expect(() => check(unrelated)).toThrow();
+  } finally {
+    db.close();
+  }
+});
+
+it('keeps a legacy lane binding made before the first GM view tied to its campaign', () => {
+  const site = createAdmissionStoreFixture(
+    randomUUID(),
+    'baseline',
+    candidates(),
+    ':memory:',
+    1,
+    true,
+  );
+  try {
+    const { check, content } = capture(site);
+    const family = 'hosted_device_request_lane_binding';
+    const lane = content.entries.find((e) => e.family === family)!;
+    expect(lane.fields['kind']).toBe('BIND_LANE');
+    const receipt = s.object(lane.fact?.['receipt']);
+    const binding = { ...s.object(receipt['binding']), campaignId: randomUUID() };
+    const changed = replaceFact(content, family, { receipt: { ...receipt, binding } });
+    expect(() => check(changed)).toThrow();
   } finally {
     site.db.close();
   }

@@ -600,18 +600,35 @@ describe('replica custody across separate installations', () => {
     expect(p.prior()).toHaveLength(0);
   });
 
-  it.each(['host', 'peer'] as const)(
-    'detects damage to a confirmed %s prefix despite a gap in the next delivery',
-    (side) => {
+  it.each([
+    ['host', 1, 'split'],
+    ['peer', 1, 'split'],
+    ['host', 1, 'together'],
+    ['peer', 1, 'together'],
+    ['host', 3, 'together'],
+    ['peer', 3, 'together'],
+    ['host', 3, 'split'],
+    ['peer', 3, 'split'],
+    ['host', 3, 'seal'],
+    ['peer', 3, 'seal'],
+  ] as const)(
+    'detects damage on %s at version %i despite missing version 2 (%s delivery)',
+    (side, index, batch) => {
       const p = paired();
+      if (batch !== 'split') {
+        p.time();
+        p.time();
+      }
       const { decide } = p.propose();
       p.exchange('OFFER');
       decide('ACCEPT');
-      p.exchange('STORE');
-      p.exchange('CONFIRMED');
-      const first = p.source().versions[0]!;
-      p.time();
-      p.time();
+      if (batch === 'split') {
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
+        p.time();
+        p.time();
+      }
+      const original = p.source().versions[index - 1]!;
       p.exchange('STORE');
       p.exchange('CONFIRMED');
       expect(p.prior()).toHaveLength(3);
@@ -627,14 +644,25 @@ describe('replica custody across separate installations', () => {
       expect(host.serialize().equals(hostBefore)).toBe(true);
       expect(peer.serialize().equals(peerBefore)).toBe(true);
 
-      if (side === 'host')
-        host
-          .prepare("UPDATE campaign_replica_source SET content_json='{}' WHERE version_index=1")
-          .run();
-      else
+      const seal = '!'.repeat(original.sourceSignature.length);
+      if (side === 'host') {
+        if (batch === 'seal')
+          host
+            .prepare('UPDATE campaign_replica_source SET signature=? WHERE version_index=?')
+            .run(seal, index);
+        else
+          host
+            .prepare("UPDATE campaign_replica_source SET content_json='{}' WHERE version_index=?")
+            .run(index);
+      } else {
+        const damaged =
+          batch === 'seal'
+            ? { ...original, sourceSignature: seal }
+            : { ...original, contentJson: '{}' };
         peer
-          .prepare('UPDATE replica_retained_version SET version_json=? WHERE version_index=1')
-          .run(s.canonical({ ...first, contentJson: '{}' }));
+          .prepare('UPDATE replica_retained_version SET version_json=? WHERE version_index=?')
+          .run(s.canonical(damaged), index);
+      }
       const retained = p.prior();
       const reply = p.exchange('DIVERGENT');
       if (reply.kind !== 'DIVERGENT') throw new Error('Expected evidence of divergence');

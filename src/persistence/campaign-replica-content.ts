@@ -20,7 +20,11 @@ import {
   campaignEvidenceRows,
   type CampaignEvidence,
 } from './campaign-checkpoint-evidence.js';
-import { networkApplicationStorage as s } from './network-local-application.js';
+import { gmRequestReviewRefreshEventId, type GmRequestReviewScope } from './campaign-creation.js';
+import {
+  networkApplicationStorage as s,
+  validatePeerLaneBindingReceipt,
+} from './network-local-application.js';
 import { replicaFact, acceptedFact, type Fields } from './campaign-replica-facts.js';
 import { assertReplicaAssets } from './campaign-replica-attachments.js';
 
@@ -361,7 +365,6 @@ export function assertReplicaContent(
   if (position !== entries.length) return s.fail();
   const all: Facts = (family) => byFamily.get(family) ?? s.fail();
   verifyRelations(campaignId, all, frontier);
-  assertReplicaAssets(campaignId, all);
   if (checkpoint) verifyRoot(campaignId, all, checkpoint);
 }
 
@@ -480,6 +483,18 @@ function verifyRelations(campaignId: string, all: Facts, frontier: CampaignEvide
     'previousEventSha256OrNull',
     true,
   );
+  const scope = {
+    campaignId,
+    gmLocalContextId: s.text(owner.fields['context_id']),
+    ownerDeviceId: s.text(owner.fact['ownerDeviceId']),
+  };
+  for (const { fields } of queue) {
+    if (
+      fields['context_id'] !== scope.gmLocalContextId ||
+      fields['owner_device_id'] !== scope.ownerDeviceId
+    )
+      return s.fail();
+  }
   chain(
     all('gm_admission_view_event'),
     all('gm_admission_view'),
@@ -551,16 +566,23 @@ function verifyRelations(campaignId: string, all: Facts, frontier: CampaignEvide
     )
       return s.fail();
   }
-  verifyRequests(all);
+  verifyRequests(all, queue, scope);
   verifyAdmissionMirrors(all, queue);
   verifyAdmissions(all);
   verifyImports(all);
+  assertReplicaAssets(campaignId, all, queue);
 }
 
-function verifyRequests(all: Facts) {
+function verifyRequests(all: Facts, queue: CheckedFact[], scope: GmRequestReviewScope) {
   const commands = all('hosted_network_command');
   const sessions = all('hosted_technical_session');
   const requests = all('hosted_device_request');
+  const causes = new Map<string, string>();
+  const addCause = ({ fields }: CheckedFact) => {
+    const id = s.text(fields['command_id']);
+    if (causes.has(id) || fields['host_owner_device_id'] !== scope.ownerDeviceId) return s.fail();
+    causes.set(id, s.text(fields['receipt_id']));
+  };
   for (const session of sessions) {
     const { fields, fact } = session;
     const peer = by(all('hosted_network_peer'), 'peer_device_id', fields['peer_device_id']);
@@ -609,7 +631,14 @@ function verifyRequests(all: Facts) {
     if (receipt['operation'] === 'CANCEL') {
       if (!s.same(result, request.fact)) return s.fail();
       matching(command, result['closureOrNull']);
-    }
+    } else if (
+      receipt['operation'] !== 'SUBMIT' ||
+      result['submitCommandId'] !== command.fields['command_id'] ||
+      result['submitReceiptId'] !== command.fields['receipt_id'] ||
+      !s.same(result, { ...request.fact, requestRevision: 0, closureOrNull: null })
+    )
+      return s.fail();
+    addCause(command);
   }
   for (const { fields, fact } of requests) {
     const session = by(sessions, 'technical_session_id', fields['technical_session_id']);
@@ -623,8 +652,11 @@ function verifyRequests(all: Facts) {
       fields['closed'] !== Number(fact['closureOrNull'] !== null)
     )
       return s.fail();
-    if (fact['closureOrNull'] !== null)
-      by(commands, 'command_id', s.object(fact['closureOrNull'])['commandId']);
+    if (fact['closureOrNull'] !== null) {
+      const cancel = by(commands, 'command_id', s.object(fact['closureOrNull'])['commandId']);
+      if (cancel.fields['operation'] !== 'CANCEL') return s.fail();
+      matching(cancel, fact['closureOrNull']);
+    }
   }
   for (const name of ['hosted_device_request_decision', 'hosted_device_request_lane_binding']) {
     for (const row of all(name)) {
@@ -635,16 +667,49 @@ function verifyRequests(all: Facts) {
         const result = matching(row, receipt['result']);
         if (
           result['requestRevision'] !== row.fields['request_revision'] ||
+          result['campaignId'] !== scope.campaignId ||
+          result['requestOwnerDeviceId'] !== row.fields['peer_device_id'] ||
           result['requestId'] !== row.fields['request_id']
         )
           return s.fail();
-      } else if (
-        row.fields['kind'] === 'SUBMITTED_BATCH' &&
-        !s.same(receipt, by(commands, 'command_id', row.fields['command_id']).fact['receipt'])
-      )
-        return s.fail();
+      } else if (row.fields['kind'] === 'SUBMITTED_BATCH') {
+        // The current batch binds its lane in SUBMIT, with no second command or refresh.
+        const submit = by(commands, 'command_id', request.fields['submit_command_id']);
+        if (!s.same(receipt, submit.fact['receipt'])) return s.fail();
+        continue;
+      } else if (row.fields['kind'] === 'BIND_LANE') {
+        const { binding } = validatePeerLaneBindingReceipt(receipt);
+        const batch = s.object(request.fact['batch']);
+        if (
+          Object.hasOwn(batch, 'localControllerSeatId') ||
+          binding.campaignId !== scope.campaignId ||
+          binding.requestOwnerDeviceId !== row.fields['peer_device_id'] ||
+          binding.requestId !== row.fields['request_id'] ||
+          binding.technicalSessionId !== request.fields['technical_session_id'] ||
+          binding.submitCommandId !== request.fields['submit_command_id'] ||
+          binding.batchSha256 !== batch['batchSha256']
+        )
+          return s.fail();
+      } else return s.fail();
+      addCause(row);
     }
   }
+  for (const event of queue) {
+    if (event.fields['kind'] !== 'REQUEST_REFRESH') continue;
+    const mutation = s.object(event.fact['mutation']);
+    const id = s.text(mutation['causeCommandId']);
+    const receipt = causes.get(id) ?? s.fail();
+    if (
+      receipt !== mutation['causeReceiptId'] ||
+      event.fields['event_id'] !== gmRequestReviewRefreshEventId(scope, id, receipt)
+    )
+      return s.fail();
+    causes.delete(id);
+  }
+  // SUBMIT, CANCEL and legacy BIND_LANE can predate the first GM view.
+  // Decisions require that view and always append their own refresh.
+  for (const { fields } of all('hosted_device_request_decision'))
+    if (causes.has(s.text(fields['command_id']))) return s.fail();
 }
 
 function verifyReview(

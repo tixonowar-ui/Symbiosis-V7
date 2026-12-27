@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseCampaignLanAddress } from './campaign-lan-address.js';
 import {
   acceptCampaignPeerChannel,
@@ -236,6 +236,98 @@ describe('private replica packet exchange over authenticated campaign TCP', () =
     expect(p.accepted).toEqual([]);
     expect(p.stats.peak).toBe(0);
   });
+
+  it.each(['timeout', 'cancel'] as const)(
+    'retains a queued request across %s until the handler settles, without retiring its successor',
+    async (reason) => {
+      const [first, second] = await Promise.all([pair(), pair()]);
+      const body = json('Запрос');
+      const capacity = Buffer.byteLength(body);
+      const timeoutMs = channelLimits.rpcTimeoutMs / 2;
+      let reserved = 0;
+      const released: number[] = [];
+      let finish!: () => void;
+      const queue = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      let current!: () => void;
+      const transfer = createReplicaPeerTransfer<typeof first>({
+        limits: { ...limits, timeoutMs },
+        reserve(length) {
+          if (reserved + length > capacity) return false;
+          reserved += length;
+          return true;
+        },
+        release(length) {
+          released.push(length);
+          reserved -= length;
+        },
+        authorize: () => () => undefined,
+        async exchange(_connection, payload, check) {
+          current = check;
+          await queue;
+          if (reason === 'cancel') throw new Error('queued operation failed');
+          return { reply: payload, stillCurrent: () => undefined };
+        },
+      });
+      const forward = async (c: typeof first) => {
+        const rpc = await c.channel.receiveRequest();
+        await c.channel.respond(rpc.sequenceNumber, await transfer.respond(c, rpc.bodyJson));
+      };
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const clients = Promise.allSettled(
+        [first, second].map(({ client }) =>
+          exchangeReplicaPeerTransfer(client, body, limits, () => undefined),
+        ),
+      );
+      try {
+        await forward(first);
+        await forward(first);
+        const put = await first.channel.receiveRequest();
+        const input = JSON.parse(put.bodyJson) as Frame;
+        expect(input.step).toBe('PUT');
+        const pending = expect(transfer.respond(first, put.bodyJson)).rejects.toThrow(failed);
+        expect(current).not.toThrow();
+        const operation = 'REPLICA_TRANSFER';
+        const cancel = json({ operation, id: input['id'], step: 'CANCEL' });
+        if (reason === 'timeout') vi.advanceTimersByTime(timeoutMs);
+        else expect(await transfer.respond(first, cancel)).toBe(cancel);
+        expect(transfer.active(first)).toBe(false);
+        expect(current).toThrow(failed);
+        transfer.close(first);
+        expect(reserved).toBe(capacity);
+        expect(released).toEqual([]);
+
+        await forward(second);
+        const proof = await second.channel.receiveRequest();
+        expect((JSON.parse(proof.bodyJson) as Frame).step).toBe('PROVE');
+        await expect(transfer.respond(second, proof.bodyJson)).rejects.toThrow(failed);
+        expect(transfer.active(second)).toBe(false);
+        expect(reserved).toBe(capacity);
+
+        const publicKey = createImportSealKey().publicKey;
+        const nextKey = json({ operation, id: randomUUID(), step: 'KEY', publicKey });
+        await transfer.respond(first, nextKey);
+        finish();
+        await pending;
+        expect(transfer.active(first)).toBe(true);
+        await expect(transfer.respond(first, cancel)).rejects.toThrow(failed);
+        expect(transfer.active(first)).toBe(true);
+        transfer.close(first);
+        expect(reserved).toBe(0);
+        expect(released).toEqual([capacity]);
+      } finally {
+        finish();
+        for (const c of [first, second]) {
+          transfer.close(c);
+          c.client.close();
+          c.channel.close();
+        }
+        vi.useRealTimers();
+        await clients;
+      }
+    },
+  );
 
   it('rejects the wrong fragment even at the expected index and releases the upload', async () => {
     let first: unknown;

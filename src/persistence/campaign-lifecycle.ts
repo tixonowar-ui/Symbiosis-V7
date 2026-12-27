@@ -25,6 +25,7 @@ import {
   type NetworkStoreGuard,
 } from './network-local-application.js';
 import { advanceRevisions, commitCampaignCheckpoint } from './store.js';
+import { assertReplicaWritable } from './campaign-replica-journal.js';
 import {
   campaignCheckpointParts,
   planCampaignLifecycleEvent,
@@ -389,6 +390,9 @@ export function commitCampaignReconnect(
         if (d === null || d.disconnectCommandId !== request.disconnectCommandId)
           return s.fail('STALE_REVISION');
         if (d.retryReceiptOrNull !== null) return s.fail('IDEMPOTENCY_CONFLICT');
+        // A confirmed identity can still wait at NET-010. Completing this
+        // ordinary retry would re-enable the gameplay connection instead.
+        assertReplicaWritable(db, scope.campaignId);
         s.assertUnused(db, request.commandId);
         s.guarded(db, guard, current.status, 'APPLY');
         const receipt = campaignReconnectReceiptValue({

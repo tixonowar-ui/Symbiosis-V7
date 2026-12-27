@@ -45,6 +45,7 @@ import {
 } from './gm-character-import.js';
 import { readDeviceInstallationIdentity } from './network-installation-identity.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
+import { fenceReplicaFailure } from './replica-storage-witness.js';
 
 let db: Database.Database, directory: string, filename: string;
 let authority: GmImportAuthority;
@@ -127,6 +128,22 @@ afterEach(() => {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+it('keeps the original GM panel readable after a replica freeze without opening a new dialog', () => {
+  openFixture();
+  const id = randomUUID();
+  const panel = store().openPanel(id)!;
+  expect(fenceReplicaFailure(db, authority.campaignId)).toBe(true);
+  reopen();
+  const owner = store();
+  const before = db.serialize();
+  expect(owner.openPanel(id)).toEqual(panel);
+  expect(() => owner.beginImport(randomUUID(), panel.revision)).toThrow('UNAVAILABLE');
+  expect(() => owner.openFinish(randomUUID(), panel.revision)).toThrow('UNAVAILABLE');
+  expect(() => owner.closePanel(randomUUID(), panel.revision)).toThrow('UNAVAILABLE');
+  expect(owner.readPanel()).toEqual(panel);
+  expect(db.serialize().equals(before)).toBe(true);
 });
 
 it('binds the private picker before file selection, returns to its confirmed context and reserves no character on refusal or cancellation', () => {

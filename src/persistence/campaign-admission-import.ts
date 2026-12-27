@@ -1,6 +1,7 @@
 import { commitReceiptBoundary } from './campaign-checkpoint-ledger.js';
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
+import { assertReplicaWritable } from './campaign-replica-journal.js';
 import type {
   AdmissionMechanicalSheetV1,
   AdmissionMechanicalCore,
@@ -1600,6 +1601,8 @@ export function commitImportedGm(
   }
   const decision = operation.kind === 'ACCEPT' || operation.kind === 'REJECT';
   const write = () => {
+    // NAV writes a master admission event before advancing the GM queue.
+    if (operation.kind === 'NAV') assertReplicaWritable(db, scope.campaignId);
     const h = read(),
       state = h.imported?.batches.get(binding.admissionBatchId) ?? s.fail('UNAVAILABLE');
     const cursor = readCampaignCreationCursor(db, scope.gmLocalContextId);

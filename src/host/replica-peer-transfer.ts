@@ -206,12 +206,16 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
     d.release(bytes.length);
   }
 
-  function close(c: C) {
-    const stage = stages.get(c);
-    if (!stage) return;
-    stages.delete(c);
+  function retire(c: C, stage: Stage) {
+    // A previous PUT can settle after a new KEY on the same connection.
+    if (stages.get(c) === stage) stages.delete(c);
     clearTimeout(stage.timer);
     release(stage);
+  }
+
+  function close(c: C) {
+    const stage = stages.get(c);
+    if (stage) retire(c, stage);
   }
 
   function allocate(stage: Stage, length: number, text?: string) {
@@ -243,7 +247,9 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
     const sessionHash = session(c.channel, id, clientKey, keys.publicKey);
     const challenge = randomUUID();
     const challengeSeal = sealMeta(clientKey, context(sessionHash, 'KEY'), { challenge });
-    const timer = setTimeout(() => close(c), d.limits.timeoutMs);
+    const response = frame(id, 'KEY', { publicKey: keys.publicKey, bytes: challengeSeal });
+    if (stages.has(c)) unavailable();
+    const timer = setTimeout(() => retire(c, stage), d.limits.timeoutMs);
     timer.unref();
     const stage: Stage = {
       channel: c.channel,
@@ -261,9 +267,7 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
       digest: '',
       replyCurrent: null,
     };
-    stages.set(c, stage);
-    check(c, stage);
-    return frame(id, 'KEY', { publicKey: keys.publicKey, bytes: challengeSeal });
+    return { stage, response };
   }
 
   function prove(c: C, stage: Stage, text: string) {
@@ -299,17 +303,23 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
     check(c, stage);
     if (++stage.next * size < target.length) return frame(id, 'PUT', { index });
     const request = recoverPacket(target, stage.digest);
-    // Keep the reservation through the campaign queue. The request remains live
-    // until its handler returns even after erasing the binary representation.
+    // The handler owns the reservation while its decoded request is live.
+    // Timeout and cancellation revoke delivery but cannot release it early.
+    const reserved = target.length;
     target.fill(0);
+    stage.bytes = null;
     stage.state = 'BUSY';
     const current = () => check(c, stage);
-    current();
-    const answer = await d.exchange(c, request, current);
+    let answer: Result;
+    try {
+      current();
+      answer = await d.exchange(c, request, current);
+    } finally {
+      d.release(reserved);
+    }
     stage.replyCurrent = answer.stillCurrent;
     if (typeof stage.replyCurrent !== 'function') unavailable();
     current();
-    release(stage);
     const { reply } = answer;
     const meta = packet(reply, d.limits);
     allocate(stage, meta.length, reply);
@@ -334,15 +344,25 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
   }
 
   async function respond(c: C, text: string) {
+    let stage = stages.get(c);
     try {
       assertCampaignPeerRpcBodyFits(text);
       const message = parse(text) as Record<string, unknown>;
       const id = r.uuid(message['id'], 'id');
-      if (message['step'] === 'KEY') return begin(c, text, id);
-      const stage = stages.get(c);
+      if (message['step'] === 'KEY') {
+        const started = begin(c, text, id);
+        stage = started.stage;
+        stages.set(c, stage);
+        check(c, stage);
+        return started.response;
+      }
       if (message['step'] === 'CANCEL') {
         decode(text, id, 'CANCEL');
-        if (stage && stage.id !== id) unavailable();
+        if (stage && stage.id !== id) {
+          // A delayed cancellation cannot revoke a different transfer.
+          stage = undefined;
+          unavailable();
+        }
         close(c);
         return frame(id, 'CANCEL');
       }
@@ -359,7 +379,7 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
           return unavailable();
       }
     } catch {
-      close(c);
+      if (stage) retire(c, stage);
       return unavailable();
     }
   }
