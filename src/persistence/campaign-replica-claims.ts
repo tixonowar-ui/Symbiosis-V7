@@ -378,10 +378,14 @@ export function detachedReplicaEvidence(
   report: ReplicaReport,
   parties: ReplicaParties,
   witness: ReplicaStorageWitness,
+  requireOriginalOpen = false,
 ) {
   const offer = report.body.original ?? s.fail();
   verifyReplicaOffer(offer, parties);
-  if (!s.same(offer.body.hostStorage.registration, witness.registration))
+  if (
+    !s.same(offer.body.hostStorage.registration, witness.registration) ||
+    (requireOriginalOpen && !s.same(offer.body.binding, report.body.binding))
+  )
     return s.fail('FOREIGN_OWNER');
   const observed = verifyReplicaObservation(report, offer, parties);
   if (!observed && !report.body.conflict) return s.fail();

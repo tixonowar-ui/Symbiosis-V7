@@ -304,7 +304,11 @@ export function saveReplicaContent(
     archive.resolve,
   );
   const introduced = archive.added();
-  return { json: s.canonical({ ...content, introduced }), added: introduced.length };
+  return {
+    json: s.canonical({ ...content, introduced }),
+    added: introduced.length,
+    persist: archive.persist,
+  };
 }
 
 function readEntry(
@@ -565,6 +569,7 @@ const separateVersions = new Set([
   'campaign_admission_gm_decision',
   'campaign_checkpoint',
   'hosted_device_request',
+  'requestReview',
   'campaign_lobby_event',
   'campaign_lifecycle_event',
   'gm_import_link_event',
@@ -693,6 +698,8 @@ export function partialReplicaEvidence(
   const chains = new Map<string, { index: number; offset: number; last: boolean }[]>();
   const phaseLinks = new Map<number, PhaseLink>();
   const reviewLimits = new Map<string, { index: number; offset: number }>();
+  const sessionUses = new Map<string, number>();
+  const openedSessions = new Map<string, number>();
   function bind(value: string, ...position: unknown[]) {
     const key = s.canonical(position);
     const previous = known.get(key);
@@ -946,12 +953,23 @@ export function partialReplicaEvidence(
       bind(s.text(writer), 'requestWriter', id, revision);
       order('hosted_device_request', id, revision, first);
     }
+    // OPEN can share a boundary with the first SUBMIT. One session can
+    // serve several requests, so only its earliest surviving use constrains it.
+    function sessionAt(session: string, opening: boolean) {
+      if (opening) openedSessions.set(session, first);
+      else sessionUses.set(session, Math.min(first, sessionUses.get(session) ?? first));
+      const start = openedSessions.get(session);
+      const used = sessionUses.get(session);
+      if (start !== undefined && used !== undefined && start > used)
+        return s.fail('SOURCE_CHANGED');
+    }
     function submissionAt(request: Fields) {
       const id = s.text(request['requestId']);
       const peer = s.text(fields['peer_device_id']);
       const session = s.text(request['technicalSessionId']);
       const submit = s.text(request['submitCommandId']);
       const receipt = s.text(request['submitReceiptId']);
+      sessionAt(session, false);
       bind(peer, 'sessionPeer', session);
       bind(peer, 'requestPeer', id);
       bind(session, 'requestSession', id);
@@ -966,6 +984,7 @@ export function partialReplicaEvidence(
       // A cancellation repeats the original receipt, not its introduction date.
       refreshAt(submit, receipt, !closed);
       if (closed) {
+        bind('CANCELLED', 'requestStatus', id, 1);
         const closure = s.object(request['closureOrNull']);
         const cancel = s.text(closure['commandId']);
         const cancellation = s.text(closure['receiptId']);
@@ -974,7 +993,10 @@ export function partialReplicaEvidence(
         bind(id, 'networkRequest', cancel);
         refreshAt(cancel, cancellation);
         requestAt(id, 1, cancel);
-      } else requestAt(id, 0, submit);
+      } else {
+        requestAt(id, 0, submit);
+        order('requestReview', id, 0, first);
+      }
       const submitted = { ...request, requestRevision: 0, closureOrNull: null };
       bind(digest([fields['peer_device_id'], submitted]), 'submission', id);
       bind(digest(request), 'request', id, closed);
@@ -985,6 +1007,24 @@ export function partialReplicaEvidence(
       bind(digest([receipt, character, admissionBatch]), 'claim', candidate);
       if (family !== 'master_admission_event' || s.object(fact['operation'])['kind'] === 'CLAIM')
         introduced('claim', candidate);
+    }
+    function reservation(id: string, candidateId: string) {
+      introduced('NPC_SOURCE', id);
+      bind(id, 'operation', 'NPC_SOURCE', first);
+      bind('CREATE_V1', 'npcDraftMode', draft);
+      bind(id, 'reserveDraft', draft);
+      bind(digest([draft, candidateId]), 'reserveNpc', id);
+    }
+    function enemyUpload(id: string, patch: Fields | null) {
+      introduced('ENEMY_AUTHORING', id);
+      bind(id, 'operation', 'ENEMY_AUTHORING', first);
+      bind(digest(patch), 'enemyUpload', id);
+    }
+    function importedFile(id: string, importId: unknown, file: unknown) {
+      bind(id, 'writerCandidate', first);
+      bind(s.text(importId), 'importId', id);
+      bind(s.hash(file), 'importFile', id);
+      order('gm_import_link_event', id, 0, first);
     }
     function enemyHead(templateId: unknown, versionId: unknown) {
       const id = s.text(versionId);
@@ -1091,7 +1131,13 @@ export function partialReplicaEvidence(
         } else if (kind === 'ENEMY_AUTHORING') {
           bind(s.text(fields['event_id']), 'queueHead', first);
           bind(digest(fact['view']), 'queueView', fields['event_id']);
-          const committed = s.object(mutation['cause'])['committedVersionOrNull'];
+          const cause = s.object(mutation['cause']);
+          const request = s.object(cause['request']);
+          if (request['commandId'] !== fields['event_id']) return s.fail();
+          const payload = s.object(request['payload']);
+          const art = payload['stage'] === 'ART' ? s.object(payload['data']) : null;
+          enemyUpload(s.text(request['commandId']), art?.['operation'] === 'UPLOAD' ? art : null);
+          const committed = cause['committedVersionOrNull'];
           if (committed !== null) {
             const identity = s.object(committed);
             enemyVersion(
@@ -1157,7 +1203,11 @@ export function partialReplicaEvidence(
             result['requestId'] !== id
           )
             return s.fail();
-          requestAt(id, s.integer(fields['request_revision']), command);
+          const revision = s.integer(fields['request_revision']);
+          requestAt(id, revision, command);
+          const status = s.text(result['afterRequestStatus']);
+          bind(status, 'requestStatus', id, revision);
+          if (status === 'IN_REVIEW') order('requestReview', id, revision, first);
         } else if (kind === 'SUBMITTED_BATCH') {
           const request = s.object(receipt['request']);
           if (
@@ -1188,6 +1238,7 @@ export function partialReplicaEvidence(
           // Both rows are inserted atomically, even when OPEN does not
           // advance the checkpoint. Either one proves the same binding.
           const open = opening({ fields, fact });
+          sessionAt(open.sessionId, true);
           introduced('opening', open.commandId);
           bind('OPEN', 'networkOperation', open.commandId);
           bind(open.commandId, 'networkReceipt', open.receiptId);
@@ -1298,6 +1349,23 @@ export function partialReplicaEvidence(
       }
       case 'campaign_admission_batch': {
         const open = fields['open_command_id'];
+        const id = s.text(fields['request_id']);
+        const request = s.object(s.object(fact['request'])['payload']);
+        const receipt = s.object(fact['receipt']);
+        const revision = s.integer(request['requestRevision']);
+        if (
+          !revision ||
+          request['requestId'] !== id ||
+          receipt['requestId'] !== id ||
+          s.object(fact['initialState'])['requestId'] !== id
+        )
+          return s.fail();
+        bind(s.text(receipt['requestOwnerDeviceId']), 'requestPeer', id);
+        bind(s.hash(fact['submittedBatchSha256']), 'requestBatch', id);
+        bind('IN_REVIEW', 'requestStatus', id, revision);
+        // A new batch needs its own boundary after the preliminary decision,
+        // including when the decision itself was lost between SUBMIT and OPEN.
+        order('requestReview', id, s.increment(revision), first);
         bind(s.text(fields['owner_device_id']), 'gmOwner');
         bind(s.text(fields['open_receipt_id']), 'openReview', open);
         reviewAt(0, open, digest(fact['initialState']));
@@ -1381,14 +1449,21 @@ export function partialReplicaEvidence(
       case 'gm_import_event': {
         link('revision', 'previousSha256', 1);
         bind(s.text(fields['gm_context_id']), 'gmContext');
-        if (s.object(fact['operation'])['kind'] === 'COMMIT') {
+        const operation = s.object(fact['operation']);
+        if (operation['kind'] === 'COMMIT') {
           bind(s.hash(record), 'importHead', first);
           const receipt = s.object(s.object(fact['cursor'])['receipt']);
           const id = s.text(receipt['candidateId']);
+          if (
+            receipt['commandId'] !== fields['request_id'] ||
+            receipt['sourceUuid'] !== operation['sourceUuid'] ||
+            receipt['documentChecksum'] !== operation['documentChecksum']
+          )
+            return s.fail();
           bind(s.text(receipt['sourceUuid']), 'importSource', id);
           bind(s.text(fields['request_id']), 'importCommand', id);
           bind(s.text(receipt['receiptId']), 'importReceipt', id);
-          order('gm_import_link_event', id, 0, first);
+          importedFile(id, receipt['importId'], operation['fileSha256']);
         }
         break;
       }
@@ -1396,7 +1471,7 @@ export function partialReplicaEvidence(
         bind(s.text(fields['source_uuid']), 'importSource', candidate);
         bind(s.text(command), 'importCommand', candidate);
         bind(s.text(fields['receipt_id']), 'importReceipt', candidate);
-        order('gm_import_link_event', candidate, 0, first);
+        importedFile(s.text(candidate), fields['import_id'], fact['fileSha256']);
         break;
       case 'gm_import_link': {
         const revision = s.integer(fields['revision']);
@@ -1469,12 +1544,26 @@ export function partialReplicaEvidence(
         if (s.integer(fields['revision']) >= first - 1) return s.fail();
         position('npc_attempt_event', draft, s.integer(fields['revision']), record, 0);
         break;
-      case 'npc_attempt_event':
+      case 'npc_identity_reservation':
+        reservation(s.text(fields['create_operation_id']), s.text(fields['candidate_npc_uuid']));
+        break;
+      case 'npc_attempt_event': {
         if (s.integer(fields['revision']) >= first - 1) return s.fail();
         link('revision', 'previousSha256OrNull', 0, draft);
         bind(s.hash(record), 'attempt', fields['operation_id']);
         introduced('NPC_SOURCE', fields['operation_id']);
+        const attempt = s.object(fact['attempt']);
+        if (
+          attempt['npcDraftId'] !== draft ||
+          attempt['revision'] !== fields['revision'] ||
+          fact['operationId'] !== fields['operation_id']
+        )
+          return s.fail();
+        bind(s.text(attempt['mode']), 'npcDraftMode', draft);
+        if (attempt['mode'] === 'CREATE_V1' && fields['revision'] === 0)
+          reservation(s.text(fields['operation_id']), s.text(attempt['candidateNpcUuid']));
         break;
+      }
       case 'npc_operation': {
         const scope = npcScopeValue(fact['scope']);
         const operationId = s.text(fields['operation_id']);
@@ -1523,6 +1612,14 @@ export function partialReplicaEvidence(
           bind(ref.sha256, 'chain', 'npc_version', ref.npcUuid, ref.version);
         break;
       }
+      case 'campaign_enemy_art_upload':
+        enemyUpload(s.text(command), {
+          operation: 'UPLOAD',
+          mediaType: fields['media_type'],
+          byteLength: fields['byteLength'],
+          sha256: fields['sha256'],
+        });
+        break;
       case 'campaign_enemy_current_version':
         enemyHead(template, fields['version_id']);
         break;

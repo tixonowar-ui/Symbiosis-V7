@@ -374,6 +374,55 @@ it.each(['gm_request_queue_event', 'hosted_device_request_decision'] as const)(
   },
 );
 
+it('keeps OPEN, SUBMIT and the review in causal order when their headers are lost', () => {
+  const pair = reviewPair();
+  const { db } = pair.local;
+  db.exec(`
+    DELETE FROM replica_retained_version WHERE version_index>1;
+    DELETE FROM replica_content_part WHERE first_version>1 AND
+      json_extract(body_json,'$.family') NOT IN
+        ('hosted_technical_session','hosted_device_request','campaign_admission_batch');
+  `);
+  const rows = db
+    .prepare<[], { first_version: number; body_json: string }>(
+      'SELECT first_version,body_json FROM replica_content_part WHERE first_version>1',
+    )
+    .all()
+    .map((row) => ({
+      first: row.first_version,
+      body: s.parseCanonicalObject(row.body_json),
+    }));
+  const part = (family: string) => rows.find((row) => row.body['family'] === family)!;
+  const open = part('hosted_technical_session');
+  const submit = part('hosted_device_request');
+  const review = part('campaign_admission_batch');
+  expect(open.first).toBe(submit.first);
+  expect(review.first).toBe(submit.first + 2);
+  expect(inspectLocal(pair)).toEqual({ status: 'UNVERIFIED' });
+  const check = (entries: typeof rows) => {
+    const accept = partialReplicaEvidence(pair.campaignId);
+    for (const { body, first } of entries) accept(body, first);
+  };
+  for (const [earlier, later] of [
+    [open, submit],
+    [submit, review],
+  ] as const) {
+    const moved = { ...earlier, first: later.first + 1 };
+    check([earlier, later]);
+    check([later, earlier]);
+    expect(() => check([moved, later])).toThrow('SOURCE_CHANGED');
+    expect(() => check([later, moved])).toThrow('SOURCE_CHANGED');
+  }
+  // The missing preliminary decision still needs a version of its own.
+  expect(() => check([submit, { ...review, first: submit.first + 1 }])).toThrow('SOURCE_CHANGED');
+  db.prepare(
+    "UPDATE replica_content_part SET first_version=? WHERE json_extract(body_json,'$.family')='hosted_device_request'",
+  ).run(review.first + 1);
+  expect(inspectLocal(pair).status).toBe('DIVERGENT');
+  expect(pair.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'peer' } } });
+  expect(() => assertReplicaWritable(pair.host.db, pair.campaignId)).toThrow('UNAVAILABLE');
+});
+
 it('retains the order of two review edits even after losing every post-birth header', () => {
   const pair = reviewPair();
   const { db } = pair.local;
@@ -788,9 +837,24 @@ it('binds a MASTER_IMPORT candidate to its exact COMMIT result without transferr
     expect(frontier.find(([name]) => name === 'gm_import_event.accepted')?.[1]).toEqual([
       commit.sourceHash,
     ]);
-    expect(() =>
-      check(replaceFact(content, 'gm_import_candidate', { fileSha256: s.sha('different file') })),
-    ).toThrow();
+    const changed = replaceFact(content, 'gm_import_candidate', {
+      fileSha256: s.sha('different file'),
+    });
+    expect(() => check(changed)).toThrow();
+    const candidate = (v: ReplicaContent) =>
+      v.entries.find((e) => e.family === 'gm_import_candidate')!;
+    const fragments = (entries: ReplicaEntry[]) => {
+      const accept = partialReplicaEvidence(scope.campaignId);
+      for (const { family, sourceHash, fields, fact } of entries)
+        accept({ family, sourceHash, fields, fact }, content.versionIndex);
+    };
+    const original = candidate(content);
+    const otherFile = candidate(changed);
+    fragments([original, commit]);
+    fragments([commit, original]);
+    fragments([otherFile]);
+    expect(() => fragments([otherFile, commit])).toThrow('SOURCE_CHANGED');
+    expect(() => fragments([commit, otherFile])).toThrow('SOURCE_CHANGED');
     expect(() => check(prior.content)).toThrow();
     prior.check(prior.content);
     // OPEN and BEGIN shared the COMMIT boundary. A later RETURN cannot.

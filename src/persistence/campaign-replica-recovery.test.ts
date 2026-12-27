@@ -9,6 +9,7 @@ import {
   installation,
   paired,
   snapshot,
+  insertBackupParts,
 } from '../../tests/fixtures/replica-sites.js';
 import { openPersistenceDatabase } from './database.js';
 import { initializeReplicaStorage, replicaStorageGenesis } from './replica-storage-witness.js';
@@ -99,12 +100,13 @@ describe('independent commitments inside a single delivery', () => {
       expect(() => p.receive(delivery)).toThrow();
       expect(assignment(p.local, cmd.assignmentId).conflict).toBeNull();
       db.exec("DELETE FROM replica_content_part WHERE side='peer' AND first_version=2");
-      for (const json of other.parts)
-        db.prepare("INSERT INTO replica_content_part VALUES ('peer',?,?,2,?)").run(
-          cmd.assignmentId,
-          s.sha(json),
-          json,
-        );
+      insertBackupParts(
+        db,
+        'peer',
+        cmd.assignmentId,
+        [p.source().versions[0]!, other],
+        other.parts,
+      );
       db.prepare('UPDATE replica_retained_version SET version_json=? WHERE version_index=2').run(
         s.canonical(replicaVersionHeader(other)),
       );
@@ -129,6 +131,7 @@ describe('independent commitments inside a single delivery', () => {
       p.exchange('STORE');
       p.exchange('CONFIRMED');
       const db = p.host.db;
+      const first = p.source().versions[0]!;
       const replacement = branch === 'different' ? other : second;
       writeHead(p, replacement);
       db.exec(`DELETE FROM campaign_replica_source WHERE version_index=3;
@@ -147,12 +150,7 @@ describe('independent commitments inside a single delivery', () => {
         replacement.headSignature,
       );
       db.exec("DELETE FROM replica_content_part WHERE side='host' AND first_version=2");
-      for (const json of replacement.parts)
-        db.prepare("INSERT INTO replica_content_part VALUES ('host',?,?,2,?)").run(
-          p.campaignId,
-          s.sha(json),
-          json,
-        );
+      insertBackupParts(db, 'host', p.campaignId, [first, replacement], replacement.parts);
       const request = p.poll();
       expect(request.report.body.retained?.boundary?.index).toBe(2);
       expect(request.report.body.retained?.obligation).toEqual(
@@ -534,11 +532,10 @@ describe('replica recovery across independent backups', () => {
       const p = paired(temp.path);
       const restore = snapshot(p.host);
       p.time();
-      const different = p
-        .source()
-        .versions[1]!.parts.find(
-          (json) => s.parseCanonicalObject(json)['family'] === 'campaign_lobby_event',
-        )!;
+      const alternateVersions = p.source().versions;
+      const different = alternateVersions[1]!.parts.find(
+        (json) => s.parseCanonicalObject(json)['family'] === 'campaign_lobby_event',
+      )!;
       restore();
       p.reopen();
       p.time();
@@ -561,12 +558,7 @@ describe('replica recovery across independent backups', () => {
         expectUnverified(p);
       }
       const owner = side === 'peer' ? cmd.assignmentId : p.campaignId;
-      db.prepare('INSERT INTO replica_content_part VALUES (?,?,?,2,?)').run(
-        side,
-        owner,
-        s.sha(different),
-        different,
-      );
+      insertBackupParts(db, side, owner, alternateVersions, [different]);
       const prior = p.prior();
       expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side } } });
       p.reopen();
@@ -602,12 +594,13 @@ describe('replica recovery across independent backups', () => {
         db.exec('DELETE FROM replica_retained_version WHERE version_index=3');
         expect(p.poll).toThrow();
         db.exec("DELETE FROM replica_content_part WHERE side='peer' AND first_version=2");
-        for (const json of other.parts)
-          db.prepare("INSERT INTO replica_content_part VALUES ('peer',?,?,2,?)").run(
-            cmd.assignmentId,
-            s.sha(json),
-            json,
-          );
+        insertBackupParts(
+          db,
+          'peer',
+          cmd.assignmentId,
+          [p.source().versions[0]!, other],
+          other.parts,
+        );
         db.prepare('UPDATE replica_retained_version SET version_json=? WHERE version_index=2').run(
           s.canonical(replicaVersionHeader(other)),
         );
@@ -647,6 +640,7 @@ describe('replica recovery across independent backups', () => {
       decide('ACCEPT');
       p.exchange('STORE');
       p.exchange('CONFIRMED');
+      const versions = p.source().versions.slice(0, 2);
       const storage = side === 'host' ? p.host.db : p.local.db;
       if (side === 'host') {
         storage.exec('DELETE FROM campaign_replica_source WHERE version_index=2');
@@ -668,9 +662,7 @@ describe('replica recovery across independent backups', () => {
             ? '{}'
             : s.canonical({ ...s.parseCanonicalObject(row), family: 'unknown' });
       const owner = side === 'host' ? p.campaignId : cmd.assignmentId;
-      storage
-        .prepare('INSERT INTO replica_content_part VALUES (?,?,?,2,?)')
-        .run(side, owner, s.sha(json), json);
+      insertBackupParts(storage, side, owner, versions, [json]);
       const prior = p.prior();
       expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side } } });
       p.reopen();

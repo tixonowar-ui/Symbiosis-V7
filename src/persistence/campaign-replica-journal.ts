@@ -322,11 +322,12 @@ function persistVersions(
   const read = db.prepare<[string, number], Row>(
     'SELECT * FROM replica_retained_version WHERE assignment_id=? AND version_index=?',
   );
+  const retain = retainReplicaParts(db, id, start, a.offer.body.peerStorage.registration);
   let added = 0;
   for (const [offset, v] of versions.entries()) {
     const index = start + offset + 1;
     const json = s.canonical(replicaVersionHeader(v));
-    added += retainReplicaParts(db, id, index, v);
+    added += retain(index, v);
     if (
       write.run(id, index, sequence, json).changes !== 1 ||
       !s.same(read.get(id, index), {

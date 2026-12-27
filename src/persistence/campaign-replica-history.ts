@@ -219,7 +219,7 @@ function readOriginalVersions(
 ) {
   const versions: ReplicaVersion[] = [];
   const id = origin.campaignId;
-  const stored = storedReplicaParts(db, 'host', id);
+  const stored = storedReplicaParts(db, 'host', id, origin.registrationId, origin.host);
   const tail: Fragment[] = [];
   const records: RecordOnly[] = [];
   const rows = db
@@ -255,6 +255,7 @@ function readOriginalVersions(
       sourceHash: s.hash(row['source_hash']),
       sourceSignature: s.text(row['source_signature']),
     };
+    stored.check(index, s.sha(recordJson), item.sourceHash);
     if (complete && index === versions.length + 1) versions.push(item);
     else tail.push([index, item]);
   }
@@ -279,7 +280,15 @@ function readOriginalVersions(
       head['signature'] === last.headSignature;
     if (
       (!current || !contiguous || versions.length !== count) &&
-      !intactFragments(origin, promised, versions, tail, stored.bodies(), records, head)
+      !intactFragments(
+        origin,
+        { ...promised, positions: [...promised.positions, ...stored.positions()] },
+        versions,
+        tail,
+        stored.bodies(),
+        records,
+        head,
+      )
     )
       return s.fail('SOURCE_CHANGED');
     return { versions, contiguous: contiguous && current };
@@ -464,7 +473,13 @@ export function inspectRetainedReplica(
   const tail: Fragment[] = [];
   let stored: ReturnType<typeof storedReplicaParts>;
   try {
-    stored = storedReplicaParts(db, 'peer', id);
+    stored = storedReplicaParts(
+      db,
+      'peer',
+      id,
+      a.offer.body.peerStorage.registration.registrationId,
+      a.parties.peer,
+    );
     // Compare each authenticated manifest with the bytes still present at
     // this installation, even when its own header has been lost. The result
     // is never used to fill the gap or acknowledge a partial delivery.
@@ -521,6 +536,7 @@ export function inspectRetainedReplica(
         sourceHash: s.hash(header['sourceHash']),
         sourceSignature: s.text(header['sourceSignature']),
       };
+      stored.check(index, s.sha(item.recordJson), item.sourceHash);
       const record = s.parseCanonicalObject(s.text(item.recordJson));
       if (record['campaignId'] !== origin.campaignId || record['versionIndex'] !== index)
         return divergent(row);
@@ -534,7 +550,7 @@ export function inspectRetainedReplica(
   if (!expected) return { status: 'CONFIRMED', versions };
   const proof = {
     targets: [...committed(a), ...(incoming?.targets ?? [])],
-    positions: incoming?.positions ?? [],
+    positions: [...stored.positions(), ...(incoming?.positions ?? [])],
     headers: incoming?.headers ?? [],
   };
   if (

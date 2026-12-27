@@ -1,5 +1,11 @@
 import type Database from 'better-sqlite3';
-import { networkApplicationStorage as s } from './network-local-application.js';
+import {
+  networkApplicationStorage as s,
+  type NetworkPublicIdentity,
+} from './network-local-application.js';
+import { checkPublicImportSeal, sealImport } from './gm-character-import.js';
+import { replicaPublicIdentity, replicaPublicKey } from './campaign-replica-version.js';
+import type { ReplicaStorageWitness } from './replica-storage-witness.js';
 import type { ReplicaVersion } from './campaign-replica-version.js';
 import type { ReplicaEntry } from './campaign-replica-content.js';
 
@@ -53,13 +59,121 @@ function expand(ref: Reference, body: string) {
   return { ...part, factHash: ref.factHash };
 }
 
+// The per-version manifests may be missing at the same time as some of
+// their neighbours. A local placement seal keeps each surviving part tied
+// to the exact branch seen at insertion, including across those gaps.
+// It is never transmitted, used to reconstruct a row or counted as a STORE.
+const PLACEMENT = 'CAMPAIGN-REPLICA-PART/v1';
+type Link = readonly [versionHash: string, sourceHash: string];
+type Registration = ReplicaStorageWitness['registration'];
+
+function priorLinks(db: Db, side: Side, id: string, index: number): Link[] {
+  const links: Link[] = [];
+  const sql =
+    side === 'host'
+      ? `SELECT v.version_index,v.version_hash,r.source_hash
+       FROM campaign_checkpoint_version v
+       LEFT JOIN campaign_replica_source r USING(campaign_id,version_index)
+       WHERE v.campaign_id=? AND v.version_index<? ORDER BY v.version_index`
+      : `SELECT version_index,version_json FROM replica_retained_version
+       WHERE assignment_id=? AND version_index<? ORDER BY version_index`;
+  for (const row of db.prepare<[string, number], Row>(sql).iterate(id, index)) {
+    if (row['version_index'] !== links.length + 1) return s.fail('SOURCE_CHANGED');
+    if (side === 'host') links.push([s.hash(row['version_hash']), s.hash(row['source_hash'])]);
+    else {
+      const header = s.parseCanonicalObject(s.text(row['version_json']));
+      links.push([s.sha(s.text(header['recordJson'])), s.hash(header['sourceHash'])]);
+    }
+  }
+  if (links.length !== index - 1) return s.fail('SOURCE_CHANGED');
+  return links;
+}
+
+function appendParts(
+  db: Db,
+  side: Side,
+  id: string,
+  registration: Registration,
+  links: readonly Link[],
+  entries: Iterable<readonly [string, string]>,
+) {
+  const firstVersion = links.length;
+  const { registrationId, ownerDeviceId } = registration;
+  const lineageHash = s.sha(s.canonical(links));
+  const key = replicaPublicKey(replicaPublicIdentity(db, ownerDeviceId));
+  const { read, write } = statements(db);
+  for (const [partHash, json] of entries) {
+    const body = { side, id, registrationId, firstVersion, partHash, lineageHash };
+    const signature = sealImport(db, ownerDeviceId, PLACEMENT, body);
+    checkPublicImportSeal(key, PLACEMENT, body, signature);
+    const placement = s.canonical({ links, signature });
+    if (write.run(side, id, partHash, firstVersion, json, placement).changes !== 1) return s.fail();
+    const row = read.get(side, id, partHash);
+    if (
+      row?.['first_version'] !== firstVersion ||
+      row['body_json'] !== json ||
+      row['placement_json'] !== placement
+    )
+      return s.fail('SOURCE_CHANGED');
+  }
+}
+
+function placements(
+  side: Side,
+  id: string,
+  registrationId: string,
+  identity: NetworkPublicIdentity,
+) {
+  const key = replicaPublicKey(identity);
+  const links: Link[] = [];
+  const known = new Map<number, string>();
+  return {
+    add(firstVersion: number, partHash: string, placement: string) {
+      const value = s.object(s.parseCanonicalObject(placement), ['links', 'signature']);
+      const line = value['links'];
+      if (!Array.isArray(line) || line.length !== firstVersion) return s.fail('SOURCE_CHANGED');
+      const lineageHash = s.sha(s.canonical(line));
+      const body = { side, id, registrationId, firstVersion, partHash, lineageHash };
+      try {
+        checkPublicImportSeal(key, PLACEMENT, body, s.text(value['signature']));
+      } catch {
+        return s.fail('SOURCE_CHANGED');
+      }
+      const previous = known.get(firstVersion);
+      if (previous === lineageHash) return;
+      if (previous !== undefined) return s.fail('SOURCE_CHANGED');
+      for (const [i, pair] of (line as unknown[]).entries()) {
+        if (!Array.isArray(pair) || pair.length !== 2) return s.fail();
+        const version = s.hash(pair[0]),
+          source = s.hash(pair[1]);
+        const original = links[i];
+        if (!original) links.push([version, source]);
+        else if (original[0] !== version || original[1] !== source) return s.fail('SOURCE_CHANGED');
+      }
+      known.set(firstVersion, lineageHash);
+    },
+    check(this: void, index: number, versionHash: string, sourceHash: string) {
+      const at = links[index - 1];
+      if (at && (at[0] !== versionHash || at[1] !== sourceHash)) return s.fail('SOURCE_CHANGED');
+    },
+    positions(this: void) {
+      return links.map(([versionHash, sourceHash], i) => ({
+        index: i + 1,
+        versionHash,
+        sourceHash,
+        previousSourceHash: links[i - 1]?.[1] ?? null,
+      }));
+    },
+  };
+}
+
 function statements(db: Db) {
   return {
     write: db.prepare(
-      'INSERT INTO replica_content_part(side,owner_id,part_hash,first_version,body_json) VALUES (?,?,?,?,?)',
+      'INSERT INTO replica_content_part(side,owner_id,part_hash,first_version,body_json,placement_json) VALUES (?,?,?,?,?,?)',
     ),
     read: db.prepare<[Side, string, string], Row>(
-      'SELECT first_version,body_json FROM replica_content_part WHERE side=? AND owner_id=? AND part_hash=?',
+      'SELECT first_version,body_json,placement_json FROM replica_content_part WHERE side=? AND owner_id=? AND part_hash=?',
     ),
   };
 }
@@ -68,52 +182,65 @@ function statements(db: Db) {
 // version-bound factHash. Keep one copy in each scope and never update it.
 export function captureReplicaParts(db: Db, id: string, index: number) {
   if (!db.inTransaction) return s.fail();
-  const { read, write } = statements(db);
-  const introduced = new Set<string>();
+  const { read } = statements(db);
+  const added = new Map<string, string>();
   function capture({ factHash, ...body }: ReplicaEntry): Reference {
     const json = s.canonical(body);
     const partHash = s.sha(json);
-    let row = read.get('host', id, partHash);
+    const row = read.get('host', id, partHash);
     if (!row) {
-      if (write.run('host', id, partHash, index, json).changes !== 1) return s.fail();
-      introduced.add(partHash);
-      row = read.get('host', id, partHash);
+      if (added.has(partHash) && added.get(partHash) !== json) return s.fail('SOURCE_CHANGED');
+      added.set(partHash, json);
+    } else {
+      const first = s.integer(row['first_version']);
+      if (row['body_json'] !== json || !first || first >= index) return s.fail('SOURCE_CHANGED');
     }
-    const first = s.integer(row?.['first_version']);
-    if (
-      row?.['body_json'] !== json ||
-      !first ||
-      first > index ||
-      (first === index) !== introduced.has(partHash)
-    )
-      return s.fail('SOURCE_CHANGED');
     return { family: body.family, sourceHash: body.sourceHash, factHash, partHash };
   }
   function resolve(value: unknown) {
     const ref = reference(value);
-    return expand(ref, s.text(read.get('host', id, ref.partHash)?.['body_json']));
+    return expand(
+      ref,
+      added.get(ref.partHash) ?? s.text(read.get('host', id, ref.partHash)?.['body_json']),
+    );
   }
-  return { capture, resolve, added: () => [...introduced].sort() };
+  // Compute the manifest before sealing any new row. The original signed
+  // manifest and the local placement each have an independent purpose.
+  function persist(registration: Registration, versionHash: string, sourceHash: string) {
+    const links = priorLinks(db, 'host', id, index);
+    links.push([versionHash, sourceHash]);
+    appendParts(db, 'host', id, registration, links, added);
+  }
+  return { capture, resolve, added: () => [...added.keys()].sort(), persist };
 }
 
-export function retainReplicaParts(db: Db, id: string, index: number, v: ReplicaVersion) {
-  const { write, read } = statements(db);
-  const { introduced } = manifest(v.contentJson);
-  if (!db.inTransaction || introduced.length !== v.parts.length) return s.fail();
-  for (const [i, hash] of introduced.entries()) {
-    const json = s.text(v.parts[i]);
-    if (s.sha(json) !== hash || write.run('peer', id, hash, index, json).changes !== 1)
-      return s.fail();
-    const row = read.get('peer', id, hash);
-    if (row?.['first_version'] !== index || row['body_json'] !== json)
-      return s.fail('SOURCE_CHANGED');
-  }
-  return introduced.length;
+export function retainReplicaParts(db: Db, id: string, start: number, registration: Registration) {
+  if (!db.inTransaction) return s.fail();
+  const links = priorLinks(db, 'peer', id, start + 1);
+  return (index: number, v: ReplicaVersion) => {
+    const { introduced } = manifest(v.contentJson);
+    if (index !== links.length + 1 || introduced.length !== v.parts.length) return s.fail();
+    const entries = introduced.map((hash, i) => {
+      const json = s.text(v.parts[i]);
+      if (s.sha(json) !== hash) return s.fail();
+      return [hash, json] as const;
+    });
+    links.push([s.sha(v.recordJson), s.hash(v.sourceHash)]);
+    appendParts(db, 'peer', id, registration, links, entries);
+    return introduced.length;
+  };
 }
 
 // Verify surviving bytes even when another version or part is absent. A
 // missing row cannot prove divergence. A substituted row or placement can.
-export function storedReplicaParts(db: Db, side: Side, id: string) {
+export function storedReplicaParts(
+  db: Db,
+  side: Side,
+  id: string,
+  registrationId: string,
+  identity: NetworkPublicIdentity,
+) {
+  const anchors = placements(side, id, registrationId, identity);
   const byVersion = new Map<number, Map<string, string>>();
   const location = new Map<string, number>();
   const earlier = new Map<string, number>();
@@ -126,13 +253,14 @@ export function storedReplicaParts(db: Db, side: Side, id: string) {
   }
   for (const row of db
     .prepare<[Side, string], Row>(
-      'SELECT CAST(first_version AS TEXT) AS n,part_hash,body_json FROM replica_content_part WHERE side=? AND owner_id=? ORDER BY first_version,part_hash',
+      'SELECT CAST(first_version AS TEXT) AS n,part_hash,body_json,placement_json FROM replica_content_part WHERE side=? AND owner_id=? ORDER BY first_version,part_hash',
     )
     .iterate(side, id)) {
     const index = s.integer(Number(s.text(row['n'])));
     const hash = s.hash(row['part_hash']);
     const json = s.text(row['body_json']);
     if (!index || s.sha(json) !== hash) return s.fail('SOURCE_CHANGED');
+    anchors.add(index, hash, s.text(row['placement_json']));
     let found = byVersion.get(index);
     if (!found) {
       found = new Map();
@@ -142,6 +270,8 @@ export function storedReplicaParts(db: Db, side: Side, id: string) {
     location.set(hash, index);
   }
   return {
+    check: anchors.check,
+    positions: anchors.positions,
     indices: byVersion.keys(),
     *bodies() {
       for (const [first, rows] of byVersion) {

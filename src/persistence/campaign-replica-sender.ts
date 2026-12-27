@@ -23,6 +23,7 @@ import {
   type ReplicaParties,
   verifyReplicaReport,
   verifyReplicaConfirmation,
+  type ReplicaConflict,
   type ReplicaOffer,
   type ReplicaReport,
   type ReplicaTarget,
@@ -71,7 +72,12 @@ function safe(db: Db, c: HostedReplicaScope): boolean {
   return result;
 }
 
-function address(db: Db, c: HostedReplicaScope, journal: ReplicaJournal) {
+function address(
+  db: Db,
+  c: HostedReplicaScope,
+  journal: ReplicaJournal,
+  purpose: 'COMPARE' | 'ASSIGN' | 'VETO',
+) {
   const { principal, scope, technicalSessionId } = c;
   if (
     scope.ownerDeviceId !== principal.hostOwnerDeviceId ||
@@ -100,16 +106,47 @@ function address(db: Db, c: HostedReplicaScope, journal: ReplicaJournal) {
   );
   for (const { offer, conflict } of addressed) if (conflict) vetoes.push({ offer, conflict });
   const requested = vetoes[0] ?? active;
+  const retained = (requested ?? addressed.at(-1))?.offer.body.binding.pair;
+  // An archive restored before the first offer can still verify the OPEN.
+  // Until both signatures match it, the challenge discloses no ledger data.
+  const probe =
+    purpose === 'COMPARE' &&
+    !retained &&
+    !!s.at(db, 'campaign_finish', 'campaign_id', scope.campaignId);
   const binding = readHostedReplicaPeer(
     db,
     principal,
     technicalSessionId,
     c.validate,
-    (requested ?? addressed.at(-1))?.offer.body.binding.pair,
+    probe ? pair : retained,
   );
   if (!s.same(binding.pair, pair)) return s.fail('FOREIGN_OWNER');
   s.guarded(db, c.current, binding, 'APPLY');
-  return { parties, binding, active, addressed, requested, vetoes };
+  return { parties, binding, active, addressed, requested, vetoes, probe };
+}
+
+function hostVeto(
+  db: Db,
+  parties: ReplicaParties,
+  veto: { offer: ReplicaOffer; conflict: ReplicaConflict },
+) {
+  const { offer, conflict } = veto;
+  if (conflict.body.side === 'host') return conflict;
+  // A restored recipient may lack the ACCEPT needed to honor a peer veto.
+  // Endorse its original signed proof without appending another event.
+  return blockReplica(db, { offer, parties, side: 'host' }, proofHash(conflict)).conflict;
+}
+
+/** Missing retained bytes can prevent even a diagnostic report. The recipient
+ * must still match this veto to its registered, signed offer before freezing. */
+export function readReplicaVeto(db: Db, c: HostedReplicaScope) {
+  return s.read(db, c.scope.ownerDeviceId, () => {
+    const { parties, vetoes } = address(db, c, readReplicaJournal(db), 'VETO');
+    const veto = vetoes[0];
+    if (!veto) return null;
+    const conflict = hostVeto(db, parties, veto);
+    return { offerHash: conflict.body.offerHash, conflict };
+  });
 }
 
 /** A fresh challenge per authenticated poll prevents an earlier absence report
@@ -122,13 +159,13 @@ export function readReplicaChallenge(
 ) {
   return s.read(db, c.scope.ownerDeviceId, () => {
     const journal = readReplicaJournal(db);
-    const { binding, parties, requested, addressed } = address(db, c, journal);
+    const { binding, parties, requested, addressed, probe } = address(db, c, journal, 'COMPARE');
     // Reveal a comparison index only to a pair with a known assignment or
     // a verified retained receipt. Never rely on the index as evidence.
     let compare = addressed.length > 0;
     if (!compare && previous?.body.original && previous.body.receipt) {
       verifyReplicaReport(previous, parties.peer, previous.body.challengeId, binding);
-      compare = !!detachedReplicaEvidence(previous, parties, journal.witness).observed;
+      compare = !!detachedReplicaEvidence(previous, parties, journal.witness, probe).observed;
     }
     const tip = compare
       ? s.at(db, 'campaign_checkpoint_head', 'campaign_id', c.scope.campaignId)
@@ -151,7 +188,7 @@ export function assignReplica(
   authorize: (command: AssignmentCommand) => void,
 ): ReplicaOffer {
   return changeReplicaJournal(db, (journal) => {
-    const { parties, binding, active, addressed } = address(db, c, journal);
+    const { parties, binding, active, addressed } = address(db, c, journal, 'ASSIGN');
     const { campaignId } = binding.pair;
     assertNoReplicaFailure(db, campaignId);
     if (journal.frozen.has(campaignId)) return s.fail('UNAVAILABLE');
@@ -252,8 +289,9 @@ function detachedAnswer(
   journal: ReplicaJournal,
   parties: ReplicaParties,
   report: ReplicaReport,
+  probe: boolean,
 ): Answer {
-  const { offer, observed } = detachedReplicaEvidence(report, parties, journal.witness);
+  const { offer, observed } = detachedReplicaEvidence(report, parties, journal.witness, probe);
   if (!report.body.conflict) {
     if (!observed || journal.frozen.has(c.scope.campaignId))
       return { result: { kind: 'UNVERIFIED' } };
@@ -290,11 +328,17 @@ export function answerReplicaReport(
   report: ReplicaReport,
 ): ReplicaDelivery {
   return changeReplicaJournal<ReplicaDelivery>(db, (journal): Answer => {
-    const { binding, parties, active, addressed, vetoes } = address(db, c, journal);
+    const { binding, parties, active, addressed, vetoes, probe } = address(
+      db,
+      c,
+      journal,
+      'COMPARE',
+    );
     verifyReplicaReport(report, parties.peer, challengeId, binding);
     const { offerHash, decision, receipt, conflict, witness } = report.body;
     const known = addressed.find((x) => proofHash(x.offer) === offerHash);
     const unavailable: Answer = { result: { kind: 'UNVERIFIED' } };
+    if (probe && !report.body.original) return unavailable;
     if (vetoes.length) {
       const matching = vetoes.filter(({ offer }) =>
         s.same(witness.registration, offer.body.peerStorage.registration),
@@ -311,16 +355,12 @@ export function answerReplicaReport(
         verifyReplicaObservation(report, reported, parties);
       } else if (report.body.original) detachedReplicaEvidence(report, parties, journal.witness);
       else return unavailable;
-      // Only a host veto is valid on a restored branch without ACCEPT.
-      // Bind it to the original signed evidence without another journal event.
-      let proof = veto.conflict;
-      if (proof.body.side === 'peer' && (!exact || decision?.body.kind !== 'ACCEPT')) {
-        const origin = { offer: veto.offer, parties, side: 'host' as const };
-        proof = blockReplica(db, origin, proofHash(proof)).conflict;
-      }
+      const proof =
+        exact && decision?.body.kind === 'ACCEPT' ? veto.conflict : hostVeto(db, parties, veto);
       return { result: { kind: 'DIVERGENT', conflict: proof } };
     }
-    if (!known && report.body.original) return detachedAnswer(db, c, journal, parties, report);
+    if (!known && report.body.original)
+      return detachedAnswer(db, c, journal, parties, report, probe);
     const a = known ?? active;
     if (!a) return { result: { kind: offerHash === null ? 'NO_OFFER' : 'UNVERIFIED' } };
     const { offer, pending, confirmed } = a;

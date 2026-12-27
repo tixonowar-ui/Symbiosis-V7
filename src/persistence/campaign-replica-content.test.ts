@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempDisposableSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -52,7 +52,12 @@ import {
 } from './network-device-request.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 import { loadCampaignCheckpoint } from './store.js';
-import { assertNoReplicaFailure, initializeReplicaStorage } from './replica-storage-witness.js';
+import { replicaPublicIdentity } from './campaign-replica-version.js';
+import {
+  assertNoReplicaFailure,
+  initializeReplicaStorage,
+  readReplicaStorageWitness,
+} from './replica-storage-witness.js';
 
 const cover = {
   kind: 'local-file',
@@ -535,18 +540,28 @@ describe('campaign-scoped replica evidence', () => {
       directories.push(temp);
       const p = confirmedPair(temp.path);
       const restore = snapshot(p.host);
+      const restorePeer = snapshot(p.local);
       const other = p.time();
-      const different = p
-        .source()
-        .versions[1]!.parts.find((part) => s.parseCanonicalObject(part)['family'] === family)!;
+      p.exchange('STORE');
+      const different = p.local.db
+        .prepare<[string], { part_hash: string; body_json: string; placement_json: string }>(
+          "SELECT * FROM replica_content_part WHERE first_version=2 AND json_extract(body_json,'$.family')=?",
+        )
+        .get(family)!;
       restore();
+      restorePeer();
       p.reopen();
       expect(p.time().commandId).not.toBe(other.commandId);
+      // The surviving local seal proves the intermediate position. Only
+      // the final position, three, is covered by this delivery's obligation.
+      p.time();
       const delivery = p.exchange('STORE');
       if (delivery.kind !== 'STORE') throw new Error('Expected signed delivery');
       p.exchange('CONFIRMED');
       const { db } = p.local;
-      db.exec('DELETE FROM replica_retained_version WHERE version_index=2');
+      db.exec(
+        'DELETE FROM replica_retained_version WHERE version_index>=2; DELETE FROM replica_content_part WHERE first_version=3',
+      );
       db.prepare(
         `DELETE FROM replica_content_part WHERE first_version=2
         AND json_extract(body_json,'$.family')<>?`,
@@ -557,8 +572,10 @@ describe('campaign-scoped replica evidence', () => {
       expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
       expect(
         db
-          .prepare('UPDATE replica_content_part SET part_hash=?,body_json=? WHERE first_version=2')
-          .run(s.sha(different), different).changes,
+          .prepare(
+            'UPDATE replica_content_part SET part_hash=?,body_json=?,placement_json=? WHERE first_version=2',
+          )
+          .run(different.part_hash, different.body_json, different.placement_json).changes,
       ).toBe(1);
       const conflict = rows.all();
       expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
@@ -566,7 +583,10 @@ describe('campaign-scoped replica evidence', () => {
       expect(() =>
         p.receive({
           ...delivery,
-          versions: [{ ...version, contentJson: version.contentJson + ' ' }],
+          versions: [
+            { ...version, contentJson: version.contentJson + ' ' },
+            ...delivery.versions.slice(1),
+          ],
         }),
       ).toThrow();
       expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
@@ -1166,6 +1186,44 @@ describe('campaign-scoped replica evidence', () => {
     },
   );
 
+  it('requires the NPC reservation to appear at CREATE even if both headers are lost', async () => {
+    const createDraft = await npcDraftWriter();
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-npc-reservation-'));
+    directories.push(temp);
+    const p = confirmedPair(temp.path);
+    changeCapacity(p);
+    createDraft(p.host.db, p.server.scope, 'CMP-008::CTA::009');
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    const { db } = p.local;
+    db.exec(`
+      DELETE FROM replica_retained_version WHERE version_index>1;
+      DELETE FROM replica_content_part WHERE side='peer' AND first_version>1
+        AND json_extract(body_json,'$.family') NOT IN ('npc_attempt_event','npc_identity_reservation');
+    `);
+    const parts = db
+      .prepare<[], string>(
+        "SELECT body_json FROM replica_content_part WHERE side='peer' AND first_version=3",
+      )
+      .pluck()
+      .all()
+      .map((json) => s.parseCanonicalObject(json));
+    expect(parts).toHaveLength(2);
+    for (const order of [parts, parts.toReversed()]) {
+      const check = partialReplicaEvidence(p.campaignId);
+      for (const part of order) check(part, 3);
+    }
+    expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+    expect(
+      db
+        .prepare(
+          "UPDATE replica_content_part SET first_version=2 WHERE side='peer' AND json_extract(body_json,'$.family')='npc_identity_reservation'",
+        )
+        .run().changes,
+    ).toBe(1);
+    expectPeerConflict(p);
+  });
+
   it('compares CREATE with the GM queue head without a header or NPC_SOURCE event', async () => {
     const createDraft = await npcDraftWriter();
     const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-npc-head-'));
@@ -1218,7 +1276,14 @@ describe('campaign-scoped replica evidence', () => {
         })
         .deferred();
       const fragment = partialReplicaEvidence(campaignId);
-      const parts = storedReplicaParts(db, 'host', campaignId);
+      const registration = readReplicaStorageWitness(db)!.registration;
+      const parts = storedReplicaParts(
+        db,
+        'host',
+        campaignId,
+        registration.registrationId,
+        replicaPublicIdentity(db, registration.ownerDeviceId),
+      );
       const positions = new Map<string, number>();
       for (const [first, part] of parts.bodies()) positions.set(s.sha(s.canonical(part)), first);
       for (const { family, sourceHash, fields, fact } of content.entries.toReversed()) {
@@ -1349,6 +1414,90 @@ describe('campaign-scoped replica evidence', () => {
     expect(() => assertReplicaContent(decoded, campaignId, 1, changed)).toThrow();
     expect(() => assertReplicaContent(decoded, campaignId, 2, frontier)).toThrow();
     expect(() => assertReplicaContent(decoded, randomUUID(), 1, frontier)).toThrow();
+  });
+
+  it('matches a headerless ART upload to the file committed by the queue event', () => {
+    const campaignId = randomUUID();
+    const commandId = randomUUID();
+    const bytes = Buffer.from(cover.bytesBase64, 'base64');
+    const hash = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+    const upload = (data: Buffer, id = commandId) => {
+      const row = {
+        campaign_id: campaignId,
+        command_id: id,
+        media_type: cover.mediaType,
+        sha256: hash(data),
+        bytes: data,
+      };
+      return {
+        family: 'campaign_enemy_art_upload',
+        sourceHash: campaignEvidenceRowHash(row),
+        fields: { ...row, bytes: data.toString('base64') },
+        fact: null,
+      };
+    };
+    const sha256 = hash(bytes);
+    const request = {
+      messageType: 'command.request',
+      protocolVersion: 1,
+      commandKind: 'workflow-command',
+      role: 'gm',
+      commandId,
+      workflowCommandId: 'UI-CMD-ENEMY-DRAFT-PATCH',
+      expectedRevisions: s.zero(),
+      payload: {
+        campaignId,
+        creationAttemptId: randomUUID(),
+        expectedAttemptRevision: 0,
+        stage: 'ART',
+        data: { operation: 'UPLOAD', mediaType: cover.mediaType, sha256, byteLength: bytes.length },
+      },
+    };
+    const cause = {
+      request,
+      receiptId: randomUUID(),
+      authorMasterProfileId: randomUUID(),
+      timestamp: '2026-12-27T02:00:00.000Z',
+      sourceBaselineVersion: 'fixture',
+      preparedArt: { assetKey: 'enemy-upload:' + sha256, sha256 },
+      artSourceFormId: 'ENM-005',
+      itemTemplateKeys: [],
+      committedVersionOrNull: null,
+    };
+    const record = {
+      previousEventSha256OrNull: s.sha('navigation'),
+      mutation: { kind: 'ENEMY_AUTHORING', cause },
+      view: s.zero(),
+    };
+    const fields = {
+      campaign_id: campaignId,
+      context_id: randomUUID(),
+      owner_device_id: randomUUID(),
+      event_id: commandId,
+      event_index: 1,
+      kind: 'ENEMY_AUTHORING',
+      record_sha256: s.sha(s.canonical(record)),
+    };
+    const family = 'gm_request_queue_event';
+    const event = {
+      family,
+      fields,
+      sourceHash: campaignEvidenceRowHash({ ...fields, record_json: s.canonical(record) }),
+      fact: replicaFact(family, fields, record),
+    };
+    const check = (...parts: Record<string, unknown>[]) => {
+      const accept = partialReplicaEvidence(campaignId);
+      for (const part of parts) accept(part, 2);
+    };
+    check(event, upload(bytes));
+    check(upload(bytes), event);
+    const changed = Buffer.from(bytes);
+    changed[changed.length - 1] = 2;
+    for (const other of [upload(changed), upload(bytes, randomUUID())]) {
+      check(other);
+      expect(() => check(event, other)).toThrow('SOURCE_CHANGED');
+      expect(() => check(other, event)).toThrow('SOURCE_CHANGED');
+    }
   });
 
   it('attests the password transition and its receipt without transferring verifiers or the local client journal', () => {

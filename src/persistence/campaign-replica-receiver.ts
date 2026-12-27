@@ -306,19 +306,30 @@ function acceptBytes(
   db: Db,
   context: LocalReplicaScope,
   a: ReplicaAssignment,
+  addressed: ReplicaAssignment,
   obligation: ReplicaObligation,
   versions: readonly ReplicaVersion[],
 ): ReplicaChange | null {
   const { decision, confirmed, pending, offer, parties } = a;
   if (!decision || decision.body.kind !== 'ACCEPT' || !hasReplicaVersionArray(versions))
     return s.fail('UNAVAILABLE');
+  // Another backup can have a SEND for a proposal we withdrew before
+  // replacing it. Authenticate that SEND against its own preserved ACCEPT.
+  const replaced = addressed !== a;
+  if (
+    replaced &&
+    (!addressed.withdrawal ||
+      !a.writes.length ||
+      !s.same(assignmentOrigin(addressed), assignmentOrigin(a)))
+  )
+    return s.fail('SOURCE_CHANGED');
   const late = pending
     ? !s.same(pending, obligation)
     : confirmed &&
       confirmed.body.obligationHash !== proofHash(obligation) &&
       (obligation.body.previousReceiptHash !== proofHash(confirmed) ||
         obligation.body.target.point.versionIndex <= confirmed.body.target.point.versionIndex);
-  let incoming = late ? compareDelivery(a, obligation, versions) : undefined;
+  let incoming = replaced || late ? compareDelivery(addressed, obligation, versions) : undefined;
   let existing = inspectRetainedReplica(db, a, context.acceptBaseline, incoming);
   if (!incoming && existing.status === 'UNVERIFIED') {
     // Replaying the same STORE cannot repair a gap. Its authenticated rows
@@ -341,6 +352,9 @@ function acceptBytes(
           )
         : existing.evidenceHash,
     ).event;
+  // Only a contradiction can affect the replacement. Never acknowledge or
+  // retain an old delivery, even if its entire prefix is compatible.
+  if (replaced) return s.fail('SOURCE_CHANGED');
   assertNoReplicaFailure(db, offer.body.binding.pair.campaignId);
   const old = existing.versions;
   if (pending || confirmed?.body.obligationHash === proofHash(obligation)) {
@@ -426,8 +440,11 @@ export function receiveReplicaDelivery(
       };
     }
     if (delivery.kind === 'STORE') {
-      if (!a) return s.fail('UNAVAILABLE');
-      const event = acceptBytes(db, context, a, delivery.obligation, delivery.versions);
+      const { obligation, versions } = delivery;
+      const addressed = find(journal, binding, obligation.body.offerHash);
+      if (!a || !addressed || proofHash(addressed.offer) !== obligation.body.offerHash)
+        return s.fail('UNAVAILABLE');
+      const event = acceptBytes(db, context, a, addressed, obligation, versions);
       if (!event) return { result: undefined };
       if (event.kind !== 'RETAIN') return { result: undefined, event };
       assertReplicaArea(db, journal.assignments);

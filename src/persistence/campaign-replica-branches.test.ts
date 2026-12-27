@@ -3,7 +3,13 @@ import { mkdtempDisposableSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { allow, directories, paired, snapshot } from '../../tests/fixtures/replica-sites.js';
+import {
+  allow,
+  directories,
+  insertBackupParts,
+  paired,
+  snapshot,
+} from '../../tests/fixtures/replica-sites.js';
 import { createLocalGmContext, ensureLocalGmProfile } from './campaign-creation.js';
 import { readReplicaJournal } from './campaign-replica-journal.js';
 import { assertNoReplicaFailure, fenceReplicaFailure } from './replica-storage-witness.js';
@@ -375,6 +381,79 @@ describe('authenticated overlap is independent of the delivery cursor', () => {
     expect(p.prior()).toEqual(original);
   });
 
+  it.each(['pending', 'confirmed', 'gap', 'compatible', 'bad seal', 'other ACCEPT'] as const)(
+    'compares a withdrawn delivery with its replacement without reopening the old offer (%s)',
+    (phase) => {
+      const p = setup();
+      const first = p.propose();
+      p.exchange('OFFER');
+      const different = phase === 'other ACCEPT';
+      if (!different) first.decide('ACCEPT');
+      const restore = [snapshot(p.host), snapshot(p.local)];
+      if (different) first.decide('ACCEPT');
+      const prefix = p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const earlier = p.time();
+      const late = p.answer();
+      if (late.kind !== 'STORE') throw new Error('Missing competing delivery');
+      expect(late.obligation.body.offerHash).toBe(proofHash(first.offer));
+      expect(late.obligation.body.target.point.versionIndex).toBe(2);
+
+      for (const reset of restore) reset();
+      p.reopen();
+      if (different) first.decide('ACCEPT');
+      expect(p.time().receiptId).not.toBe(earlier.receiptId);
+      p.exchange('WITHDRAW');
+      const replacement = p.propose();
+      p.exchange('OFFER');
+      replacement.decide('ACCEPT');
+      p.exchange('STORE');
+      if (phase !== 'pending') p.exchange('CONFIRMED');
+      if (phase === 'gap')
+        p.local.db.exec('DELETE FROM replica_retained_version WHERE version_index=1');
+
+      const local = (id: string) =>
+        p.local.db.transaction(() => readReplicaJournal(p.local.db).assignments.get(id)).deferred();
+      const closed = local(first.cmd.assignmentId);
+      const active = local(replacement.cmd.assignmentId);
+      expect(closed?.withdrawal).toBeTruthy();
+      expect(closed?.writes).toHaveLength(0);
+      expect(active?.writes).toHaveLength(1);
+      const retained = p.prior();
+      if (phase === 'compatible' || phase === 'bad seal' || different) {
+        const before = p.local.db.serialize();
+        const obligation =
+          phase === 'bad seal'
+            ? { ...late.obligation, signature: late.versions[0]!.versionSignature }
+            : late.obligation;
+        const old = phase === 'compatible' ? prefix : { ...late, obligation };
+        expect(() => p.receive(old)).toThrow();
+        expect(p.local.db.serialize().equals(before)).toBe(true);
+        p.reopen();
+        p.exchange('CONFIRMED');
+        expect(p.time).not.toThrow();
+      } else {
+        p.receive(late);
+        p.reopen();
+        const reply = p.exchange('DIVERGENT');
+        if (reply.kind !== 'DIVERGENT') throw new Error('Missing peer veto');
+        expect(reply.conflict.body).toMatchObject({
+          side: 'peer',
+          offerHash: proofHash(replacement.offer),
+        });
+        expect(local(replacement.cmd.assignmentId)).toEqual({
+          ...active,
+          conflict: reply.conflict,
+        });
+        p.reopen();
+        expect(p.time).toThrow();
+        expect(p.exchange('DIVERGENT')).toEqual(reply);
+      }
+      expect(local(first.cmd.assignmentId)).toEqual(closed);
+      expect(p.prior()).toEqual(retained);
+    },
+  );
+
   it.each(['assignment', 'OFFER', 'STORE'] as const)(
     'blocks %s replay when a callback fences the campaign without changing SQLite',
     (route) => {
@@ -494,6 +573,7 @@ describe('evidence without the last manifest', () => {
     (side) => {
       const p = setup();
       const cmd = store(p);
+      const versions = p.source().versions;
       const db = side === 'host' ? p.host.db : p.local.db;
       if (side === 'host') {
         db.exec(
@@ -514,12 +594,9 @@ describe('evidence without the last manifest', () => {
       expect(s.object(s.parseCanonicalObject(part)['fact'])['committedCampaignId']).toBe(
         other.campaignId,
       );
-      db.prepare('INSERT INTO replica_content_part VALUES (?,?,?,1,?)').run(
-        side,
-        side === 'host' ? p.campaignId : cmd.assignmentId,
-        s.sha(part),
+      insertBackupParts(db, side, side === 'host' ? p.campaignId : cmd.assignmentId, versions, [
         part,
-      );
+      ]);
       expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side } } });
       p.reopen();
       expect(p.time).toThrow();
@@ -533,11 +610,10 @@ describe('evidence without the last manifest', () => {
       const p = setup();
       const restore = snapshot(p.host);
       p.time();
-      const other = p
-        .source()
-        .versions[1]!.parts.find(
-          (json) => s.parseCanonicalObject(json)['family'] === 'campaign_lobby_event',
-        )!;
+      const alternateVersions = p.source().versions;
+      const other = alternateVersions[1]!.parts.find(
+        (json) => s.parseCanonicalObject(json)['family'] === 'campaign_lobby_event',
+      )!;
       restore();
       p.reopen();
       p.time();
@@ -554,11 +630,7 @@ describe('evidence without the last manifest', () => {
             .run().changes,
         ).toBe(1);
       expect(p.poll).toThrow();
-      db.prepare("INSERT INTO replica_content_part VALUES ('peer',?,?,2,?)").run(
-        cmd.assignmentId,
-        s.sha(other),
-        other,
-      );
+      insertBackupParts(db, 'peer', cmd.assignmentId, alternateVersions, [other]);
       expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'peer' } } });
       p.reopen();
       expect(p.time).toThrow();

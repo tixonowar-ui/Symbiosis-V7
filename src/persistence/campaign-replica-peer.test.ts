@@ -10,13 +10,23 @@ import {
   installation,
   paired,
   sites,
+  snapshot,
+  insertBackupParts,
 } from '../../tests/fixtures/replica-sites.js';
-import { assignReplica, type AssignmentCommand } from './campaign-replica-sender.js';
+import {
+  answerReplicaReport,
+  assignReplica,
+  readReplicaChallenge,
+  readReplicaVeto,
+  type AssignmentCommand,
+} from './campaign-replica-sender.js';
+import { proofHash } from './campaign-replica-claims.js';
+import { readReplicaJournal } from './campaign-replica-journal.js';
 import { replicaVersionHeader } from './campaign-replica-parts.js';
-import { receiveReplicaDelivery } from './campaign-replica-receiver.js';
+import { createReplicaReport, receiveReplicaDelivery } from './campaign-replica-receiver.js';
 import { advanceRevisions, commitCampaignCheckpoint } from './store.js';
 import { openPersistenceDatabase } from './database.js';
-import { initializeReplicaStorage } from './replica-storage-witness.js';
+import { assertNoReplicaFailure, initializeReplicaStorage } from './replica-storage-witness.js';
 import { initializeNetworkInstallation } from '../host/network-installation.js';
 import { bootstrapDeviceIdentity, resetDeviceIdentity } from './device-identity.js';
 import { readCampaignCreationCursor, returnFinishedCampaignToMenu } from './campaign-creation.js';
@@ -220,10 +230,13 @@ describe('ADR 0107 authenticated OPEN for a replica', () => {
     }
   });
 
-  it.each(['NONE', 'ACCEPT', 'STORE', 'CONFIRMED'] as const)(
+  it.each(['NONE', 'ACCEPT', 'STORE', 'CONFIRMED', 'PREFIX', 'FORK'] as const)(
     'only honors existing obligations after verified Finish from %s',
     (stage) => {
-      const p = paired(undefined, false);
+      const restored = stage === 'PREFIX' || stage === 'FORK';
+      const temp = restored ? mkdtempDisposableSync(join(tmpdir(), 'replica-archive-')) : null;
+      if (temp) directories.push(temp);
+      const p = paired(temp?.path, false);
       const {
         host,
         principal,
@@ -235,15 +248,25 @@ describe('ADR 0107 authenticated OPEN for a replica', () => {
       } = p.sitesAndSession;
       const before = readHosted();
       assertReplicaPeerBinding(readLocal(), before);
+      const other = restored ? connected(p.sitesAndSession) : null;
+      const restore = restored ? snapshot(host) : null;
+      if (stage === 'FORK') {
+        p.enterSettings();
+        p.time();
+      }
       if (stage !== 'NONE') {
         const { decide } = p.propose();
         p.exchange('OFFER');
         decide('ACCEPT');
         if (stage === 'STORE') expect(p.answer().kind).toBe('STORE');
-        if (stage === 'CONFIRMED') {
+        if (stage === 'CONFIRMED' || restored) {
           p.exchange('STORE');
           p.exchange('CONFIRMED');
         }
+      }
+      if (restore) {
+        restore();
+        p.reopen();
       }
       const { db, ownerDeviceId } = host;
       const { campaignId } = principal;
@@ -331,11 +354,51 @@ describe('ADR 0107 authenticated OPEN for a replica', () => {
         before,
       );
       expect(db.serialize().equals(archived)).toBe(true);
-      if (stage === 'ACCEPT') {
+      if (other) {
+        const peer = p.local.db.serialize();
+        const alternate = { ...p.server, technicalSessionId: other.technicalSessionId };
+        const probe = readReplicaChallenge(db, alternate, randomUUID());
+        expect(probe).toMatchObject({ offerHash: null, comparisonIndex: null });
+        const report = createReplicaReport(
+          p.local.db,
+          { ...p.client, scope: other.scope },
+          probe.challengeId,
+          probe.offerHash,
+        );
+        expect(report.body.binding).toEqual(probe.binding);
+        expect(report.body.original?.body.binding).toEqual(before);
+        expect(() => readReplicaChallenge(db, alternate, randomUUID(), report)).toThrow(
+          'FOREIGN_OWNER',
+        );
+        expect(() => answerReplicaReport(db, alternate, probe.challengeId, report)).toThrow(
+          'FOREIGN_OWNER',
+        );
+        expect(db.serialize().equals(archived)).toBe(true);
+        expect(p.local.db.serialize().equals(peer)).toBe(true);
+        const retained = p.prior();
+        if (stage === 'PREFIX') {
+          p.exchange('UNVERIFIED');
+          expect(db.serialize().equals(archived)).toBe(true);
+          expect(p.local.db.serialize().equals(peer)).toBe(true);
+        } else {
+          p.exchange('DIVERGENT');
+          expect(() => assertNoReplicaFailure(db, campaignId)).toThrow();
+          expect(() => assertNoReplicaFailure(p.local.db, campaignId)).toThrow();
+          p.exchange('DIVERGENT');
+        }
+        const journal = db.transaction(() => readReplicaJournal(db)).deferred();
+        expect(journal.assignments.size).toBe(0);
+        expect(journal.commands.size).toBe(0);
+        expect(journal.observedConflicts.size).toBe(stage === 'FORK' ? 1 : 0);
+        expect(p.prior()).toEqual(retained);
+      } else if (stage === 'NONE') {
+        p.exchange('UNVERIFIED');
+        expect(db.serialize().equals(archived)).toBe(true);
+      } else if (stage === 'ACCEPT') {
         expect(p.answer().kind).toBe('WITHDRAW');
         p.exchange('WITHDRAW');
         expect(p.prior()).toHaveLength(0);
-      } else if (stage !== 'NONE') {
+      } else {
         if (stage === 'STORE') {
           p.exchange('STORE');
           p.exchange('RECHECK');
@@ -531,6 +594,81 @@ describe('replica custody across separate installations', () => {
     },
   );
 
+  it('delivers a lost veto only to its registered offer when missing bytes prevent reports', () => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'replica-veto-'));
+    directories.push(temp);
+    const p = paired(temp.path);
+    const unknown = snapshot(p.local);
+    const { offer, decide } = p.propose();
+    p.exchange('OFFER');
+    decide('ACCEPT');
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    const read = () => readReplicaVeto(p.host.db, p.server);
+    expect(read()).toBeNull();
+    p.host.db.exec("UPDATE campaign_replica_source SET content_json='{}'");
+    const lost = p.answer();
+    if (lost.kind !== 'DIVERGENT') throw new Error('Expected a host veto');
+    p.local.db.exec('DELETE FROM replica_retained_version');
+    p.reopen();
+    expect(p.poll).toThrow('UNAVAILABLE');
+    const damaged = snapshot(p.local);
+    const host = p.host.db.serialize();
+    expect(() =>
+      readReplicaVeto(p.host.db, {
+        ...p.server,
+        current: () => {
+          throw new Error('Expired OPEN');
+        },
+      }),
+    ).toThrow();
+    const veto = read();
+    if (!veto) throw new Error('Missing host veto');
+    expect(veto).toEqual({ offerHash: proofHash(offer), conflict: lost.conflict });
+    expect(p.host.db.serialize().equals(host)).toBe(true);
+    const deliver = () => p.receive({ kind: 'DIVERGENT', conflict: veto.conflict });
+
+    unknown();
+    p.reopen();
+    const empty = p.local.db.serialize();
+    expect(deliver).toThrow('UNAVAILABLE');
+    expect(p.local.db.serialize().equals(empty)).toBe(true);
+    assertNoReplicaFailure(p.local.db, p.campaignId);
+
+    damaged();
+    p.reopen();
+    expect(p.poll).toThrow('UNAVAILABLE');
+    deliver();
+    p.reopen();
+    expect(() => assertNoReplicaFailure(p.local.db, p.campaignId)).toThrow('UNAVAILABLE');
+    expect(p.poll().report.body.conflict).toEqual(veto.conflict);
+    const frozen = p.local.db.serialize();
+    deliver();
+    expect(p.local.db.serialize().equals(frozen)).toBe(true);
+    expect(p.prior()).toHaveLength(0);
+    expect(read()).toEqual(veto);
+  });
+
+  it('endorses an existing peer veto without a new report or journal entry', () => {
+    const p = paired();
+    const { offer, decide } = p.propose();
+    p.exchange('OFFER');
+    decide('ACCEPT');
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    p.local.db.exec("UPDATE replica_retained_version SET version_json='{}'");
+    const reply = p.answer();
+    if (reply.kind !== 'DIVERGENT') throw new Error('Expected a peer veto');
+    expect(reply.conflict.body.side).toBe('peer');
+    const before = p.host.db.serialize();
+    const veto = readReplicaVeto(p.host.db, p.server);
+    expect(veto).toMatchObject({
+      offerHash: proofHash(offer),
+      conflict: { body: { side: 'host', evidenceHash: proofHash(reply.conflict) } },
+    });
+    expect(p.host.db.serialize().equals(before)).toBe(true);
+  });
+
   it('preserves the independent host fence when a failed command rolls back before sync', () => {
     const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-rollback-'));
     directories.push(temp);
@@ -702,7 +840,7 @@ describe('replica custody across separate installations', () => {
       // Both branches originate from the same registered installation before
       // any offer. Repeating the same in-game time creates distinct receipts.
       const branch = openPersistenceDatabase(alternate);
-      const other = (() => {
+      const alternateVersions = (() => {
         try {
           expect(
             initializeReplicaStorage(branch, {
@@ -714,7 +852,7 @@ describe('replica custody across separate installations', () => {
           p.host.db = branch;
           p.time();
           p.time();
-          return p.source().versions[2]!;
+          return p.source().versions;
         } finally {
           p.host.db = host;
           branch.close();
@@ -722,6 +860,7 @@ describe('replica custody across separate installations', () => {
       })();
       p.time();
       p.time();
+      const other = alternateVersions[2]!;
       if (proof === 'successor') p.time();
       expect(p.source().versions[2]!.sourceHash).not.toBe(other.sourceHash);
       const { decide } = p.propose();
@@ -740,10 +879,7 @@ describe('replica custody across separate installations', () => {
       storage
         .prepare('DELETE FROM replica_content_part WHERE side=? AND first_version=3')
         .run(side);
-      for (const json of other.parts)
-        storage
-          .prepare('INSERT INTO replica_content_part VALUES (?,?,?,3,?)')
-          .run(side, owner, s.sha(json), json);
+      insertBackupParts(storage, side, owner, alternateVersions, other.parts);
       if (side === 'peer') {
         p.local.db.exec('DELETE FROM replica_retained_version WHERE version_index=2');
         p.local.db

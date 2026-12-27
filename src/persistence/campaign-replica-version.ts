@@ -125,11 +125,12 @@ export function saveReplicaSource(
   const origin = { campaignId, registrationId, host };
   const prior = previous ? s.hash(previous['source_hash']) : null;
   const before = s.changes(db);
-  const { json, added } = saveReplicaContent(db, campaignId, versionIndex, frontier);
+  const { json, added, persist } = saveReplicaContent(db, campaignId, versionIndex, frontier);
   const body = sourceCommitment(origin, versionIndex, versionHash, prior, s.sha(json));
   const hash = s.sha(s.canonical(body));
   const signature = sealImport(db, ownerDeviceId, PURPOSE, body);
   checkPublicImportSeal(replicaPublicKey(host), PURPOSE, body, signature);
+  persist(witness.registration, versionHash, hash);
   const persisted = db
     .prepare('INSERT INTO campaign_replica_source VALUES (?,?,?,?,?,?,?,?) RETURNING *')
     .get(campaignId, versionIndex, registrationId, prior, json, hash, signature, headSignature);

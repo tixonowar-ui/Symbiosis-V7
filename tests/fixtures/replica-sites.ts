@@ -52,7 +52,12 @@ import {
   readHostedReplicaPeer,
   readLocalReplicaPeer,
 } from '../../src/persistence/campaign-replica-peer.js';
-import { initializeReplicaStorage } from '../../src/persistence/replica-storage-witness.js';
+import {
+  initializeReplicaStorage,
+  readReplicaStorageWitness,
+} from '../../src/persistence/replica-storage-witness.js';
+import { sealImport } from '../../src/persistence/gm-character-import.js';
+import type { ReplicaVersion } from '../../src/persistence/campaign-replica-version.js';
 
 const databases: Database.Database[] = [];
 export const directories: ReturnType<typeof mkdtempDisposableSync>[] = [];
@@ -403,24 +408,26 @@ export function paired(root?: string, openSettings = true) {
     buildProposal: unexpected,
     lifecycle: { validateSettings: allow, validateVerifier: allow },
   };
-  for (const actionKey of ['CMP-006::CTA::001', 'CMP-007::CTA::001'] as const) {
-    if (!openSettings) break;
-    const cursor = readCampaignCreationCursor(host.db, gmLocalContextId);
-    commitGmRequestReviewNavigation(
-      host.db,
-      scope,
-      {
-        messageType: 'navigation.form-action',
-        protocolVersion: 2,
-        navigationRequestId: randomUUID(),
-        sourceFormId: cursor.formId,
-        actionKey,
-        expectedProjectionRevision: cursor.revisions.projectionRevision,
-      },
-      allow,
-      allow,
-    );
+  function enterSettings() {
+    for (const actionKey of ['CMP-006::CTA::001', 'CMP-007::CTA::001'] as const) {
+      const cursor = readCampaignCreationCursor(host.db, gmLocalContextId);
+      commitGmRequestReviewNavigation(
+        host.db,
+        scope,
+        {
+          messageType: 'navigation.form-action',
+          protocolVersion: 2,
+          navigationRequestId: randomUUID(),
+          sourceFormId: cursor.formId,
+          actionKey,
+          expectedProjectionRevision: cursor.revisions.projectionRevision,
+        },
+        allow,
+        allow,
+      );
+    }
   }
+  if (openSettings) enterSettings();
   const time = (commandId: string = randomUUID()) => {
     const expectedLobbySnapshotRevision = readCampaignLobby(
       host.db,
@@ -541,6 +548,7 @@ export function paired(root?: string, openSettings = true) {
     client,
     server,
     source,
+    enterSettings,
     time,
     propose,
     poll,
@@ -553,4 +561,38 @@ export function paired(root?: string, openSettings = true) {
       safe = false;
     },
   };
+}
+
+// Preserve a whole alternate branch when testing a mixed backup. The
+// runtime must validate the local seal as well as the original manifest.
+export function insertBackupParts(
+  db: Database.Database,
+  side: 'host' | 'peer',
+  id: string,
+  versions: readonly ReplicaVersion[],
+  parts: readonly string[],
+) {
+  const { registrationId, ownerDeviceId } = readReplicaStorageWitness(db)!.registration;
+  const links = versions.map((v) => [s.sha(v.recordJson), v.sourceHash]);
+  const lineageHash = s.sha(s.canonical(links));
+  const firstVersion = links.length;
+  for (const json of parts) {
+    const partHash = s.sha(json);
+    const signature = sealImport(db, ownerDeviceId, 'CAMPAIGN-REPLICA-PART/v1', {
+      side,
+      id,
+      registrationId,
+      firstVersion,
+      partHash,
+      lineageHash,
+    });
+    db.prepare('INSERT INTO replica_content_part VALUES (?,?,?,?,?,?)').run(
+      side,
+      id,
+      partHash,
+      firstVersion,
+      json,
+      s.canonical({ links, signature }),
+    );
+  }
 }

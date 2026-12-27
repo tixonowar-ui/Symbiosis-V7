@@ -251,8 +251,9 @@ export function readLocalReplicaPeer(
 }
 
 /** A live channel must supply this principal and currently bound session.
- * The pair comes from the signed journal, never from a request for a new
- * assignment. An archive can also withdraw an earlier unfulfilled offer. */
+ * An archive requires the pair from an earlier journal entry or a diagnostic
+ * challenge constrained to the exact archived OPEN. New assignments cannot
+ * opt into that challenge. */
 export function readHostedReplicaPeer(
   db: Db,
   principal: HostedNetworkPrincipal,

@@ -54,6 +54,7 @@ CREATE TABLE replica_content_part (
   part_hash TEXT NOT NULL CHECK(length(part_hash)=64 AND part_hash NOT GLOB '*[^0-9a-f]*'),
   first_version INTEGER NOT NULL CHECK(first_version>=1),
   body_json TEXT NOT NULL CHECK(json_valid(body_json) AND json_type(body_json)='object'),
+  placement_json TEXT NOT NULL CHECK(json_valid(placement_json) AND json_type(placement_json)='object'),
   PRIMARY KEY(side,owner_id,part_hash)
 ) STRICT;`,
 } as const;
