@@ -24,6 +24,7 @@ export function generatedAtlasContractSnapshot(
   // data explicitly, so missing/stale generated files cannot fall back to it.
   return {
     atlasVersion: generated['atlasVersion'],
+    roles: generated['roles'],
     counts: generated['counts'],
     forms: generated['forms'],
     transitions: generated['transitions'],

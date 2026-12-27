@@ -44,7 +44,8 @@ export type BaselineFixtureRelease =
   | 'B19'
   | 'B20'
   | 'B21'
-  | 'B22';
+  | 'B22'
+  | 'B23';
 const sourceRoot = fileURLToPath(new URL('../../', import.meta.url));
 const patchPath = fileURLToPath(new URL('./atlas-177-lineage.patch', import.meta.url));
 const admissionPatchPath = fileURLToPath(new URL('./atlas-199-lineage.patch', import.meta.url));
@@ -85,6 +86,9 @@ const importOwnerClaimPatchPath = fileURLToPath(
 );
 const checkpointAuditPatchPath = fileURLToPath(
   new URL('./atlas-272-lineage.patch', import.meta.url),
+);
+const replicaCustodyPatchPath = fileURLToPath(
+  new URL('./atlas-274-lineage.patch', import.meta.url),
 );
 const historicalManifest = readFileSync(
   new URL('../../src/host/baselines/atlas-v1.5.checksums.sha256', import.meta.url),
@@ -134,6 +138,7 @@ export const BASELINE_FIXTURE_IDS = {
   B20: BASELINE_LINEAGE_SEALS.ownerLibraryReentryBaselineVersion,
   B21: BASELINE_LINEAGE_SEALS.importOwnerClaimBaselineVersion,
   B22: BASELINE_LINEAGE_SEALS.checkpointAuditBaselineVersion,
+  B23: BASELINE_LINEAGE_SEALS.replicaCustodyBaselineVersion,
 } as const;
 const releaseAtlas = {
   B0: historicalAtlas,
@@ -159,6 +164,7 @@ const releaseAtlas = {
   B20: BASELINE_LINEAGE_SEALS.ownerLibraryReentryAtlas,
   B21: BASELINE_LINEAGE_SEALS.importOwnerClaimAtlas,
   B22: BASELINE_LINEAGE_SEALS.checkpointAuditAtlas,
+  B23: BASELINE_LINEAGE_SEALS.replicaCustodyAtlas,
 } as const;
 
 export function baselineFixtureManifest(release: BaselineFixtureRelease): Buffer {
@@ -187,7 +193,8 @@ export function baselineFixtureManifest(release: BaselineFixtureRelease): Buffer
     release === 'B19' ||
     release === 'B20' ||
     release === 'B21' ||
-    release === 'B22'
+    release === 'B22' ||
+    release === 'B23'
   ) {
     const entries = text.trimEnd().split('\n');
     entries.push(
@@ -235,6 +242,7 @@ export function applyBaselineFixtureRelease(
     'B20',
     'B21',
     'B22',
+    'B23',
   ] as const;
   // These private bytes cannot change during the synchronous release lookup.
   // Hash each once instead of rehashing the same JSON for every older release.
@@ -269,6 +277,7 @@ export function applyBaselineFixtureRelease(
         readFileSync(ownerLibraryReentryPatchPath),
         readFileSync(importOwnerClaimPatchPath),
         readFileSync(checkpointAuditPatchPath),
+        readFileSync(replicaCustodyPatchPath),
       ]),
     );
   const patchSha256 = patchSeal();
@@ -354,9 +363,11 @@ export function applyBaselineFixtureRelease(
                                                       ? importOwnerClaimPatchPath
                                                       : edge === 21
                                                         ? checkpointAuditPatchPath
-                                                        : assert.fail(
-                                                            `Unknown Atlas patch edge ${edge}`,
-                                                          ),
+                                                        : edge === 22
+                                                          ? replicaCustodyPatchPath
+                                                          : assert.fail(
+                                                              `Unknown Atlas patch edge ${edge}`,
+                                                            ),
           ),
           reverse,
         );
@@ -409,7 +420,8 @@ export function applyBaselineFixtureRelease(
       release === 'B19' ||
       release === 'B20' ||
       release === 'B21' ||
-      release === 'B22'
+      release === 'B22' ||
+      release === 'B23'
     ) {
       const supplied = readFileSync(join(sourceRoot, 'artifacts', path));
       assert.equal(sha(supplied), digest, 'supplied GM source bytes differ');
@@ -420,7 +432,7 @@ export function applyBaselineFixtureRelease(
   writeFileSync(join(projectRoot, 'artifacts/CHECKSUMS.sha256'), baselineFixtureManifest(release));
 }
 
-/** Exact B0–B22 sources use twenty-two reviewed Atlas patches and the three sealed B5–B22 art paths. */
+/** Exact B0–B23 sources use 23 reviewed Atlas patches and the three sealed B5–B23 art paths. */
 export function createBaselineLineageFixture(release: BaselineFixtureRelease = 'B0') {
   const directory = mkdtempSync(join(tmpdir(), 'symbiosis-baseline-lineage-'));
   const projectRoot = join(directory, 'project');

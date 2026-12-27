@@ -24,7 +24,7 @@ const OBJECT_SEALS = [
     target: 'forms',
     key: 'id',
     id: 'NET-003',
-    sha256: '27a5e6a39ba57e9251bce966000bcb4544705e43f3c979673aa0a3d6d1028e13',
+    sha256: 'bcbc81dcee66090305df85fa7d1ff56b15a1b1b7e53f5c5e755130e8bd8bd4de',
   },
   {
     target: 'forms',
@@ -36,7 +36,7 @@ const OBJECT_SEALS = [
     target: 'forms',
     key: 'id',
     id: 'NET-006',
-    sha256: '4f06122b59cba4cea86c88b3e70b26b928a461ba665acfd507bae16e05d21341',
+    sha256: '0e1e34ef12749f4dd3bf7c10cb603308b3b171064b9c168747cba9fb53463d07',
   },
   {
     target: 'forms',
@@ -90,13 +90,13 @@ const OBJECT_SEALS = [
     target: 'forms',
     key: 'id',
     id: 'PLY-001',
-    sha256: '85ab67627d8b1e2f8da1dc1133337673e017e01deab5e70a6fce6578fcd0d412',
+    sha256: '81691e117a9d854f2b038e79106614c4c704fd11ca05a3cdc32f12d0cc30c663',
   },
   {
     target: 'forms',
     key: 'id',
     id: 'PLY-030',
-    sha256: '7222a987b72d24408d4b1a26c61757c650d00aebcefd5b047546e24f86ed2da4',
+    sha256: '66981c06cbbbb4c43de6924127dec1ccaeed43fc813a1daf25f7288c5d5a8ea6',
   },
   {
     target: 'forms',
@@ -132,13 +132,13 @@ const OBJECT_SEALS = [
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-006',
-    sha256: '292b3a0d9a2b08b52a66305fecc9438fd306447add23a91289fc22e85beae4d2',
+    sha256: 'b9c109771029aca54c6a301bea08c018a057422b275ed651ce66c7e900c3665c',
   },
   {
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-010',
-    sha256: 'aa11ae310825186e2bbd75596b7c4a96a26ded4a083fc53f14c6261bbb4a1ce8',
+    sha256: '9075969e234c4f50daf9e98f61f97b794591668977ae5d1b348eb0ec62e5dbed',
   },
   {
     target: 'coverageRequirements',
@@ -150,7 +150,7 @@ const OBJECT_SEALS = [
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-FORM-NET-006',
-    sha256: '4d21f8fcaa2efbc654e668a688783495d00182a679723f9b68add4cf1fde1f8f',
+    sha256: 'c321145e2f25253a55ccba797f2c769e436c5269d304f5f75a012501a14dd777',
   },
   {
     target: 'qaScenarios',
@@ -258,11 +258,11 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'counts',
-    sha256: '44ed533c5ac2ecae38461e962220c7b55ec1bca6852b46272e2874e2f257459e',
+    sha256: '62175eb162ec6b6ecf72f6384650e889fedbdc52744ab177a38a610d1950e758',
   },
   {
     key: 'transitions',
-    sha256: 'b16f80aecae94680c1f0325eef633fad44aaafbb70af1495743abc9fbfd32098',
+    sha256: 'd71b81c384d83892559d698dc1ca103ca5c05b54f301c4feba4e6964dc023019',
   },
 ] as const;
 const MARKDOWN_SECTIONS = [
@@ -272,7 +272,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### NET-003 —',
-    sha256: '7de9a93e84067f54cd0bb099d8285634e355d8cafa4016c760a9a0fbdbaeddf1',
+    sha256: '4720f4012d1ee88c530cbb7847ddfb70841b3e6aedc67a89cbbf008e9991a861',
   },
   {
     prefix: '### NET-005 —',
@@ -280,7 +280,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### NET-006 —',
-    sha256: '11f9614d3616cd7f3040ed956d879415b3423bf02ff0c237ce53e32d82b387d1',
+    sha256: '38ba6dd399642f8beca069ea5b706a40b4b2262bad95621e6e93c94e65bcd0a7',
   },
   {
     prefix: '### NET-007 —',
@@ -316,11 +316,11 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### PLY-001 —',
-    sha256: '3875b197c9be67b0daafe1334fbdee24df5d07d598e7dd193e3b9ce1fe12ee21',
+    sha256: '7d4a5cef4bc4925ee5c7cc47133d19a7b7db3d0142ecc28fe47c9ee3f517b734',
   },
   {
     prefix: '### PLY-030 —',
-    sha256: 'd84a1d2bc1ec6fd9b734b6d0f08202d3300d6dd986977755d16dee51d886ddb5',
+    sha256: 'c1e6fcaa0fe9291a0fb4ad4f522c91c65a9a48dd6f5077ca84bfd45a3fca43f5',
   },
   {
     prefix: '### GM-019 —',
@@ -346,11 +346,11 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| REQ-006 | Master-import требует owner/device/seat link |',
-    sha256: '1e0b4d483c663acd6e6472e5a06e6a5714379a90f9760d4922ea2277d5d6256d',
+    sha256: '2ea9b6ead344b227694860685f4f61bec75c3801b357b605f15cee83323d3f29',
   },
   {
     prefix: '| REQ-010 | Первоначальное заявление local player на host до player tab |',
-    sha256: '4c2870c77db1e38e5d7000a116f4b5b367e3894da863fba00c24f3ee89ffa5e4',
+    sha256: '48e404cd88fb592328204fee576f8c37bcc49123e92c5d55a634ea1150baa95d',
   },
   {
     prefix: '| REQ-021 | GM inventory give/remove/edit/weapon/story/repair/consumables |',
@@ -358,7 +358,7 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| QA-FORM-NET-006 | NET-006 |',
-    sha256: '5de43e431a4163f23994ba73e23b1b23618d544789c2507252f9205c7d0ac695',
+    sha256: 'd39d7f524a37929f327f3e44a4f448c05f8e988170e205c4077f8d5da92fdc0b',
   },
   {
     prefix: '| QA-FORM-NET-007 | NET-007 |',

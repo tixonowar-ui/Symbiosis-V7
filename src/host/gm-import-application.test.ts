@@ -87,13 +87,16 @@ it.each([
   ['B20', 'B21'],
   ['B20', 'B22'],
   ['B21', 'B22'],
+  ['B20', 'B23'],
+  ['B21', 'B23'],
+  ['B22', 'B23'],
 ] as const)(
   'restores a %s pending import from disk under %s without replacing its receipt',
   async (source, target) => {
-    const previous = createBaselineLineageFixture(target === 'B21' ? target : source);
+    const previous = createBaselineLineageFixture(target === 'B23' ? source : target);
     try {
       let installed = currentBaseline;
-      if (target === 'B21') {
+      if (target !== 'B23') {
         installed = await loadLocalCharacterExportBaseline(previous.projectRoot);
         previous.apply(source);
       }

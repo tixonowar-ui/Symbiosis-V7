@@ -294,6 +294,29 @@ describe('verified baseline lineage', () => {
       ['B19', 'B22'],
       ['B20', 'B22'],
       ['B21', 'B22'],
+      ['B0', 'B23'],
+      ['B1', 'B23'],
+      ['B2', 'B23'],
+      ['B3', 'B23'],
+      ['B4', 'B23'],
+      ['B5', 'B23'],
+      ['B6', 'B23'],
+      ['B7', 'B23'],
+      ['B8', 'B23'],
+      ['B9', 'B23'],
+      ['B10', 'B23'],
+      ['B11', 'B23'],
+      ['B12', 'B23'],
+      ['B13', 'B23'],
+      ['B14', 'B23'],
+      ['B15', 'B23'],
+      ['B16', 'B23'],
+      ['B17', 'B23'],
+      ['B18', 'B23'],
+      ['B19', 'B23'],
+      ['B20', 'B23'],
+      ['B21', 'B23'],
+      ['B22', 'B23'],
     ] as const) {
       expect(isApprovedBaselineLineagePair(ids[from], ids[to])).toBe(true);
       expect(() =>
@@ -313,6 +336,17 @@ describe('verified baseline lineage', () => {
           ids[to],
         ),
       ).toThrow('not an approved');
+    }
+    for (const release of Object.keys(ids) as (keyof typeof ids)[]) {
+      expect(isApprovedBaselineLineagePair(ids[release], ids[release])).toBe(true);
+      expect(() =>
+        verifyHistoricalBaselineLineage(
+          baselineFixtureManifest(release),
+          seals.replayCatalogDigests,
+          seals.runtimeTuple,
+          ids[release],
+        ),
+      ).not.toThrow();
     }
     expect(isApprovedBaselineLineagePair(ids.B1, 'sha256:future')).toBe(false);
     expect(isApprovedBaselineLineagePair('sha256:unknown', ids.B2)).toBe(false);
@@ -343,17 +377,28 @@ describe('verified baseline lineage', () => {
     ).toEqual(Object.keys(atlas));
   }
 
-  it('preserves each original release under B22 and changes only its two Atlas mirrors', async () => {
+  it('preserves the B21 to B22 checkpoint audit change in the historical manifests', () => {
     const historicalManifest = new URL('./baselines/atlas-v1.26.checksums.sha256', import.meta.url);
     const original = readFileSync(historicalManifest);
     expect(original.equals(baselineFixtureManifest('B21'))).toBe(true);
+    const successor = readFileSync(
+      new URL('./baselines/atlas-v1.27.checksums.sha256', import.meta.url),
+    );
+    expect(successor.equals(baselineFixtureManifest('B22'))).toBe(true);
+    expectOnlyAtlasChanges(original, successor, seals.checkpointAuditAtlas);
+  });
+
+  it('preserves each original release under B23 and changes only its two Atlas mirrors', async () => {
+    const historicalManifest = new URL('./baselines/atlas-v1.27.checksums.sha256', import.meta.url);
+    const original = readFileSync(historicalManifest);
+    expect(original.equals(baselineFixtureManifest('B22'))).toBe(true);
     const root = fileURLToPath(new URL('../../', import.meta.url));
     const delivered = readFileSync(join(root, 'artifacts/CHECKSUMS.sha256'));
-    expect(delivered.equals(baselineFixtureManifest('B22'))).toBe(true);
-    expectOnlyAtlasChanges(original, delivered, seals.checkpointAuditAtlas);
+    expect(delivered.equals(baselineFixtureManifest('B23'))).toBe(true);
+    expectOnlyAtlasChanges(original, delivered, seals.replicaCustodyAtlas);
     const baseline = await loadLocalCharacterExportBaseline(root);
-    expect(baseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B22);
-    expect(isApprovedBaselineLineagePair(BASELINE_FIXTURE_IDS.B22, baseline.baselineVersion)).toBe(
+    expect(baseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B23);
+    expect(isApprovedBaselineLineagePair(BASELINE_FIXTURE_IDS.B23, baseline.baselineVersion)).toBe(
       true,
     );
     expect(isApprovedBaselineLineagePair('sha256:unknown', baseline.baselineVersion)).toBe(false);
@@ -372,29 +417,41 @@ describe('verified baseline lineage', () => {
     expect(readFileSync(join(root, 'artifacts/CHECKSUMS.sha256')).equals(delivered)).toBe(true);
   });
 
-  it('rejects mixed B21 and B22 mirrors, changed replay sources and runtime contracts', () => {
-    const manifest = baselineFixtureManifest('B22');
-    const id = BASELINE_FIXTURE_IDS.B21;
-    for (const path of FIXTURE_ATLAS_PATHS) {
-      const digest = seals.checkpointAuditAtlas[path];
-      const historical = seals.importOwnerClaimAtlas[path];
-      const mixed = Buffer.from(manifest.toString('utf8').replace(digest, historical));
-      expect(() =>
-        verifyHistoricalBaselineLineage(mixed, seals.replayCatalogDigests, seals.runtimeTuple, id),
-      ).toThrow('not an approved');
-    }
-    expect(() => verifyHistoricalBaselineLineage(manifest, {}, seals.runtimeTuple, id)).toThrow(
-      'catalog source seal',
-    );
-    expect(() =>
-      verifyHistoricalBaselineLineage(
-        manifest,
-        seals.replayCatalogDigests,
-        { ...seals.runtimeTuple, catalogVersion: 'unapproved' },
-        id,
-      ),
-    ).toThrow('runtime contract tuple');
-  });
+  it.each([
+    {
+      from: 'B21',
+      to: 'B22',
+      original: seals.importOwnerClaimAtlas,
+      successor: seals.checkpointAuditAtlas,
+    },
+    {
+      from: 'B22',
+      to: 'B23',
+      original: seals.checkpointAuditAtlas,
+      successor: seals.replicaCustodyAtlas,
+    },
+  ] as const)(
+    'rejects mixed $from and $to mirrors, changed replay sources and runtime contracts',
+    ({ from, to, original, successor }) => {
+      const manifest = baselineFixtureManifest(to);
+      const id = BASELINE_FIXTURE_IDS[from];
+      const text = manifest.toString('utf8');
+      const { replayCatalogDigests: catalogs, runtimeTuple: tuple } = seals;
+      for (const path of FIXTURE_ATLAS_PATHS) {
+        const mixed = Buffer.from(text.replace(successor[path], original[path]));
+        expect(() => verifyHistoricalBaselineLineage(mixed, catalogs, tuple, id)).toThrow(
+          'not an approved',
+        );
+      }
+      expect(() => verifyHistoricalBaselineLineage(manifest, {}, tuple, id)).toThrow(
+        'catalog source seal',
+      );
+      const changed = { ...tuple, catalogVersion: 'unapproved' };
+      expect(() => verifyHistoricalBaselineLineage(manifest, catalogs, changed, id)).toThrow(
+        'runtime contract tuple',
+      );
+    },
+  );
 
   it('registers immutable B0 and B1 views under real B2 bytes without rewriting either manifest', async () => {
     const probe = createBaselineLineageFixture('B2');

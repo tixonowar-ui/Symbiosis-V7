@@ -59,11 +59,13 @@ const ROW_SEALS: Record<keyof typeof ID_FIELDS, Readonly<Record<string, OwnerAtl
       b19: '521b14cc875348b5d886def33b38333acb99f7e5bde72fed4982e202fa48d5fe',
       b20: '72ff40fd26fae74f1c9ff7110e7ece5cea42109657a45ee7437b1413e97b8fb8',
       b21: '7222a987b72d24408d4b1a26c61757c650d00aebcefd5b047546e24f86ed2da4',
+      b23: '66981c06cbbbb4c43de6924127dec1ccaeed43fc813a1daf25f7288c5d5a8ea6',
     },
     'NET-003': {
       b18: '152b78134a44ce40a990c581293402c014fb5effaa2a27b8c328df13725c745f',
       b19: 'c689349559084c5686e5eeb56a7a689fd7caf3ba3407fc8eb7b516a6a9f2f766',
       b21: '27a5e6a39ba57e9251bce966000bcb4544705e43f3c979673aa0a3d6d1028e13',
+      b23: 'bcbc81dcee66090305df85fa7d1ff56b15a1b1b7e53f5c5e755130e8bd8bd4de',
     },
   },
   journeys: {
@@ -82,27 +84,39 @@ const ROW_SEALS: Record<keyof typeof ID_FIELDS, Readonly<Record<string, OwnerAtl
       b18: '253fb042ddd15f43965016fc16393c5a9be92a5e2171acfa2c8f6e93508e74af',
       b19: 'bd33eac4d0763b23a9a15f32c93a275e633b47d9760e06db9cc1bca51e5c148e',
       b21: '292b3a0d9a2b08b52a66305fecc9438fd306447add23a91289fc22e85beae4d2',
+      b23: 'b9c109771029aca54c6a301bea08c018a057422b275ed651ce66c7e900c3665c',
     },
     'REQ-009': {
       b18: 'c4553925c86d2a48705a5e8796bf3d63502499c483167ff3ba6c6cd05674778f',
       b19: '89085b7446e73c138cba5d43a5ebed63e5e5de2e82f4fb38ddc5601d7094fdff',
+      b23: 'aef540196b165aa0937bf63b4b3d74b1f375ab3f8558843018bcfd238a897123',
     },
     'REQ-010': {
       b18: '31758668abea13b7a70a6f22e3041ffb4a75e3d96bd17f3c1ac55a3ea02298a1',
       b19: '8f653b72cb6b04f1e887ba46a027d458392854270e223583edf756047de81abb',
       b20: '40de3b8c4467ba5626a4752d4dae7983da16b420da00e3a716275d47a7d8e7d9',
       b21: 'aa11ae310825186e2bbd75596b7c4a96a26ded4a083fc53f14c6261bbb4a1ce8',
+      b23: '9075969e234c4f50daf9e98f61f97b794591668977ae5d1b348eb0ec62e5dbed',
     },
-    'REQ-029': 'c346c644b9ddd85da1488e18302238018b8a8483ff9cf8d72d5789004b659acc',
+    'REQ-029': {
+      b19: 'c346c644b9ddd85da1488e18302238018b8a8483ff9cf8d72d5789004b659acc',
+      b23: '42d41c0b25639ea665e688de736f032075f3184c1a6f18d3c6c89b46df620081',
+    },
     'REQ-052': {
       b18: '0bcc17c5940183c1e828e7ef6eb9b3bf90a0e6d412985dc69cde2f8ab0c59163',
       b19: 'a6fdf3eae65db6ff1415fe4d1d8f43a2ed2da28f53f6a370f9c8895b6b0fb6bd',
       b20: '4711e0db81919cfc24c98e5ccd994e3fb7d9a8c38dc686cb6e6387292ffcb60b',
       b21: '4fdebaf20dd5c4ece352a0e77a3629beef32bab7166b3dc544782c6a115bf560',
     },
-    'REQ-060': '1bcb5344a4ef33802295a7ec36fe6d52e318d3aa4b9c7f1eccca6a57b839926b',
+    'REQ-060': {
+      b19: '1bcb5344a4ef33802295a7ec36fe6d52e318d3aa4b9c7f1eccca6a57b839926b',
+      b23: '01d4c7cd87dabb5370d263edc3792ca84e8323d38b083cedf2ff66dd2f512c9b',
+    },
     'REQ-063': 'eb9e6f5c1c590e176356acd68b86a35ffe6e07510db60d4fa8ad45a98679b301',
-    'REQ-084': '7c6e08e533aaf99ff5b094b2d6843008162afd5c2f719edd7d944eb1f35e0782',
+    'REQ-084': {
+      b19: '7c6e08e533aaf99ff5b094b2d6843008162afd5c2f719edd7d944eb1f35e0782',
+      b23: '64ef0c187705cef17fd3e948bc847d00bd90d17fc2690da8d2cb7db283e305f7',
+    },
   },
   qaScenarios: {
     'QA-FORM-APP-003': {
@@ -117,6 +131,7 @@ const ROW_SEALS: Record<keyof typeof ID_FIELDS, Readonly<Record<string, OwnerAtl
       b19: '759bd9cfa1a57bf5f945efa63cbc7ff95079cc31f926e62528365d10c54267dc',
       b20: '5c569036430f93fd2706b69731b47de03a239da47d7da15089ec7f4f55337594',
       b21: '34d8ff5436a11e6265b90da9dabc07fd9dc58f7abfcd2946b567f40579f96195',
+      b23: 'e83c59fa2e3d6e5080d1273c01b454e4dbdf6e7bfc5a10cb55c9eee07cc20d30',
     },
     'QA-REQ-006': {
       b19: '5325030e32c78bd69143f2625437cae32103fca07fb01ec58b709fcc43ef5104',
@@ -168,6 +183,7 @@ const ROUTES_SHA256 = {
   b19: 'a50f340e961a64ad7b17c06c0f29d87f84f4418921e1dd20042352a075f0b6a9',
   b20: '654b887c464f66f35fb0b8e5ce40d6a0c45d376cb46fec60d3b520b58c809b99',
   b21: '85cc4b586729dbccbb2142adf90710b5d5949919fea8314cd72753360a8b3e05',
+  b23: '536632c13b383b1d09e503ab5be17d3bef1295bedc7591446cb72aa44b3da2ba',
 };
 const MARKDOWN_SEALS = {
   '### Передача локальных FINAL конкретному профилю — B18 (#249, ADR 0095)': {
@@ -195,11 +211,13 @@ const MARKDOWN_SEALS = {
     b19: '45a98eb07c7cbefc46d624e9b3e49ad2d19d7341604e30272ade38d11502d844',
     b20: 'a8e39750f947dda636d11149d4c5c4010ba3f563bc97ebc24f6640096326a9f9',
     b21: 'd84a1d2bc1ec6fd9b734b6d0f08202d3300d6dd986977755d16dee51d886ddb5',
+    b23: 'c1e6fcaa0fe9291a0fb4ad4f522c91c65a9a48dd6f5077ca84bfd45a3fca43f5',
   },
   '### NET-003 —': {
     b18: '7d10455c77c4f3fd9e198685f8169469d8d5ad67b2ff000192edc89354f1d5a8',
     b19: '1c80d9d1c43774310909cda16d4f15458c9a19e2b43ff4ec69e3869db099f9eb',
     b21: '7de9a93e84067f54cd0bb099d8285634e355d8cafa4016c760a9a0fbdbaeddf1',
+    b23: '4720f4012d1ee88c530cbb7847ddfb70841b3e6aedc67a89cbbf008e9991a861',
   },
   '### J-LOCAL-SEATS —': {
     b18: '8925122df3029020c68889fe2146ddbe45e6e3f1798d3a6b4cc3b4f1d79b39e3',
@@ -214,27 +232,39 @@ const MARKDOWN_SEALS = {
     b18: 'c1a0114f7e02a130ad5db0b79553bc97f13803aae6717c9b075544196d803bac',
     b19: '303e3e60e1b7f583472943eb9e7ab88fd32a5ed7a82df423f26ba0d19a924acc',
     b21: '1e0b4d483c663acd6e6472e5a06e6a5714379a90f9760d4922ea2277d5d6256d',
+    b23: '2ea9b6ead344b227694860685f4f61bec75c3801b357b605f15cee83323d3f29',
   },
   '| REQ-009 |': {
     b18: 'fafe8a7f839bf2d0f3d1206777d0ee2e181e9a17f5e0788b11a80eb72260ba14',
     b19: '35d9a900652d5237b3ca2d9b2d105b4665b45b70a95aaf09b84a49103aee167e',
+    b23: '2a82847e8f09ce00a391e3813e08c8b4c3ac45b3a8225797bd04cbf97e10bd6f',
   },
   '| REQ-010 |': {
     b18: '88ddfb4b86ff3198e00c02d14e8f8741460f24495b9b7c3f3bb9479c94dc6a1e',
     b19: '11d0e03142cb940a018ecb8bba2e22990c3337c0b6313d7d23546334ba6100d5',
     b20: '9257e711ae14fa3f632e1dfc6abd388c210e87cfe2d4a0dd34bcd4a3ff3325f2',
     b21: '4c2870c77db1e38e5d7000a116f4b5b367e3894da863fba00c24f3ee89ffa5e4',
+    b23: '48e404cd88fb592328204fee576f8c37bcc49123e92c5d55a634ea1150baa95d',
   },
-  '| REQ-029 |': '79f655215f8df4d2622969d4b994c1a3018c4f7e41e8d9abbd6086a4224a8815',
+  '| REQ-029 |': {
+    b19: '79f655215f8df4d2622969d4b994c1a3018c4f7e41e8d9abbd6086a4224a8815',
+    b23: '4eb3ec1c428660d87415ac2b39bc45f4f0a976c352d67c05ae2e6e98fe8453cb',
+  },
   '| REQ-052 |': {
     b18: '9b9ac7949e4185c8b3533e0315a0f454576cd34e2a9e678cc6696b5746ad3fc8',
     b19: '1cc6eefe4550fc216431845aa95bcd756ea9ab1fa446f7401724d4490a51688f',
     b20: 'd53f501de63d38121cade1e913f9121f50e5795162fd855af95176c2c58e590e',
     b21: '5ff48d5561ae8cc278563bda637daa96aa5cf7a498b76b4851bbe21bc2ca9517',
   },
-  '| REQ-060 |': '896596d1ae48b27ff8afbec503e07b6eea42c3a9467d49939cd30d0c5127e2ee',
+  '| REQ-060 |': {
+    b19: '896596d1ae48b27ff8afbec503e07b6eea42c3a9467d49939cd30d0c5127e2ee',
+    b23: '27811864736a3ff5888dab818a290ead13c3466846a949dfb5482670f44489f2',
+  },
   '| REQ-063 |': '14cf1fd646e7f2541a41ff55aa87aaaac45161e9ebe93cdf62212baa7b04efbc',
-  '| REQ-084 |': '1438ca9a5700903b7322bdfd96c1e9431c655299da438ba65f73d383cf8d348a',
+  '| REQ-084 |': {
+    b19: '1438ca9a5700903b7322bdfd96c1e9431c655299da438ba65f73d383cf8d348a',
+    b23: 'c670e0c2689afaa3836edd555cf977342233e3fb2b8aa8178f82ada69a02be73',
+  },
   '| QA-FORM-APP-003 |': {
     b18: '88d4a00fbffa74db9b60cd1f65ac2e87827938be9e5327cc4788e2046fd2aa6f',
     b19: '499dd21a194bd91a257dcc10a465e3531e82334c81445dacb47e38f7cc2db083',
@@ -247,6 +277,7 @@ const MARKDOWN_SEALS = {
     b19: '1aa88cc9471cc22db34a1a1bb9020250b9963bee7a898069928abda34b5f6ea2',
     b20: '9c6084dcad2fa4c7df14129ba1eb69f38ce1a0174206c628bf0d9c056ddfbfc4',
     b21: '2b9806e8a4905dcf6ce9b8881ef34f420f66d0e54122c516560449a5bc146e01',
+    b23: 'adea5a128e5851793cf899fa81b7e27410f51ed0d5c3ae18d60e273d76dc2f4d',
   },
   '| QA-REQ-006 |': {
     b19: 'e4c2b7b72f63e58c3989c83d753cc26ebfe4daa3724c9abcd8721df3020e5aaa',
@@ -304,7 +335,7 @@ function jsonDigest(value: JsonValue | undefined): string {
 
 export function assertLocalOwnerBindingDeclaration(
   value: JsonValue | undefined,
-  version: JsonValue | undefined = '1.27',
+  version: JsonValue | undefined = '1.28',
 ): void {
   const path = 'globalContracts.localOwnerBinding';
   const declaration = asObject(value, WHERE, path);

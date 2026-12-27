@@ -519,19 +519,19 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'atlasVersion',
-    sha256: '1c3b575af436aebfafe887efd0af3be2e2c5136075778eca731feb12491d4cb5',
+    sha256: '017322599ed62ccc2772d99b22e867833e7bbd31ca7d96a28f739f16468a0ba3',
   },
   {
     key: 'releaseDate',
-    sha256: '1cf8e4e95785b0585fa02e0b6530c820d44e9140c14ed41329466e5c4c6293d5',
+    sha256: '2b35316104d6d369f4e2558736e93bcab4a08a302548e43117232ef676f77737',
   },
   {
     key: 'counts',
-    sha256: '44ed533c5ac2ecae38461e962220c7b55ec1bca6852b46272e2874e2f257459e',
+    sha256: '62175eb162ec6b6ecf72f6384650e889fedbdc52744ab177a38a610d1950e758',
   },
   {
     key: 'transitions',
-    sha256: 'b16f80aecae94680c1f0325eef633fad44aaafbb70af1495743abc9fbfd32098',
+    sha256: 'd71b81c384d83892559d698dc1ca103ca5c05b54f301c4feba4e6964dc023019',
   },
   {
     key: 'entityLifecycles',
@@ -539,7 +539,7 @@ const ROOT_SEALS = [
   },
   {
     key: 'registryCoverage',
-    sha256: 'ccc8f5051ef4f312f080c119c21ad309c87a4a48935393d3f0bec8ebf81f25df',
+    sha256: '890b8d4601129436319ee5866e53f87bb354b5c3693e7b85dbbeeda8d8ef1108',
   },
 ] as const;
 const MARKDOWN_SECTIONS = [

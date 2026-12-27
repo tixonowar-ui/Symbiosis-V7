@@ -33,6 +33,30 @@ const forms = source['forms'] as JsonObject[];
 const global = source['globalContracts'] as JsonObject;
 const declaration = global['existingOwnerLibraryReentry'] as JsonObject;
 
+function expectSeparateReplicaSources(historical: JsonObject, companion: string): void {
+  const relabelled = { ...historical, atlasVersion: '1.28' };
+  expect(() => assertAdr0095LocalOwnerBinding(relabelled)).toThrow('PLY-030');
+  expect(() =>
+    assertAdr0095LocalOwnerMarkdown(companion.replace('Atlas v1.27', 'Atlas v1.28')),
+  ).toThrow('### PLY-030 —');
+  expect(() => assertAdr0096HostLocalMarkdown(companion, relabelled)).toThrow(
+    'Markdown action, dispatch, requirement or QA row',
+  );
+  expect(() => assertAdr0097ExistingOwnerLibrary(relabelled)).toThrow('signed target bases');
+  expect(() => assertAdr0099ImportOwner(relabelled)).toThrow('forms');
+  const currentAsPrevious = { ...source, atlasVersion: '1.27' };
+  expect(() => assertAdr0099ImportOwner(currentAsPrevious, '1.27')).toThrow('forms');
+  expect(() => assertAdr0095LocalOwnerBinding(currentAsPrevious)).toThrow('PLY-030');
+  const transitions = historical['transitions'];
+  expect(() => assertAdr0095LocalOwnerBinding({ ...source, transitions })).toThrow(
+    'local-owner transitions',
+  );
+  for (const field of ['transitions', 'coverageRequirements', 'qaScenarios']) {
+    const mixed = { ...source, [field]: historical[field] };
+    expect(() => assertAdr0099ImportOwner(mixed)).toThrow(field);
+  }
+}
+
 describe('ADR 0097 re-entry through a newly signed device handoff', () => {
   it('imports the complete owner and GM routes, both independent Markdown and renderer mirrors, and the actual library journey trigger', () => {
     assertAdr0097ExistingOwnerLibrary(source);
@@ -254,17 +278,18 @@ describe('ADR 0097 re-entry through a newly signed device handoff', () => {
   });
 
   it('refuses to infer compatibility with an unreviewed successor', () => {
-    const future = { ...source, atlasVersion: '1.28' };
+    const future = { ...source, atlasVersion: '1.29' };
     expect(() => assertAdr0095LocalOwnerBinding(future)).toThrow('unrecognized Atlas version');
     expect(() => assertAdr0096HostLocalHandoff(future)).toThrow('absent from this release');
     expect(() => assertAdr0097ExistingOwnerLibrary(future)).toThrow('atlasVersion');
     expect(() => assertAdr0099ImportOwner(future)).toThrow('atlasVersion');
   });
 
-  it('validates exact B18–B21 predecessors and rejects a substituted release version', () => {
+  it('validates exact B18–B22 predecessors and rejects a substituted release version', () => {
     const [jsonPath, markdownPath] = FIXTURE_ATLAS_PATHS;
     let bytes = readFixtureAtlas(REPO_ROOT);
     for (const [patch, version] of [
+      ['274', '1.27'],
       ['272', '1.26'],
       ['309', '1.25'],
       ['300', '1.24'],
@@ -280,17 +305,20 @@ describe('ADR 0097 re-entry through a newly signed device handoff', () => {
       expect(historical['atlasVersion']).toBe(version);
       assertAdr0095LocalOwnerBinding(historical);
       assertAdr0095LocalOwnerMarkdown(companion);
-      if (version === '1.25' || version === '1.26') {
+      if (version === '1.25' || version === '1.26' || version === '1.27') {
         assertAdr0096HostLocalHandoff(historical);
         assertAdr0096HostLocalMarkdown(companion, historical);
         assertAdr0097ExistingOwnerLibrary(historical);
         assertAdr0097ExistingOwnerLibraryMarkdown(companion, historical);
-        if (version === '1.26') {
+        if (version === '1.26' || version === '1.27') {
           assertAdr0099ImportOwner(historical, version);
           assertAdr0099ImportOwnerMarkdown(companion, version);
           expect(() => assertAdr0099ImportOwner(historical)).toThrow('atlasVersion');
           expect(() => assertAdr0099ImportOwnerMarkdown(companion)).toThrow('Markdown');
           expect(() => assertAdr0099ImportOwnerMarkdown(md, version)).toThrow('Markdown');
+          const other = version === '1.26' ? '1.27' : '1.26';
+          expect(() => assertAdr0099ImportOwnerMarkdown(companion, other)).toThrow('Markdown');
+          if (version === '1.27') expectSeparateReplicaSources(historical, companion);
           continue;
         }
         const relabelled = { ...historical, atlasVersion: '1.26' };

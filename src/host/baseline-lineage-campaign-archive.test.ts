@@ -85,12 +85,21 @@ function finish(site: ReturnType<typeof createEnemyLibraryFixture>) {
   return { receipt, request };
 }
 
-it('reopens a signed B21 Finish under B22 with the original archive, receipt and checkpoint', async () => {
-  const historical = createBaselineLineageFixture('B21');
+it.each([
+  ['B21', 'B22'],
+  ['B21', 'B23'],
+  ['B22', 'B23'],
+] as const)(
+  'reopens a signed %s Finish under %s with the original archive, receipt and checkpoint',
+  reopenArchive,
+);
+
+async function reopenArchive(source: 'B21' | 'B22', target: 'B22' | 'B23') {
+  const historical = createBaselineLineageFixture(source);
   try {
     const root = historical.projectRoot;
     const previous = await loadLocalCharacterExportBaseline(root);
-    expect(previous.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B21);
+    expect(previous.baselineVersion).toBe(BASELINE_FIXTURE_IDS[source]);
     const site = createEnemyLibraryFixture(loadEnemySourceCatalog(root, previous), previous);
     try {
       const { ownerDeviceId, gmLocalContextId, campaignId } = site.scope;
@@ -110,12 +119,15 @@ it('reopens a signed B21 Finish under B22 with the original archive, receipt and
           finalCheckpointHash: receipt.finalCheckpointHash,
         },
       ]);
-      const current = await loadLocalCharacterExportBaseline(process.cwd());
-      expect(current.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B22);
+      if (target === 'B22') historical.apply(target);
+      const current = await loadLocalCharacterExportBaseline(
+        target === 'B23' ? process.cwd() : root,
+      );
+      expect(current.baselineVersion).toBe(BASELINE_FIXTURE_IDS[target]);
       site.restartFromDisk();
       const before = site.db.serialize();
       expect(list(current)).toEqual(original);
-      expect(versions).toEqual([BASELINE_FIXTURE_IDS.B21, BASELINE_FIXTURE_IDS.B21]);
+      expect(versions).toEqual([previous.baselineVersion, previous.baselineVersion]);
       expect(
         readReleasedFinishReceipt(site.db, ownerDeviceId, gmLocalContextId, request.commandId),
       ).toMatchObject({ scope: site.scope, receipt, request });
@@ -129,4 +141,4 @@ it('reopens a signed B21 Finish under B22 with the original archive, receipt and
   } finally {
     historical.close();
   }
-});
+}

@@ -118,14 +118,14 @@ describe('generated atlas spec', () => {
     const sourceForms = clonedForms();
     const formsById = spec('forms-by-id.json') as Record<string, unknown>;
 
-    expect(sourceForms).toHaveLength(376);
+    expect(sourceForms).toHaveLength(377);
     expect(Object.keys(formsById)).toHaveLength(sourceForms.length);
   });
 
   it('indexes every form by id without changing its contents', () => {
     const forms = clonedForms();
     const formsById = spec('forms-by-id.json') as Record<string, unknown>;
-    expect(Object.keys(formsById)).toHaveLength(376);
+    expect(Object.keys(formsById)).toHaveLength(377);
     expect(formsById).toEqual(Object.fromEntries(forms.map((form) => [sourceFormId(form), form])));
   });
 
@@ -145,7 +145,7 @@ describe('generated atlas spec', () => {
         },
       ]),
     );
-    expect(Object.keys(expectedForms)).toHaveLength(376);
+    expect(Object.keys(expectedForms)).toHaveLength(377);
     expect(rendererForms).toEqual(expectedForms);
 
     const requirements = spec('requirements.json') as {
@@ -193,10 +193,10 @@ describe('generated atlas spec', () => {
   });
 
   it('matches the counts the audit states about the atlas', () => {
-    expect(spec('transitions.json')).toHaveLength(1774);
-    expect(spec('journeys.json')).toHaveLength(66);
-    expect(spec('requirements.json')).toHaveLength(91);
-    expect(spec('qa-scenarios.json')).toHaveLength(2490);
+    expect(spec('transitions.json')).toHaveLength(1788);
+    expect(spec('journeys.json')).toHaveLength(67);
+    expect(spec('requirements.json')).toHaveLength(92);
+    expect(spec('qa-scenarios.json')).toHaveLength(2502);
     expect(spec('lifecycles.json')).toHaveLength(19);
     expect(spec('diagrams.json')).toHaveLength(11);
   });
@@ -254,7 +254,7 @@ describe('generated atlas spec', () => {
     ).toEqual(source);
   });
 
-  it('pins the historical base-v1.2 semantic digests carried by Atlas v1.27', () => {
+  it('pins the historical base-v1.2 semantic digests carried by Atlas v1.28', () => {
     const meta = spec('meta.json') as { graphDigest: string; contentDigest: string };
     expect(meta.graphDigest).toBe(
       '693910e40ffca85b30d9eafd05c2bb7d59934da966c10afdafa5afe6e51fe7df',
@@ -292,7 +292,7 @@ describe('generated atlas spec', () => {
     expect(byDomain.get('Боевая ситуация')).toBe(73);
     expect(byDomain.get('Создание локального персонажа')).toBe(44);
     expect(byDomain.get('Настройки')).toBe(6);
-    expect([...byDomain.values()].reduce((a, b) => a + b, 0)).toBe(376);
+    expect([...byDomain.values()].reduce((a, b) => a + b, 0)).toBe(377);
   });
 });
 
@@ -392,6 +392,14 @@ describe('global contract export guards', () => {
     expect(() => extractGlobalContracts(contracts)).toThrow(/checkpointAudit/u);
   });
 
+  it('rejects missing or unverified replica custody declarations before export', () => {
+    const contracts = clonedGlobalContracts();
+    delete contracts['replicaCustody'];
+    expect(() => extractGlobalContracts(contracts)).toThrow(/replicaCustody/u);
+    contracts['replicaCustody'] = { allowFirstCopy: true };
+    expect(() => extractGlobalContracts(contracts)).toThrow(/replicaCustody/u);
+  });
+
   it('preserves intentionally empty soundtrack entry-track lists', () => {
     expect(() => extractGlobalContracts(clonedGlobalContracts())).not.toThrow();
   });
@@ -413,7 +421,7 @@ describe('generated atlas types', () => {
     // here — matching only `"` would silently drop the last literal.
     const union = /export type FormId =\n((?: {2}\| "[^"]+";?\n)+)/.exec(source);
     expect(union).not.toBeNull();
-    expect(union![1]!.trimEnd().split('\n')).toHaveLength(376);
+    expect(union![1]!.trimEnd().split('\n')).toHaveLength(377);
   });
 
   it('emits one exact ActionKey literal per CTA row', () => {
@@ -428,7 +436,7 @@ describe('generated atlas types', () => {
     const known: ActionKey = 'APP-002::CTA::007';
     // @ts-expect-error Exact Atlas union excludes a well-formed but absent key.
     const absent: ActionKey = 'APP-002::CTA::999';
-    expect(members).toHaveLength(1_320);
+    expect(members).toHaveLength(1_330);
     const auditKeys: ActionKey[] = [
       'CMP-010::CTA::005',
       'CMP-011::CTA::004',
@@ -454,8 +462,8 @@ describe('action key export guards', () => {
     [rows[0], rows[1]] = [rows[1]!, rows[0]!];
     const actionKeys = extractActionKeys(forms);
 
-    expect(actionKeys).toHaveLength(1_320);
-    expect(new Set(actionKeys).size).toBe(1_320);
+    expect(actionKeys).toHaveLength(1_330);
+    expect(new Set(actionKeys).size).toBe(1_330);
     expect(actionKeys.slice(0, 4)).toEqual([
       'APP-001::CTA::002',
       'APP-001::CTA::001',
@@ -503,7 +511,7 @@ describe('action key export guards', () => {
     const forms = clonedForms();
     firstFormActionRows(forms).pop();
 
-    expect(() => extractActionKeys(forms)).toThrow(/expected 1320 action keys, got 1319/u);
+    expect(() => extractActionKeys(forms)).toThrow(/expected 1330 action keys, got 1329/u);
   });
 });
 
@@ -702,7 +710,7 @@ describe('ADR 0049 missing decision channels', () => {
     expect(() => assertAdr0049MissingChannels(root)).toThrow();
   };
 
-  it('accepts the exact v1.27 delivery', () => {
+  it('accepts the exact v1.28 delivery', () => {
     expect(() => assertAdr0049MissingChannels(clonedAtlas())).not.toThrow();
   });
 
@@ -1144,7 +1152,7 @@ describe('ADR 0052 advisor intelligence floor channel', () => {
     expect(() => assertAdr0052AdvisorIntelligenceFloor(root)).toThrow();
   };
 
-  it('accepts the exact v1.27 delivery', () => {
+  it('accepts the exact v1.28 delivery', () => {
     expect(() => assertAdr0052AdvisorIntelligenceFloor(clonedAtlas())).not.toThrow();
   });
 
@@ -1290,7 +1298,7 @@ describe('ADR 0069 request-level review source boundary', () => {
       });
     }
   }
-  it('accepts the complete real v1.27 delivery and preserves both older semantic guards', () => {
+  it('accepts the complete real v1.28 delivery and preserves both older semantic guards', () => {
     const root = clonedAtlas();
     expect(() => {
       assertAdr0069RequestReview(root);

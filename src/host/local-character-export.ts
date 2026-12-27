@@ -150,6 +150,7 @@ export function resolveStoredLocalCharacterExportBaseline(
     BASELINE_LINEAGE_SEALS.hostLocalLobbyBaselineVersion,
     BASELINE_LINEAGE_SEALS.ownerLibraryReentryBaselineVersion,
     BASELINE_LINEAGE_SEALS.importOwnerClaimBaselineVersion,
+    BASELINE_LINEAGE_SEALS.checkpointAuditBaselineVersion,
   ];
   if (!knownStored.includes(storedBaselineVersion)) return fail('unknown stored baseline');
   verifyHistoricalBaselineLineage(

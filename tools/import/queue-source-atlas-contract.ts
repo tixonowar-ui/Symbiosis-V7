@@ -36,7 +36,7 @@ const OBJECT_SEALS = [
     target: 'forms',
     key: 'id',
     id: 'PLY-030',
-    sha256: '7222a987b72d24408d4b1a26c61757c650d00aebcefd5b047546e24f86ed2da4',
+    sha256: '66981c06cbbbb4c43de6924127dec1ccaeed43fc813a1daf25f7288c5d5a8ea6',
   },
   {
     target: 'forms',
@@ -108,13 +108,13 @@ const OBJECT_SEALS = [
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-006',
-    sha256: '292b3a0d9a2b08b52a66305fecc9438fd306447add23a91289fc22e85beae4d2',
+    sha256: 'b9c109771029aca54c6a301bea08c018a057422b275ed651ce66c7e900c3665c',
   },
   {
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-009',
-    sha256: '89085b7446e73c138cba5d43a5ebed63e5e5de2e82f4fb38ddc5601d7094fdff',
+    sha256: 'aef540196b165aa0937bf63b4b3d74b1f375ab3f8558843018bcfd238a897123',
   },
   {
     target: 'coverageRequirements',
@@ -132,7 +132,7 @@ const OBJECT_SEALS = [
     target: 'coverageRequirements',
     key: 'requirementId',
     id: 'REQ-055',
-    sha256: '744ce4616caf774e119c2a44e45480bf59905b8e751784fe388639106e755810',
+    sha256: '782d22889366a3ae5dcd4a5d4bf35cb37233e832add3e42e25df77c775aaf4ea',
   },
   {
     target: 'qaScenarios',
@@ -162,7 +162,7 @@ const OBJECT_SEALS = [
     target: 'qaScenarios',
     key: 'qaId',
     id: 'QA-FORM-PLY-030',
-    sha256: '34d8ff5436a11e6265b90da9dabc07fd9dc58f7abfcd2946b567f40579f96195',
+    sha256: 'e83c59fa2e3d6e5080d1273c01b454e4dbdf6e7bfc5a10cb55c9eee07cc20d30',
   },
   {
     target: 'qaScenarios',
@@ -324,17 +324,17 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'counts',
-    sha256: '44ed533c5ac2ecae38461e962220c7b55ec1bca6852b46272e2874e2f257459e',
+    sha256: '62175eb162ec6b6ecf72f6384650e889fedbdc52744ab177a38a610d1950e758',
   },
   {
     key: 'transitions',
-    sha256: 'b16f80aecae94680c1f0325eef633fad44aaafbb70af1495743abc9fbfd32098',
+    sha256: 'd71b81c384d83892559d698dc1ca103ca5c05b54f301c4feba4e6964dc023019',
   },
   {
     // ADR 0092 / #284 changes only the intersecting SENTIENT PATCH witness.
     // ADR0094 / #288 changes only intersecting ENM017 PATCH/NEW-VERSION witnesses.
     key: 'registryCoverage',
-    sha256: 'ccc8f5051ef4f312f080c119c21ad309c87a4a48935393d3f0bec8ebf81f25df',
+    sha256: '890b8d4601129436319ee5866e53f87bb354b5c3693e7b85dbbeeda8d8ef1108',
   },
 ] as const;
 const MARKDOWN_SECTIONS = [
@@ -352,7 +352,7 @@ const MARKDOWN_SECTIONS = [
   },
   {
     prefix: '### PLY-030 —',
-    sha256: 'd84a1d2bc1ec6fd9b734b6d0f08202d3300d6dd986977755d16dee51d886ddb5',
+    sha256: 'c1e6fcaa0fe9291a0fb4ad4f522c91c65a9a48dd6f5077ca84bfd45a3fca43f5',
   },
   {
     prefix: '### NPC-003 —',
@@ -402,11 +402,11 @@ const MARKDOWN_SECTIONS = [
 const MARKDOWN_LINES = [
   {
     prefix: '| REQ-006 |',
-    sha256: '1e0b4d483c663acd6e6472e5a06e6a5714379a90f9760d4922ea2277d5d6256d',
+    sha256: '2ea9b6ead344b227694860685f4f61bec75c3801b357b605f15cee83323d3f29',
   },
   {
     prefix: '| REQ-009 |',
-    sha256: '35d9a900652d5237b3ca2d9b2d105b4665b45b70a95aaf09b84a49103aee167e',
+    sha256: '2a82847e8f09ce00a391e3813e08c8b4c3ac45b3a8225797bd04cbf97e10bd6f',
   },
   {
     prefix: '| REQ-011 |',
@@ -418,7 +418,7 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| REQ-055 |',
-    sha256: '8e038ed0dff631861f885341eccd9c4b2c41a95622d1d1e3a084487907420751',
+    sha256: '325acd058f3275b70b574e1cb55ecb44deca79d668df45d571a0822325aa785d',
   },
   {
     prefix: '| QA-FORM-NET-016 |',
@@ -438,7 +438,7 @@ const MARKDOWN_LINES = [
   },
   {
     prefix: '| QA-FORM-PLY-030 |',
-    sha256: '2b9806e8a4905dcf6ce9b8881ef34f420f66d0e54122c516560449a5bc146e01',
+    sha256: 'adea5a128e5851793cf899fa81b7e27410f51ed0d5c3ae18d60e273d76dc2f4d',
   },
   {
     prefix: '| QA-CHANGE-PLY-030 |',

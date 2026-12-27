@@ -198,6 +198,15 @@ export const BASELINE_LINEAGE_SEALS = {
     'atlas/Symbiosis_V7_Web_UI_Screen_Atlas_v1.2.md':
       '6c936b85667265c1a403b7577da4b63cf51551c731c969adc42fab87093a0df1',
   },
+  // ADR 0107 / #274: replica custody changes only the Atlas contract.
+  replicaCustodyBaselineVersion:
+    'sha256:96514af119bfe987754bdba4c7453de325309673216ed87ddd76e6e768e3d7d7',
+  replicaCustodyAtlas: {
+    'atlas/Symbiosis_V7_Web_UI_Screen_Atlas_v1.2.json':
+      'bf0797412038a2503f7026ccc43ce6abf300faa563d2aaa4da5315b08e4c2ebf',
+    'atlas/Symbiosis_V7_Web_UI_Screen_Atlas_v1.2.md':
+      '69c639ec8c4929d5167eca23dad9ed0cb3e965b7afedf59aae9bc8b5f35b8c94',
+  },
   gmSourceAddedArtifacts: {
     'gm-entity-portraits/manifest.json':
       '30b4df3f3bc7ffeff017fc28538dcf09f98c1e032ff94cd1e9cfc141c4714554',

@@ -252,7 +252,8 @@ function verifyNew(directory: string, baseline: LocalCharacterExportBaseline): v
       assert.deepEqual(replay.command, saved.exportCommand);
       if (
         (sourceRelease === 'B20' && targetRelease === 'B21') ||
-        (sourceRelease === 'B21' && targetRelease === 'B22')
+        (sourceRelease === 'B21' && targetRelease === 'B22') ||
+        (sourceRelease === 'B22' && targetRelease === 'B23')
       ) {
         const result = replay.command.receipt['result'] as JsonObject;
         const oldDownload = result['downloadOrNull'] as JsonObject;
@@ -358,7 +359,8 @@ assert.ok(
     sourceRelease === 'B18' ||
     sourceRelease === 'B19' ||
     sourceRelease === 'B20' ||
-    sourceRelease === 'B21',
+    sourceRelease === 'B21' ||
+    sourceRelease === 'B22',
 );
 assert.ok(
   targetRelease === 'B1' ||
@@ -382,7 +384,8 @@ assert.ok(
     targetRelease === 'B19' ||
     targetRelease === 'B20' ||
     targetRelease === 'B21' ||
-    targetRelease === 'B22',
+    targetRelease === 'B22' ||
+    targetRelease === 'B23',
 );
 const sourceBaselineId = BASELINE_FIXTURE_IDS[sourceRelease];
 const targetBaselineId = BASELINE_FIXTURE_IDS[targetRelease];

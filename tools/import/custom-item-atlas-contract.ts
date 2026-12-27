@@ -179,21 +179,21 @@ const OBJECT_SEALS = [
 const ROOT_SEALS = [
   {
     key: 'counts',
-    sha256: '44ed533c5ac2ecae38461e962220c7b55ec1bca6852b46272e2874e2f257459e',
+    sha256: '62175eb162ec6b6ecf72f6384650e889fedbdc52744ab177a38a610d1950e758',
   },
   {
     key: 'transitions',
-    sha256: 'b16f80aecae94680c1f0325eef633fad44aaafbb70af1495743abc9fbfd32098',
+    sha256: 'd71b81c384d83892559d698dc1ca103ca5c05b54f301c4feba4e6964dc023019',
   },
   {
     // ADR 0092 / #284 changes only the intersecting SENTIENT PATCH witness.
     // ADR0094 / #288 changes only intersecting ENM017 PATCH/NEW-VERSION witnesses.
     key: 'registryCoverage',
-    sha256: 'ccc8f5051ef4f312f080c119c21ad309c87a4a48935393d3f0bec8ebf81f25df',
+    sha256: '890b8d4601129436319ee5866e53f87bb354b5c3693e7b85dbbeeda8d8ef1108',
   },
   {
     key: 'globalContracts',
-    sha256: '387136aa8e8722268e1da3fdb41f6d7316bb331505e40ab892086a5cc0146e59',
+    sha256: '10af649f6ba71481d975148e6b4d90a53603fdf7e3bb2b2af789af1001ffedc6',
   },
 ] as const;
 const MARKDOWN_SECTIONS = [

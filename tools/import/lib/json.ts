@@ -20,6 +20,7 @@ export type OwnerAtlasWitness =
       readonly b19: string;
       readonly b20?: string;
       readonly b21?: string;
+      readonly b23?: string;
     };
 
 /** Each release selects its exact witness. Only sections changed by an amendment need an override. */
@@ -29,11 +30,13 @@ export function ownerAtlasSeal(version: JsonValue | undefined, witness: OwnerAtl
     version !== '1.24' &&
     version !== '1.25' &&
     version !== '1.26' &&
-    version !== '1.27'
+    version !== '1.27' &&
+    version !== '1.28'
   )
     fail('Atlas owner contract', 'unrecognized Atlas version ' + JSON.stringify(version));
   if (typeof witness === 'string') return witness;
   if (version === '1.23') return witness.b18 ?? witness.b19;
+  if (version === '1.28') return witness.b23 ?? witness.b21 ?? witness.b20 ?? witness.b19;
   if (version === '1.26' || version === '1.27') return witness.b21 ?? witness.b20 ?? witness.b19;
   return version === '1.25' ? (witness.b20 ?? witness.b19) : witness.b19;
 }

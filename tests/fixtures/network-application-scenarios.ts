@@ -3127,28 +3127,36 @@ const transportCases = () => {
   );
   // Both peers use this suite's module-scoped installation inputs. Switch only
   // after saving the original export, before constructing the new connections.
-  it.sequential(
-    'reopens a nonempty B21 Finish and proves its original export on the current installation',
-    async () => {
+  it.sequential.each([
+    ['B21', 'B22'],
+    ['B21', 'B23'],
+    ['B22', 'B23'],
+  ] as const)(
+    'reopens a nonempty %s Finish under %s with unchanged checkpoints, receipts and export',
+    async (source, target) => {
       const { createBaselineLineageFixture, BASELINE_FIXTURE_IDS } =
         await import('./baseline-lineage.js');
       const current = baseline;
       const root = networkProjectRoot;
-      const previous = createBaselineLineageFixture('B21');
+      const previous = createBaselineLineageFixture(source);
+      let next: typeof previous | undefined;
       try {
+        if (target === 'B22') next = createBaselineLineageFixture(target);
+        const installed = next ? await loadLocalCharacterExportBaseline(next.projectRoot) : current;
         networkProjectRoot = previous.projectRoot;
         baseline = await loadLocalCharacterExportBaseline(networkProjectRoot);
-        expect(baseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B21);
-        expect(current.baselineVersion).toBe(BASELINE_FIXTURE_IDS.B22);
+        expect(baseline.baselineVersion).toBe(BASELINE_FIXTURE_IDS[source]);
+        expect(installed.baselineVersion).toBe(BASELINE_FIXTURE_IDS[target]);
         const upgrade = vi.fn(() => {
-          baseline = current;
-          networkProjectRoot = root;
+          baseline = installed;
+          networkProjectRoot = next?.projectRoot ?? root;
         });
         await importFlow.run('ACTIVE', undefined, upgrade);
         expect(upgrade).toHaveBeenCalledTimes(1);
       } finally {
         baseline = current;
         networkProjectRoot = root;
+        next?.close();
         previous.close();
       }
     },
@@ -5060,6 +5068,46 @@ async function checkFinishedExport(
   expect(gm.sent[0]).toEqual(replay);
   expect(db.serialize().equals(committed)).toBe(true);
 
+  const checkpointHistory = (database: Database.Database) => {
+    const finished = verifiedCampaignFinish(database, gm.scope);
+    expect(finished).toMatchObject({
+      baselineVersion: file.baselineVersion,
+      receipt: { archiveId, checkpointId: archive.checkpointId, finalCheckpointHash },
+      archive: { archivedCopyCount: 1 },
+    });
+    const versions = database
+      .prepare<[string], { record_json: string }>(
+        'SELECT * FROM campaign_checkpoint_version WHERE campaign_id=? ORDER BY version_index',
+      )
+      .all(campaignId);
+    const records = versions.map((row) => JSON.parse(row.record_json) as JsonObject);
+    for (const record of records)
+      expect(record).toMatchObject({
+        campaignId,
+        origin: 'CREATED',
+        baselineVersion: file.baselineVersion,
+      });
+    // Ready and its cancellation advance the receipt frontier without changing the root.
+    const ready = records.find((row) => row['lobbyLength'] === 1);
+    const cancelled = records.find((row) => row['lobbyLength'] === 2);
+    if (!ready || !cancelled) throw new Error('Missing Ready or cancellation checkpoint');
+    expect(cancelled['checkpoint']).toEqual(ready['checkpoint']);
+    expect(cancelled['acceptedReceiptFrontierHash']).not.toBe(ready['acceptedReceiptFrontierHash']);
+    expect(records.at(-1)).toMatchObject({
+      checkpointIdOrNull: archive.checkpointId,
+      checkpointHash: finalCheckpointHash,
+    });
+    return {
+      versions,
+      head: database.prepare('SELECT * FROM campaign_checkpoint_head').all(),
+      root: database.prepare('SELECT * FROM campaign_checkpoint').all(),
+      lobby: database.prepare('SELECT * FROM campaign_lobby_event ORDER BY command_id').all(),
+      admission: database.prepare('SELECT * FROM master_admission_event ORDER BY sequence').all(),
+      finish: database.prepare('SELECT * FROM campaign_finish').all(),
+      exports: database.prepare('SELECT * FROM local_character_post_save_command').all(),
+    };
+  };
+  const originalHistory = upgradeAfterExport ? checkpointHistory(db) : undefined;
   // Rebuild the GM connection and its in-memory visits from a separate SQLite handle.
   if (upgradeAfterExport) {
     upgradeAfterExport();
@@ -5098,6 +5146,7 @@ async function checkFinishedExport(
     navigationRequestId: archiveCopyNavigationId('return-copy', archiveId, copyId, randomUUID()),
   });
   expect(projection(restored).presentation.base.roleFilteredPayload).toEqual(view);
+  if (originalHistory) expect(checkpointHistory(reopened)).toEqual(originalHistory);
   expect(reopened.serialize().equals(beforeRecovery)).toBe(true);
   expect(
     db.prepare('SELECT command_id, receipt_id FROM local_character_post_save_command').all(),

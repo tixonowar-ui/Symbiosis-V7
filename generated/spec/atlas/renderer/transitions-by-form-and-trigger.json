@@ -2422,6 +2422,13 @@
       "to": "CMP-007",
       "trigger": "Отменить изменения"
     },
+    "Подтвердить назначение установки": {
+      "from": "CMP-008",
+      "guard": "UI-CMD-REPLICA-ASSIGN — Текущий единственный мастер, подтверждённые пара, отсутствие копии, полная версия, безопасная граница и действующие ревизии. Показать выбранный адрес и версию до отдельного подтверждения. Не выдавать содержимое.",
+      "kind": "workflow-command",
+      "to": "CMP-008",
+      "trigger": "Подтвердить назначение установки"
+    },
     "Сохранить настройки": {
       "from": "CMP-008",
       "guard": "UI-CMD-CAMPAIGN-SETTINGS-SET guards: Sole current authenticated campaign GM authority; expectedSettingsRevision current; safe boundary and no pending operation; valid creation-derived metadata and MANUAL|AUTO future roll mode; a changed next-listener network configuration requires PAUSED and a valid explicit hostAddress/hostPort/networkInterface.",
@@ -3727,6 +3734,13 @@
       "to": "PLY-030",
       "trigger": "Вернуть устройство мастеру"
     },
+    "Передать устройство для локальных действий": {
+      "from": "NET-003",
+      "guard": "Подтверждённая удалённая установка, текущий адрес NET-003, безопасная граница. Наличие приглашения не влияет на доступность. Удалить прежнюю проекцию до нейтральной завесы REPLICA_CONTEXT.",
+      "kind": "normative",
+      "to": "PLY-030",
+      "trigger": "Передать устройство для локальных действий"
+    },
     "Предложить место для импорта": {
       "from": "NET-003",
       "guard": "UI-CMD-IMPORT-RECIPIENT-REGISTER — REMOTE_PLAYER, без отправки обычной заявки. Удалённый игрок, подтверждённая активная вкладка, собственное свободное место ввода и текущая техническая сессия. Выбор FINAL не требуется.",
@@ -3802,6 +3816,13 @@
       "kind": "workflow-command",
       "to": "NET-006",
       "trigger": "Отменить готовность"
+    },
+    "Передать устройство для локальных действий": {
+      "from": "NET-006",
+      "guard": "Подтверждённая удалённая установка, текущий адрес NET-006, безопасная граница. Наличие приглашения не влияет на доступность. Удалить прежнюю проекцию до нейтральной завесы REPLICA_CONTEXT.",
+      "kind": "normative",
+      "to": "PLY-030",
+      "trigger": "Передать устройство для локальных действий"
     },
     "Передать устройство мастеру": {
       "from": "NET-006",
@@ -4193,6 +4214,29 @@
       "trigger": "Подтвердить владение и local seat"
     }
   },
+  "NET-029": {
+    "Завершить локальные действия": {
+      "from": "NET-029",
+      "guard": "Вне неподтверждённой команды очистить технический контекст, затем адресная завеса REPLICA_CONTEXT RETURN. Выход не меняет решение.",
+      "kind": "normative",
+      "to": "PLY-030",
+      "trigger": "Завершить локальные действия"
+    },
+    "Отказаться от хранения": {
+      "from": "NET-029",
+      "guard": "UI-CMD-REPLICA-DECIDE — OFFER и DECLINE. Только текущий адресат до решения. Сохранить отказ без выдачи.",
+      "kind": "workflow-command",
+      "to": "NET-029",
+      "trigger": "Отказаться от хранения"
+    },
+    "Согласиться на хранение": {
+      "from": "NET-029",
+      "guard": "UI-CMD-REPLICA-DECIDE — OFFER и ACCEPT. Только адресат после отдельного ACK входа, подписанное актуальное предложение и видимое явное решение. Для принятия повторно доказаны пара, отсутствие копии и точная версия. Не подтверждать фактическую запись.",
+      "kind": "workflow-command",
+      "to": "NET-029",
+      "trigger": "Согласиться на хранение"
+    }
+  },
   "NPC-001": {
     "Вернуться на главный экран мастера": {
       "from": "NPC-001",
@@ -4572,6 +4616,13 @@
       "to": "MAP-005",
       "trigger": "Открыть своё местоположение"
     },
+    "Передать устройство для локальных действий": {
+      "from": "PLY-001",
+      "guard": "Подтверждённая удалённая установка, текущий адрес PLY-001, безопасная граница. Наличие приглашения не влияет на доступность. Удалить прежнюю проекцию до нейтральной завесы REPLICA_CONTEXT.",
+      "kind": "normative",
+      "to": "PLY-030",
+      "trigger": "Передать устройство для локальных действий"
+    },
     "Соединение потеряно": {
       "from": "PLY-001",
       "guard": "heartbeat timeout",
@@ -4921,6 +4972,13 @@
       "to": "PLY-029",
       "trigger": "Вернуть управление инициатору после ответа"
     },
+    "Вернуть устройство без открытия": {
+      "from": "PLY-030",
+      "guard": "REPLICA_CONTEXT ENTER до ACK. Очистить выдачу и создать отдельную адресную завесу RETURN без принятия или отклонения предложения.",
+      "kind": "normative",
+      "to": "PLY-030",
+      "trigger": "Вернуть устройство без открытия"
+    },
     "Готов открыть следующую проекцию": {
       "from": "PLY-030",
       "guard": "UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK decision=ACTIVATE_TARGET guards; handoff receipt committed before target-only projection opens For HOST_LOCAL_HANDOFF require a fresh explicit ACK at the neutral curtain, then revalidate the exact signed hostLocalHandoff.dispatch case and applicable address before commit.",
@@ -4935,12 +4993,26 @@
       "to": "PLY-030",
       "trigger": "Отменить передачу до подтверждения"
     },
+    "Подтвердить возврат устройства": {
+      "from": "PLY-030",
+      "guard": "UI-CMD-REPLICA-CONTEXT-ACK — REPLICA_CONTEXT RETURN. Проверить доставку, исходный контекст, действующие права и очистку, сохранить ACK возврата до системного перехода. Только подписанный адрес. Без REPLICA_WAIT.",
+      "kind": "workflow-command",
+      "to": "PLY-030",
+      "trigger": "Подтвердить возврат устройства"
+    },
     "Подтвердить возврат устройства мастеру": {
       "from": "PLY-030",
       "guard": "safe current server-signed return to original GM context; selector and player payload purged before GM ACK; pending-command ownership preserved; UI-CMD-LOCAL-CONTEXT-HANDOFF-ACK decision=RETURN_INITIATOR current signed GM receipt, then GM-only projection For EXISTING_OWNER_LIBRARY cancellation or exit, independently acknowledge the current signed return to the originating sole GM and CMP-009 of campaign B; a former GM session or historical ACK cannot take delivery.",
       "kind": "workflow-command",
       "to": "CMP-009",
       "trigger": "Подтвердить возврат устройства мастеру"
+    },
+    "Подтвердить получение установки": {
+      "from": "PLY-030",
+      "guard": "UI-CMD-REPLICA-CONTEXT-ACK — REPLICA_CONTEXT ENTER. Проверить точную доставку и адрес, записать ACK до выдачи отдельного технического контекста. Не подтверждать хранение.",
+      "kind": "workflow-command",
+      "to": "NET-029",
+      "trigger": "Подтвердить получение установки"
     },
     "Подтвердить получение устройства для выбора листов": {
       "from": "PLY-030",

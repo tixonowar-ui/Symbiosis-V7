@@ -36,6 +36,11 @@ import {
   assertCheckpointAuditRenderer,
 } from '../import/checkpoint-audit-atlas-contract.js';
 import {
+  assertGeneratedReplicaCustody,
+  assertReplicaCustodyAtlasContract,
+  assertReplicaCustodyMarkdown,
+} from '../import/replica-custody-atlas-contract.js';
+import {
   assertAdr0099ImportOwner,
   assertAdr0099ImportOwnerMarkdown,
   assertImportOwnerRenderer,
@@ -374,6 +379,7 @@ try {
 }
 const generatedAtlas = {
   atlasVersion: atlasMeta?.['atlasVersion'],
+  roles: atlasMeta?.['roles'],
   counts: atlasMeta?.['counts'],
   forms: formRows,
   transitions: transitionRows,
@@ -497,6 +503,28 @@ try {
   report(
     'atlas checkpoint audit',
     'ADR 0105',
+    cause instanceof Error ? cause.message : 'invalid source or generated output',
+  );
+}
+try {
+  if (suppliedAtlas === undefined) throw new Error('Atlas source could not be loaded');
+  const emitted = generatedAtlasContractSnapshot(suppliedAtlas, generatedAtlas);
+  assertReplicaCustodyAtlasContract(suppliedAtlas);
+  assertReplicaCustodyMarkdown(readFileSync(ARTIFACT.atlasMd, 'utf8'));
+  const primary = object('atlas/renderer/primary-actions-by-form-id.json');
+  const routes = object('atlas/renderer/transitions-by-form-and-trigger.json');
+  if (rendererFormsById === null || primary === null || routes === null)
+    throw new Error('Missing replica custody catalogue, primary actions or indexed routes');
+  assertGeneratedReplicaCustody(
+    emitted,
+    rendererFormsById as ImportJsonObject,
+    primary as ImportJsonObject,
+    routes as ImportJsonObject,
+  );
+} catch (cause) {
+  report(
+    'atlas replica custody',
+    'ADR 0107',
     cause instanceof Error ? cause.message : 'invalid source or generated output',
   );
 }
