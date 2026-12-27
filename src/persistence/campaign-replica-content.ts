@@ -561,6 +561,18 @@ const separateVersions = new Set([
   'npc_version',
 ]);
 
+function refreshIdentity(event: CheckedFact, scope: GmRequestReviewScope) {
+  const mutation = s.object(event.fact['mutation']);
+  const id = s.text(mutation['causeCommandId']);
+  const receipt = s.text(mutation['causeReceiptId']);
+  if (
+    mutation['kind'] !== 'REQUEST_REFRESH' ||
+    event.fields['event_id'] !== gmRequestReviewRefreshEventId(scope, id, receipt)
+  )
+    return s.fail();
+  return { id, receipt };
+}
+
 // Each surviving link constrains a specific slot even if the linked row
 // arrives later or never arrives. Never compare two versions of a cursor.
 export function partialReplicaEvidence(campaignId: string): (body: Fields, first: number) => void {
@@ -676,10 +688,40 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
     function terminalAt(index: number, id: unknown, hash: unknown) {
       bind(digest([index, s.text(id), s.hash(hash)]), 'gmDecision', batch);
     }
+    // A request can predate the first GM view. If a refresh survives, it
+    // identifies the same receipt and first version as its writer.
+    function refreshAt(id: unknown, receipt: unknown, current = true) {
+      bind(s.text(receipt), 'refreshReceipt', s.text(id));
+      if (current) introduced('refresh', id);
+    }
     function submissionAt(request: Fields) {
       const id = s.text(request['requestId']);
-      bind(s.text(fields['peer_device_id']), 'sessionPeer', s.text(request['technicalSessionId']));
+      const peer = s.text(fields['peer_device_id']);
+      const session = s.text(request['technicalSessionId']);
+      const submit = s.text(request['submitCommandId']);
+      const receipt = s.text(request['submitReceiptId']);
+      bind(peer, 'sessionPeer', session);
+      bind(peer, 'requestPeer', id);
+      bind(session, 'requestSession', id);
+      bind(submit, 'requestSubmit', id);
+      const submittedBatch = s.object(request['batch']);
+      bind(s.hash(submittedBatch['batchSha256']), 'requestBatch', id);
+      bind(String(Object.hasOwn(submittedBatch, 'localControllerSeatId')), 'boundAtSubmit', id);
+      bind('SUBMIT', 'networkOperation', submit);
+      bind(submit, 'networkReceipt', receipt);
+      bind(id, 'networkRequest', submit);
       const closed = request['closureOrNull'] !== null;
+      // A cancellation repeats the original receipt, not its introduction date.
+      refreshAt(submit, receipt, !closed);
+      if (closed) {
+        const closure = s.object(request['closureOrNull']);
+        const cancel = s.text(closure['commandId']);
+        const cancellation = s.text(closure['receiptId']);
+        bind('CANCEL', 'networkOperation', cancel);
+        bind(cancel, 'networkReceipt', cancellation);
+        bind(id, 'networkRequest', cancel);
+        refreshAt(cancel, cancellation);
+      }
       const submitted = { ...request, requestRevision: 0, closureOrNull: null };
       bind(digest([fields['peer_device_id'], submitted]), 'submission', id);
       bind(digest(request), 'request', id, closed);
@@ -734,6 +776,18 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
         cursor(family, fields['event_id']);
         const mutation = s.object(fact['mutation']);
         if (kind !== mutation['kind']) return s.fail();
+        if (kind === 'REQUEST_REFRESH') {
+          const { id, receipt } = refreshIdentity(
+            { fields, fact },
+            {
+              campaignId,
+              gmLocalContextId: s.text(fields['context_id']),
+              ownerDeviceId: s.text(fields['owner_device_id']),
+            },
+          );
+          refreshAt(id, receipt);
+          break;
+        }
         if (kind === 'LOBBY_SOURCE' || kind === 'LIFECYCLE_SOURCE' || kind === 'NPC_SOURCE') {
           const cause = s.object(mutation['cause']);
           const id = cause[kind === 'NPC_SOURCE' ? 'operationId' : 'commandId'];
@@ -789,13 +843,43 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
         )
           return s.fail();
         break;
-      case 'hosted_device_request_lane_binding':
-        if (kind === 'SUBMITTED_BATCH') {
-          const request = s.object(s.object(fact['receipt'])['request']);
-          if (submissionAt(request) || fields['request_id'] !== request['requestId'])
+      case 'hosted_device_request_decision':
+      case 'hosted_device_request_lane_binding': {
+        const receipt = matching({ fields, fact }, fact['receipt']);
+        const id = s.text(fields['request_id']);
+        const peer = s.text(fields['peer_device_id']);
+        bind(peer, 'requestPeer', id);
+        if (family === 'hosted_device_request_decision') {
+          const result = matching({ fields, fact }, receipt['result']);
+          if (
+            result['requestRevision'] !== fields['request_revision'] ||
+            result['requestOwnerDeviceId'] !== peer ||
+            result['requestId'] !== id
+          )
             return s.fail();
-        }
+        } else if (kind === 'SUBMITTED_BATCH') {
+          const request = s.object(receipt['request']);
+          if (
+            receipt['operation'] !== 'SUBMIT' ||
+            submissionAt(request) ||
+            id !== request['requestId'] ||
+            command !== request['submitCommandId'] ||
+            fields['receipt_id'] !== request['submitReceiptId']
+          )
+            return s.fail();
+          break;
+        } else if (kind === 'BIND_LANE') {
+          const { binding } = validatePeerLaneBindingReceipt(receipt);
+          if (binding.requestOwnerDeviceId !== peer || binding.requestId !== id) return s.fail();
+          bind(binding.technicalSessionId, 'requestSession', id);
+          bind(binding.submitCommandId, 'requestSubmit', id);
+          bind(binding.batchSha256, 'requestBatch', id);
+          bind('false', 'boundAtSubmit', id);
+          bind(peer, 'sessionPeer', binding.technicalSessionId);
+        } else return s.fail();
+        refreshAt(command, fields['receipt_id']);
         break;
+      }
       case 'hosted_technical_session':
       case 'hosted_network_command': {
         const operation = fields['operation'];
@@ -814,9 +898,8 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
           break;
         }
         const receipt = matching({ fields, fact }, fact['receipt']);
+        if (operation !== 'SUBMIT' && operation !== 'CANCEL') return s.fail();
         if (receipt['operation'] !== operation) return s.fail();
-        bind(s.text(operation), 'networkOperation', command);
-        bind(s.text(command), 'networkReceipt', fields['receipt_id']);
         const request = s.object(receipt['request']);
         if (submissionAt(request) !== (operation === 'CANCEL')) return s.fail();
         if (operation === 'CANCEL') matching({ fields, fact }, request['closureOrNull']);
@@ -1504,14 +1587,8 @@ function verifyRequests(all: Facts, queue: CheckedFact[], scope: GmRequestReview
   }
   for (const event of queue) {
     if (event.fields['kind'] !== 'REQUEST_REFRESH') continue;
-    const mutation = s.object(event.fact['mutation']);
-    const id = s.text(mutation['causeCommandId']);
-    const receipt = causes.get(id) ?? s.fail();
-    if (
-      receipt !== mutation['causeReceiptId'] ||
-      event.fields['event_id'] !== gmRequestReviewRefreshEventId(scope, id, receipt)
-    )
-      return s.fail();
+    const { id, receipt } = refreshIdentity(event, scope);
+    if (causes.get(id) !== receipt) return s.fail();
     causes.delete(id);
   }
   // SUBMIT, CANCEL and legacy BIND_LANE can predate the first GM view.

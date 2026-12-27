@@ -273,9 +273,12 @@ function compareDelivery(
   const key = replicaPublicKey(parties.host);
   const start = target.point.versionIndex - versions.length;
   if (start < 0 || !versions.length) return s.fail('INVALID_INPUT');
-  const positions = versions.map((v, offset) => {
+  const headers: { index: number; contentJson: string; recordJson: string }[] = [];
+  const positions = versions.map((value, offset) => {
     const index = start + offset + 1;
+    const v = { ...value };
     const versionHash = verifyReplicaRow(key, origin, index, v);
+    headers.push({ index, contentJson: v.contentJson, recordJson: v.recordJson });
     if (offset && v.previousSourceHash !== versions[offset - 1]?.sourceHash)
       return s.fail('SOURCE_CHANGED');
     return {
@@ -288,7 +291,7 @@ function compareDelivery(
   const last = positions.at(-1) ?? s.fail();
   if (last.versionHash !== target.point.versionHash || last.sourceHash !== target.point.sourceHash)
     return s.fail('SOURCE_CHANGED');
-  return { targets: [target], positions };
+  return { targets: [target], positions, headers };
 }
 
 function acceptBytes(
@@ -323,7 +326,7 @@ function acceptBytes(
       incoming
         ? s.sha(
             s.canonical({
-              observed: incoming,
+              observed: { targets: incoming.targets, positions: incoming.positions },
               commitment: proofHash(obligation),
               retained: existing.evidenceHash,
             }),

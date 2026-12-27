@@ -9,6 +9,7 @@ import {
   partialReplicaEvidence,
   buildReplicaContent,
   type ReplicaContent,
+  type ReplicaEntry,
 } from './campaign-replica-content.js';
 import { createGmImportStore } from './gm-character-import.js';
 import { commitHostedNetworkCommand, type HostedNetworkInput } from './network-device-request.js';
@@ -83,7 +84,7 @@ function capture({ db, scope: { campaignId } }: ReturnType<typeof setup>) {
         assertReplicaContent(v, campaignId, versionIndex, frontier, checkpoint);
       const canonical = s.canonical(content);
       check(JSON.parse(canonical) as unknown);
-      return { canonical, check, content, frontier, checkpoint };
+      return { canonical, check, content, frontier, checkpoint, first };
     })
     .deferred();
 }
@@ -102,6 +103,17 @@ function replaceFact(content: ReplicaContent, family: string, values: Record<str
   return { ...content, entries };
 }
 
+function refreshFor(content: ReplicaContent, id: string) {
+  const event = content.entries.find(
+    (e) =>
+      e.family === 'gm_request_queue_event' &&
+      e.fields['kind'] === 'REQUEST_REFRESH' &&
+      s.object(e.fact?.['mutation'])['causeCommandId'] === id,
+  );
+  if (!event) throw new Error('Missing request refresh');
+  return event;
+}
+
 function replaceRefresh(
   content: ReplicaContent,
   id: string,
@@ -109,13 +121,7 @@ function replaceRefresh(
   eventId?: string,
 ) {
   const { campaignId, versionIndex } = content;
-  const original = content.entries.find(
-    (e) =>
-      e.family === 'gm_request_queue_event' &&
-      e.fields['kind'] === 'REQUEST_REFRESH' &&
-      s.object(e.fact?.['mutation'])['causeCommandId'] === id,
-  );
-  if (!original) throw new Error('Missing request refresh');
+  const original = refreshFor(content, id);
   const { family, sourceHash } = original;
   const fields = eventId ? { ...original.fields, event_id: eventId } : original.fields;
   const mutation = {
@@ -129,10 +135,50 @@ function replaceRefresh(
   return { ...content, entries };
 }
 
+// Exercise the surviving part bodies without a manifest or other witnesses.
+function checkRefreshFragments(
+  snapshot: ReturnType<typeof capture>,
+  scope: ReturnType<typeof setup>['scope'],
+  writer: ReplicaEntry,
+  otherReceipt: string,
+  originalId = s.text(writer.fields['command_id']),
+) {
+  const { content, first } = snapshot;
+  const commandId = s.text(writer.fields['command_id']);
+  const receiptId = s.text(writer.fields['receipt_id']);
+  const introduced = first.get(writer.family + '/' + writer.sourceHash) ?? s.fail();
+  // A migrated root can contain pre-ledger actions. In a CREATED replica
+  // the first possible version for those isolated fragments follows birth.
+  const version = introduced === 1 ? 2 : introduced;
+  const inspect = (...entries: ReplicaEntry[]) => {
+    const accept = partialReplicaEvidence(content.campaignId);
+    for (const { family, sourceHash, fields, fact } of entries)
+      accept({ family, sourceHash, fields, fact }, version);
+  };
+  const event = (value: string) => {
+    const replacement = { commandId, receiptId: value };
+    const eventId = gmRequestReviewRefreshEventId(scope, commandId, value);
+    return refreshFor(replaceRefresh(content, originalId, replacement, eventId), commandId);
+  };
+  const stale = replaceRefresh(content, originalId, { commandId, receiptId: otherReceipt });
+  expect(() => inspect(refreshFor(stale, commandId))).toThrow('CORRUPT_STORAGE');
+  const valid = originalId === commandId ? refreshFor(content, originalId) : event(receiptId);
+  const changed = event(otherReceipt);
+  if (originalId === commandId)
+    expect(first.get(valid.family + '/' + valid.sourceHash)).toBe(introduced);
+  inspect(writer);
+  inspect(changed);
+  inspect(writer, valid);
+  inspect(valid, writer);
+  expect(() => inspect(writer, changed)).toThrow('SOURCE_CHANGED');
+  expect(() => inspect(changed, writer)).toThrow('SOURCE_CHANGED');
+}
+
 it('keeps SUBMIT and the preliminary GM decision separate from OPEN and the local witness', () => {
   const site = setup();
   try {
-    const { canonical, check, content, frontier, checkpoint } = capture(site);
+    const snapshot = capture(site);
+    const { canonical, check, content, frontier, checkpoint } = snapshot;
     expect(canonical).not.toMatch(
       /player-local|canonicalWitnessText|exportDocument|publicKeySpkiBase64/u,
     );
@@ -141,6 +187,8 @@ it('keeps SUBMIT and the preliminary GM decision separate from OPEN and the loca
     const swappedReceipt = { commandId: gm.commandId, receiptId: site.submitted.receipt.receiptId };
     const changed = replaceRefresh(content, gm.commandId, swappedReceipt);
     expect(() => check(changed)).toThrow();
+    const decision = content.entries.find((e) => e.family === 'hosted_device_request_decision')!;
+    checkRefreshFragments(snapshot, site.scope, decision, swappedReceipt.receiptId);
     const commands = content.entries.filter((e) => e.family === 'hosted_network_command');
     const hash = (op: string) => commands.find((e) => e.fields['operation'] === op)!.sourceHash;
     const accepted = 'hosted_network_command.accepted';
@@ -226,7 +274,8 @@ it('matches SUBMIT and CANCEL after the GM opens the queue and excludes OPEN as 
       reason,
       semanticBodyJson: s.canonical({ reason }),
     });
-    const { content, check } = capture(site);
+    const snapshot = capture(site);
+    const { content, check } = snapshot;
     for (const [command, other] of [
       [submit, cancel],
       [cancel, submit],
@@ -234,6 +283,14 @@ it('matches SUBMIT and CANCEL after the GM opens the queue and excludes OPEN as 
       const wrong = { commandId: command.commandId, receiptId: other.receiptId };
       const changed = replaceRefresh(content, command.commandId, wrong);
       expect(() => check(changed)).toThrow();
+      const writers = content.entries.filter(
+        (e) =>
+          (e.family === 'hosted_network_command' ||
+            e.family === 'hosted_device_request_lane_binding') &&
+          e.fields['command_id'] === command.commandId,
+      );
+      expect(writers).toHaveLength(command === submit ? 2 : 1);
+      for (const writer of writers) checkRefreshFragments(snapshot, scope, writer, other.receiptId);
     }
     // Even a consistent event ID cannot turn a connection into a queue operation.
     const eventId = gmRequestReviewRefreshEventId(scope, open.commandId, open.receiptId);
@@ -254,10 +311,15 @@ it('keeps a legacy lane binding made before the first GM view tied to its campai
     true,
   );
   try {
-    const { check, content } = capture(site);
+    const snapshot = capture(site);
+    const { check, content } = snapshot;
     const family = 'hosted_device_request_lane_binding';
     const lane = content.entries.find((e) => e.family === family)!;
     expect(lane.fields['kind']).toBe('BIND_LANE');
+    // The real legacy binding predates the queue. Use the independent GM
+    // refresh as a template for an otherwise valid surviving lane refresh.
+    const gm = site.preliminary.command.receipt;
+    checkRefreshFragments(snapshot, site.scope, lane, gm.receiptId, gm.commandId);
     const receipt = s.object(lane.fact?.['receipt']);
     const binding = { ...s.object(receipt['binding']), campaignId: randomUUID() };
     const changed = replaceFact(content, family, { receipt: { ...receipt, binding } });

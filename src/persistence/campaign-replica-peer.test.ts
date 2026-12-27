@@ -383,6 +383,30 @@ describe('replica custody across separate installations', () => {
     expect(() => p.propose()).toThrow();
   });
 
+  it('withdraws an obsolete proposal despite a peer refusal using an occupied host ID', () => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-refusal-'));
+    directories.push(temp);
+    const p = paired(temp.path);
+    const id = randomUUID();
+    const receipt = p.time(id);
+    const { decide } = p.propose();
+    p.exchange('OFFER');
+    const refusal = decide('DECLINE', id);
+    const before = p.host.db.serialize();
+    expect(p.answer).toThrow('IDEMPOTENCY_CONFLICT');
+    expect(p.host.db.serialize().equals(before)).toBe(true);
+    p.time();
+    p.reopen();
+    p.exchange('WITHDRAW');
+    expect(decide('DECLINE', id)).toEqual(refusal);
+    expect(p.prior()).toHaveLength(0);
+    expect(p.source().versions[1]!.parts.some((body) => body.includes(receipt.commandId))).toBe(
+      true,
+    );
+    p.propose();
+    p.exchange('OFFER');
+  });
+
   it('invalidates an offer when an additional receipt changes only the frontier', () => {
     const p = paired();
     p.time();

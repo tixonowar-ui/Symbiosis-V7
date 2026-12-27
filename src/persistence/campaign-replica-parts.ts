@@ -116,6 +116,7 @@ export function retainReplicaParts(db: Db, id: string, index: number, v: Replica
 export function storedReplicaParts(db: Db, side: Side, id: string) {
   const byVersion = new Map<number, Map<string, string>>();
   const location = new Map<string, number>();
+  const earlier = new Map<string, number>();
   const rowHashes = new Map<string, string>();
   function bind(family: string, sourceHash: string, partHash: string) {
     const key = family + '/' + sourceHash;
@@ -161,8 +162,19 @@ export function storedReplicaParts(db: Db, side: Side, id: string) {
       for (const { partHash, family, sourceHash } of entries) {
         bind(family, sourceHash, partHash);
         const first = location.get(partHash);
-        if (first !== undefined && (first > index || (first === index) !== expected.has(partHash)))
-          return s.fail('SOURCE_CHANGED');
+        // A signed declaration is binding even if the body and its
+        // original header were lost. A reference without an introduction
+        // requires a strictly earlier version in either traversal order.
+        if (expected.has(partHash)) {
+          const bound = earlier.get(partHash);
+          if ((first !== undefined && first !== index) || (bound !== undefined && index >= bound))
+            return s.fail('SOURCE_CHANGED');
+          location.set(partHash, index);
+        } else {
+          if (index === 1 || (first !== undefined && first >= index))
+            return s.fail('SOURCE_CHANGED');
+          earlier.set(partHash, Math.min(index, earlier.get(partHash) ?? index));
+        }
       }
       for (const hash of parts.keys()) if (!expected.has(hash)) return s.fail('SOURCE_CHANGED');
       return { parts: [...parts.values()], complete: parts.size === expected.size };

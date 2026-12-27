@@ -328,6 +328,56 @@ describe('campaign-scoped replica evidence', () => {
     },
   );
 
+  it.each(['campaign_lobby_event', 'campaign_lobby_head'] as const)(
+    'compares a lone %s with the signed manifest of a repeated STORE',
+    (family) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-repeat-manifest-'));
+      directories.push(temp);
+      const p = confirmedPair(temp.path);
+      const restore = snapshot(p.host);
+      const other = p.time();
+      const different = p
+        .source()
+        .versions[1]!.parts.find((part) => s.parseCanonicalObject(part)['family'] === family)!;
+      restore();
+      p.reopen();
+      expect(p.time().commandId).not.toBe(other.commandId);
+      const delivery = p.exchange('STORE');
+      if (delivery.kind !== 'STORE') throw new Error('Expected signed delivery');
+      p.exchange('CONFIRMED');
+      const { db } = p.local;
+      db.exec('DELETE FROM replica_retained_version WHERE version_index=2');
+      db.prepare(
+        `DELETE FROM replica_content_part WHERE first_version=2
+        AND json_extract(body_json,'$.family')<>?`,
+      ).run(family);
+      const rows = db.prepare('SELECT * FROM replica_content_part WHERE first_version=2');
+      expect(rows.all()).toHaveLength(1);
+      expect(() => p.receive(delivery)).toThrow();
+      expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+      expect(
+        db
+          .prepare('UPDATE replica_content_part SET part_hash=?,body_json=? WHERE first_version=2')
+          .run(s.sha(different), different).changes,
+      ).toBe(1);
+      const conflict = rows.all();
+      expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+      const version = delivery.versions[0]!;
+      expect(() =>
+        p.receive({
+          ...delivery,
+          versions: [{ ...version, contentJson: version.contentJson + ' ' }],
+        }),
+      ).toThrow();
+      expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+      p.receive(delivery);
+      expect(rows.all()).toEqual(conflict);
+      p.reopen();
+      expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'peer' } } });
+      expect(p.time).toThrow();
+    },
+  );
+
   it.each([
     ['campaign_lobby_event', 'campaign_lobby_head'],
     ['gm_request_queue_event', 'gm_request_queue_view'],

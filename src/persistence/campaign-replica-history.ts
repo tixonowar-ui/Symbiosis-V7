@@ -77,6 +77,9 @@ type Position = {
 export interface ReplicaComparison {
   targets: readonly ReplicaTarget[];
   positions: readonly Position[];
+  /** A verified STORE also supplies the signed manifest and checkpoint.
+   * REPORT only carries bounded position proofs, never version bodies. */
+  headers?: readonly { index: number; contentJson: string; recordJson: string }[];
 }
 
 // Bind only attributes proved at the same position. Any matching entries
@@ -147,7 +150,7 @@ function intactFragments(
       // Two individually authentic branches can still be incompatible. Match
       // both ends of every available link, even when the previous item is
       // known only from an obligation or the next row's predecessor field.
-      const progress: ReturnType<typeof replicaProgress>[] = [];
+      const progress = new Map<number, ReturnType<typeof replicaProgress>>();
       const bind = sealedPositions(proof);
       if (head) {
         const { campaignId } = origin;
@@ -165,8 +168,8 @@ function intactFragments(
         const body = s.parseCanonicalObject(json);
         if (body['versionIndex'] !== index || body['campaignId'] !== origin.campaignId)
           return s.fail();
-        progress.push(replicaProgress(body));
         bind(index, 'version', hash);
+        if (!progress.has(index)) progress.set(index, replicaProgress(body));
         if (index > 1) bind(index - 1, 'version', s.hash(body['previousVersionHashOrNull']));
         else if (body['previousVersionHashOrNull'] !== null) return s.fail();
       }
@@ -183,7 +186,9 @@ function intactFragments(
           json,
           verifyReplicaRecord(key, origin.campaignId, index, json, signature).versionHash,
         );
-      const checkIntroduction = checkReplicaProgress(progress);
+      for (const { index, recordJson } of proof.headers ?? [])
+        record(index, recordJson, s.sha(recordJson));
+      const checkIntroduction = checkReplicaProgress([...progress.values()]);
       const checkPart = partialReplicaEvidence(origin.campaignId);
       for (const [first, body] of parts) {
         checkPart(body, first);
@@ -451,6 +456,11 @@ export function inspectRetainedReplica(
   let stored: ReturnType<typeof storedReplicaParts>;
   try {
     stored = storedReplicaParts(db, 'peer', id);
+    // Compare each authenticated manifest with the bytes still present at
+    // this installation, even when its own header has been lost. The result
+    // is never used to fill the gap or acknowledge a partial delivery.
+    for (const { index, contentJson } of incoming?.headers ?? [])
+      stored.forVersion(index, contentJson);
     for (const index of stored.indices) {
       if (!expected || index > expected.point.versionIndex)
         return divergent({ extraPartAt: index });
@@ -516,6 +526,7 @@ export function inspectRetainedReplica(
   const proof = {
     targets: [...committed(a), ...(incoming?.targets ?? [])],
     positions: incoming?.positions ?? [],
+    headers: incoming?.headers ?? [],
   };
   if (
     (incoming || versions.length !== expected.point.versionIndex) &&

@@ -48,6 +48,7 @@ import {
   validateLocalAdmissionNetworkEvent,
   createLocalAdmissionNetworkVerifier,
 } from './local-campaign-admission.js';
+import { assertReplicaParticipation } from './campaign-replica-journal.js';
 
 export interface NetworkPublicIdentity {
   readonly schemaVersion: 1;
@@ -3183,8 +3184,19 @@ function writeLocalNetworkMutation(
             i.eventId,
           ),
           receipt = receiptFor(h.current, next, i);
-        guarded(db, guard, h.current, 'APPLY');
-        owner(db, i.ownerDeviceId);
+        const guardApply = () => {
+          guarded(db, guard, h.current, 'APPLY');
+          owner(db, i.ownerDeviceId);
+          // Either callback can fence the session's campaign without changing SQLite.
+          if (
+            i.mutation.kind === 'INTENT' &&
+            (i.mutation.intent.operation === 'SUBMIT' || i.mutation.intent.operation === 'CANCEL')
+          ) {
+            const session = h.current.sessionOrNull ?? fail('UNAVAILABLE');
+            assertReplicaParticipation(db, session.campaignProof.campaignId);
+          }
+        };
+        guardApply();
         const event: EventRecord = {
           input: i,
           receipt,
@@ -3278,8 +3290,7 @@ function writeLocalNetworkMutation(
         }
         const verified = readLocalNetworkApplicationEvent(db, i, i.eventId) ?? fail();
         if (!same(verified, { input: i, receipt, current: next })) return fail('SOURCE_CHANGED');
-        guarded(db, guard, h.current, 'APPLY');
-        owner(db, i.ownerDeviceId);
+        guardApply();
         return verified;
       })
       .immediate(),

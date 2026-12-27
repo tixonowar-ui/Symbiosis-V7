@@ -352,10 +352,7 @@ export function answerReplicaReport(
       if (!pending && !confirmed && s.at(db, 'campaign_finish', 'campaign_id', c.scope.campaignId))
         return withdraw(db, a);
       if (decision && a.decision && !s.same(a.decision, decision)) return unavailable;
-      if (decision?.body.kind === 'DECLINE') {
-        if (pending || confirmed) return unavailable;
-        return { result: { kind: 'DECLINED' }, event: { kind: 'DECIDE', assignmentId, decision } };
-      }
+      if (decision?.body.kind === 'DECLINE' && (pending || confirmed)) return unavailable;
     }
     const source = readVerifiedReplicaSource(db, c);
     const checked = inspectReplicaSource(a, source);
@@ -384,6 +381,10 @@ export function answerReplicaReport(
       if (!s.same(binding, offer.body.binding) || !s.same(source.target, offer.body.target))
         return withdraw(db, a);
       if (!decision) return { result: { kind: 'OFFER', offer } };
+      // A stale offer is already closed by the host. Do not try to reserve
+      // an independent peer command ID after the terms have changed.
+      if (decision.body.kind === 'DECLINE')
+        return { result: { kind: 'DECLINED' }, event: { kind: 'DECIDE', assignmentId, decision } };
       if (!safe(db, c)) return withdraw(db, a);
     }
     if (!decision || known !== a) return unavailable;
