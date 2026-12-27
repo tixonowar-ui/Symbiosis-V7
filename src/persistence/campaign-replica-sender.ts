@@ -14,13 +14,12 @@ import {
   type ReplicaJournal,
   type ReplicaChange,
 } from './campaign-replica-journal.js';
-import { replicaPublicIdentity, verifiedBoundaryHash } from './campaign-replica-version.js';
+import { replicaPublicIdentity } from './campaign-replica-version.js';
 import {
   makeReplicaProof,
   proofHash,
-  reportedReplicaTarget,
+  verifyReplicaObservation,
   verifyReplicaReport,
-  verifyReplicaDecision,
   verifyReplicaConfirmation,
   type ReplicaOffer,
   type ReplicaReport,
@@ -108,10 +107,10 @@ function address(db: Db, c: HostedReplicaScope, journal: ReplicaJournal) {
 export function readReplicaChallenge(db: Db, c: HostedReplicaScope, challengeId: string) {
   return s.read(db, c.scope.ownerDeviceId, () => {
     const journal = readReplicaJournal(db);
-    const { binding, active } = address(db, c, journal);
-    // This index is just a request for a signed row. It cannot certify the
-    // local history, and is never exposed before assignment.
-    const tip = active?.writes.length
+    const { binding, active, addressed } = address(db, c, journal);
+    // A restored host may only remember the closed offer. Request a signed
+    // row for any known assignment, without treating this index as evidence.
+    const tip = addressed.length
       ? s.at(db, 'campaign_checkpoint_head', 'campaign_id', c.scope.campaignId)
       : undefined;
     return {
@@ -201,58 +200,46 @@ export function answerReplicaReport(
     verifyReplicaReport(report, parties.peer, challengeId, binding);
     const { offerHash, decision, receipt, conflict, witness } = report.body;
     const known = addressed.find((x) => proofHash(x.offer) === offerHash);
-    if (known?.withdrawal && !conflict && !known.conflict)
-      return { result: { kind: 'WITHDRAW', withdrawal: known.withdrawal } };
-    const a = known?.withdrawal ? known : active;
-    if (known?.decision?.body.kind === 'DECLINE' && s.same(known.decision, decision))
-      return { result: { kind: 'DECLINED' } };
+    const a = known ?? active;
     if (!a) return { result: { kind: offerHash === null ? 'NO_OFFER' : 'UNVERIFIED' } };
     const { offer, pending, confirmed } = a;
     const { assignmentId, peerStorage } = offer.body;
     const unavailable: Answer = { result: { kind: 'UNVERIFIED' } };
     if (!s.same(witness.registration, peerStorage.registration)) return unavailable;
     if (a.conflict) return { result: { kind: 'DIVERGENT', conflict: a.conflict } };
+    const observed = known ? verifyReplicaObservation(report, offer, parties) : null;
     if (conflict) {
-      if (a !== known) return unavailable;
-      if (!pending && !confirmed) {
-        if (
-          conflict.body.side !== 'peer' ||
-          decision?.body.kind !== 'ACCEPT' ||
-          receipt ||
-          a.decision ||
-          journal.commands.has(decision.body.commandId)
-        )
-          return unavailable;
-        verifyReplicaDecision(decision, offer, parties.peer);
-        const blocked = blockReplica(db, a, conflict);
-        return {
-          result: { kind: 'DIVERGENT', conflict },
-          event: { ...blocked.event, acceptance: decision },
-        };
-      }
+      if (!known || decision?.body.kind !== 'ACCEPT') return unavailable;
+      const preSend = !a.decision && !receipt && conflict.body.side === 'peer';
+      if (preSend && journal.commands.has(decision.body.commandId)) return unavailable;
       const blocked = blockReplica(db, a, conflict);
-      return { result: { kind: 'DIVERGENT', conflict }, event: blocked.event };
+      return {
+        result: { kind: 'DIVERGENT', conflict },
+        event: preSend ? { ...blocked.event, acceptance: decision } : { ...blocked.event, report },
+      };
     }
     if (journal.frozen.has(c.scope.campaignId)) return unavailable;
-    if (a.writes.length) {
-      const prior = inspectPromisedReplica(db, a);
+    // Check our own sealed bytes even if a stale report names a different
+    // offer. A broken source may no longer support full authoritative replay.
+    if (active?.writes.length) {
+      const prior = inspectPromisedReplica(db, active);
       if (prior.status === 'DIVERGENT') {
-        const blocked = blockReplica(db, a, prior.evidenceHash);
+        const blocked = blockReplica(db, active, prior.evidenceHash);
         return { result: { kind: 'DIVERGENT', conflict: blocked.conflict }, event: blocked.event };
       }
       if (prior.status === 'UNVERIFIED') return unavailable;
     }
-    // A failed attempt to journal a proven conflict may only be retried
-    // above. The marker alone grants no permission to send or acknowledge.
-    assertNoReplicaFailure(db, c.scope.campaignId);
-    if (offerHash !== null && known !== a) return unavailable;
-    if (!pending && !confirmed && s.at(db, 'campaign_finish', 'campaign_id', c.scope.campaignId))
-      return withdraw(db, a);
-    if (decision) {
-      verifyReplicaDecision(decision, offer, parties.peer);
-      if (a.decision && !s.same(a.decision, decision)) return unavailable;
-      if (decision.body.kind === 'DECLINE') {
-        if (receipt || pending || confirmed) return unavailable;
+    if (offerHash !== null && !known) return unavailable;
+    if (!observed) {
+      assertNoReplicaFailure(db, c.scope.campaignId);
+      if (a.withdrawal) return { result: { kind: 'WITHDRAW', withdrawal: a.withdrawal } };
+      if (a.decision?.body.kind === 'DECLINE')
+        return s.same(a.decision, decision) ? { result: { kind: 'DECLINED' } } : unavailable;
+      if (!pending && !confirmed && s.at(db, 'campaign_finish', 'campaign_id', c.scope.campaignId))
+        return withdraw(db, a);
+      if (decision && a.decision && !s.same(a.decision, decision)) return unavailable;
+      if (decision?.body.kind === 'DECLINE') {
+        if (pending || confirmed) return unavailable;
         return { result: { kind: 'DECLINED' }, event: { kind: 'DECIDE', assignmentId, decision } };
       }
     }
@@ -263,21 +250,25 @@ export function answerReplicaReport(
       return { result: { kind: 'DIVERGENT', conflict: blocked.conflict }, event: blocked.event };
     }
     if (checked.status === 'UNVERIFIED') return unavailable;
-    if (receipt) {
-      if (known !== a || !decision || (!pending && !confirmed)) return unavailable;
-      const { target, boundary } = reportedReplicaTarget(report, offer, parties);
+    if (observed) {
+      // The requested boundary is historical. A new checkpoint between poll
+      // and answer cannot invalidate the proof at the earlier index.
+      const { target, boundary } = observed;
       const peerAhead = target.point.versionIndex > source.versions.length;
-      if (peerAhead && (!boundary || boundary.index !== source.versions.length)) return unavailable;
-      const overlap = boundary ? verifiedBoundaryHash(source.origin, boundary) : null;
-      if (
-        peerAhead
-          ? overlap !== source.target.point.sourceHash
-          : !isReplicaPrefix(source.versions, target)
-      ) {
-        const evidence = s.sha(s.canonical({ report: proofHash(report), target: source.target }));
-        const blocked = blockReplica(db, a, evidence);
-        return { result: { kind: 'DIVERGENT', conflict: blocked.conflict }, event: blocked.event };
+      const overlap = boundary ? source.versions[boundary.index - 1] : undefined;
+      const different = boundary && overlap && boundary.sourceHash !== overlap.sourceHash;
+      if (peerAhead ? different : !isReplicaPrefix(source.versions, target)) {
+        const blocked = blockReplica(db, a, proofHash(report));
+        return {
+          result: { kind: 'DIVERGENT', conflict: blocked.conflict },
+          event: { ...blocked.event, report },
+        };
       }
+      // Neither compatibility nor an independently restored receipt grants
+      // permission to recreate an obligation, decision or withdrawn assignment.
+      if (peerAhead || different || (!pending && !confirmed) || !s.same(a.decision, decision))
+        return unavailable;
+      assertNoReplicaFailure(db, c.scope.campaignId);
     }
     if (!pending && !confirmed) {
       if (!s.same(binding, offer.body.binding) || !s.same(source.target, offer.body.target))

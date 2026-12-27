@@ -2,7 +2,8 @@ import { createPublicKey } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { campaignDayPhase } from '@shared/campaign-lobby.js';
 import { assertEvidencePrefix, type CampaignEvidence } from './campaign-checkpoint-evidence.js';
-import { buildReplicaContent, assertReplicaContent } from './campaign-replica-content.js';
+import { saveReplicaContent, checkReplicaEntries } from './campaign-replica-content.js';
+import { replicaPartReader } from './campaign-replica-parts.js';
 import { checkPublicImportSeal, sealImport } from './gm-character-import.js';
 import { readDeviceInstallationIdentity } from './network-installation-identity.js';
 import {
@@ -34,6 +35,7 @@ export type ReplicaVersion = {
   readonly versionSignature: string;
   readonly headSignature: string;
   readonly contentJson: string;
+  readonly parts: readonly string[];
   readonly previousSourceHash: string | null;
   readonly sourceHash: string;
   readonly sourceSignature: string;
@@ -119,8 +121,7 @@ export function saveReplicaSource(
   const origin = { campaignId, registrationId, host };
   const prior = previous ? s.hash(previous['source_hash']) : null;
   const before = s.changes(db);
-  const content = buildReplicaContent(db, campaignId, versionIndex, frontier);
-  const json = s.canonical(content);
+  const { json, added } = saveReplicaContent(db, campaignId, versionIndex, frontier);
   const body = sourceCommitment(origin, versionIndex, versionHash, prior, s.sha(json));
   const hash = s.sha(s.canonical(body));
   const signature = sealImport(db, ownerDeviceId, PURPOSE, body);
@@ -130,7 +131,7 @@ export function saveReplicaSource(
     .get(campaignId, versionIndex, registrationId, prior, json, hash, signature, headSignature);
   if (
     !db.inTransaction ||
-    s.changes(db) !== before + 1 ||
+    s.changes(db) !== before + added + 1 ||
     !s.same(persisted, {
       campaign_id: campaignId,
       version_index: versionIndex,
@@ -226,6 +227,7 @@ export function verifyReplicaRow(
     'versionSignature',
     'headSignature',
     'contentJson',
+    'parts',
     'previousSourceHash',
     'sourceHash',
     'sourceSignature',
@@ -287,6 +289,7 @@ function verifyOne(
   origin: ReplicaOrigin,
   item: ReplicaVersion,
   previous: VerifiedVersion | null,
+  restore: ReturnType<typeof replicaPartReader>,
 ): VerifiedVersion {
   const { campaignId, host } = origin;
   const versionIndex = s.increment(previous?.point.versionIndex ?? 0);
@@ -377,13 +380,8 @@ function verifyOne(
     checkpoint.actorVisibilityRevision !== 0
   )
     return s.fail();
-  assertReplicaContent(
-    s.parseCanonicalObject(item.contentJson),
-    campaignId,
-    versionIndex,
-    frontier,
-    checkpoint,
-  );
+  const { content, resolve } = restore(item);
+  checkReplicaEntries(content, campaignId, versionIndex, frontier, checkpoint, resolve);
   return { point, checkpoint, authority, frontier, lobbyLength, status, baselineVersion };
 }
 
@@ -404,7 +402,8 @@ export function verifyReplicaVersions(
   const key = replicaPublicKey(origin.host);
   if (!hasReplicaVersionArray(versions) || !versions.length) return s.fail();
   let current: VerifiedVersion | null = null;
-  for (const item of versions) current = verifyOne(key, origin, item, current);
+  const restore = replicaPartReader();
+  for (const item of versions) current = verifyOne(key, origin, item, current, restore);
   if (!current || acceptBaseline(current.baselineVersion) !== true) return s.fail('UNAVAILABLE');
   return current.point;
 }

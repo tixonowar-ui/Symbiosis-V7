@@ -74,9 +74,31 @@ export type CampaignEvidence = readonly (readonly [string, readonly string[]])[]
 export const campaignEvidenceFamilies = TABLES.map((query) => query.split(' ')[0]!);
 
 /** Reuse the exact campaign-scoped joins. Callers must never serialize private rows. */
-export function* campaignEvidenceRows(db: Database.Database, id: string) {
+export function* campaignEvidenceRows(
+  db: Database.Database,
+  id: string,
+  mode: 'read' | 'capture' = 'read',
+) {
   for (const [index, query] of TABLES.entries()) {
     const family = campaignEvidenceFamilies[index]!;
+    if (mode === 'capture') {
+      // better-sqlite3 cannot INSERT with a live iterator. Materialize only
+      // row locators inside the transaction, never a table of large images.
+      // These locators are private to the query and never part of a digest.
+      if (!db.inTransaction) return s.fail();
+      const ids = db
+        .prepare<[string], bigint>('SELECT rowid FROM ' + query)
+        .safeIntegers(true)
+        .pluck()
+        .all(id);
+      if (ids.length) {
+        const get = db.prepare<[bigint], Record<string, unknown>>(
+          'SELECT * FROM ' + family + ' WHERE rowid=?',
+        );
+        for (const rowid of ids) yield { family, row: get.get(rowid) ?? s.fail('SOURCE_CHANGED') };
+      }
+      continue;
+    }
     for (const row of db
       .prepare<[string], Record<string, unknown>>('SELECT * FROM ' + query)
       .iterate(id))

@@ -3,6 +3,7 @@ import { enemyAuthoringMutationValue, enemyVersionIdentityValue } from '@shared/
 import { localImageMediaType } from '@shared/local-image.js';
 import type { CheckedFact, Facts } from './campaign-replica-content.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
+import type { Fields } from './campaign-replica-facts.js';
 import { npcSourceCauseValue, npcSourceEventId } from './npc-gm-source.js';
 import {
   npcArtBlobValue,
@@ -10,6 +11,43 @@ import {
   npcLibraryBlockValue,
   npcScopeValue,
 } from './npc-library-records.js';
+
+// Project only after checking the exact bytes. Retaining both full roots of
+// every NPC edit or every decoded upload would defeat row-wise verification.
+export function checkedAttachment(
+  family: string,
+  fields: Fields,
+  fact: Fields,
+  bytes: unknown,
+): CheckedFact {
+  if (family === 'campaign_enemy_art_upload') {
+    if (
+      !Buffer.isBuffer(bytes) ||
+      bytes.toString('base64') !== fields['bytes'] ||
+      localImageMediaType(bytes) !== fields['media_type']
+    )
+      return s.fail();
+    return { fields: { ...fields, bytes: null, byteLength: bytes.length }, fact };
+  }
+  if (family === 'npc_art') {
+    if (npcArtBlobValue(fact).sha256 !== fields['asset_sha256']) return s.fail();
+    return { fields: { ...fields, record_json: null }, fact: {} };
+  }
+  if (family === 'npc_operation') {
+    const after = fact['versionOrNull'] === null ? null : s.object(fact['afterCheckpoint']);
+    return {
+      fields: { ...fields, record_json: null },
+      fact: {
+        ...fact,
+        beforeCheckpoint: null,
+        afterCheckpoint: null,
+        afterRevision: after?.['stateRevision'] ?? null,
+        afterDigest: after ? s.sha(s.canonical(after)) : null,
+      },
+    };
+  }
+  return { fields, fact };
+}
 
 function indexBy(rows: CheckedFact[], column: string) {
   const index = new Map(rows.map((row) => [s.text(row.fields[column]), row]));
@@ -35,14 +73,8 @@ function verifyEnemies(campaignId: string, all: Facts) {
       const patch = enemyStoredArtPatchValue(payload.data);
       if (patch.operation === 'UPLOAD') {
         const { fields: asset } = uploads.get(commandId) ?? s.fail();
-        const encoded = s.text(asset['bytes']);
-        const bytes = Buffer.from(encoded, 'base64');
-        // campaignEvidenceRowHash already hashed the decoded bytes. Match the
-        // actual format, length and canonical encoding to the approved action.
         if (
-          bytes.toString('base64') !== encoded ||
-          bytes.length !== patch.byteLength ||
-          localImageMediaType(bytes) !== patch.mediaType ||
+          asset['byteLength'] !== patch.byteLength ||
           asset['media_type'] !== patch.mediaType ||
           asset['sha256'] !== patch.sha256
         )
@@ -179,7 +211,6 @@ export function assertReplicaAssets(campaignId: string, all: Facts, queue: Check
   verifyEnemies(campaignId, all);
   const commits = verifyNpcOperations(campaignId, all, queue);
   const art = indexBy(all('npc_art'), 'asset_sha256');
-  for (const [hash, { fact }] of art) if (npcArtBlobValue(fact).sha256 !== hash) return s.fail();
   const used = new Set<string>();
   const pointers = indexBy(all('npc_current_head'), 'npc_uuid');
   const heads = new Map<string, CheckedFact>();

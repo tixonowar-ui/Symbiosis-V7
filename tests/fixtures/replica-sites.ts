@@ -508,7 +508,19 @@ export function paired(root?: string, openSettings = true) {
     }
   }
   const prior = () =>
-    local.db.prepare('SELECT * FROM replica_retained_version ORDER BY version_index').all();
+    local.db
+      .prepare<[], { assignment_id: string; version_index: number }>(
+        'SELECT * FROM replica_retained_version ORDER BY version_index',
+      )
+      .all()
+      .map((row) => ({
+        ...row,
+        parts: local.db
+          .prepare(
+            "SELECT * FROM replica_content_part WHERE side='peer' AND owner_id=? AND first_version=? ORDER BY part_hash",
+          )
+          .all(row.assignment_id, row.version_index),
+      }));
   return {
     sitesAndSession,
     host,

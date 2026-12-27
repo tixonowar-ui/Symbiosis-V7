@@ -4288,9 +4288,23 @@ function expectReplicaClaim(db: Database.Database, campaignId: string, commandId
     checkpoint: CampaignCheckpoint;
   };
   const versionIndex = saved.version_index;
-  const content: unknown = JSON.parse(saved.content_json);
+  const manifest = replicaFields.parseCanonicalObject(saved.content_json);
+  const parts = db.prepare<[string, string], { body_json: string }>(
+    "SELECT body_json FROM replica_content_part WHERE side='host' AND owner_id=? AND part_hash=?",
+  );
+  const content: unknown = {
+    campaignId: manifest['campaignId'],
+    versionIndex: manifest['versionIndex'],
+    entries: (manifest['entries'] as unknown[]).map((value) => {
+      const ref = replicaFields.object(value);
+      const hash = replicaFields.hash(ref['partHash']);
+      const text = parts.get(campaignId, hash)?.body_json;
+      if (!text || replicaFields.sha(text) !== hash) throw new Error('Missing portable row');
+      return { ...replicaFields.parseCanonicalObject(text), factHash: ref['factHash'] };
+    }),
+  };
   assertReplicaContent(content, campaignId, versionIndex, frontier, checkpoint);
-  expect(saved.content_json).not.toMatch(
+  expect(replicaFields.canonical(content)).not.toMatch(
     /Valid fixture secret|verifierSha256|passwordTransitionOrNull|privateKeyPkcs8Base64|canonicalWitnessText|exportDocument|documentText|clientRequestJson|localHandoffId/u,
   );
   const event = content.entries.find(

@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { replicaVersionHeader } from './campaign-replica-parts.js';
 import {
   networkApplicationStorage as s,
   type LocalNetworkScope,
@@ -68,19 +69,26 @@ export type ReplicaDelivery =
 
 export function blockReplica(db: Db, a: ReplicaAssignment, evidence: string | ReplicaConflict) {
   const { offer, parties, side } = a;
-  const conflict: ReplicaConflict =
-    typeof evidence === 'string'
-      ? makeReplicaProof(db, parties[side].ownerDeviceId, {
-          kind: 'DIVERGENT',
-          side,
-          offerHash: proofHash(offer),
-          evidenceHash: evidence,
-        })
-      : evidence;
-  verifyReplicaConflict(conflict, offer, parties);
-  // Persist the independent barrier before attempting the SQL record. A failed
-  // transaction cannot leave an already observed conflict writable on restart.
-  fenceReplicaFailure(db, offer.body.binding.pair.campaignId);
+  let conflict: ReplicaConflict;
+  if (typeof evidence === 'string') {
+    const body = {
+      kind: 'DIVERGENT' as const,
+      side,
+      offerHash: proofHash(offer),
+      evidenceHash: s.hash(evidence),
+    };
+    try {
+      conflict = makeReplicaProof(db, parties[side].ownerDeviceId, body);
+      verifyReplicaConflict(conflict, offer, parties);
+    } catch (error) {
+      // Local evidence was already verified before this signing attempt.
+      fenceReplicaFailure(db, offer.body.binding.pair.campaignId);
+      throw error;
+    }
+  } else {
+    verifyReplicaConflict(evidence, offer, parties);
+    conflict = evidence;
+  }
   const event: ReplicaChange = { kind: 'FREEZE', assignmentId: offer.body.assignmentId, conflict };
   return { conflict, event };
 }
@@ -153,27 +161,36 @@ export function createReplicaReport(
       const before = s.changes(db);
       const { binding } = local(db, context);
       const journal = readReplicaJournal(db);
-      const a = find(journal, binding, requestedOfferHash);
-      let retained: ReplicaReport['body']['retained'];
+      // A stale request for a closed offer cannot hide a current conflict
+      // or the receipt needed to detect one on the other installation.
+      const active = find(journal, binding, null);
+      const a =
+        requestedOfferHash === null || active?.conflict || active?.confirmed
+          ? active
+          : find(journal, binding, requestedOfferHash);
+      let boundary: ReturnType<typeof replicaBoundary> | null = null;
       if (!a?.conflict) {
         assertNoReplicaFailure(db, context.campaignId);
         assertReplicaArea(db, journal.assignments);
         if (a) {
           const checked = inspectRetainedReplica(db, a, context.acceptBaseline);
           if (a.pending || checked.status !== 'CONFIRMED') return s.fail('UNAVAILABLE');
-          if (a.confirmed)
-            retained = {
-              obligation: a.writes.at(-1)?.obligation ?? s.fail(),
-              boundary:
-                comparisonIndex !== null && s.integer(comparisonIndex) < checked.versions.length
-                  ? replicaBoundary(
-                      checked.versions[comparisonIndex - 1] ?? s.fail(),
-                      comparisonIndex,
-                    )
-                  : null,
-            };
+          if (
+            a.confirmed &&
+            comparisonIndex !== null &&
+            s.integer(comparisonIndex) < checked.versions.length
+          )
+            boundary = replicaBoundary(
+              checked.versions[comparisonIndex - 1] ?? s.fail(),
+              comparisonIndex,
+            );
         }
       }
+      // A conflict may leave a later RETAIN pending. The last confirmed
+      // receipt still identifies the preceding obligation in that case.
+      const retained = a?.confirmed
+        ? { obligation: a.writes.at(a.pending ? -2 : -1)?.obligation ?? s.fail(), boundary }
+        : null;
       if (s.at(db, 'campaign', 'campaign_id', context.campaignId)) return s.fail('FOREIGN_OWNER');
       if (s.changes(db) !== before || !db.inTransaction) return s.fail('SOURCE_CHANGED');
       return makeReplicaProof(db, context.scope.ownerDeviceId, {
@@ -240,7 +257,16 @@ function acceptBytes(
   if (pending || confirmed?.body.obligationHash === proofHash(obligation)) {
     if (pending && !s.same(pending, obligation)) return s.fail('SOURCE_CHANGED');
     const prior = a.writes.at(-2)?.obligation.body.target.point.versionIndex ?? 0;
-    if (!s.same(old.slice(prior), versions)) return s.fail('SOURCE_CHANGED');
+    if (old.length - prior !== versions.length) return s.fail('SOURCE_CHANGED');
+    for (const [i, v] of versions.entries()) {
+      const saved = old[prior + i] ?? s.fail();
+      if (
+        !s.same(replicaVersionHeader(saved), replicaVersionHeader(v)) ||
+        saved.parts.length !== v.parts.length ||
+        saved.parts.some((part, n) => part !== v.parts[n])
+      )
+        return s.fail('SOURCE_CHANGED');
+    }
     return null;
   }
   verifyReplicaObligation(obligation, offer, decision, confirmed, parties.host);
@@ -283,6 +309,14 @@ export function receiveReplicaDelivery(
     if (delivery.kind === 'WITHDRAW') {
       if (!a) return { result: undefined };
       verifyReplicaWithdrawal(delivery.withdrawal, a.offer, parties.host);
+      // The area can change after the ACCEPT poll but before a delayed
+      // withdrawal arrives. Inspect it inside this very write transaction.
+      if (a.decision?.body.kind === 'ACCEPT') {
+        const checked = inspectRetainedReplica(db, a, context.acceptBaseline);
+        if (checked.status === 'DIVERGENT')
+          return { result: undefined, event: blockReplica(db, a, checked.evidenceHash).event };
+        if (checked.status === 'UNVERIFIED') return s.fail('UNAVAILABLE');
+      }
       return {
         result: undefined,
         event: {

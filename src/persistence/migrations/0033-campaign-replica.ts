@@ -1,6 +1,7 @@
 /** ADR 0107. A new installation registers outside this migration. An older
  * database cannot prove that it has never held a copy by creating empty tables. */
 export const CAMPAIGN_REPLICA_TABLES = [
+  'replica_content_part',
   'campaign_replica_source',
   'replica_retained_version',
   'replica_storage_event',
@@ -43,5 +44,13 @@ CREATE TABLE replica_retained_version (
   storage_sequence INTEGER NOT NULL REFERENCES replica_storage_event(sequence),
   version_json TEXT NOT NULL CHECK(json_valid(version_json) AND json_type(version_json)='object'),
   PRIMARY KEY(assignment_id,version_index)
+) STRICT;
+CREATE TABLE replica_content_part (
+  side TEXT NOT NULL CHECK(side IN ('host','peer')),
+  owner_id TEXT NOT NULL,
+  part_hash TEXT NOT NULL CHECK(length(part_hash)=64 AND part_hash NOT GLOB '*[^0-9a-f]*'),
+  first_version INTEGER NOT NULL CHECK(first_version>=1),
+  body_json TEXT NOT NULL CHECK(json_valid(body_json) AND json_type(body_json)='object'),
+  PRIMARY KEY(side,owner_id,part_hash)
 ) STRICT;`,
 } as const;

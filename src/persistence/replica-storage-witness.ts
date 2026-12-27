@@ -282,7 +282,8 @@ export function readReplicaStorageWitness(db: Db): ReplicaStorageWitness | null 
       ? confirmed(db, anchor)
       : db.transaction(() => confirmed(db, anchor)).deferred();
   } catch {
-    // An ordinary campaign can still run. Never repair missing evidence on a read.
+    // Never repair a missing local witness on a read. Once registered, local
+    // writes require it even when the remote installation is offline.
     return null;
   }
 }

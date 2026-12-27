@@ -254,6 +254,7 @@ describe('persistence schema', () => {
       'npc_library_checkpoint',
       'npc_operation',
       'npc_version',
+      'replica_content_part',
       'replica_retained_version',
       'replica_storage_event',
       'replica_storage_registration',

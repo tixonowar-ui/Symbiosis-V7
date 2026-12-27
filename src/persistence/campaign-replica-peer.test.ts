@@ -11,7 +11,13 @@ import {
   paired,
   sites,
 } from '../../tests/fixtures/replica-sites.js';
-import { assignReplica, type AssignmentCommand } from './campaign-replica-sender.js';
+import {
+  answerReplicaReport,
+  assignReplica,
+  type AssignmentCommand,
+} from './campaign-replica-sender.js';
+import { replicaVersionHeader } from './campaign-replica-parts.js';
+import { readReplicaJournal } from './campaign-replica-journal.js';
 import { receiveReplicaDelivery } from './campaign-replica-receiver.js';
 import { advanceRevisions, commitCampaignCheckpoint } from './store.js';
 import { openPersistenceDatabase } from './database.js';
@@ -352,6 +358,52 @@ describe('ADR 0107 authenticated OPEN for a replica', () => {
   );
 });
 
+type Pair = ReturnType<typeof paired>;
+
+// Each backup includes the independent witness of this installation.
+function snapshot(node: Pair['host']) {
+  const path = node.db.name;
+  const database = node.db.serialize();
+  const witness = readFileSync(path + '.witness');
+  return () => {
+    node.db.close();
+    writeFileSync(path, database);
+    writeFileSync(path + '.witness', witness);
+  };
+}
+
+function assignment({ db }: Pair['host'], id: string) {
+  const a = db.transaction(() => readReplicaJournal(db).assignments.get(id)).deferred();
+  if (!a) throw new Error('Missing assignment');
+  return a;
+}
+
+function expectHostConflict(p: Pair, id: string, { challengeId, report } = p.poll()) {
+  const previous = assignment(p.host, id);
+  const retained = p.prior();
+  const reply = answerReplicaReport(p.host.db, p.server, challengeId, report);
+  if (reply.kind !== 'DIVERGENT') throw new Error(`Expected DIVERGENT, got ${reply.kind}`);
+  expect(reply.conflict.body.side).toBe('host');
+  p.receive(reply);
+  expect(p.time).toThrow();
+  p.reopen();
+  expect(p.time).toThrow();
+  expect(assignment(p.host, id)).toEqual({ ...previous, conflict: reply.conflict });
+  expect(p.poll().report.body.conflict).toEqual(reply.conflict);
+  expect(p.exchange('DIVERGENT')).toEqual(reply);
+  expect(p.prior()).toEqual(retained);
+}
+
+function expectUnverified(p: Pair, { challengeId, report } = p.poll()) {
+  const host = p.host.db.serialize();
+  const peer = p.local.db.serialize();
+  const reply = answerReplicaReport(p.host.db, p.server, challengeId, report);
+  expect(reply.kind).toBe('UNVERIFIED');
+  p.receive(reply);
+  expect(p.host.db.serialize().equals(host)).toBe(true);
+  expect(p.local.db.serialize().equals(peer)).toBe(true);
+}
+
 describe('replica custody across separate installations', () => {
   it('requires both explicit decisions and accepts only their exact replay', () => {
     const p = paired();
@@ -464,18 +516,7 @@ describe('replica custody across separate installations', () => {
       decide('ACCEPT');
       p.exchange('STORE');
       p.exchange('CONFIRMED');
-      // These are two complete installations, including their own sidecars.
       // The restored pair shares the decision and the first acknowledged point.
-      function snapshot(node: typeof p.host) {
-        const path = node.db.name;
-        const database = node.db.serialize();
-        const witness = readFileSync(path + '.witness');
-        return () => {
-          node.db.close();
-          writeFileSync(path, database);
-          writeFileSync(path + '.witness', witness);
-        };
-      }
       const origin = [snapshot(p.host), snapshot(p.local)];
       if (branch !== 'old compatible') {
         p.time();
@@ -515,6 +556,142 @@ describe('replica custody across separate installations', () => {
       expect(p.prior()).toEqual(rows);
     },
   );
+
+  it.each(['OPEN', 'DECLINE', 'WITHDRAW', 'different ACCEPT'] as const)(
+    'detects divergent retained history after restoring the host to %s for the same offer',
+    (phase) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-offer-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { cmd, decide } = p.propose();
+      p.exchange('OFFER');
+      const restoreHost = snapshot(p.host);
+      const restorePeer = snapshot(p.local);
+      const accepted = decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const first = p.time();
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const restoreRetained = snapshot(p.local);
+
+      restoreHost();
+      restorePeer();
+      p.reopen();
+      if (phase === 'DECLINE') {
+        decide('DECLINE');
+        p.exchange('DECLINED');
+      } else if (phase === 'different ACCEPT') {
+        expect(decide('ACCEPT').body.commandId).not.toBe(accepted.body.commandId);
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
+      }
+      const second = p.time();
+      if (phase === 'WITHDRAW') p.exchange('WITHDRAW');
+      expect(second.receiptId).not.toBe(first.receiptId);
+      restoreRetained();
+      p.reopen();
+      expect(p.source().target.point.versionIndex).toBe(2);
+      expect(p.prior()).toHaveLength(2);
+      const request = p.poll();
+      expect(request.report.body.decision).toEqual(accepted);
+      expect(request.report.body.receipt?.body.target.point.versionIndex).toBe(2);
+      expectHostConflict(p, cmd.assignmentId, request);
+    },
+  );
+
+  it.each([1, 2])(
+    'does not recreate a lost SEND or freeze on a compatible receipt for version %i',
+    (version) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-lost-send-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { decide } = p.propose();
+      p.exchange('OFFER');
+      const restoreHost = snapshot(p.host);
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      if (version === 2) {
+        p.time();
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
+      }
+      restoreHost();
+      p.reopen();
+      const request = p.poll();
+      expect(request.report.body.receipt?.body.target.point.versionIndex).toBe(version);
+      expectUnverified(p, request);
+      p.reopen();
+      expectUnverified(p);
+      expect(p.time).not.toThrow();
+    },
+  );
+
+  it.each(['matching', 'different'] as const)(
+    'checks a %s signed boundary at 2 when the host advances to 3 and the peer holds 4',
+    (boundary) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-boundary-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { cmd, decide } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      if (boundary === 'matching') p.time();
+      const restoreHost = snapshot(p.host);
+      if (boundary === 'different') p.time();
+      const peerSecond = p.source().target.point.sourceHash;
+      p.time();
+      p.time();
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      restoreHost();
+      p.reopen();
+      if (boundary === 'different') p.time();
+      expect(p.source().target.point.sourceHash === peerSecond).toBe(boundary === 'matching');
+      const request = p.poll();
+      expect(request.report.body.retained?.boundary?.index).toBe(2);
+      expect(request.report.body.receipt?.body.target.point.versionIndex).toBe(4);
+      p.time();
+      expect(p.source().target.point.versionIndex).toBe(3);
+      if (boundary === 'matching') {
+        // Only a new poll can reveal that the third records differ.
+        expectUnverified(p, request);
+        expectHostConflict(p, cmd.assignmentId);
+      } else expectHostConflict(p, cmd.assignmentId, request);
+    },
+  );
+
+  it('freezes the accepting peer before a delayed withdrawal can hide a retained row', () => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-late-withdrawal-'));
+    directories.push(temp);
+    const p = paired(temp.path);
+    const { cmd, decide } = p.propose();
+    p.exchange('OFFER');
+    const decision = decide('ACCEPT');
+    p.time();
+    const late = p.answer();
+    expect(late.kind).toBe('WITHDRAW');
+    p.local.db
+      .prepare("INSERT INTO replica_retained_version VALUES (?,1,1,'{}')")
+      .run(cmd.assignmentId);
+    const original = p.prior();
+    p.receive(late);
+    // Polling can itself detect damage. Check the committed event first.
+    const { conflict, withdrawal } = assignment(p.local, cmd.assignmentId);
+    expect(conflict?.body.side).toBe('peer');
+    expect(withdrawal).toBeNull();
+    p.reopen();
+    expect(p.poll().report.body).toMatchObject({ decision, conflict, receipt: null });
+    const result = p.exchange('DIVERGENT');
+    expect(result).toEqual({ kind: 'DIVERGENT', conflict });
+    p.reopen();
+    expect(p.time).toThrow();
+    expect(p.exchange('DIVERGENT')).toEqual(result);
+    expect(p.prior()).toEqual(original);
+  });
 
   it.each([false, true])(
     'freezes both journals on a retained row after ACCEPT before SEND, lost withdrawal=%s',
@@ -821,11 +998,26 @@ describe('replica custody across separate installations', () => {
       decide('ACCEPT');
       p.exchange('STORE');
       p.exchange('CONFIRMED');
+      // Install an intact alternate third version, including precisely its
+      // own parts. Only the surrounding authenticated links distinguish it.
+      const storage = side === 'peer' ? p.local.db : host;
+      const owner = storage
+        .prepare<[string], { owner_id: string }>(
+          'SELECT owner_id FROM replica_content_part WHERE side=? AND first_version=3',
+        )
+        .get(side)!.owner_id;
+      storage
+        .prepare('DELETE FROM replica_content_part WHERE side=? AND first_version=3')
+        .run(side);
+      for (const json of other.parts)
+        storage
+          .prepare('INSERT INTO replica_content_part VALUES (?,?,?,3,?)')
+          .run(side, owner, s.sha(json), json);
       if (side === 'peer') {
         p.local.db.exec('DELETE FROM replica_retained_version WHERE version_index=2');
         p.local.db
           .prepare('UPDATE replica_retained_version SET version_json=? WHERE version_index=3')
-          .run(s.canonical(other));
+          .run(s.canonical(replicaVersionHeader(other)));
       } else {
         host.exec('DELETE FROM campaign_replica_source WHERE version_index=2');
         host
@@ -919,7 +1111,7 @@ describe('replica custody across separate installations', () => {
             : { ...original, contentJson: '{}' };
         peer
           .prepare('UPDATE replica_retained_version SET version_json=? WHERE version_index=?')
-          .run(s.canonical(damaged), index);
+          .run(s.canonical(replicaVersionHeader(damaged)), index);
       }
       const retained = p.prior();
       const reply = p.exchange('DIVERGENT');

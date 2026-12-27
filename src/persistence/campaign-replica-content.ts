@@ -26,9 +26,10 @@ import {
   validatePeerLaneBindingReceipt,
 } from './network-local-application.js';
 import { replicaFact, acceptedFact, type Fields } from './campaign-replica-facts.js';
-import { assertReplicaAssets } from './campaign-replica-attachments.js';
+import { assertReplicaAssets, checkedAttachment } from './campaign-replica-attachments.js';
+import { captureReplicaParts } from './campaign-replica-parts.js';
 
-interface Entry {
+export interface ReplicaEntry {
   readonly family: string;
   readonly sourceHash: string;
   readonly fields: Fields;
@@ -38,7 +39,7 @@ interface Entry {
 export interface ReplicaContent {
   readonly campaignId: string;
   readonly versionIndex: number;
-  readonly entries: readonly Entry[];
+  readonly entries: readonly ReplicaEntry[];
 }
 
 // A closed list of campaign-owned rows. Only these rows can be verified by
@@ -203,7 +204,12 @@ const families = [...campaignEvidenceFamilies, 'campaign_finish'];
 const digest = (value: unknown) => s.sha(s.canonical(value));
 const columns = (family: string) => (exact.get(family) ?? local.get(family) ?? s.fail()).split(' ');
 
-function entry(campaignId: string, versionIndex: number, family: string, row: Fields): Entry {
+function entry(
+  campaignId: string,
+  versionIndex: number,
+  family: string,
+  row: Fields,
+): ReplicaEntry {
   const sourceHash = campaignEvidenceRowHash(row);
   const fields: Fields = {};
   for (const key of columns(family)) {
@@ -230,24 +236,33 @@ function entry(campaignId: string, versionIndex: number, family: string, row: Fi
 
 /** Capture at append, before mutable heads or navigation can advance. No SQL
  * from the receiving installation participates in the portable verification. */
+function collectReplicaEntries<T extends Pick<ReplicaEntry, 'family' | 'sourceHash'>>(
+  db: Database.Database,
+  campaignId: string,
+  versionIndex: number,
+  encode: (item: ReplicaEntry) => T,
+) {
+  if (!db.inTransaction) return s.fail('INVALID_INPUT');
+  const entries: T[] = [];
+  for (const { family, row } of campaignEvidenceRows(db, campaignId, 'capture'))
+    entries.push(encode(entry(campaignId, versionIndex, family, row)));
+  const finish = s.at(db, 'campaign_finish', 'campaign_id', campaignId);
+  if (finish) entries.push(encode(entry(campaignId, versionIndex, 'campaign_finish', finish)));
+  entries.sort(
+    (a, b) =>
+      families.indexOf(a.family) - families.indexOf(b.family) ||
+      (a.sourceHash < b.sourceHash ? -1 : a.sourceHash > b.sourceHash ? 1 : 0),
+  );
+  return { campaignId, versionIndex, entries };
+}
+
 export function buildReplicaContent(
   db: Database.Database,
   campaignId: string,
   versionIndex: number,
   frontier: CampaignEvidence,
 ): ReplicaContent {
-  if (!db.inTransaction) return s.fail('INVALID_INPUT');
-  const entries: Entry[] = [];
-  for (const { family, row } of campaignEvidenceRows(db, campaignId))
-    entries.push(entry(campaignId, versionIndex, family, row));
-  const finish = s.at(db, 'campaign_finish', 'campaign_id', campaignId);
-  if (finish) entries.push(entry(campaignId, versionIndex, 'campaign_finish', finish));
-  entries.sort(
-    (a, b) =>
-      families.indexOf(a.family) - families.indexOf(b.family) ||
-      (a.sourceHash < b.sourceHash ? -1 : a.sourceHash > b.sourceHash ? 1 : 0),
-  );
-  const content = { campaignId, versionIndex, entries };
+  const content = collectReplicaEntries(db, campaignId, versionIndex, (item) => item);
   assertReplicaContent(
     content,
     campaignId,
@@ -256,6 +271,26 @@ export function buildReplicaContent(
     loadCampaignCheckpoint(db, campaignId),
   );
   return content;
+}
+
+export function saveReplicaContent(
+  db: Database.Database,
+  campaignId: string,
+  versionIndex: number,
+  frontier: CampaignEvidence,
+) {
+  const archive = captureReplicaParts(db, campaignId, versionIndex);
+  const content = collectReplicaEntries(db, campaignId, versionIndex, archive.capture);
+  checkReplicaEntries(
+    content,
+    campaignId,
+    versionIndex,
+    frontier,
+    loadCampaignCheckpoint(db, campaignId),
+    archive.resolve,
+  );
+  const introduced = archive.added();
+  return { json: s.canonical({ ...content, introduced }), added: introduced.length };
 }
 
 function readEntry(
@@ -294,10 +329,8 @@ function readEntry(
       ? { ...fields, bytes: Buffer.from(s.text(fields['bytes']), 'base64') }
       : fields;
   if (r['fact'] !== null || campaignEvidenceRowHash(raw) !== hash) return s.fail();
-  return {
-    fields,
-    fact: Object.hasOwn(fields, 'record_json') ? s.object(s.checked(fields)) : ({} as Fields),
-  };
+  const fact = Object.hasOwn(fields, 'record_json') ? s.object(s.checked(fields)) : {};
+  return checkedAttachment(family, fields, fact, raw['bytes']);
 }
 
 export interface CheckedFact {
@@ -315,6 +348,17 @@ export function assertReplicaContent(
   frontier: CampaignEvidence,
   checkpoint?: CampaignCheckpoint,
 ): asserts value is ReplicaContent {
+  checkReplicaEntries(value, campaignId, versionIndex, frontier, checkpoint, (item) => item);
+}
+
+export function checkReplicaEntries(
+  value: unknown,
+  campaignId: string,
+  versionIndex: number,
+  frontier: CampaignEvidence,
+  checkpoint: CampaignCheckpoint | undefined,
+  resolve: (value: unknown) => unknown,
+) {
   const content = s.object(value, ['campaignId', 'versionIndex', 'entries']);
   const entries = content['entries'];
   const names = [
@@ -355,7 +399,7 @@ export function assertReplicaContent(
       const hash = s.hash(candidate);
       if (hash < previous) return s.fail();
       previous = hash;
-      const item = readEntry(entries[position++], campaignId, versionIndex, family, hash);
+      const item = readEntry(resolve(entries[position++]), campaignId, versionIndex, family, hash);
       rows.push(item);
       if (acceptedFact(family, item.fields, item.fact))
         (accepted.get(family + '.accepted') ?? s.fail()).push(hash);
@@ -1314,8 +1358,7 @@ function verifyRoot(campaignId: string, all: Facts, checkpoint: CampaignCheckpoi
   }
   for (const e of all('npc_operation')) {
     if (e.fact['versionOrNull'] === null) continue;
-    const after = s.object(e.fact['afterCheckpoint']);
-    note(after['stateRevision'], digest(after));
+    note(e.fact['afterRevision'], e.fact['afterDigest']);
   }
   if (terminal) {
     const e = one(finish);

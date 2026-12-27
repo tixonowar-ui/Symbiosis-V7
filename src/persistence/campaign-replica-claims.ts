@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { replicaVersionHash } from './campaign-replica-parts.js';
 import { checkPublicImportSeal, sealImport } from './gm-character-import.js';
 import {
   networkApplicationStorage as s,
@@ -7,6 +8,7 @@ import {
 import type { ReplicaPeerBinding } from './campaign-replica-peer.js';
 import {
   replicaPublicKey,
+  verifiedBoundaryHash,
   type replicaBoundary,
   type ReplicaPoint,
   type ReplicaVersion,
@@ -31,7 +33,7 @@ export interface ReplicaTarget {
 
 export function targetFor(point: ReplicaPoint, versions: readonly ReplicaVersion[]): ReplicaTarget {
   if (point.versionIndex !== versions.length || !versions.length) return s.fail();
-  return { point, versionsHash: s.sha(s.canonical(versions.map((v) => s.sha(s.canonical(v))))) };
+  return { point, versionsHash: s.sha(s.canonical(versions.map(replicaVersionHash))) };
 }
 
 interface Proposal {
@@ -158,7 +160,7 @@ export function verifyReplicaReport(
     'decision',
     'receipt',
     'conflict',
-    ...(value.body.receipt && !value.body.conflict ? ['retained'] : []),
+    ...(value.body.receipt !== null ? ['retained'] : []),
   ]);
   verifyReplicaStorageWitness(b.witness, peer);
   if (b.kind !== 'REPORT' || b.challengeId !== s.uuid(challengeId) || !s.same(b.binding, binding))
@@ -308,22 +310,42 @@ export function verifyReplicaConfirmation(
     return s.fail();
 }
 
-/** Diagnosis only. Advancing a local chain still requires the exact pending
- * obligation and its locally verified previous receipt. */
-export function reportedReplicaTarget(
+/** Check the other installation's branch independently of our own decisions.
+ * A signed observation supports diagnosis only, never a new local SEND or ACK. */
+export function verifyReplicaObservation(
   report: ReplicaReport,
   offer: ReplicaOffer,
   parties: ReplicaParties,
 ) {
-  const { decision, receipt, retained } = report.body;
-  if (!decision || !receipt || !retained) return s.fail();
+  const { decision, receipt, retained, conflict, binding, witness, offerHash } = report.body;
+  if (
+    offerHash !== proofHash(offer) ||
+    !s.same(binding.pair, offer.body.binding.pair) ||
+    !s.same(witness.registration, offer.body.peerStorage.registration)
+  )
+    return s.fail('FOREIGN_OWNER');
+  if (decision !== null) verifyReplicaDecision(decision, offer, parties.peer);
+  if (conflict !== null) {
+    if (decision?.body.kind !== 'ACCEPT') return s.fail();
+    verifyReplicaConflict(conflict, offer, parties);
+  }
+  if (receipt === null) return null;
+  if (!decision || !retained) return s.fail();
   s.object(retained, ['obligation', 'boundary']);
   const { obligation, boundary } = retained;
-  verifyReplicaDecision(decision, offer, parties.peer);
   const { target } = obligationForAssignment(obligation, offer, decision, parties.host);
   verifyReplicaConfirmation(receipt, offer, obligation, parties.peer);
-  if (boundary !== null && s.integer(boundary.index) >= target.point.versionIndex) return s.fail();
-  return { target, boundary };
+  if (boundary === null) return { target, boundary: null };
+  if (s.integer(boundary.index) >= target.point.versionIndex) return s.fail();
+  const origin = {
+    campaignId: binding.pair.campaignId,
+    registrationId: offer.body.hostStorage.registration.registrationId,
+    host: parties.host,
+  };
+  return {
+    target,
+    boundary: { index: boundary.index, sourceHash: verifiedBoundaryHash(origin, boundary) },
+  };
 }
 
 export function verifyReplicaConflict(

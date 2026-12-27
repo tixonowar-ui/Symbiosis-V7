@@ -24,6 +24,7 @@ import {
   type ReplicaOrigin,
   type ReplicaVersion,
 } from './campaign-replica-version.js';
+import { storedReplicaParts, replicaVersionHash } from './campaign-replica-parts.js';
 import { targetFor, type ReplicaTarget } from './campaign-replica-claims.js';
 import { readReplicaStorageWitness } from './replica-storage-witness.js';
 import type { ReplicaAssignment } from './campaign-replica-journal.js';
@@ -126,6 +127,7 @@ function readOriginalVersions(
 ) {
   const versions: ReplicaVersion[] = [];
   const id = origin.campaignId;
+  const stored = storedReplicaParts(db, 'host', id);
   const tail: Fragment[] = [];
   const records: RecordOnly[] = [];
   const rows = db
@@ -148,20 +150,26 @@ function readOriginalVersions(
       continue;
     }
     if (row['registration_id'] !== origin.registrationId) return s.fail('SOURCE_CHANGED');
+    const contentJson = s.text(row['content_json']);
+    const { parts, complete } = stored.forVersion(index, contentJson);
     const item = {
       recordJson,
       versionSignature,
       headSignature: s.text(row['head_signature']),
-      contentJson: s.text(row['content_json']),
+      contentJson,
+      parts,
       previousSourceHash:
         row['previous_source_hash'] === null ? null : s.hash(row['previous_source_hash']),
       sourceHash: s.hash(row['source_hash']),
       sourceSignature: s.text(row['source_signature']),
     };
-    if (index === versions.length + 1) versions.push(item);
+    if (complete && index === versions.length + 1) versions.push(item);
     else tail.push([index, item]);
   }
   const contiguous = tail.length === 0 && records.length === 0;
+  const last = versions.length + tail.length + records.length;
+  if (contiguous && [...stored.indices].some((index) => index > last))
+    return s.fail('SOURCE_CHANGED');
   if (promised) {
     // The campaign transaction may already have changed the live root. Inspect
     // only sealed rows here, including those created since the last SEND.
@@ -322,7 +330,9 @@ export function inspectReplicaSource(a: ReplicaAssignment, source: ReplicaHistor
  * changed assignment ID would otherwise leave the requested area empty. */
 export function assertReplicaArea(db: Db, assignments: ReadonlyMap<string, ReplicaAssignment>) {
   for (const r of db
-    .prepare<[], Row>('SELECT DISTINCT assignment_id FROM replica_retained_version')
+    .prepare<[], Row>(
+      "SELECT assignment_id FROM replica_retained_version UNION SELECT owner_id FROM replica_content_part WHERE side='peer'",
+    )
     .iterate()) {
     const a = assignments.get(s.uuid(r['assignment_id']));
     if (!a || a.side !== 'peer' || !a.writes.length) return s.fail('UNAVAILABLE');
@@ -339,6 +349,22 @@ export function inspectRetainedReplica(
   const origin = assignmentOrigin(a);
   const versions: ReplicaVersion[] = [];
   const expected = a.writes.at(-1)?.obligation.body.target;
+  const divergent = (evidence: unknown): Inspection => ({
+    status: 'DIVERGENT',
+    evidenceHash: s.sha(s.canonical({ id, evidence })),
+  });
+  const tail: Fragment[] = [];
+  let stored: ReturnType<typeof storedReplicaParts>;
+  try {
+    stored = storedReplicaParts(db, 'peer', id);
+    for (const index of stored.indices) {
+      if (!expected || index > expected.point.versionIndex)
+        return divergent({ extraPartAt: index });
+    }
+  } catch (error) {
+    if (error instanceof NetworkApplicationStoreError) return divergent({ invalidParts: true });
+    throw error;
+  }
   const rows = db
     .prepare<[string], Row>(
       `SELECT CAST(v.version_index AS TEXT) AS version_index,
@@ -346,11 +372,6 @@ export function inspectRetainedReplica(
        FROM replica_retained_version v WHERE assignment_id=? ORDER BY v.version_index`,
     )
     .iterate(id);
-  const divergent = (evidence: unknown): Inspection => ({
-    status: 'DIVERGENT',
-    evidenceHash: s.sha(s.canonical({ id, evidence })),
-  });
-  const tail: Fragment[] = [];
   let writeIndex = 0;
   for (const row of rows) {
     try {
@@ -364,13 +385,35 @@ export function inspectRetainedReplica(
         writeIndex++;
       const write = a.writes[writeIndex];
       if (!write || row['storage_sequence'] !== String(write.sequence)) return divergent(row);
-      const item = s.parseCanonicalObject(json);
-      const record = s.parseCanonicalObject(s.text(item['recordJson']));
+      const header = s.parseCanonicalObject(json);
+      s.object(header, [
+        'recordJson',
+        'versionSignature',
+        'headSignature',
+        'contentJson',
+        'previousSourceHash',
+        'sourceHash',
+        'sourceSignature',
+      ]);
+      const contentJson = s.text(header['contentJson']);
+      const { parts, complete } = stored.forVersion(index, contentJson);
+      const item: ReplicaVersion = {
+        recordJson: s.text(header['recordJson']),
+        versionSignature: s.text(header['versionSignature']),
+        headSignature: s.text(header['headSignature']),
+        contentJson,
+        parts,
+        previousSourceHash:
+          header['previousSourceHash'] === null ? null : s.hash(header['previousSourceHash']),
+        sourceHash: s.hash(header['sourceHash']),
+        sourceSignature: s.text(header['sourceSignature']),
+      };
+      const record = s.parseCanonicalObject(s.text(item.recordJson));
       if (record['campaignId'] !== origin.campaignId || record['versionIndex'] !== index)
         return divergent(row);
       // Check row ownership beyond a gap, but never shift later bytes into it.
-      if (index === versions.length + 1) versions.push(item as ReplicaVersion);
-      else tail.push([index, item as ReplicaVersion]);
+      if (complete && index === versions.length + 1) versions.push(item);
+      else tail.push([index, item]);
     } catch {
       return divergent(row);
     }
@@ -380,7 +423,15 @@ export function inspectRetainedReplica(
     versions.length !== expected.point.versionIndex &&
     !intactFragments(origin, a, versions, tail)
   ) {
-    return divergent({ expected, observed: s.sha(s.canonical({ versions, tail })) });
+    return divergent({
+      expected,
+      observed: s.sha(
+        s.canonical({
+          versions: versions.map(replicaVersionHash),
+          tail: tail.map(([index, item]) => [index, replicaVersionHash(item)]),
+        }),
+      ),
+    });
   }
   for (const write of a.writes) {
     const target = write.obligation.body.target;

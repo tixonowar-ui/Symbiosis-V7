@@ -44,7 +44,7 @@ const cover = {
   ),
 } as const;
 
-function birth(db: Database.Database) {
+function birth(db: Database.Database, art: typeof cover = cover) {
   const ownerDeviceId = bootstrapDeviceIdentity(db);
   initializeNetworkInstallation(db);
   expect(initializeReplicaStorage(db, { kind: 'MEMORY' })).not.toBeNull();
@@ -61,7 +61,7 @@ function birth(db: Database.Database) {
   createCampaignDraft(db, { ...scope, expectedRevisions: s.zero() }, allow);
   const current = () => readCampaignDraft(db, scope.gmLocalContextId, scope.campaignDraftId);
   const steps = [
-    ['METADATA', { title: 'Witness', description: null, art: cover }, 'CMP-002'],
+    ['METADATA', { title: 'Witness', description: null, art }, 'CMP-002'],
     [
       'HOST',
       {
@@ -158,6 +158,101 @@ function confirmedPair(root?: string) {
 }
 
 describe('campaign-scoped replica evidence', () => {
+  it('stores the exact first occurrence of each row and commits only unseen rows on catch-up', () => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-parts-'));
+    directories.push(temp);
+    const p = confirmedPair(temp.path);
+    const first = p.source().versions[0]!;
+    expect(first.parts.length).toBeGreaterThan(0);
+    const old = new Set(first.parts.map((part) => s.sha(part)));
+    const receipt = p.time();
+    const delivery = p.answer();
+    if (delivery.kind !== 'STORE') throw new Error('Expected the next committed version');
+    expect(delivery.versions).toHaveLength(1);
+    const next = delivery.versions[0]!;
+    expect(next.parts.length).toBeGreaterThan(0);
+    expect(next.parts.some((part) => old.has(s.sha(part)))).toBe(false);
+    expect(next.parts.some((part) => part.includes(receipt.receiptId))).toBe(true);
+    expect(next.contentJson).not.toContain(receipt.receiptId);
+    const before = p.local.db.serialize();
+    for (const parts of [
+      next.parts.slice(1),
+      [...next.parts, first.parts[0]!],
+      [...next.parts].reverse(),
+      next.parts.map((v, i) => (i === 0 ? v + ' ' : v)),
+    ]) {
+      expect(() => p.receive({ ...delivery, versions: [{ ...next, parts }] })).toThrow();
+      expect(p.local.db.serialize().equals(before)).toBe(true);
+    }
+    p.receive(delivery);
+    p.reopen();
+    p.exchange('CONFIRMED');
+    const read = (db: Database.Database, side: string) =>
+      db
+        .prepare(
+          'SELECT first_version,part_hash,body_json FROM replica_content_part WHERE side=? ORDER BY first_version,part_hash',
+        )
+        .all(side);
+    const retained = read(p.local.db, 'peer');
+    expect(retained).toEqual(read(p.host.db, 'host'));
+    expect(retained).toHaveLength(first.parts.length + next.parts.length);
+    expect(p.source().versions).toEqual([first, next]);
+  });
+
+  it.each(['host', 'peer'] as const)(
+    'distinguishes missing data and changed bytes of a %s part across a gap',
+    (side) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-part-gap-'));
+      directories.push(temp);
+      const p = confirmedPair(temp.path);
+      p.time();
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const db = p[side === 'host' ? 'host' : 'local'].db;
+      expect(
+        db
+          .prepare(
+            'DELETE FROM replica_content_part WHERE part_hash=(SELECT part_hash FROM replica_content_part WHERE first_version=1 LIMIT 1)',
+          )
+          .run().changes,
+      ).toBe(1);
+      const missing = db.serialize();
+      if (side === 'host') p.exchange('UNVERIFIED');
+      else expect(p.poll).toThrow();
+      expect(db.serialize().equals(missing)).toBe(true);
+      expect(
+        db
+          .prepare(
+            "UPDATE replica_content_part SET body_json=body_json||' ' WHERE part_hash=(SELECT part_hash FROM replica_content_part WHERE first_version=2 LIMIT 1)",
+          )
+          .run().changes,
+      ).toBe(1);
+      const rows = db.prepare('SELECT * FROM replica_content_part').all();
+      const delivery = p.exchange('DIVERGENT');
+      expect(delivery).toMatchObject({ conflict: { body: { side } } });
+      expect(db.prepare('SELECT * FROM replica_content_part').all()).toEqual(rows);
+      p.reopen();
+      expect(p.time).toThrow();
+      expect(p.exchange('DIVERGENT')).toEqual(delivery);
+    },
+  );
+
+  it('rolls back both the retained version and the journal if a part cannot be stored', () => {
+    const p = confirmedPair();
+    p.time();
+    const next = p.answer();
+    const db = p.local.db;
+    db.exec(
+      "CREATE TRIGGER stop_part BEFORE INSERT ON replica_content_part WHEN new.side='peer' BEGIN SELECT RAISE(ABORT,'storage failure'); END",
+    );
+    const before = db.serialize();
+    expect(() => p.receive(next)).toThrow();
+    expect(db.serialize().equals(before)).toBe(true);
+    db.exec('DROP TRIGGER stop_part');
+    p.receive(next);
+    p.exchange('CONFIRMED');
+  });
+
   it.each(['exchange', 'write'] as const)(
     'fences damage beyond the last obligation on the next %s before another STORE',
     (first) => {
@@ -235,7 +330,13 @@ describe('campaign-scoped replica evidence', () => {
     const art = await loadNpcArtCatalog(process.cwd());
     const db = openPersistenceDatabase(':memory:');
     try {
-      const { campaignId, gmScope } = birth(db);
+      // One operation already includes two complete roots. Use a cover larger
+      // than this manifest so inlining either copy would break the assertion.
+      const large = Buffer.concat([
+        Buffer.from(cover.bytesBase64, 'base64'),
+        Buffer.alloc(96 * 1024, 23),
+      ]).toString('base64');
+      const { campaignId, gmScope } = birth(db, { ...cover, bytesBase64: large });
       const allow = () => undefined;
       const source = () => readGmRequestReviewSource(db, gmScope, allow);
       for (const actionKey of [
@@ -297,6 +398,25 @@ describe('campaign-scoped replica evidence', () => {
         })
         .deferred();
       const operation = content.entries.find((e) => e.family === 'npc_operation')!;
+      const manifest = db
+        .prepare<[number], string>(
+          'SELECT content_json FROM campaign_replica_source WHERE version_index=?',
+        )
+        .pluck()
+        .get(versionIndex)!;
+      expect(manifest.length).toBeLessThan(large.length);
+      expect(manifest).not.toContain(large);
+      const original = s.text(operation.fields['record_json']);
+      expect(original.split(large).length).toBe(3);
+      const stored = db
+        .prepare<[string, number], string>(
+          "SELECT body_json FROM replica_content_part WHERE side='host' AND owner_id=? AND first_version=? AND json_extract(body_json,'$.family')='npc_operation'",
+        )
+        .pluck()
+        .get(campaignId, versionIndex)!;
+      expect(manifest).toContain(s.sha(stored));
+      const row = s.parseCanonicalObject(stored);
+      expect(s.object(row['fields'])['record_json'] === original).toBe(true);
       const mirror = content.entries.find(
         (e) => e.family === 'gm_request_queue_event' && e.fields['kind'] === 'NPC_SOURCE',
       )!;

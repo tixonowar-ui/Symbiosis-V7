@@ -1,15 +1,20 @@
 import type Database from 'better-sqlite3';
+import { replicaVersionHeader, retainReplicaParts } from './campaign-replica-parts.js';
 import { inspectPromisedReplica } from './campaign-replica-history.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 import { checkPublicImportSeal, sealImport } from './gm-character-import.js';
 import {
+  proofHash,
   verifyReplicaOffer,
+  verifyReplicaReport,
+  verifyReplicaObservation,
   verifyReplicaDecision,
   verifyReplicaWithdrawal,
   verifyReplicaObligation,
   verifyReplicaConfirmation,
   verifyReplicaConflict,
   type ReplicaOffer,
+  type ReplicaReport,
   type ReplicaDecision,
   type ReplicaWithdrawal,
   type ReplicaObligation,
@@ -60,6 +65,7 @@ export type ReplicaChange =
       assignmentId: string;
       conflict: ReplicaConflict;
       acceptance?: ReplicaDecision;
+      report?: ReplicaReport;
     };
 
 const EVENT = 'REPLICA-STORAGE-EVENT/v1';
@@ -131,11 +137,14 @@ function reduce(journal: ReplicaJournal, event: ReplicaChange) {
   const a = journal.assignments.get(s.uuid(event.assignmentId)) ?? s.fail();
   const { parties, offer, decision, pending, confirmed, side } = a;
   const { campaignId } = offer.body.binding.pair;
-  // A lost withdrawal cannot suppress a conflict discovered by the accepting
-  // peer. Its only possible late transition freezes the campaign permanently.
-  const afterWithdrawal = event.kind === 'FREEZE' && side === 'host' && a.withdrawal && !decision;
+  // A restored peer may have stored a different branch of a closed offer.
+  // The only late transition is a permanent veto, never reactivation.
+  const lateConflict =
+    event.kind === 'FREEZE' &&
+    side === 'host' &&
+    (event.report !== undefined || (a.withdrawal && !decision));
   if (
-    (!replicaActive(a) && !afterWithdrawal) ||
+    (!replicaActive(a) && !lateConflict) ||
     a.conflict ||
     (journal.frozen.has(campaignId) && event.kind !== 'FREEZE')
   )
@@ -185,9 +194,24 @@ function reduce(journal: ReplicaJournal, event: ReplicaChange) {
       a.pending = null;
       return;
     case 'FREEZE':
-      // The receiver can discover conflicting retained data between ACCEPT
-      // and the very first SEND. Preserve its consent without inventing a SEND.
-      if (side === 'host' && !decision) {
+      if (event.report) {
+        // A decision on a different branch is evidence, not a local command.
+        // In particular it must never replace a DECLINE or consume another ID.
+        s.object(event, [...keys, 'conflict', 'report']);
+        const { report, conflict } = event;
+        if (side !== 'host') return s.fail();
+        verifyReplicaReport(report, parties.peer, report.body.challengeId, report.body.binding);
+        const stored = verifyReplicaObservation(report, offer, parties);
+        if (report.body.conflict) {
+          if (!s.same(report.body.conflict, conflict)) return s.fail();
+        } else if (
+          !stored ||
+          conflict.body.side !== 'host' ||
+          conflict.body.evidenceHash !== proofHash(report)
+        )
+          return s.fail();
+      } else if (side === 'host' && !decision) {
+        // Preserve the original pre-SEND receiver conflict format.
         s.object(event, [...keys, 'conflict', 'acceptance']);
         const acceptance = event.acceptance ?? s.fail();
         if (
@@ -200,8 +224,10 @@ function reduce(journal: ReplicaJournal, event: ReplicaChange) {
         verifyReplicaDecision(acceptance, offer, parties.peer);
         unique(journal, acceptance.body.commandId);
         a.decision = acceptance;
-      } else s.object(event, [...keys, 'conflict']);
-      if (a.decision?.body.kind !== 'ACCEPT') return s.fail();
+      } else {
+        s.object(event, [...keys, 'conflict']);
+        if (decision?.body.kind !== 'ACCEPT') return s.fail();
+      }
       verifyReplicaConflict(event.conflict, offer, parties);
       a.conflict = event.conflict;
       journal.frozen.add(campaignId);
@@ -276,9 +302,11 @@ function persistVersions(
   const read = db.prepare<[string, number], Row>(
     'SELECT * FROM replica_retained_version WHERE assignment_id=? AND version_index=?',
   );
+  let added = 0;
   for (const [offset, v] of versions.entries()) {
     const index = start + offset + 1;
-    const json = s.canonical(v);
+    const json = s.canonical(replicaVersionHeader(v));
+    added += retainReplicaParts(db, id, index, v);
     if (
       write.run(id, index, sequence, json).changes !== 1 ||
       !s.same(read.get(id, index), {
@@ -290,7 +318,7 @@ function persistVersions(
     )
       return s.fail('SOURCE_CHANGED');
   }
-  if (s.changes(db) !== before + versions.length) return s.fail('SOURCE_CHANGED');
+  if (s.changes(db) !== before + versions.length + added) return s.fail('SOURCE_CHANGED');
 }
 
 /** One local decision at a time. Neither signing a proposal nor replaying an
@@ -312,6 +340,12 @@ export function changeReplicaJournal<T>(
     const now = readReplicaJournal(db);
     const { registration, headHash: previousHash } = previous;
     reduce(now, event);
+    // Validate the entire transition before fencing. Any subsequent failure,
+    // including an interrupted signature or SQL write, must preserve the veto.
+    if (event.kind === 'FREEZE') {
+      const a = now.assignments.get(event.assignmentId) ?? s.fail();
+      fenceReplicaFailure(db, a.offer.body.binding.pair.campaignId);
+    }
     const sequence = now.length;
     const body = {
       schemaVersion: 1,
@@ -387,7 +421,7 @@ export function assertReplicaWritable(db: Db, campaignId: string): void {
   if (
     db
       .prepare(
-        'SELECT 1 FROM replica_storage_event UNION ALL SELECT 1 FROM replica_retained_version UNION ALL SELECT 1 FROM campaign_replica_source LIMIT 1',
+        'SELECT 1 FROM replica_storage_event UNION ALL SELECT 1 FROM replica_retained_version UNION ALL SELECT 1 FROM replica_content_part UNION ALL SELECT 1 FROM campaign_replica_source LIMIT 1',
       )
       .get()
   )
