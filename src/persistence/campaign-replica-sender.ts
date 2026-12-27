@@ -93,16 +93,23 @@ function address(db: Db, c: HostedReplicaScope, journal: ReplicaJournal) {
     (a) => a.side === 'host' && s.same(a.offer.body.binding.pair, pair),
   );
   const active = addressed.find(replicaActive);
+  // A lost veto can concern a withdrawn offer or even one predating our
+  // restored ledger. It takes precedence over a later assignment of this pair.
+  const vetoes = [...journal.observedConflicts.values()].filter(({ offer }) =>
+    s.same(offer.body.binding.pair, pair),
+  );
+  for (const { offer, conflict } of addressed) if (conflict) vetoes.push({ offer, conflict });
+  const requested = vetoes[0] ?? active;
   const binding = readHostedReplicaPeer(
     db,
     principal,
     technicalSessionId,
     c.validate,
-    (active ?? addressed.at(-1))?.offer.body.binding.pair,
+    (requested ?? addressed.at(-1))?.offer.body.binding.pair,
   );
   if (!s.same(binding.pair, pair)) return s.fail('FOREIGN_OWNER');
   s.guarded(db, c.current, binding, 'APPLY');
-  return { parties, binding, active, addressed };
+  return { parties, binding, active, addressed, requested, vetoes };
 }
 
 /** A fresh challenge per authenticated poll prevents an earlier absence report
@@ -115,7 +122,7 @@ export function readReplicaChallenge(
 ) {
   return s.read(db, c.scope.ownerDeviceId, () => {
     const journal = readReplicaJournal(db);
-    const { binding, parties, active, addressed } = address(db, c, journal);
+    const { binding, parties, requested, addressed } = address(db, c, journal);
     // Reveal a comparison index only to a pair with a known assignment or
     // a verified retained receipt. Never rely on the index as evidence.
     let compare = addressed.length > 0;
@@ -129,7 +136,7 @@ export function readReplicaChallenge(
     return {
       challengeId: s.uuid(challengeId),
       binding,
-      offerHash: active ? proofHash(active.offer) : null,
+      offerHash: requested ? proofHash(requested.offer) : null,
       comparisonIndex: tip ? s.integer(tip['version_index']) : null,
     };
   });
@@ -247,8 +254,6 @@ function detachedAnswer(
   report: ReplicaReport,
 ): Answer {
   const { offer, observed } = detachedReplicaEvidence(report, parties, journal.witness);
-  const known = journal.observedConflicts.get(proofHash(offer));
-  if (known) return { result: { kind: 'DIVERGENT', conflict: known } };
   if (!report.body.conflict) {
     if (!observed || journal.frozen.has(c.scope.campaignId))
       return { result: { kind: 'UNVERIFIED' } };
@@ -285,18 +290,42 @@ export function answerReplicaReport(
   report: ReplicaReport,
 ): ReplicaDelivery {
   return changeReplicaJournal<ReplicaDelivery>(db, (journal): Answer => {
-    const { binding, parties, active, addressed } = address(db, c, journal);
+    const { binding, parties, active, addressed, vetoes } = address(db, c, journal);
     verifyReplicaReport(report, parties.peer, challengeId, binding);
     const { offerHash, decision, receipt, conflict, witness } = report.body;
     const known = addressed.find((x) => proofHash(x.offer) === offerHash);
+    const unavailable: Answer = { result: { kind: 'UNVERIFIED' } };
+    if (vetoes.length) {
+      const matching = vetoes.filter(({ offer }) =>
+        s.same(witness.registration, offer.body.peerStorage.registration),
+      );
+      const exact = matching.find((v) => v.conflict.body.offerHash === offerHash);
+      const veto = exact ?? matching[0];
+      if (!veto || !offerHash) return unavailable;
+      // The receiver may prioritize a newer confirmed receipt. Verify that
+      // report on its own terms, but never transfer the veto to its offer.
+      const reported = known?.offer ?? exact?.offer;
+      if (reported) {
+        if (!s.same(witness.registration, reported.body.peerStorage.registration))
+          return unavailable;
+        verifyReplicaObservation(report, reported, parties);
+      } else if (report.body.original) detachedReplicaEvidence(report, parties, journal.witness);
+      else return unavailable;
+      // Only a host veto is valid on a restored branch without ACCEPT.
+      // Bind it to the original signed evidence without another journal event.
+      let proof = veto.conflict;
+      if (proof.body.side === 'peer' && (!exact || decision?.body.kind !== 'ACCEPT')) {
+        const origin = { offer: veto.offer, parties, side: 'host' as const };
+        proof = blockReplica(db, origin, proofHash(proof)).conflict;
+      }
+      return { result: { kind: 'DIVERGENT', conflict: proof } };
+    }
     if (!known && report.body.original) return detachedAnswer(db, c, journal, parties, report);
     const a = known ?? active;
     if (!a) return { result: { kind: offerHash === null ? 'NO_OFFER' : 'UNVERIFIED' } };
     const { offer, pending, confirmed } = a;
     const { assignmentId, peerStorage } = offer.body;
-    const unavailable: Answer = { result: { kind: 'UNVERIFIED' } };
     if (!s.same(witness.registration, peerStorage.registration)) return unavailable;
-    if (a.conflict) return { result: { kind: 'DIVERGENT', conflict: a.conflict } };
     const observed = known ? verifyReplicaObservation(report, offer, parties) : null;
     if (conflict) {
       if (!known) return unavailable;

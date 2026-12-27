@@ -577,7 +577,10 @@ const separateVersions = new Set([
 type PhaseSource = 'LOBBY_SOURCE' | 'LIFECYCLE_SOURCE';
 interface PhaseLink {
   scope?: GmRequestReviewScope;
-  source?: { kind: PhaseSource; cause: GmLobbySourceCause };
+  source?:
+    | { kind: PhaseSource; cause: GmLobbySourceCause }
+    | { kind: 'REQUEST_REFRESH'; id: string; receipt: string }
+    | { kind: 'SOURCE_ADVANCE'; cause: Fields };
 }
 
 function refreshIdentity(event: CheckedFact, scope: GmRequestReviewScope) {
@@ -805,9 +808,12 @@ export function partialReplicaEvidence(
     }
     const causeKind = admissionCauses.get(family);
     if (causeKind) {
-      bind(digest(admissionCause(causeKind, fields)), 'admission', command);
-      if (family !== 'campaign_admission_gm_decision' || fields['player_command_id'] === null)
+      const cause = admissionCause(causeKind, fields);
+      bind(digest(cause), 'admission', command);
+      if (family !== 'campaign_admission_gm_decision' || fields['player_command_id'] === null) {
         introduced('admission', command);
+        if (writer !== null) phaseLink({ source: { kind: 'SOURCE_ADVANCE', cause } });
+      }
     }
     if (family === 'campaign_draft_update' && fact['changed'] === true)
       bind(source, 'draftRevision', s.integer(fact['appliedDraftRevision']));
@@ -851,9 +857,20 @@ export function partialReplicaEvidence(
       const link = { ...phaseLinks.get(first), ...proof };
       phaseLinks.set(first, link);
       if (!link.scope || !link.source) return;
+      const { scope, source } = link;
+      if (source.kind === 'REQUEST_REFRESH') {
+        bindHeads(gmRequestReviewRefreshEventId(scope, source.id, source.receipt));
+        return;
+      }
       const prefix =
-        link.source.kind === 'LOBBY_SOURCE' ? 'gm-lobby-source:' : 'gm-lifecycle-source:';
-      const id = prefix + campaignCreationHash({ scope: link.scope, cause: link.source.cause });
+        source.kind === 'SOURCE_ADVANCE'
+          ? 'gm-admission-source:'
+          : source.kind === 'LOBBY_SOURCE'
+            ? 'gm-lobby-source:'
+            : 'gm-lifecycle-source:';
+      bindHeads(prefix + campaignCreationHash({ scope, cause: source.cause }));
+    }
+    function bindHeads(id: string) {
       bind(id, 'queueHead', first);
       bind('gm-admission-view-source:' + id, 'admissionHead', first);
     }
@@ -868,6 +885,7 @@ export function partialReplicaEvidence(
       bind(s.hash(hash), stream, s.text(id));
       bind(s.text(id), 'operation', stream, first);
       introduced(stream, id);
+      if (stream === 'LIFECYCLE_SOURCE') order('disconnectRetry', id, 0, first, true);
       if (stream !== 'NPC_SOURCE') {
         bind(stream, 'phase', first);
         const cause = { commandId: s.text(id), recordSha256: s.hash(hash) };
@@ -918,6 +936,9 @@ export function partialReplicaEvidence(
       if (current) {
         bind(s.text(id), 'refresh', first);
         introduced('refresh', id);
+        phaseLink({
+          source: { kind: 'REQUEST_REFRESH', id: s.text(id), receipt: s.text(receipt) },
+        });
       }
     }
     function requestAt(id: string, revision: number, writer: unknown) {
@@ -1047,6 +1068,7 @@ export function partialReplicaEvidence(
             },
           );
           refreshAt(id, receipt);
+          bindHeads(s.text(fields['event_id']));
           break;
         }
         if (kind === 'LOBBY_SOURCE' || kind === 'LIFECYCLE_SOURCE' || kind === 'NPC_SOURCE') {
@@ -1062,6 +1084,10 @@ export function partialReplicaEvidence(
           const cause = s.object(mutation['cause']);
           bind(digest(cause), 'admission', cause['commandId']);
           introduced('admission', cause['commandId']);
+          if (writer !== null) {
+            phaseLink({ source: { kind: 'SOURCE_ADVANCE', cause } });
+            bindHeads(s.text(fields['event_id']));
+          }
         } else if (kind === 'ENEMY_AUTHORING') {
           bind(s.text(fields['event_id']), 'queueHead', first);
           bind(digest(fact['view']), 'queueView', fields['event_id']);
@@ -1080,6 +1106,15 @@ export function partialReplicaEvidence(
       case 'gm_admission_view_event':
         link('event_index', 'previousSha256OrNull', 0);
         cursor(family, fields['event_id']);
+        if (kind === 'SOURCE_ADVANCE') {
+          const prefix = 'gm-admission-view-source:';
+          const id = s.text(fields['event_id']);
+          if (!id.startsWith(prefix)) return s.fail();
+          const sourceId = id.slice(prefix.length);
+          introduced('gm_request_queue_event', 'eventId', sourceId);
+          // Admission NAV can share this version with a later command.
+          if (!sourceId.startsWith('gm-admission-source:')) bindHeads(sourceId);
+        }
         if (fields['open_command_id'] !== null)
           bind(s.text(fields['open_receipt_id']), 'openReview', fields['open_command_id']);
         break;
@@ -1214,9 +1249,30 @@ export function partialReplicaEvidence(
       case 'campaign_lifecycle_head':
         phase('LIFECYCLE_SOURCE', 'campaign_lifecycle_event');
         break;
+      case 'campaign_disconnect_retry': {
+        const original = s.text(fields['disconnect_command_id']);
+        const device = s.text(fields['device_id']);
+        if (
+          first < 3 ||
+          command !== fact['commandId'] ||
+          original !== fact['disconnectCommandId'] ||
+          device !== fact['deviceId'] ||
+          command === original
+        )
+          return s.fail();
+        bind('DISCONNECT', 'lifecycleKind', original);
+        bind(device, 'disconnectDevice', original);
+        // Retry observes an already committed disconnect. It is captured
+        // only at the next checkpoint, never by the disconnect transaction.
+        order('disconnectRetry', original, 1, first);
+        break;
+      }
       case 'campaign_lifecycle_event':
         link('event_index', 'previousEventSha256OrNull', 1);
         phase('LIFECYCLE_SOURCE', family);
+        bind(s.text(kind), 'lifecycleKind', command);
+        if (kind === 'DISCONNECT')
+          bind(s.text(s.object(fact['request'])['deviceId']), 'disconnectDevice', command);
         if (
           s.integer(fields['event_index']) > s.integer(fields['state_revision']) ||
           fields['state_revision'] !== s.object(fact['receipt'])['campaignRevision']

@@ -1,9 +1,20 @@
-import { mkdtempDisposableSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { copyFileSync, mkdtempDisposableSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
-import { directories, paired, snapshot } from '../../tests/fixtures/replica-sites.js';
-import { answerReplicaReport } from './campaign-replica-sender.js';
+import {
+  connected,
+  directories,
+  installation,
+  paired,
+  snapshot,
+} from '../../tests/fixtures/replica-sites.js';
+import { openPersistenceDatabase } from './database.js';
+import { initializeReplicaStorage, replicaStorageGenesis } from './replica-storage-witness.js';
+import { sealImport } from './gm-character-import.js';
+import { makeReplicaProof, proofHash } from './campaign-replica-claims.js';
+import { answerReplicaReport, readReplicaChallenge } from './campaign-replica-sender.js';
 import { replicaVersionHeader } from './campaign-replica-parts.js';
 import {
   assertReplicaParticipation,
@@ -286,6 +297,177 @@ describe('replica recovery across independent backups', () => {
       expect(p.prior()).toHaveLength(0);
     },
   );
+
+  it.each(['withdrawn', 'replacement', 'confirmed replacement', 'missing assignment'] as const)(
+    'redelivers a lost host veto for a withdrawn offer after restoring the peer (%s)',
+    (phase) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-veto-replay-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const beforeOffer = snapshot(p.host);
+      const beforeDelivery = snapshot(p.local);
+      const { cmd, offer, decide } = p.propose();
+      p.exchange('OFFER');
+      const host = snapshot(p.host);
+      const peer = snapshot(p.local);
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const first = p.time();
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const retained = snapshot(p.local);
+      host();
+      peer();
+      p.reopen();
+      expect(p.time().receiptId).not.toBe(first.receiptId);
+      p.exchange('WITHDRAW');
+      const newer = phase.endsWith('replacement') ? p.propose() : null;
+      if (newer) {
+        p.exchange('OFFER');
+        if (phase === 'confirmed replacement') {
+          newer.decide('ACCEPT');
+          p.exchange('STORE');
+          p.exchange('CONFIRMED');
+        }
+      }
+      const original = assignment(p.local, cmd.assignmentId);
+      const other = newer ? assignment(p.local, newer.cmd.assignmentId) : null;
+      const previous = p.prior();
+      const withdrawn = snapshot(p.local);
+      if (phase === 'missing assignment') beforeOffer();
+      retained();
+      p.reopen();
+      if (phase === 'missing assignment') p.time();
+      const lost = p.answer();
+      if (lost.kind !== 'DIVERGENT') throw new Error('Expected host veto');
+      expect(lost.conflict.body).toMatchObject({ side: 'host', offerHash: proofHash(offer) });
+      if (phase === 'withdrawn') {
+        beforeDelivery();
+        p.reopen();
+        expectUnverified(p);
+      }
+      withdrawn();
+      p.reopen();
+      const frozen = p.host.db.serialize();
+      assertReplicaParticipation(p.local.db, p.campaignId);
+      expect(readReplicaChallenge(p.host.db, p.server, randomUUID()).offerHash).toBe(
+        proofHash(offer),
+      );
+      expect(p.poll().report.body.offerHash).toBe(
+        phase === 'confirmed replacement' ? proofHash(newer!.offer) : proofHash(offer),
+      );
+      expect(p.exchange('DIVERGENT')).toEqual(lost);
+      p.reopen();
+      expect(() => assertReplicaParticipation(p.local.db, p.campaignId)).toThrow('UNAVAILABLE');
+      expect(assignment(p.local, cmd.assignmentId)).toEqual({
+        ...original,
+        conflict: lost.conflict,
+      });
+      if (newer) expect(assignment(p.local, newer.cmd.assignmentId)).toEqual(other);
+      const blocked = p.local.db.serialize();
+      expect(p.exchange('DIVERGENT')).toEqual(lost);
+      expect(p.local.db.serialize().equals(blocked)).toBe(true);
+      expect(p.host.db.serialize().equals(frozen)).toBe(true);
+      expect(p.prior()).toEqual(previous);
+    },
+  );
+
+  it.each(['accepted', 'withdrawn'] as const)(
+    'replays the peer veto on a restored %s branch without changing the host journal',
+    (phase) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-peer-veto-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { cmd, offer, decide } = p.propose();
+      p.exchange('OFFER');
+      // Give the other branch its own independent failure marker.
+      const original = p.local.db;
+      const path = join(temp.path, 'other.sqlite');
+      writeFileSync(path, original.serialize());
+      copyFileSync(original.name + '.witness', path + '.witness');
+      if (phase === 'accepted') decide('ACCEPT');
+      else {
+        p.time();
+        p.exchange('WITHDRAW');
+      }
+      const prior = assignment(p.local, cmd.assignmentId);
+      const branch = openPersistenceDatabase(path);
+      try {
+        const witness = path + '.witness';
+        expect(
+          initializeReplicaStorage(branch, { kind: 'FILE', path: witness, fresh: false }),
+        ).not.toBeNull();
+        p.local.db = branch;
+        decide('ACCEPT');
+        const insert = branch.prepare("INSERT INTO replica_retained_version VALUES (?,1,1,'{}')");
+        insert.run(cmd.assignmentId);
+        const reply = p.answer();
+        expect(reply).toMatchObject({ kind: 'DIVERGENT', conflict: { body: { side: 'peer' } } });
+        expect(p.answer()).toEqual(reply);
+      } finally {
+        p.local.db = original;
+        branch.close();
+      }
+      p.reopen();
+      const frozen = p.host.db.serialize();
+      const signed = assignment(p.host, cmd.assignmentId).conflict!;
+      assertReplicaParticipation(p.local.db, p.campaignId);
+      const replay = p.exchange('DIVERGENT');
+      if (replay.kind !== 'DIVERGENT') throw new Error('Expected veto');
+      if (phase === 'accepted') expect(replay.conflict).toEqual(signed);
+      else
+        expect(replay.conflict.body).toMatchObject({
+          side: 'host',
+          offerHash: proofHash(offer),
+          evidenceHash: proofHash(signed),
+        });
+      p.reopen();
+      expect(() => assertReplicaParticipation(p.local.db, p.campaignId)).toThrow('UNAVAILABLE');
+      expect(assignment(p.local, cmd.assignmentId)).toEqual({
+        ...prior,
+        conflict: replay.conflict,
+      });
+      expect(p.exchange('DIVERGENT')).toEqual(replay);
+      expect(p.host.db.serialize().equals(frozen)).toBe(true);
+    },
+  );
+
+  it('keeps a veto scoped to the original pair and storage registration', () => {
+    const p = paired();
+    const local = installation();
+    const principal = { ...p.server.principal, peerIdentity: local.identity };
+    const { technicalSessionId } = connected({ ...p.sitesAndSession, local, principal });
+    const { decide } = p.propose();
+    p.exchange('OFFER');
+    decide('ACCEPT');
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    p.host.db.exec("UPDATE campaign_replica_source SET content_json='{}' WHERE version_index=1");
+    expect(p.answer().kind).toBe('DIVERGENT');
+    const frozen = p.host.db.serialize();
+    const other = { ...p.server, principal, technicalSessionId };
+    expect(readReplicaChallenge(p.host.db, other, randomUUID())).toMatchObject({
+      offerHash: null,
+      comparisonIndex: null,
+    });
+    const { challengeId, report } = p.poll();
+    const { db, ownerDeviceId: id } = p.local;
+    const registration = { ...report.body.witness.registration, registrationId: randomUUID() };
+    const headHash = replicaStorageGenesis(registration);
+    const witness = {
+      registration,
+      headHash,
+      registrationSignature: sealImport(db, id, 'REPLICA-STORAGE-REGISTRATION/v1', registration),
+      headSignature: sealImport(db, id, 'REPLICA-STORAGE-HEAD/v1', { registration, headHash }),
+    };
+    const replaced = makeReplicaProof(db, id, { ...report.body, witness });
+    expect(answerReplicaReport(p.host.db, p.server, challengeId, replaced)).toEqual({
+      kind: 'UNVERIFIED',
+    });
+    expect(p.host.db.serialize().equals(frozen)).toBe(true);
+    assertReplicaParticipation(p.local.db, p.campaignId);
+  });
 
   it('keeps an existing obligation unresolved when the other installation restored a withdrawal', () => {
     const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-withdrawn-obligation-'));

@@ -80,7 +80,7 @@ export type ReplicaJournal = {
   readonly assignments: Map<string, ReplicaAssignment>;
   readonly commands: Set<string>;
   readonly frozen: Set<string>;
-  readonly observedConflicts: Map<string, ReplicaConflict>;
+  readonly observedConflicts: Map<string, { offer: ReplicaOffer; conflict: ReplicaConflict }>;
   length: number;
 };
 
@@ -161,7 +161,7 @@ function reduce(journal: ReplicaJournal, event: ReplicaChange) {
       conflict.body.evidenceHash !== proofHash(report)
     )
       return s.fail();
-    journal.observedConflicts.set(hash, conflict);
+    journal.observedConflicts.set(hash, { offer, conflict });
     journal.frozen.add(offer.body.binding.pair.campaignId);
     return;
   }

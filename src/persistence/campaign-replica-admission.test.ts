@@ -1,8 +1,16 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtempDisposableSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { admissionReviewStateValue } from '@shared/campaign-admission-review.js';
 import { createAdmissionStoreFixture } from '../../tests/fixtures/admission-store.js';
-import { paired } from '../../tests/fixtures/replica-sites.js';
+import {
+  allow,
+  directories,
+  paired,
+  snapshot as snapshotHost,
+} from '../../tests/fixtures/replica-sites.js';
 import {
   commitAdmissionReviewEdit,
   commitAdmissionReviewOpen,
@@ -10,7 +18,11 @@ import {
 } from './campaign-admission-review.js';
 import { commitAdmissionGmDecision } from './campaign-admission-decision.js';
 import { inspectRetainedReplica } from './campaign-replica-history.js';
-import { readReplicaJournal } from './campaign-replica-journal.js';
+import {
+  assertReplicaParticipation,
+  assertReplicaWritable,
+  readReplicaJournal,
+} from './campaign-replica-journal.js';
 import { replicaProgress } from './campaign-replica-version.js';
 import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
 import { gmRequestReviewRefreshEventId, readLocalGmProfile } from './campaign-creation.js';
@@ -61,9 +73,8 @@ function setup() {
 
 // Exercise the real network, review and checkpoint writers. As in the
 // admission store fixture, candidate mechanics are outside this test.
-function reviewPair() {
-  const allow = () => undefined;
-  const pair = paired(undefined, false);
+function selectedRequest(root?: string) {
+  const pair = paired(root, false);
   const { decide } = pair.propose();
   pair.exchange('OFFER');
   decide('ACCEPT');
@@ -135,8 +146,14 @@ function reviewPair() {
     commandKind: 'workflow-command',
     role: 'gm',
   } as const;
-  const preliminary = commitGmDeviceRequestDecision(
-    db,
+  return { pair, selected, requestId, gm, timestamp, body };
+}
+
+function acceptForReview(site: ReturnType<typeof selectedRequest>) {
+  const { pair, selected, requestId, gm, timestamp } = site;
+  const { scope } = pair.server;
+  return commitGmDeviceRequestDecision(
+    pair.host.db,
     scope,
     {
       request: {
@@ -144,7 +161,7 @@ function reviewPair() {
         commandId: randomUUID(),
         workflowCommandId: 'UI-CMD-DEVICE-REQUEST-ACCEPT-TO-REVIEW',
         expectedRevisions: s.vectorOf(selected),
-        payload: { campaignId, requestId, requestRevision: 0 },
+        payload: { campaignId: scope.campaignId, requestId, requestRevision: 0 },
       },
       receiptId: randomUUID(),
       timestamp,
@@ -152,6 +169,15 @@ function reviewPair() {
     allow,
     allow,
   );
+}
+
+function reviewPair() {
+  const site = selectedRequest();
+  const { pair, requestId, gm, timestamp, body } = site;
+  const { db } = pair.host;
+  const { scope } = pair.server;
+  const { campaignId } = scope;
+  const preliminary = acceptForReview(site);
   const admissionBatchId = randomUUID();
   const initial = admissionReviewStateValue({
     schemaVersion: 1,
@@ -259,16 +285,99 @@ function reviewPair() {
   return pair;
 }
 
+function inspectLocal(pair: ReturnType<typeof paired>) {
+  const { db } = pair.local;
+  return db
+    .transaction(() => {
+      const [assignment] = readReplicaJournal(db).assignments.values();
+      return inspectRetainedReplica(db, assignment!, pair.client.acceptBaseline);
+    })
+    .deferred();
+}
+
+it.each(['gm_request_queue_event', 'hosted_device_request_decision'] as const)(
+  'checks a surviving %s against the REQUEST_REFRESH cursor after losing the header',
+  (family) => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-request-refresh-'));
+    directories.push(temp);
+    const site = selectedRequest(temp.path);
+    const { pair } = site;
+    const restore = snapshotHost(pair.host);
+    const other = acceptForReview(site).command.receipt;
+    const fork = pair.source();
+    const first = fork.target.point.versionIndex;
+    const head = 'gm_request_queue_view';
+    const forkParts = fork.versions.at(-1)!.parts;
+    const replacement = forkParts.find((part) => s.parseCanonicalObject(part)['family'] === head)!;
+    const { scope } = pair.server;
+    expect(s.parseCanonicalObject(replacement)).toMatchObject({
+      fields: {
+        head_event_id: gmRequestReviewRefreshEventId(scope, other.commandId, other.receiptId),
+      },
+    });
+    restore();
+    pair.reopen();
+    const current = acceptForReview(site).command.receipt;
+    expect(current.commandId).not.toBe(other.commandId);
+    expect(current.receiptId).not.toBe(other.receiptId);
+    pair.exchange('STORE');
+    pair.exchange('CONFIRMED');
+    const { db } = pair.local;
+    expect(
+      db.prepare('DELETE FROM replica_retained_version WHERE version_index=?').run(first).changes,
+    ).toBe(1);
+    // Both branches share SUBMIT and the pending navigation. The decision
+    // case loses the refresh itself as well as the other new parts.
+    db.prepare(
+      `DELETE FROM replica_content_part WHERE side='peer' AND first_version=? AND
+       (json_extract(body_json,'$.family') NOT IN (?,?) OR
+        (json_extract(body_json,'$.family')='gm_request_queue_event' AND
+         json_extract(body_json,'$.fields.kind')<>'REQUEST_REFRESH'))`,
+    ).run(first, head, family);
+    const rows = db.prepare<[number], { body_json: string }>(
+      "SELECT * FROM replica_content_part WHERE side='peer' AND first_version=? ORDER BY part_hash",
+    );
+    const intact = rows.all(first);
+    expect(intact).toHaveLength(2);
+    for (const parts of [intact, intact.toReversed()]) {
+      const check = partialReplicaEvidence(pair.campaignId);
+      for (const part of parts) check(s.parseCanonicalObject(part.body_json), first);
+    }
+    expect(inspectLocal(pair)).toEqual({ status: 'UNVERIFIED' });
+    assertReplicaWritable(pair.host.db, pair.campaignId);
+    assertReplicaParticipation(db, pair.campaignId);
+    expect(
+      db
+        .prepare(
+          `UPDATE replica_content_part SET part_hash=?,body_json=? WHERE side='peer'
+           AND first_version=? AND json_extract(body_json,'$.family')=?`,
+        )
+        .run(s.sha(replacement), replacement, first, head).changes,
+    ).toBe(1);
+    const damaged = rows.all(first);
+    expect(damaged).not.toEqual(intact);
+    for (const parts of [damaged, damaged.toReversed()]) {
+      const check = partialReplicaEvidence(pair.campaignId);
+      check(s.parseCanonicalObject(parts[0]!.body_json), first);
+      expect(() => check(s.parseCanonicalObject(parts[1]!.body_json), first)).toThrow(
+        'SOURCE_CHANGED',
+      );
+    }
+    expect(inspectLocal(pair).status).toBe('DIVERGENT');
+    const stopped = pair.exchange('DIVERGENT');
+    expect(stopped).toMatchObject({ conflict: { body: { side: 'peer' } } });
+    expect(rows.all(first)).toEqual(damaged);
+    pair.reopen();
+    expect(() => assertReplicaWritable(pair.host.db, pair.campaignId)).toThrow('UNAVAILABLE');
+    expect(() => assertReplicaParticipation(pair.local.db, pair.campaignId)).toThrow('UNAVAILABLE');
+    expect(pair.exchange('DIVERGENT')).toEqual(stopped);
+  },
+);
+
 it('retains the order of two review edits even after losing every post-birth header', () => {
   const pair = reviewPair();
   const { db } = pair.local;
-  const inspect = () =>
-    db
-      .transaction(() => {
-        const [assignment] = readReplicaJournal(db).assignments.values();
-        return inspectRetainedReplica(db, assignment!, pair.client.acceptBaseline);
-      })
-      .deferred();
+  const inspect = () => inspectLocal(pair);
   const rows = db.prepare<[], { first_version: number; body_json: string }>(
     `SELECT first_version,body_json FROM replica_content_part
      WHERE side='peer' AND first_version>1 ORDER BY first_version,part_hash`,

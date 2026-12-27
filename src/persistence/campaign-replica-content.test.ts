@@ -23,9 +23,10 @@ import {
   type GmRequestReviewScope,
   type RedactedCampaignDraftRequest,
 } from './campaign-creation.js';
+import { campaignEvidenceRowHash } from './campaign-checkpoint-evidence.js';
 import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
 import { commitCampaignFinish, readCampaignFinishPreview } from './campaign-finish.js';
-import { commitCampaignLifecycleCommand } from './campaign-lifecycle.js';
+import { commitCampaignLifecycleCommand, commitCampaignReconnect } from './campaign-lifecycle.js';
 import {
   assertReplicaContent,
   buildReplicaContent,
@@ -46,6 +47,7 @@ import { bootstrapDeviceIdentity } from './device-identity.js';
 import { createGmImportStore } from './gm-character-import.js';
 import {
   commitGmRequestReviewNavigation,
+  commitHostedNetworkCommand,
   readGmRequestReviewSource,
 } from './network-device-request.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
@@ -163,8 +165,8 @@ function birth(db: Database.Database, art: typeof cover = cover) {
   return { campaignId, creation, gmScope };
 }
 
-function confirmedPair(root?: string) {
-  const pair = paired(root);
+function confirmedPair(root?: string, openSettings = true) {
+  const pair = paired(root, openSettings);
   const { decide } = pair.propose();
   pair.exchange('OFFER');
   decide('ACCEPT');
@@ -218,6 +220,102 @@ function changeCapacity(p: ReturnType<typeof paired>, newCapacity = 4) {
     rules,
     allow,
   ).receipt;
+}
+
+function disconnectAndRetry(p: ReturnType<typeof paired>) {
+  const { db } = p.host;
+  const { scope, principal, technicalSessionId, rules, validate: allow } = p.server;
+  // OPEN alone does not put a device in the GM queue. As in the admission
+  // store tests the candidate has already passed host-side FINAL verification.
+  const requestId = randomUUID();
+  const commandId = randomUUID();
+  const witness = s.canonical({ id: randomUUID() });
+  const body = {
+    schemaVersion: 2 as const,
+    requestId,
+    technicalSessionId,
+    localControllerSeatId: randomUUID(),
+    connectionRevision: 0,
+    campaignProof: p.sitesAndSession.receipt.session.campaignProof,
+    candidates: [
+      {
+        descriptor: {
+          sourceUuid: randomUUID(),
+          sourceSnapshotId: randomUUID(),
+          finalSnapshotVersion: 1,
+          metadataRevision: 0,
+          sourceChecksum: s.sha('snapshot'),
+          exportChecksum: s.sha('export'),
+          exportBytesSha256: s.sha('file'),
+          baselineVersion: 'baseline',
+        },
+        exportDocument: { name: 'Verified fixture' },
+        canonicalWitnessText: witness,
+        witnessSha256: s.sha(witness),
+        byteLength: Buffer.byteLength(witness),
+      },
+    ],
+  };
+  commitHostedNetworkCommand(
+    db,
+    principal,
+    {
+      operation: 'SUBMIT',
+      commandId,
+      receiptId: randomUUID(),
+      requestId,
+      technicalSessionId,
+      expectedConnectionRevision: 0,
+      batch: { ...body, batchSha256: s.sha(s.canonical(body)) },
+      semanticBodyJson: s.canonical({ requestId, commandId, candidates: body.candidates }),
+    },
+    allow,
+    allow,
+  );
+  navigateGm(p, 'CMP-006::CTA::001');
+  navigateGm(p, 'CMP-007::CTA::003');
+  navigateGm(p, 'CMP-008::CTA::007');
+  const disconnectCommandId = randomUUID();
+  commitCampaignLifecycleCommand(
+    db,
+    scope,
+    {
+      workflowCommandId: 'UI-CMD-CLIENT-DISCONNECT',
+      commandId: disconnectCommandId,
+      campaignId: p.campaignId,
+      deviceId: p.local.ownerDeviceId,
+      selectedControllerSeatOrNull: null,
+      reason: 'Connection test',
+      expectedCampaignRevision: 0,
+    },
+    {
+      receiptId: randomUUID(),
+      checkpointId: randomUUID(),
+      committedAt: '2026-12-27T01:00:00.000Z',
+    },
+    null,
+    allow,
+    rules,
+    allow,
+  );
+  const { receipt, replayed } = commitCampaignReconnect(
+    db,
+    scope,
+    principal,
+    { commandId: randomUUID(), disconnectCommandId },
+    '2026-12-27T01:00:01.000Z',
+    allow,
+    rules,
+    allow,
+  );
+  expect(replayed).toBe(false);
+  // The retry is a separate transaction but does not publish a version.
+  expect(p.source().versions).toHaveLength(3);
+  navigateGm(p, 'NET-023::CTA::001');
+  navigateGm(p, 'GM-001::CTA::013');
+  navigateGm(p, 'CMP-007::CTA::001');
+  p.time();
+  return receipt;
 }
 
 function finishPart(p: ReturnType<typeof paired>) {
@@ -279,11 +377,11 @@ function inspectLocal(p: ReturnType<typeof paired>) {
     .deferred();
 }
 
-function expectPeerConflict(p: ReturnType<typeof paired>, count: 1 | 2 = 2) {
-  const rows = p.local.db.prepare<[], { first_version: number; body_json: string }>(
-    "SELECT * FROM replica_content_part WHERE side='peer' AND first_version>1 ORDER BY part_hash",
+function expectPeerConflict(p: ReturnType<typeof paired>, count: 1 | 2 = 2, afterVersion = 1) {
+  const rows = p.local.db.prepare<[number], { first_version: number; body_json: string }>(
+    "SELECT * FROM replica_content_part WHERE side='peer' AND first_version>? ORDER BY part_hash",
   );
-  const surviving = rows.all();
+  const surviving = rows.all(afterVersion);
   expect(surviving).toHaveLength(count);
   for (const parts of count === 2 ? [surviving, surviving.toReversed()] : [surviving]) {
     const verify = partialReplicaEvidence(p.campaignId);
@@ -297,7 +395,7 @@ function expectPeerConflict(p: ReturnType<typeof paired>, count: 1 | 2 = 2) {
   expect(inspectLocal(p).status).toBe('DIVERGENT');
   const stopped = p.exchange('DIVERGENT');
   expect(stopped).toMatchObject({ conflict: { body: { side: 'peer' } } });
-  expect(rows.all()).toEqual(surviving);
+  expect(rows.all(afterVersion)).toEqual(surviving);
   p.reopen();
   expect(p.time).toThrow();
   expect(p.exchange('DIVERGENT')).toEqual(stopped);
@@ -702,6 +800,93 @@ describe('campaign-scoped replica evidence', () => {
     ).toBe(1);
     expectPeerConflict(p);
   });
+
+  it.each(['same version', 'different device'] as const)(
+    'rejects a retry contradicting its DISCONNECT after header loss (%s)',
+    (conflict) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-disconnect-retry-'));
+      directories.push(temp);
+      const p = confirmedPair(temp.path, false);
+      const receipt = disconnectAndRetry(p);
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const { db } = p.local;
+      db.exec(`
+        DELETE FROM replica_retained_version WHERE version_index IN (3,4);
+        DELETE FROM replica_content_part WHERE side='peer' AND first_version>2
+          AND json_extract(body_json,'$.family') NOT IN ('campaign_lifecycle_event','campaign_disconnect_retry');
+      `);
+      const parts = db
+        .prepare<[], { first_version: number; body_json: string }>(
+          "SELECT * FROM replica_content_part WHERE side='peer' AND first_version>2 ORDER BY first_version",
+        )
+        .all()
+        .map(({ first_version, body_json }) => ({
+          first: first_version,
+          body: s.parseCanonicalObject(body_json),
+        }));
+      expect(parts).toMatchObject([
+        {
+          first: 3,
+          body: {
+            family: 'campaign_lifecycle_event',
+            fields: { kind: 'DISCONNECT', command_id: receipt.disconnectCommandId },
+            fact: { request: { deviceId: p.local.ownerDeviceId } },
+          },
+        },
+        {
+          first: 4,
+          body: {
+            family: 'campaign_disconnect_retry',
+            fields: {
+              device_id: p.local.ownerDeviceId,
+              disconnect_command_id: receipt.disconnectCommandId,
+              record_json: s.canonical(receipt),
+            },
+          },
+        },
+      ]);
+      for (const order of [parts, parts.toReversed()]) {
+        const verify = partialReplicaEvidence(p.campaignId);
+        for (const { body, first } of order) verify(body, first);
+      }
+      expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+      if (conflict === 'same version') {
+        expect(
+          db
+            .prepare(
+              "UPDATE replica_content_part SET first_version=3 WHERE side='peer' AND first_version=4",
+            )
+            .run().changes,
+        ).toBe(1);
+      } else {
+        // Keep the receipt internally consistent. Only the surviving
+        // DISCONNECT can prove that a different device was targeted.
+        const retry = parts[1]!.body;
+        const deviceId = randomUUID();
+        const record = s.canonical({ ...receipt, deviceId });
+        const fields = {
+          ...s.object(retry['fields']),
+          device_id: deviceId,
+          record_json: record,
+          record_sha256: s.sha(record),
+        };
+        const changed = s.canonical({
+          ...retry,
+          fields,
+          sourceHash: campaignEvidenceRowHash(fields),
+        });
+        expect(
+          db
+            .prepare(
+              "UPDATE replica_content_part SET part_hash=?,body_json=? WHERE side='peer' AND first_version=4",
+            )
+            .run(s.sha(changed), changed).changes,
+        ).toBe(1);
+      }
+      expectPeerConflict(p, 2, 2);
+    },
+  );
 
   it('compares OPEN and its technical session even without their first version header', () => {
     const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-open-session-'));
