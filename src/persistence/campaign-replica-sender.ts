@@ -233,6 +233,17 @@ export function answerReplicaReport(
     if (!observed) {
       assertNoReplicaFailure(db, c.scope.campaignId);
       if (a.withdrawal) return { result: { kind: 'WITHDRAW', withdrawal: a.withdrawal } };
+      if (report.body.withdrawal) {
+        // Both signatures and the original pair were checked above. A
+        // restored outstanding offer can only close. An existing obligation
+        // or a different terminal outcome must never be replaced.
+        if (!known || a.decision || pending || confirmed) return unavailable;
+        const { withdrawal } = report.body;
+        return {
+          result: { kind: 'WITHDRAW', withdrawal },
+          event: { kind: 'WITHDRAW', assignmentId, withdrawal },
+        };
+      }
       if (a.decision?.body.kind === 'DECLINE')
         return s.same(a.decision, decision) ? { result: { kind: 'DECLINED' } } : unavailable;
       if (!pending && !confirmed && s.at(db, 'campaign_finish', 'campaign_id', c.scope.campaignId))

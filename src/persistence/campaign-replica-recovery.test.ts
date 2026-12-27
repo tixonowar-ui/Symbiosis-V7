@@ -1,0 +1,492 @@
+import { mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { describe, expect, it } from 'vitest';
+import { directories, paired } from '../../tests/fixtures/replica-sites.js';
+import { answerReplicaReport } from './campaign-replica-sender.js';
+import { replicaVersionHeader } from './campaign-replica-parts.js';
+import { readReplicaJournal } from './campaign-replica-journal.js';
+import { networkApplicationStorage as s } from './network-local-application.js';
+
+type Pair = ReturnType<typeof paired>;
+
+// Each backup includes the independent witness of this installation.
+function snapshot(node: Pair['host']) {
+  const path = node.db.name;
+  const database = node.db.serialize();
+  const witness = readFileSync(path + '.witness');
+  return () => {
+    node.db.close();
+    writeFileSync(path, database);
+    writeFileSync(path + '.witness', witness);
+  };
+}
+
+function assignment({ db }: Pair['host'], id: string) {
+  const a = db.transaction(() => readReplicaJournal(db).assignments.get(id)).deferred();
+  if (!a) throw new Error('Missing assignment');
+  return a;
+}
+
+function expectHostConflict(p: Pair, id: string, { challengeId, report } = p.poll()) {
+  const previous = assignment(p.host, id);
+  const retained = p.prior();
+  const reply = answerReplicaReport(p.host.db, p.server, challengeId, report);
+  if (reply.kind !== 'DIVERGENT') throw new Error(`Expected DIVERGENT, got ${reply.kind}`);
+  expect(reply.conflict.body.side).toBe('host');
+  p.receive(reply);
+  expect(p.time).toThrow();
+  p.reopen();
+  expect(p.time).toThrow();
+  expect(assignment(p.host, id)).toEqual({ ...previous, conflict: reply.conflict });
+  expect(p.poll().report.body.conflict).toEqual(reply.conflict);
+  expect(p.exchange('DIVERGENT')).toEqual(reply);
+  expect(p.prior()).toEqual(retained);
+}
+
+function expectUnverified(p: Pair, { challengeId, report } = p.poll()) {
+  const host = p.host.db.serialize();
+  const peer = p.local.db.serialize();
+  const reply = answerReplicaReport(p.host.db, p.server, challengeId, report);
+  expect(reply.kind).toBe('UNVERIFIED');
+  p.receive(reply);
+  expect(p.host.db.serialize().equals(host)).toBe(true);
+  expect(p.local.db.serialize().equals(peer)).toBe(true);
+}
+
+describe('replica recovery across independent backups', () => {
+  it.each(['PENDING', 'ACCEPT'] as const)(
+    'restores a withdrawal instead of sending a previously %s offer again',
+    (phase) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-withdrawn-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { cmd, decide } = p.propose();
+      p.exchange('OFFER');
+      if (phase === 'ACCEPT') decide('ACCEPT');
+      const beforeWithdrawal = snapshot(p.host);
+      p.time();
+      const closed = p.exchange('WITHDRAW');
+      if (closed.kind !== 'WITHDRAW') throw new Error('Expected withdrawal');
+      beforeWithdrawal();
+      p.reopen();
+      const peer = p.local.db.serialize();
+      expect(p.poll().report.body).toMatchObject({
+        withdrawal: closed.withdrawal,
+        decision: null,
+        receipt: null,
+      });
+      expect(p.exchange('WITHDRAW')).toEqual(closed);
+      expect(p.local.db.serialize().equals(peer)).toBe(true);
+      p.reopen();
+      expect(assignment(p.host, cmd.assignmentId)).toMatchObject({
+        withdrawal: closed.withdrawal,
+        writes: [],
+        pending: null,
+        confirmed: null,
+      });
+      p.exchange('NO_OFFER');
+      expect(p.prior()).toHaveLength(0);
+      const current = p.propose();
+      p.exchange('OFFER');
+      const prior = p.local.db.serialize();
+      p.receive(closed);
+      expect(p.local.db.serialize().equals(prior)).toBe(true);
+      expect(p.answer().kind).toBe('OFFER');
+      current.decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      expect(assignment(p.host, cmd.assignmentId).writes).toHaveLength(0);
+      expect(assignment(p.host, current.cmd.assignmentId).confirmed).not.toBeNull();
+    },
+  );
+
+  it('keeps an existing obligation unresolved when the other installation restored a withdrawal', () => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-withdrawn-obligation-'));
+    directories.push(temp);
+    const p = paired(temp.path);
+    const { cmd, decide } = p.propose();
+    p.exchange('OFFER');
+    decide('ACCEPT');
+    const original = snapshot(p.host);
+    const originalPeer = snapshot(p.local);
+    p.time();
+    p.exchange('WITHDRAW');
+    const withdrawal = snapshot(p.local);
+    original();
+    originalPeer();
+    p.reopen();
+    expect(p.answer().kind).toBe('STORE');
+    const assignmentBefore = assignment(p.host, cmd.assignmentId);
+    withdrawal();
+    p.reopen();
+    expectUnverified(p);
+    expect(assignment(p.host, cmd.assignmentId)).toEqual(assignmentBefore);
+    expect(p.prior()).toHaveLength(0);
+  });
+
+  it.each(['peer', 'host'] as const)(
+    'compares immutable receipts across a missing version on the %s',
+    (side) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-sparse-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const restore = snapshot(p.host);
+      p.time();
+      const other = p.source().versions[1]!;
+      restore();
+      p.reopen();
+      p.time();
+      p.time();
+      p.time();
+      expect(p.source().versions[1]!.sourceHash).not.toBe(other.sourceHash);
+      const { decide, cmd } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      // Only v4 was promised. A valid v2 from another branch has the right
+      // predecessor, but its accepted TIME receipt is missing from v4.
+      if (side === 'peer') {
+        const db = p.local.db;
+        db.exec('DELETE FROM replica_retained_version WHERE version_index=3');
+        expect(p.poll).toThrow();
+        db.exec("DELETE FROM replica_content_part WHERE side='peer' AND first_version=2");
+        for (const json of other.parts)
+          db.prepare("INSERT INTO replica_content_part VALUES ('peer',?,?,2,?)").run(
+            cmd.assignmentId,
+            s.sha(json),
+            json,
+          );
+        db.prepare('UPDATE replica_retained_version SET version_json=? WHERE version_index=2').run(
+          s.canonical(replicaVersionHeader(other)),
+        );
+      } else {
+        const db = p.host.db;
+        db.exec('DELETE FROM campaign_replica_source WHERE version_index IN (2,3)');
+        db.exec('DELETE FROM campaign_checkpoint_version WHERE version_index=3');
+        expectUnverified(p);
+        db.prepare(
+          'UPDATE campaign_checkpoint_version SET record_json=?,version_hash=?,signature=? WHERE version_index=2',
+        ).run(other.recordJson, s.sha(other.recordJson), other.versionSignature);
+      }
+      const prior = p.prior();
+      expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side } } });
+      p.reopen();
+      expect(p.time).toThrow();
+      p.exchange('DIVERGENT');
+      expect(p.prior()).toEqual(prior);
+    },
+  );
+
+  it.each([
+    ['host', 'foreign'],
+    ['peer', 'foreign'],
+    ['peer', 'invalid'],
+    ['host', 'unknown'],
+  ] as const)(
+    'rejects a surviving %s part with a missing manifest and %s contents',
+    (side, damage) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-part-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      p.time();
+      p.time();
+      const { decide, cmd } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const storage = side === 'host' ? p.host.db : p.local.db;
+      if (side === 'host') {
+        storage.exec('DELETE FROM campaign_replica_source WHERE version_index=2');
+        expectUnverified(p);
+      } else {
+        storage.exec('DELETE FROM replica_retained_version WHERE version_index=2');
+        expect(p.poll).toThrow();
+      }
+      const other = paired();
+      const row = other
+        .source()
+        .versions[0]!.parts.find(
+          (json) => s.parseCanonicalObject(json)['family'] === 'campaign_creation_command',
+        )!;
+      const json =
+        damage === 'foreign'
+          ? row
+          : damage === 'invalid'
+            ? '{}'
+            : s.canonical({ ...s.parseCanonicalObject(row), family: 'unknown' });
+      const owner = side === 'host' ? p.campaignId : cmd.assignmentId;
+      storage
+        .prepare('INSERT INTO replica_content_part VALUES (?,?,?,2,?)')
+        .run(side, owner, s.sha(json), json);
+      const prior = p.prior();
+      expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side } } });
+      p.reopen();
+      expect(p.time).toThrow();
+      p.exchange('DIVERGENT');
+      expect(p.prior()).toEqual(prior);
+    },
+  );
+
+  it.each([
+    'pending',
+    'confirmed',
+    'shorter',
+    'longer',
+    'old compatible',
+    'ahead compatible',
+  ] as const)(
+    'compares the independently retained branch to the host before syncing (%s)',
+    (branch) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-branches-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { decide } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      // The restored pair shares the decision and the first acknowledged point.
+      const origin = [snapshot(p.host), snapshot(p.local)];
+      if (branch !== 'old compatible') {
+        p.time();
+        if (branch === 'longer') p.time();
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
+      }
+      const restorePeer = snapshot(p.local);
+      for (const restore of origin) restore();
+      p.reopen();
+      if (branch !== 'ahead compatible') {
+        p.time();
+        if (branch === 'shorter') p.time();
+        p.exchange('STORE');
+        if (branch !== 'pending') p.exchange('CONFIRMED');
+      }
+      restorePeer();
+      p.reopen();
+      const rows = p.prior();
+      if (branch === 'old compatible' || branch === 'ahead compatible') {
+        const host = p.host.db.serialize();
+        const peer = p.local.db.serialize();
+        p.exchange('UNVERIFIED');
+        expect(p.host.db.serialize().equals(host)).toBe(true);
+        expect(p.local.db.serialize().equals(peer)).toBe(true);
+        if (branch === 'old compatible') expect(p.time).not.toThrow();
+      } else {
+        const result = p.exchange('DIVERGENT');
+        expect(result).toMatchObject({ conflict: { body: { side: 'host' } } });
+        p.reopen();
+        expect(p.time).toThrow();
+        expect(p.poll().report.body.conflict).toEqual(
+          result.kind === 'DIVERGENT' ? result.conflict : null,
+        );
+        expect(p.exchange('DIVERGENT')).toEqual(result);
+      }
+      expect(p.prior()).toEqual(rows);
+    },
+  );
+
+  it.each(['OPEN', 'DECLINE', 'WITHDRAW', 'different ACCEPT'] as const)(
+    'detects divergent retained history after restoring the host to %s for the same offer',
+    (phase) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-offer-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { cmd, decide } = p.propose();
+      p.exchange('OFFER');
+      const restoreHost = snapshot(p.host);
+      const restorePeer = snapshot(p.local);
+      const accepted = decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const first = p.time();
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const restoreRetained = snapshot(p.local);
+
+      restoreHost();
+      restorePeer();
+      p.reopen();
+      if (phase === 'DECLINE') {
+        decide('DECLINE');
+        p.exchange('DECLINED');
+      } else if (phase === 'different ACCEPT') {
+        expect(decide('ACCEPT').body.commandId).not.toBe(accepted.body.commandId);
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
+      }
+      const second = p.time();
+      if (phase === 'WITHDRAW') p.exchange('WITHDRAW');
+      expect(second.receiptId).not.toBe(first.receiptId);
+      restoreRetained();
+      p.reopen();
+      expect(p.source().target.point.versionIndex).toBe(2);
+      expect(p.prior()).toHaveLength(2);
+      const request = p.poll();
+      expect(request.report.body.decision).toEqual(accepted);
+      expect(request.report.body.receipt?.body.target.point.versionIndex).toBe(2);
+      expectHostConflict(p, cmd.assignmentId, request);
+    },
+  );
+
+  it.each([1, 2])(
+    'does not recreate a lost SEND or freeze on a compatible receipt for version %i',
+    (version) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-lost-send-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { decide } = p.propose();
+      p.exchange('OFFER');
+      const restoreHost = snapshot(p.host);
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      if (version === 2) {
+        p.time();
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
+      }
+      restoreHost();
+      p.reopen();
+      const request = p.poll();
+      expect(request.report.body.receipt?.body.target.point.versionIndex).toBe(version);
+      expectUnverified(p, request);
+      p.reopen();
+      expectUnverified(p);
+      expect(p.time).not.toThrow();
+    },
+  );
+
+  it.each(['matching', 'different'] as const)(
+    'checks a %s signed boundary at 2 when the host advances to 3 and the peer holds 4',
+    (boundary) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-boundary-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { cmd, decide } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      if (boundary === 'matching') p.time();
+      const restoreHost = snapshot(p.host);
+      if (boundary === 'different') p.time();
+      const peerSecond = p.source().target.point.sourceHash;
+      p.time();
+      p.time();
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      restoreHost();
+      p.reopen();
+      if (boundary === 'different') p.time();
+      expect(p.source().target.point.sourceHash === peerSecond).toBe(boundary === 'matching');
+      const request = p.poll();
+      expect(request.report.body.retained?.boundary?.index).toBe(2);
+      expect(request.report.body.receipt?.body.target.point.versionIndex).toBe(4);
+      p.time();
+      expect(p.source().target.point.versionIndex).toBe(3);
+      if (boundary === 'matching') {
+        // Only a new poll can reveal that the third records differ.
+        expectUnverified(p, request);
+        expectHostConflict(p, cmd.assignmentId);
+      } else expectHostConflict(p, cmd.assignmentId, request);
+    },
+  );
+
+  it('freezes the accepting peer before a delayed withdrawal can hide a retained row', () => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-late-withdrawal-'));
+    directories.push(temp);
+    const p = paired(temp.path);
+    const { cmd, decide } = p.propose();
+    p.exchange('OFFER');
+    const decision = decide('ACCEPT');
+    p.time();
+    const late = p.answer();
+    expect(late.kind).toBe('WITHDRAW');
+    p.local.db
+      .prepare("INSERT INTO replica_retained_version VALUES (?,1,1,'{}')")
+      .run(cmd.assignmentId);
+    const original = p.prior();
+    p.receive(late);
+    // Polling can itself detect damage. Check the committed event first.
+    const { conflict, withdrawal } = assignment(p.local, cmd.assignmentId);
+    expect(conflict?.body.side).toBe('peer');
+    expect(withdrawal).toBeNull();
+    p.reopen();
+    expect(p.poll().report.body).toMatchObject({ decision, conflict, receipt: null });
+    const result = p.exchange('DIVERGENT');
+    expect(result).toEqual({ kind: 'DIVERGENT', conflict });
+    p.reopen();
+    expect(p.time).toThrow();
+    expect(p.exchange('DIVERGENT')).toEqual(result);
+    expect(p.prior()).toEqual(original);
+  });
+
+  it.each(['before send', 'lost withdrawal', 'reused command', 'reused assignment'] as const)(
+    'freezes both journals on a retained row after ACCEPT before SEND (%s)',
+    (phase) => {
+      const lost = phase === 'lost withdrawal';
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-pre-send-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      let command: string | undefined;
+      if (phase === 'reused command' || phase === 'reused assignment') {
+        const first = p.propose().cmd;
+        p.time();
+        p.exchange('WITHDRAW');
+        command = phase === 'reused command' ? first.commandId : first.assignmentId;
+      }
+      const { cmd, decide } = p.propose();
+      p.exchange('OFFER');
+      const accepted = decide('ACCEPT', command);
+      if (lost) {
+        p.time();
+        expect(p.answer().kind).toBe('WITHDRAW');
+        p.reopen();
+      }
+      p.local.db
+        .prepare("INSERT INTO replica_retained_version VALUES (?,1,1,'{}')")
+        .run(cmd.assignmentId);
+      const original = p.prior();
+      const peer = p.poll().report.body;
+      expect(peer.decision).toEqual(accepted);
+      expect(peer.conflict?.body.side).toBe('peer');
+      expect(peer.receipt).toBeNull();
+      p.reopen();
+      const previous = assignment(p.host, cmd.assignmentId);
+      const { challengeId, report } = p.poll();
+      const result = answerReplicaReport(p.host.db, p.server, challengeId, report);
+      expect(result).toEqual({ kind: 'DIVERGENT', conflict: peer.conflict });
+      p.receive(result);
+      p.reopen();
+      expect(p.time).toThrow();
+      expect(p.exchange('DIVERGENT')).toEqual(result);
+      expect(p.prior()).toEqual(original);
+      const history = p.host.db
+        .prepare<[], { record_json: string }>(
+          'SELECT record_json FROM replica_storage_event ORDER BY sequence',
+        )
+        .all()
+        .map((row) => s.object(s.parseCanonicalObject(row.record_json)['event']));
+      expect(history.map((e) => e['kind'])).toEqual([
+        ...(command ? ['OPEN', 'WITHDRAW'] : []),
+        'OPEN',
+        ...(lost ? ['WITHDRAW'] : []),
+        'FREEZE',
+      ]);
+      expect(assignment(p.host, cmd.assignmentId)).toEqual({
+        ...previous,
+        conflict: peer.conflict,
+      });
+      expect(history.at(-1)).toEqual({
+        kind: 'FREEZE',
+        assignmentId: cmd.assignmentId,
+        report,
+        conflict: peer.conflict,
+      });
+    },
+  );
+});

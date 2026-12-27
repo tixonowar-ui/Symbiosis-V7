@@ -89,6 +89,7 @@ interface Report {
   readonly decision: ReplicaDecision | null;
   readonly receipt: ReplicaConfirmation | null;
   readonly conflict: ReplicaConflict | null;
+  readonly withdrawal?: ReplicaWithdrawal;
   /** A receipt alone identifies an obligation by hash only. Preserve the
    * assignment proof and the signed boundary for comparing unequal tips. */
   readonly retained?: {
@@ -161,10 +162,20 @@ export function verifyReplicaReport(
     'receipt',
     'conflict',
     ...(value.body.receipt !== null ? ['retained'] : []),
+    ...(Object.hasOwn(value.body, 'withdrawal') ? ['withdrawal'] : []),
   ]);
   verifyReplicaStorageWitness(b.witness, peer);
   if (b.kind !== 'REPORT' || b.challengeId !== s.uuid(challengeId) || !s.same(b.binding, binding))
     return s.fail('FOREIGN_OWNER');
+  if (
+    Object.hasOwn(b, 'withdrawal') &&
+    (!b.withdrawal ||
+      !b.offerHash ||
+      b.decision !== null ||
+      b.receipt !== null ||
+      b.conflict !== null)
+  )
+    return s.fail();
   if (b.offerHash === null) {
     if (b.decision !== null || b.receipt !== null || b.conflict !== null) return s.fail();
   } else s.hash(b.offerHash);
@@ -324,6 +335,7 @@ export function verifyReplicaObservation(
     !s.same(witness.registration, offer.body.peerStorage.registration)
   )
     return s.fail('FOREIGN_OWNER');
+  if (report.body.withdrawal) verifyReplicaWithdrawal(report.body.withdrawal, offer, parties.host);
   if (decision !== null) verifyReplicaDecision(decision, offer, parties.peer);
   if (conflict !== null) {
     if (decision?.body.kind !== 'ACCEPT') return s.fail();

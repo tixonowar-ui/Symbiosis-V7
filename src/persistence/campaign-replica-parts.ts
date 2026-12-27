@@ -135,6 +135,9 @@ export function storedReplicaParts(db: Db, side: Side, id: string) {
   }
   return {
     indices: byVersion.keys(),
+    *bodies() {
+      for (const rows of byVersion.values()) yield* rows.values();
+    },
     forVersion(index: number, contentJson: string) {
       const { introduced, entries } = manifest(contentJson);
       const parts = byVersion.get(index) ?? new Map<string, string>();

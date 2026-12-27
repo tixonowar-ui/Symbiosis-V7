@@ -199,7 +199,10 @@ export function createReplicaReport(
         binding,
         witness: journal.witness,
         offerHash: a ? proofHash(a.offer) : null,
-        decision: a?.decision ?? null,
+        // A restored host can still ask about this exact closed offer.
+        // Return its original withdrawal, never the consent it superseded.
+        decision: a?.withdrawal ? null : (a?.decision ?? null),
+        ...(a?.withdrawal ? { withdrawal: a.withdrawal } : {}),
         receipt: a?.confirmed ?? null,
         conflict: a?.conflict ?? null,
         ...(retained ? { retained } : {}),
@@ -307,6 +310,9 @@ export function receiveReplicaDelivery(
       return { result: undefined, event: { kind: 'OPEN', parties, offer } };
     }
     if (delivery.kind === 'WITHDRAW') {
+      const known = find(journal, binding, delivery.withdrawal.body.offerHash);
+      if (known?.withdrawal && s.same(known.withdrawal, delivery.withdrawal))
+        return { result: undefined };
       if (!a) return { result: undefined };
       verifyReplicaWithdrawal(delivery.withdrawal, a.offer, parties.host);
       // The area can change after the ACCEPT poll but before a delayed

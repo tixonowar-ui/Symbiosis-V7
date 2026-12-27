@@ -19,11 +19,14 @@ import {
   replicaPublicIdentity,
   replicaPublicKey,
   verifyReplicaRecord,
+  replicaProgress,
+  checkReplicaProgress,
   verifyReplicaRow,
   verifyReplicaVersions,
   type ReplicaOrigin,
   type ReplicaVersion,
 } from './campaign-replica-version.js';
+import { readReplicaPart } from './campaign-replica-content.js';
 import { storedReplicaParts, replicaVersionHash } from './campaign-replica-parts.js';
 import { targetFor, type ReplicaTarget } from './campaign-replica-claims.js';
 import { readReplicaStorageWitness } from './replica-storage-witness.js';
@@ -70,6 +73,7 @@ function intactFragments(
   assignment: ReplicaAssignment,
   prefix: readonly ReplicaVersion[],
   tail: readonly Fragment[],
+  parts: Iterable<string>,
   records: readonly RecordOnly[] = [],
 ) {
   const key = replicaPublicKey(origin.host);
@@ -78,6 +82,7 @@ function intactFragments(
       // Two individually authentic branches can still be incompatible. Match
       // both ends of every available link, even when the previous item is
       // known only from an obligation or the next row's predecessor field.
+      const progress: ReturnType<typeof replicaProgress>[] = [];
       const versions = new Map<number, string>();
       const sources = new Map<number, string>();
       function bind(chain: Map<number, string>, index: number, value: string) {
@@ -94,6 +99,7 @@ function intactFragments(
         const body = s.parseCanonicalObject(json);
         if (body['versionIndex'] !== index || body['campaignId'] !== origin.campaignId)
           return s.fail();
+        progress.push(replicaProgress(body));
         bind(versions, index, hash);
         if (index > 1) bind(versions, index - 1, s.hash(body['previousVersionHashOrNull']));
         else if (body['previousVersionHashOrNull'] !== null) return s.fail();
@@ -111,6 +117,8 @@ function intactFragments(
           json,
           verifyReplicaRecord(key, origin.campaignId, index, json, signature).versionHash,
         );
+      checkReplicaProgress(progress);
+      for (const json of parts) readReplicaPart(s.parseCanonicalObject(json), origin.campaignId);
       return true;
     });
   } catch (error) {
@@ -175,7 +183,7 @@ function readOriginalVersions(
     // only sealed rows here, including those created since the last SEND.
     if (
       (!contiguous || versions.length !== count) &&
-      !intactFragments(origin, promised, versions, tail, records)
+      !intactFragments(origin, promised, versions, tail, stored.bodies(), records)
     )
       return s.fail('SOURCE_CHANGED');
     return { versions, contiguous };
@@ -421,7 +429,7 @@ export function inspectRetainedReplica(
   if (!expected) return { status: 'CONFIRMED', versions };
   if (
     versions.length !== expected.point.versionIndex &&
-    !intactFragments(origin, a, versions, tail)
+    !intactFragments(origin, a, versions, tail, stored.bodies())
   ) {
     return divergent({
       expected,

@@ -170,6 +170,51 @@ function readFrontier(value: unknown): CampaignEvidence {
   });
 }
 
+// A gap prevents a complete replay, but it does not erase proof that a
+// previously accepted receipt must still be present at every later version.
+export function replicaProgress(record: Row) {
+  const frontier = readFrontier(record['acceptedReceiptFrontier']);
+  const root = s.object(record['checkpoint']);
+  if (record['acceptedReceiptFrontierHash'] !== s.sha(s.canonical(frontier))) return s.fail();
+  return {
+    versionIndex: s.integer(record['versionIndex']),
+    authority: s.object(record['authority']),
+    baseline: s.text(record['baselineVersion']),
+    archived: s.object(record['state'])['campaignStatus'] === 'IMMUTABLE_ARCHIVE',
+    state: s.integer(root['stateRevision']),
+    projection: s.integer(root['projectionRevision']),
+    visibility: s.integer(root['actorVisibilityRevision']),
+    lobby: s.integer(record['lobbyLength']),
+    checkpointHash: s.hash(record['checkpointHash']),
+    frontier,
+  };
+}
+
+export function checkReplicaProgress(records: readonly ReturnType<typeof replicaProgress>[]) {
+  let previous: ReturnType<typeof replicaProgress> | undefined;
+  for (const current of [...records].sort((a, b) => a.versionIndex - b.versionIndex)) {
+    if (previous) {
+      const distance = current.versionIndex - previous.versionIndex;
+      const state = current.state - previous.state;
+      const projection = current.projection - previous.projection;
+      const visibility = current.visibility - previous.visibility;
+      const lobby = current.lobby - previous.lobby;
+      if (
+        distance <= 0 ||
+        previous.archived ||
+        previous.baseline !== current.baseline ||
+        !s.same(previous.authority, current.authority) ||
+        [state, projection, visibility, lobby].some((delta) => delta < 0 || delta > distance) ||
+        visibility > projection ||
+        (state === 0 && previous.checkpointHash !== current.checkpointHash)
+      )
+        return s.fail();
+      assertEvidencePrefix(previous.frontier, current.frontier, false);
+    }
+    previous = current;
+  }
+}
+
 function readRoot(campaignId: string, value: unknown, baselineVersion: string, state: Row) {
   const row = s.object(value, [
     'campaignId',

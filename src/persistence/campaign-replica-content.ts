@@ -301,6 +301,22 @@ function readEntry(
   hash: string,
 ) {
   const r = s.object(value, ['family', 'sourceHash', 'fields', 'fact', 'factHash']);
+  const { factHash, ...body } = r;
+  if (
+    body['family'] !== family ||
+    body['sourceHash'] !== hash ||
+    digest({ campaignId, versionIndex, ...body }) !== factHash
+  )
+    return s.fail();
+  return readReplicaPart(body, campaignId);
+}
+
+// A lost manifest removes proof of membership. It does not conceal an
+// invalid row format or an explicit link to a different campaign.
+export function readReplicaPart(value: unknown, campaignId: string) {
+  const r = s.object(value, ['family', 'sourceHash', 'fields', 'fact']);
+  const family = s.text(r['family']);
+  const hash = s.hash(r['sourceHash']);
   const names = columns(family);
   if (family === 'gm_import_link_event') names.push('record_sha256');
   const fields = s.object(r['fields'], names);
@@ -311,14 +327,7 @@ function readEntry(
       else s.text(v);
     }
   }
-  if (
-    r['family'] !== family ||
-    r['sourceHash'] !== s.hash(hash) ||
-    (Object.hasOwn(fields, 'campaign_id') && fields['campaign_id'] !== campaignId) ||
-    digest({ campaignId, versionIndex, family, sourceHash: hash, fields, fact: r['fact'] }) !==
-      r['factHash']
-  )
-    return s.fail();
+  if (Object.hasOwn(fields, 'campaign_id') && fields['campaign_id'] !== campaignId) return s.fail();
   if (local.has(family)) {
     const fact = s.object(r['fact']);
     if (!s.same(replicaFact(family, fields, fact), fact)) return s.fail();
