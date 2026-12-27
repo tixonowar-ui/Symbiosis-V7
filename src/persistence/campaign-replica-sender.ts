@@ -14,10 +14,11 @@ import {
   type ReplicaJournal,
   type ReplicaChange,
 } from './campaign-replica-journal.js';
-import { replicaPublicIdentity } from './campaign-replica-version.js';
+import { replicaPublicIdentity, verifiedBoundaryHash } from './campaign-replica-version.js';
 import {
   makeReplicaProof,
   proofHash,
+  reportedReplicaTarget,
   verifyReplicaReport,
   verifyReplicaDecision,
   verifyReplicaConfirmation,
@@ -30,6 +31,7 @@ import {
 import {
   readVerifiedReplicaSource,
   inspectReplicaSource,
+  isReplicaPrefix,
   inspectPromisedReplica,
   type ReplicaSourceScope,
   type ReplicaHistory,
@@ -107,10 +109,16 @@ export function readReplicaChallenge(db: Db, c: HostedReplicaScope, challengeId:
   return s.read(db, c.scope.ownerDeviceId, () => {
     const journal = readReplicaJournal(db);
     const { binding, active } = address(db, c, journal);
+    // This index is just a request for a signed row. It cannot certify the
+    // local history, and is never exposed before assignment.
+    const tip = active?.writes.length
+      ? s.at(db, 'campaign_checkpoint_head', 'campaign_id', c.scope.campaignId)
+      : undefined;
     return {
       challengeId: s.uuid(challengeId),
       binding,
       offerHash: active ? proofHash(active.offer) : null,
+      comparisonIndex: tip ? s.integer(tip['version_index']) : null,
     };
   });
 }
@@ -189,11 +197,13 @@ export function answerReplicaReport(
   report: ReplicaReport,
 ): ReplicaDelivery {
   return changeReplicaJournal<ReplicaDelivery>(db, (journal): Answer => {
-    const { binding, parties, active: a, addressed } = address(db, c, journal);
+    const { binding, parties, active, addressed } = address(db, c, journal);
     verifyReplicaReport(report, parties.peer, challengeId, binding);
     const { offerHash, decision, receipt, conflict, witness } = report.body;
     const known = addressed.find((x) => proofHash(x.offer) === offerHash);
-    if (known?.withdrawal) return { result: { kind: 'WITHDRAW', withdrawal: known.withdrawal } };
+    if (known?.withdrawal && !conflict && !known.conflict)
+      return { result: { kind: 'WITHDRAW', withdrawal: known.withdrawal } };
+    const a = known?.withdrawal ? known : active;
     if (known?.decision?.body.kind === 'DECLINE' && s.same(known.decision, decision))
       return { result: { kind: 'DECLINED' } };
     if (!a) return { result: { kind: offerHash === null ? 'NO_OFFER' : 'UNVERIFIED' } };
@@ -253,6 +263,22 @@ export function answerReplicaReport(
       return { result: { kind: 'DIVERGENT', conflict: blocked.conflict }, event: blocked.event };
     }
     if (checked.status === 'UNVERIFIED') return unavailable;
+    if (receipt) {
+      if (known !== a || !decision || (!pending && !confirmed)) return unavailable;
+      const { target, boundary } = reportedReplicaTarget(report, offer, parties);
+      const peerAhead = target.point.versionIndex > source.versions.length;
+      if (peerAhead && (!boundary || boundary.index !== source.versions.length)) return unavailable;
+      const overlap = boundary ? verifiedBoundaryHash(source.origin, boundary) : null;
+      if (
+        peerAhead
+          ? overlap !== source.target.point.sourceHash
+          : !isReplicaPrefix(source.versions, target)
+      ) {
+        const evidence = s.sha(s.canonical({ report: proofHash(report), target: source.target }));
+        const blocked = blockReplica(db, a, evidence);
+        return { result: { kind: 'DIVERGENT', conflict: blocked.conflict }, event: blocked.event };
+      }
+    }
     if (!pending && !confirmed) {
       if (!s.same(binding, offer.body.binding) || !s.same(source.target, offer.body.target))
         return withdraw(db, a);
@@ -262,6 +288,7 @@ export function answerReplicaReport(
     if (!decision || known !== a) return unavailable;
     if (pending) {
       if (receipt && !s.same(receipt, confirmed)) {
+        if (receipt.body.obligationHash !== proofHash(pending)) return unavailable;
         verifyReplicaConfirmation(receipt, offer, pending, parties.peer);
         return {
           result: { kind: s.same(receipt.body.target, source.target) ? 'CONFIRMED' : 'RECHECK' },

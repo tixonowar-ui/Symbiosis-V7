@@ -461,8 +461,12 @@ export function paired(root?: string, openSettings = true) {
   };
   const source = () => readVerifiedReplicaSource(host.db, server);
   const poll = () => {
-    const { challengeId, offerHash, binding } = readReplicaChallenge(host.db, server, randomUUID());
-    const report = createReplicaReport(local.db, client, challengeId, offerHash);
+    const { challengeId, offerHash, binding, comparisonIndex } = readReplicaChallenge(
+      host.db,
+      server,
+      randomUUID(),
+    );
+    const report = createReplicaReport(local.db, client, challengeId, offerHash, comparisonIndex);
     expect(report.body.binding).toEqual(binding);
     return { challengeId, binding, report };
   };
@@ -495,7 +499,7 @@ export function paired(root?: string, openSettings = true) {
   function reopen() {
     for (const node of [host, local]) {
       const name = node.db.name;
-      node.db.close();
+      if (node.db.open) node.db.close();
       node.db = openPersistenceDatabase(name);
       databases.push(node.db);
       expect(

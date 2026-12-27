@@ -66,7 +66,7 @@ function sourceCommitment(
   versionIndex: number,
   versionHash: string,
   previousSourceHash: string | null,
-  contentJson: string,
+  contentHash: string,
 ) {
   return {
     schemaVersion: 1,
@@ -77,7 +77,7 @@ function sourceCommitment(
     versionIndex,
     versionHash,
     previousSourceHash,
-    contentHash: s.sha(contentJson),
+    contentHash,
   };
 }
 
@@ -121,7 +121,7 @@ export function saveReplicaSource(
   const before = s.changes(db);
   const content = buildReplicaContent(db, campaignId, versionIndex, frontier);
   const json = s.canonical(content);
-  const body = sourceCommitment(origin, versionIndex, versionHash, prior, json);
+  const body = sourceCommitment(origin, versionIndex, versionHash, prior, s.sha(json));
   const hash = s.sha(s.canonical(body));
   const signature = sealImport(db, ownerDeviceId, PURPOSE, body);
   checkPublicImportSeal(replicaPublicKey(host), PURPOSE, body, signature);
@@ -244,12 +244,42 @@ export function verifyReplicaRow(
     versionIndex,
     signed.versionHash,
     prior,
-    s.text(item.contentJson),
+    s.sha(s.text(item.contentJson)),
   );
   if (item.previousSourceHash !== prior || item.sourceHash !== s.sha(s.canonical(body)))
     return s.fail();
   checkPublicImportSeal(key, PURPOSE, body, s.text(item.sourceSignature));
   return signed.versionHash;
+}
+
+/** A receiver ahead of this host can attest the overlapping row without
+ * sending its contents or a growing list of every historical hash. */
+export function replicaBoundary(item: ReplicaVersion, index: number) {
+  return {
+    index,
+    versionHash: s.sha(item.recordJson),
+    previousSourceHash: item.previousSourceHash,
+    contentHash: s.sha(item.contentJson),
+    signature: item.sourceSignature,
+  };
+}
+
+export function verifiedBoundaryHash(
+  origin: ReplicaOrigin,
+  row: ReturnType<typeof replicaBoundary>,
+) {
+  s.object(row, ['index', 'versionHash', 'previousSourceHash', 'contentHash', 'signature']);
+  const index = s.integer(row.index);
+  if (!index || (index === 1) !== (row.previousSourceHash === null)) return s.fail();
+  const body = sourceCommitment(
+    origin,
+    index,
+    s.hash(row.versionHash),
+    row.previousSourceHash === null ? null : s.hash(row.previousSourceHash),
+    s.hash(row.contentHash),
+  );
+  checkPublicImportSeal(replicaPublicKey(origin.host), PURPOSE, body, s.text(row.signature));
+  return s.sha(s.canonical(body));
 }
 
 function verifyOne(

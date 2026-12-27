@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempDisposableSync } from 'node:fs';
+import { mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
@@ -36,6 +36,10 @@ describe('ADR 0107 authenticated OPEN for a replica', () => {
       { payload: other },
       { payload: '127.0.0.1:30111' },
       { origin: other },
+      ...['203.0.113.1', '[::ffff:203.0.113.1]', '[2001:db8::1]'].map((host) => ({
+        draft: `http://${host}:30111`,
+        origin: `http://${host.startsWith('[::ffff:') ? '203.0.113.1' : host}:30111`,
+      })),
       {
         draft: 'http://127.0.0.1:30111/?campaignId=' + randomUUID(),
         selectedCampaignIdOrNull: null,
@@ -442,42 +446,122 @@ describe('replica custody across separate installations', () => {
     expect(() => p.propose()).toThrow();
   });
 
-  it('freezes both journals on a retained row after ACCEPT before the very first SEND', () => {
-    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-pre-send-'));
-    directories.push(temp);
-    const p = paired(temp.path);
-    const { cmd, decide } = p.propose();
-    p.exchange('OFFER');
-    decide('ACCEPT');
-    p.local.db
-      .prepare("INSERT INTO replica_retained_version VALUES (?,1,1,'{}')")
-      .run(cmd.assignmentId);
-    const original = p.prior();
-    const peer = p.poll().report.body;
-    expect(peer.decision?.body.kind).toBe('ACCEPT');
-    expect(peer.conflict?.body.side).toBe('peer');
-    expect(peer.receipt).toBeNull();
-    p.reopen();
-    const result = p.exchange('DIVERGENT');
-    expect(result).toEqual({ kind: 'DIVERGENT', conflict: peer.conflict });
-    p.reopen();
-    expect(p.time).toThrow();
-    expect(p.exchange('DIVERGENT')).toEqual(result);
-    expect(p.prior()).toEqual(original);
-    const history = p.host.db
-      .prepare<[], { record_json: string }>(
-        'SELECT record_json FROM replica_storage_event ORDER BY sequence',
-      )
-      .all()
-      .map((row) => s.object(s.parseCanonicalObject(row.record_json)['event']));
-    expect(history.map((e) => e['kind'])).toEqual(['OPEN', 'FREEZE']);
-    expect(history[1]).toEqual({
-      kind: 'FREEZE',
-      assignmentId: cmd.assignmentId,
-      acceptance: peer.decision,
-      conflict: peer.conflict,
-    });
-  });
+  it.each([
+    'pending',
+    'confirmed',
+    'shorter',
+    'longer',
+    'old compatible',
+    'ahead compatible',
+  ] as const)(
+    'compares the independently retained branch to the host before syncing (%s)',
+    (branch) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-branches-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { decide } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      // These are two complete installations, including their own sidecars.
+      // The restored pair shares the decision and the first acknowledged point.
+      function snapshot(node: typeof p.host) {
+        const path = node.db.name;
+        const database = node.db.serialize();
+        const witness = readFileSync(path + '.witness');
+        return () => {
+          node.db.close();
+          writeFileSync(path, database);
+          writeFileSync(path + '.witness', witness);
+        };
+      }
+      const origin = [snapshot(p.host), snapshot(p.local)];
+      if (branch !== 'old compatible') {
+        p.time();
+        if (branch === 'longer') p.time();
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
+      }
+      const restorePeer = snapshot(p.local);
+      for (const restore of origin) restore();
+      p.reopen();
+      if (branch !== 'ahead compatible') {
+        p.time();
+        if (branch === 'shorter') p.time();
+        p.exchange('STORE');
+        if (branch !== 'pending') p.exchange('CONFIRMED');
+      }
+      restorePeer();
+      p.reopen();
+      const rows = p.prior();
+      if (branch === 'old compatible' || branch === 'ahead compatible') {
+        const host = p.host.db.serialize();
+        const peer = p.local.db.serialize();
+        p.exchange('UNVERIFIED');
+        expect(p.host.db.serialize().equals(host)).toBe(true);
+        expect(p.local.db.serialize().equals(peer)).toBe(true);
+        if (branch === 'old compatible') expect(p.time).not.toThrow();
+      } else {
+        const result = p.exchange('DIVERGENT');
+        expect(result).toMatchObject({ conflict: { body: { side: 'host' } } });
+        p.reopen();
+        expect(p.time).toThrow();
+        expect(p.poll().report.body.conflict).toEqual(
+          result.kind === 'DIVERGENT' ? result.conflict : null,
+        );
+        expect(p.exchange('DIVERGENT')).toEqual(result);
+      }
+      expect(p.prior()).toEqual(rows);
+    },
+  );
+
+  it.each([false, true])(
+    'freezes both journals on a retained row after ACCEPT before SEND, lost withdrawal=%s',
+    (lost) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-pre-send-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { cmd, decide } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      if (lost) {
+        p.time();
+        expect(p.answer().kind).toBe('WITHDRAW');
+        p.reopen();
+      }
+      p.local.db
+        .prepare("INSERT INTO replica_retained_version VALUES (?,1,1,'{}')")
+        .run(cmd.assignmentId);
+      const original = p.prior();
+      const peer = p.poll().report.body;
+      expect(peer.decision?.body.kind).toBe('ACCEPT');
+      expect(peer.conflict?.body.side).toBe('peer');
+      expect(peer.receipt).toBeNull();
+      p.reopen();
+      const result = p.exchange('DIVERGENT');
+      expect(result).toEqual({ kind: 'DIVERGENT', conflict: peer.conflict });
+      p.reopen();
+      expect(p.time).toThrow();
+      expect(p.exchange('DIVERGENT')).toEqual(result);
+      expect(p.prior()).toEqual(original);
+      const history = p.host.db
+        .prepare<[], { record_json: string }>(
+          'SELECT record_json FROM replica_storage_event ORDER BY sequence',
+        )
+        .all()
+        .map((row) => s.object(s.parseCanonicalObject(row.record_json)['event']));
+      expect(history.map((e) => e['kind'])).toEqual(
+        lost ? ['OPEN', 'WITHDRAW', 'FREEZE'] : ['OPEN', 'FREEZE'],
+      );
+      expect(history.at(-1)).toEqual({
+        kind: 'FREEZE',
+        assignmentId: cmd.assignmentId,
+        acceptance: peer.decision,
+        conflict: peer.conflict,
+      });
+    },
+  );
 
   it.each(['foreign campaign', 'changed bytes', 'different receipts'] as const)(
     'freezes both sides after %s and preserves evidence after a file reopen',

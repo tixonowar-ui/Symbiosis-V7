@@ -618,6 +618,9 @@ export function commitEnemyAuthoring(
         };
       }
       if (request.payload.campaignId !== scope.campaignId) return s.fail('FOREIGN_OWNER');
+      // Preparing a new command may already roll dice. A frozen campaign can
+      // replay the earlier receipt above, but must never sample another roll.
+      const saveVersion = prepareCampaignBoundary(db, scope.campaignId);
       const liveVersion = source.viewOrNull?.enemyAuthoring?.versionAttempt;
       if (liveVersion !== undefined) {
         // Fresh edits must refuse before preparation can acquire facts. Historical replay above
@@ -728,7 +731,6 @@ export function commitEnemyAuthoring(
       );
       const prepared = preparedValue ?? s.fail('INVALID_INPUT'),
         version = prepared.versionOrNull;
-      const saveVersion = prepareCampaignBoundary(db, scope.campaignId);
       const before = s.changes(db);
       const fresh = [
         prepared.mutation.receiptId,

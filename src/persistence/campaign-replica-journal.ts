@@ -131,8 +131,11 @@ function reduce(journal: ReplicaJournal, event: ReplicaChange) {
   const a = journal.assignments.get(s.uuid(event.assignmentId)) ?? s.fail();
   const { parties, offer, decision, pending, confirmed, side } = a;
   const { campaignId } = offer.body.binding.pair;
+  // A lost withdrawal cannot suppress a conflict discovered by the accepting
+  // peer. Its only possible late transition freezes the campaign permanently.
+  const afterWithdrawal = event.kind === 'FREEZE' && side === 'host' && a.withdrawal && !decision;
   if (
-    !replicaActive(a) ||
+    (!replicaActive(a) && !afterWithdrawal) ||
     a.conflict ||
     (journal.frozen.has(campaignId) && event.kind !== 'FREEZE')
   )

@@ -1,4 +1,5 @@
 import { createPrivateKey, createPublicKey } from 'node:crypto';
+import { campaignLanRange } from '@shared/campaign-lan-range.js';
 import { networkWorkflowPayloadValue } from '../shared/network-application-codec.js';
 import type Database from 'better-sqlite3';
 import {
@@ -150,7 +151,8 @@ function verifyOpenAddress(value: string, origin: string, campaignId: string): v
     const words = mapped.slice(1).map((hex) => Number.parseInt(hex, 16));
     url.hostname = words.flatMap((word) => [word >> 8, word & 255]).join('.');
   }
-  if (url.origin !== origin) return s.fail();
+  const literal = url.hostname.startsWith('[') ? url.hostname.slice(1, -1) : url.hostname;
+  if (url.origin !== origin || !campaignLanRange(literal)) return s.fail();
 }
 
 /** The transport supplies the live remote identity. Do not select a device's

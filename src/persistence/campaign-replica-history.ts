@@ -47,9 +47,23 @@ export interface ReplicaHistory {
 type Fragment = readonly [number, ReplicaVersion];
 type RecordOnly = readonly [number, string, string];
 
-// Only used when a full comparison is impossible. A hole is insufficient
-// evidence. A row failing its own commitment is positive evidence even if it
-// precedes the first complete delivery or follows the missing row.
+function guardedCompatibility(db: Db, accept: ReplicaCompatibility): ReplicaCompatibility {
+  return (baseline) => {
+    let accepted = false;
+    s.guarded(
+      db,
+      (value) => {
+        accepted = accept(value);
+      },
+      baseline,
+      'REPLAY',
+    );
+    return accepted;
+  };
+}
+
+// A hole is insufficient evidence. A row failing its own commitment is positive
+// evidence even after a gap or beyond the most recent delivery obligation.
 function intactFragments(
   origin: ReplicaOrigin,
   assignment: ReplicaAssignment,
@@ -109,21 +123,21 @@ function readOriginalVersions(
   origin: ReplicaOrigin,
   count: number,
   promised?: ReplicaAssignment,
-): ReplicaVersion[] {
+) {
   const versions: ReplicaVersion[] = [];
   const id = origin.campaignId;
   const tail: Fragment[] = [];
   const records: RecordOnly[] = [];
   const rows = db
-    .prepare<[string, number], Row>(
+    .prepare<[string], Row>(
       `SELECT v.version_index,v.version_hash,v.record_json,v.signature AS version_signature,
             r.registration_id,r.previous_source_hash,r.content_json,r.source_hash,
             r.signature AS source_signature,r.head_signature
      FROM campaign_checkpoint_version v
      LEFT JOIN campaign_replica_source r USING(campaign_id,version_index)
-     WHERE v.campaign_id=? AND v.version_index<=? ORDER BY v.version_index`,
+     WHERE v.campaign_id=? ORDER BY v.version_index`,
     )
-    .iterate(id, count);
+    .iterate(id);
   for (const row of rows) {
     const index = s.integer(row['version_index']);
     const recordJson = s.text(row['record_json']);
@@ -147,12 +161,18 @@ function readOriginalVersions(
     if (index === versions.length + 1) versions.push(item);
     else tail.push([index, item]);
   }
+  const contiguous = tail.length === 0 && records.length === 0;
   if (promised) {
-    if (versions.length !== count && !intactFragments(origin, promised, versions, tail, records))
+    // The campaign transaction may already have changed the live root. Inspect
+    // only sealed rows here, including those created since the last SEND.
+    if (
+      (!contiguous || versions.length !== count) &&
+      !intactFragments(origin, promised, versions, tail, records)
+    )
       return s.fail('SOURCE_CHANGED');
-    return versions;
+    return { versions, contiguous };
   }
-  if (versions.length !== count) return s.fail('SOURCE_CHANGED');
+  if (!contiguous || versions.length !== count) return s.fail('SOURCE_CHANGED');
   if (
     s.at(db, 'campaign_checkpoint_head', 'campaign_id', id)?.['signature'] !==
       versions.at(-1)?.headSignature ||
@@ -161,7 +181,7 @@ function readOriginalVersions(
       .get(id, count)
   )
     return s.fail('SOURCE_CHANGED');
-  return versions;
+  return { versions, contiguous };
 }
 
 /** Never derive the transferred frontier from live auxiliary navigation.
@@ -211,8 +231,8 @@ export function readVerifiedReplicaSource(db: Db, context: ReplicaSourceScope): 
     )
       return s.fail('UNAVAILABLE');
     const origin = { campaignId, registrationId, host };
-    const versions = readOriginalVersions(db, origin, link.versionIndex);
-    const point = verifyReplicaVersions(origin, versions, acceptBaseline);
+    const { versions } = readOriginalVersions(db, origin, link.versionIndex);
+    const point = verifyReplicaVersions(origin, versions, guardedCompatibility(db, acceptBaseline));
     if (
       point.masterAuthorityRevision !== authority.masterAuthorityRevision ||
       point.versionHash !== link.versionHash
@@ -261,8 +281,9 @@ export function inspectPromisedReplica(db: Db, a: ReplicaAssignment): Inspection
     evidenceHash: s.sha(s.canonical({ expected: target, observed })),
   });
   let versions: ReplicaVersion[];
+  let contiguous: boolean;
   try {
-    versions = readOriginalVersions(db, origin, count, a);
+    ({ versions, contiguous } = readOriginalVersions(db, origin, count, a));
   } catch (error) {
     if (error instanceof NetworkApplicationStoreError) return divergent(expected, null);
     throw error;
@@ -278,7 +299,7 @@ export function inspectPromisedReplica(db: Db, a: ReplicaAssignment): Inspection
     const prefix = versions.slice(0, target.point.versionIndex);
     return divergent(target, targetFor(target.point, prefix).versionsHash);
   }
-  if (versions.length !== count) return { status: 'UNVERIFIED' };
+  if (!contiguous || versions.length < count) return { status: 'UNVERIFIED' };
   return { status: 'CONFIRMED', versions };
 }
 
@@ -374,7 +395,7 @@ export function inspectRetainedReplica(
   }
   // An unsupported baseline is not a competing history. The caller must not
   // infer a conflict from an inability to read a complete old version.
-  const point = verifyReplicaVersions(origin, versions, acceptBaseline);
+  const point = verifyReplicaVersions(origin, versions, guardedCompatibility(db, acceptBaseline));
   if (!s.same(point, expected.point)) return divergent(point);
   return { status: 'CONFIRMED', versions };
 }

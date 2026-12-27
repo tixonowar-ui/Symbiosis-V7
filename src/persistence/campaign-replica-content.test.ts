@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtempDisposableSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
+import { directories, paired } from '../../tests/fixtures/replica-sites.js';
 import { initializeNetworkInstallation } from '../host/network-installation.js';
 import { createNpcHostSupport } from '../host/npc-application.js';
 import { loadNpcArtCatalog } from '../host/npc-art.js';
@@ -20,6 +24,8 @@ import {
 import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
 import { assertReplicaContent, buildReplicaContent } from './campaign-replica-content.js';
 import { replicaFact } from './campaign-replica-facts.js';
+import { readVerifiedReplicaSource } from './campaign-replica-history.js';
+import { createReplicaReport } from './campaign-replica-receiver.js';
 import { openPersistenceDatabase } from './database.js';
 import { bootstrapDeviceIdentity } from './device-identity.js';
 import {
@@ -141,7 +147,89 @@ function birth(db: Database.Database) {
   return { campaignId, creation, gmScope };
 }
 
+function confirmedPair(root?: string) {
+  const pair = paired(root);
+  const { decide } = pair.propose();
+  pair.exchange('OFFER');
+  decide('ACCEPT');
+  pair.exchange('STORE');
+  pair.exchange('CONFIRMED');
+  return pair;
+}
+
 describe('campaign-scoped replica evidence', () => {
+  it.each(['exchange', 'write'] as const)(
+    'fences damage beyond the last obligation on the next %s before another STORE',
+    (first) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-unsent-'));
+      directories.push(temp);
+      const p = confirmedPair(temp.path);
+      const retained = p.prior();
+      expect(retained).toHaveLength(1);
+      p.time();
+      const original = p.source().versions[1]!.contentJson;
+      const db = p.host.db;
+      const replace = db.prepare(
+        'UPDATE campaign_replica_source SET content_json=? WHERE version_index=2',
+      );
+      expect(replace.run('{}').changes).toBe(1);
+      const damaged = db.serialize();
+      if (first === 'exchange') {
+        expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'host' } } });
+      } else {
+        expect(p.time).toThrow();
+        expect(db.serialize().equals(damaged)).toBe(true);
+      }
+      replace.run(original);
+      p.reopen();
+      expect(p.time).toThrow();
+      expect(p.host.db.prepare('SELECT * FROM campaign_checkpoint_version').all()).toHaveLength(2);
+      expect(p.host.db.prepare('SELECT * FROM campaign_lobby_event').all()).toHaveLength(1);
+      expect(p.prior()).toEqual(retained);
+    },
+  );
+
+  it('distinguishes a missing unsent row from damaged bytes beyond the gap', () => {
+    const p = confirmedPair();
+    p.time();
+    p.time();
+    const db = p.host.db;
+    db.exec('DELETE FROM campaign_replica_source WHERE version_index=2');
+    const before = db.serialize();
+    p.exchange('UNVERIFIED');
+    expect(p.time).toThrow();
+    expect(db.serialize().equals(before)).toBe(true);
+    db.exec("UPDATE campaign_replica_source SET content_json='{}' WHERE version_index=3");
+    p.exchange('DIVERGENT');
+  });
+
+  it('rolls back writes by the compatibility check on source and final report reads', () => {
+    const p = confirmedPair();
+    const host = p.host.db;
+    const peer = p.local.db;
+    const beforeHost = host.serialize();
+    const beforePeer = peer.serialize();
+    const mutateSource = () => {
+      host.exec("UPDATE campaign_replica_source SET content_json='{}'");
+      return true;
+    };
+    expect(() =>
+      readVerifiedReplicaSource(host, { ...p.server, acceptBaseline: mutateSource }),
+    ).toThrow();
+    expect(host.serialize().equals(beforeHost)).toBe(true);
+    let reads = 0;
+    const acceptBaseline = (baseline: string) => {
+      if (++reads === 2) peer.exec("UPDATE replica_retained_version SET version_json='{}'");
+      return p.client.acceptBaseline(baseline);
+    };
+    expect(() =>
+      createReplicaReport(peer, { ...p.client, acceptBaseline }, randomUUID(), null),
+    ).toThrow();
+    expect(reads).toBe(2);
+    expect(peer.serialize().equals(beforePeer)).toBe(true);
+    p.exchange('CONFIRMED');
+  });
+
   it('links NPC_SOURCE to CREATE before the first NPC commit', async () => {
     const catalog = await loadNpcAuthoringSourceCatalog(process.cwd());
     const art = await loadNpcArtCatalog(process.cwd());

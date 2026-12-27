@@ -7,6 +7,7 @@ import {
 import type { ReplicaPeerBinding } from './campaign-replica-peer.js';
 import {
   replicaPublicKey,
+  type replicaBoundary,
   type ReplicaPoint,
   type ReplicaVersion,
 } from './campaign-replica-version.js';
@@ -86,6 +87,12 @@ interface Report {
   readonly decision: ReplicaDecision | null;
   readonly receipt: ReplicaConfirmation | null;
   readonly conflict: ReplicaConflict | null;
+  /** A receipt alone identifies an obligation by hash only. Preserve the
+   * assignment proof and the signed boundary for comparing unequal tips. */
+  readonly retained?: {
+    readonly obligation: ReplicaObligation;
+    readonly boundary: ReturnType<typeof replicaBoundary> | null;
+  };
 }
 
 type Claim = Proposal | Decision | Withdrawal | Obligation | Confirmation | Conflict | Report;
@@ -151,6 +158,7 @@ export function verifyReplicaReport(
     'decision',
     'receipt',
     'conflict',
+    ...(value.body.receipt && !value.body.conflict ? ['retained'] : []),
   ]);
   verifyReplicaStorageWitness(b.witness, peer);
   if (b.kind !== 'REPORT' || b.challengeId !== s.uuid(challengeId) || !s.same(b.binding, binding))
@@ -251,20 +259,35 @@ export function verifyReplicaObligation(
   previous: ReplicaConfirmation | null,
   host: NetworkPublicIdentity,
 ) {
+  const b = obligationForAssignment(value, offer, decision, host);
+  if (
+    b.previousReceiptHash !== (previous ? proofHash(previous) : null) ||
+    (previous && b.target.point.versionIndex <= previous.body.target.point.versionIndex)
+  )
+    return s.fail();
+}
+
+function obligationForAssignment(
+  value: ReplicaObligation,
+  offer: ReplicaOffer,
+  decision: ReplicaDecision,
+  host: NetworkPublicIdentity,
+) {
   const b = check(value, host, ['offerHash', 'acceptanceHash', 'previousReceiptHash', 'target']);
   checkTarget(b.target);
+  if (b.previousReceiptHash !== null) s.hash(b.previousReceiptHash);
   if (
     b.kind !== 'OBLIGATION' ||
     decision.body.kind !== 'ACCEPT' ||
     b.offerHash !== proofHash(offer) ||
     b.acceptanceHash !== proofHash(decision) ||
-    b.previousReceiptHash !== (previous ? proofHash(previous) : null) ||
     b.target.point.masterAuthorityRevision !== offer.body.target.point.masterAuthorityRevision ||
-    (previous
-      ? b.target.point.versionIndex <= previous.body.target.point.versionIndex
+    (b.previousReceiptHash !== null
+      ? b.target.point.versionIndex <= offer.body.target.point.versionIndex
       : !s.same(b.target, offer.body.target))
   )
     return s.fail();
+  return b;
 }
 
 export function verifyReplicaConfirmation(
@@ -283,6 +306,24 @@ export function verifyReplicaConfirmation(
     witness.headHash === offer.body.peerStorage.headHash
   )
     return s.fail();
+}
+
+/** Diagnosis only. Advancing a local chain still requires the exact pending
+ * obligation and its locally verified previous receipt. */
+export function reportedReplicaTarget(
+  report: ReplicaReport,
+  offer: ReplicaOffer,
+  parties: ReplicaParties,
+) {
+  const { decision, receipt, retained } = report.body;
+  if (!decision || !receipt || !retained) return s.fail();
+  s.object(retained, ['obligation', 'boundary']);
+  const { obligation, boundary } = retained;
+  verifyReplicaDecision(decision, offer, parties.peer);
+  const { target } = obligationForAssignment(obligation, offer, decision, parties.host);
+  verifyReplicaConfirmation(receipt, offer, obligation, parties.peer);
+  if (boundary !== null && s.integer(boundary.index) >= target.point.versionIndex) return s.fail();
+  return { target, boundary };
 }
 
 export function verifyReplicaConflict(

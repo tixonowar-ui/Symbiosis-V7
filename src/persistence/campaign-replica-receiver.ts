@@ -11,6 +11,7 @@ import {
 } from './campaign-replica-peer.js';
 import {
   hasReplicaVersionArray,
+  replicaBoundary,
   replicaPublicIdentity,
   verifyReplicaVersions,
   type ReplicaVersion,
@@ -143,25 +144,38 @@ export function createReplicaReport(
   context: LocalReplicaScope,
   challengeId: string,
   requestedOfferHash: string | null,
+  comparisonIndex: number | null = null,
 ): ReplicaReport {
   if (db.inTransaction) return s.fail('INVALID_INPUT');
   verifyStored(db, context);
   return db
     .transaction(() => {
+      const before = s.changes(db);
       const { binding } = local(db, context);
       const journal = readReplicaJournal(db);
       const a = find(journal, binding, requestedOfferHash);
+      let retained: ReplicaReport['body']['retained'];
       if (!a?.conflict) {
         assertNoReplicaFailure(db, context.campaignId);
         assertReplicaArea(db, journal.assignments);
-        if (
-          a &&
-          (a.pending ||
-            inspectRetainedReplica(db, a, context.acceptBaseline).status !== 'CONFIRMED')
-        )
-          return s.fail('UNAVAILABLE');
+        if (a) {
+          const checked = inspectRetainedReplica(db, a, context.acceptBaseline);
+          if (a.pending || checked.status !== 'CONFIRMED') return s.fail('UNAVAILABLE');
+          if (a.confirmed)
+            retained = {
+              obligation: a.writes.at(-1)?.obligation ?? s.fail(),
+              boundary:
+                comparisonIndex !== null && s.integer(comparisonIndex) < checked.versions.length
+                  ? replicaBoundary(
+                      checked.versions[comparisonIndex - 1] ?? s.fail(),
+                      comparisonIndex,
+                    )
+                  : null,
+            };
+        }
       }
       if (s.at(db, 'campaign', 'campaign_id', context.campaignId)) return s.fail('FOREIGN_OWNER');
+      if (s.changes(db) !== before || !db.inTransaction) return s.fail('SOURCE_CHANGED');
       return makeReplicaProof(db, context.scope.ownerDeviceId, {
         kind: 'REPORT' as const,
         challengeId: s.uuid(challengeId),
@@ -171,6 +185,7 @@ export function createReplicaReport(
         decision: a?.decision ?? null,
         receipt: a?.confirmed ?? null,
         conflict: a?.conflict ?? null,
+        ...(retained ? { retained } : {}),
       });
     })
     .deferred();

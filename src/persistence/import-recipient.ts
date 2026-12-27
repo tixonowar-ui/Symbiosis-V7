@@ -211,6 +211,7 @@ export function registerImportRecipient(
         guard();
         return previous;
       }
+      const saveVersion = prepareCampaignBoundary(db, principal.campaignId);
       guard();
       const device = principal.peerIdentity.ownerDeviceId;
       const reg = importRegistrationValue({
@@ -236,7 +237,6 @@ export function registerImportRecipient(
         registration: reg,
       });
       const signature = journalKey(db, principal.hostOwnerDeviceId).seal(json);
-      const saveVersion = prepareCampaignBoundary(db, principal.campaignId);
       const before = s.changes(db);
       db.prepare('INSERT INTO hosted_import_recipient VALUES(?,?,?,?,?,?,?,?,?)').run(
         binding.technicalSessionId,

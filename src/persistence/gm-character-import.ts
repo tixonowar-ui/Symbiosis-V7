@@ -1540,6 +1540,7 @@ export function createGmImportStore(
             !pending(link)
           )
             unavailable();
+          assertReplicaWritable(db, a.campaignId);
           const text = documentOf(a, link.commit),
             before = s.changes(db);
           const option = authorize(text);
