@@ -1,4 +1,4 @@
-import { CAMPAIGN_REPLICA_TABLES } from './migrations/0033-campaign-replica.js';
+import { CAMPAIGN_REPLICA_TABLES, migration0033 } from './migrations/0033-campaign-replica.js';
 import { CAMPAIGN_CHECKPOINT_HISTORY_TABLES } from './migrations/0032-campaign-checkpoint-history.js';
 import { IMPORT_OWNER_IDENTITIES } from './migrations/0028-import-owner-link.js';
 import { MASTER_IMPORT_IDENTITIES } from './migrations/0029-master-import-admission.js';
@@ -989,7 +989,7 @@ function schema(db: Database.Database): void {
     probeSchemaTables(db, ['campaign_finish']);
   if (row['version'] === 32 || row['version'] === 33)
     probeSchemaTables(db, CAMPAIGN_CHECKPOINT_HISTORY_TABLES);
-  if (row['version'] === 33) probeSchemaTables(db, CAMPAIGN_REPLICA_TABLES);
+  if (hasReplicaSchema(db) !== (row['version'] === 33)) return fail();
   if (db.prepare('SELECT 1 FROM schema_migration WHERE version=14').get() !== undefined)
     probeSchemaTables(db, CAMPAIGN_LIFECYCLE_TABLES);
   if (
@@ -3017,8 +3017,39 @@ function assertUnusedOutsideNpc(db: Database.Database, id: string): void {
   if (hasFinishedExportIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   assertUnusedInCampaignJournals(db, id);
 }
+const REPLICA_MIGRATION_HASH = createHash('sha256').update(migration0033.sql).digest('hex');
+
+// A partial restore must not turn a reserved identity into an available one.
+// Consult the live schema even on an already-open database.
+export function hasReplicaSchema(db: Database.Database): boolean {
+  const registration = db
+    .prepare(
+      'SELECT version,name,checksum_sha256 FROM schema_migration WHERE version>=33 ORDER BY version DESC LIMIT 1',
+    )
+    .get() as Row | undefined;
+  if (!registration) {
+    if (
+      db
+        .prepare(
+          `SELECT 1 FROM sqlite_schema WHERE name IN (${CAMPAIGN_REPLICA_TABLES.map(() => '?').join(',')}) LIMIT 1`,
+        )
+        .get(...CAMPAIGN_REPLICA_TABLES)
+    )
+      return fail();
+    return false;
+  }
+  if (
+    registration['version'] !== migration0033.version ||
+    registration['name'] !== migration0033.name ||
+    registration['checksum_sha256'] !== REPLICA_MIGRATION_HASH
+  )
+    return fail();
+  probeSchemaTables(db, CAMPAIGN_REPLICA_TABLES);
+  return true;
+}
+
 export function hasReplicaIdentity(db: Database.Database, id: string): boolean {
-  if (!hasStoredIdentity(db, 'schema_migration', 'version', '33')) return false;
+  if (!hasReplicaSchema(db)) return false;
   // The paths match the identity indexes in migration 33. A report of a
   // foreign branch is evidence only and does not reserve its command IDs.
   return (

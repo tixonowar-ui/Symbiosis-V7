@@ -21,7 +21,7 @@ import {
   type AssignmentCommand,
 } from './campaign-replica-sender.js';
 import { proofHash } from './campaign-replica-claims.js';
-import { readReplicaJournal } from './campaign-replica-journal.js';
+import { assertReplicaWritable, readReplicaJournal } from './campaign-replica-journal.js';
 import { replicaVersionHeader } from './campaign-replica-parts.js';
 import { createReplicaReport, receiveReplicaDelivery } from './campaign-replica-receiver.js';
 import { advanceRevisions, commitCampaignCheckpoint } from './store.js';
@@ -230,190 +230,211 @@ describe('ADR 0107 authenticated OPEN for a replica', () => {
     }
   });
 
-  it.each(['NONE', 'ACCEPT', 'STORE', 'CONFIRMED', 'PREFIX', 'FORK'] as const)(
-    'only honors existing obligations after verified Finish from %s',
-    (stage) => {
-      const restored = stage === 'PREFIX' || stage === 'FORK';
-      const temp = restored ? mkdtempDisposableSync(join(tmpdir(), 'replica-archive-')) : null;
-      if (temp) directories.push(temp);
-      const p = paired(temp?.path, false);
-      const {
-        host,
-        principal,
-        gmLocalContextId,
-        masterProfileId,
-        technicalSessionId,
-        readHosted,
-        readLocal,
-      } = p.sitesAndSession;
-      const before = readHosted();
-      assertReplicaPeerBinding(readLocal(), before);
-      const other = restored ? connected(p.sitesAndSession) : null;
-      const restore = restored ? snapshot(host) : null;
-      if (stage === 'FORK') {
-        p.enterSettings();
-        p.time();
+  it.each([
+    'NONE',
+    'ACCEPT',
+    'STORE',
+    'CONFIRMED',
+    'PREFIX',
+    'FORK',
+    'FORK AFTER DECLINE',
+  ] as const)('only honors existing obligations after verified Finish from %s', (stage) => {
+    const fork = stage === 'FORK' || stage === 'FORK AFTER DECLINE';
+    const restored = stage === 'PREFIX' || fork;
+    const temp = restored ? mkdtempDisposableSync(join(tmpdir(), 'replica-archive-')) : null;
+    if (temp) directories.push(temp);
+    const p = paired(temp?.path, false);
+    const {
+      host,
+      principal,
+      gmLocalContextId,
+      masterProfileId,
+      technicalSessionId,
+      readHosted,
+      readLocal,
+    } = p.sitesAndSession;
+    const before = readHosted();
+    assertReplicaPeerBinding(readLocal(), before);
+    const other = restored ? connected(p.sitesAndSession) : null;
+    if (stage === 'FORK AFTER DECLINE') {
+      const previous = p.propose();
+      p.exchange('OFFER');
+      previous.decide('DECLINE');
+      p.exchange('DECLINED');
+    }
+    const priorJournal = host.db.transaction(() => readReplicaJournal(host.db)).deferred();
+    const restore = restored ? snapshot(host) : null;
+    if (fork) {
+      p.enterSettings();
+      p.time();
+    }
+    if (stage !== 'NONE') {
+      const { decide } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      if (stage === 'STORE') expect(p.answer().kind).toBe('STORE');
+      if (stage === 'CONFIRMED' || restored) {
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
       }
-      if (stage !== 'NONE') {
-        const { decide } = p.propose();
-        p.exchange('OFFER');
-        decide('ACCEPT');
-        if (stage === 'STORE') expect(p.answer().kind).toBe('STORE');
-        if (stage === 'CONFIRMED' || restored) {
-          p.exchange('STORE');
-          p.exchange('CONFIRMED');
-        }
-      }
-      if (restore) {
-        restore();
-        p.reopen();
-      }
-      const { db, ownerDeviceId } = host;
-      const { campaignId } = principal;
-      const scope = { ownerDeviceId, campaignId, gmLocalContextId };
-      const completedAt = '2026-12-27T00:00:00.000Z';
-      const unexpected = (): never => {
-        throw new Error('Empty campaign has no proposals');
-      };
-      const rules = {
-        verifyInitial: unexpected,
-        reduce: unexpected,
-        buildProposal: unexpected,
-        lifecycle: { validateSettings: allow, validateVerifier: allow },
-      };
-      function navigate(
-        actionKey: 'CMP-006::CTA::001' | 'CMP-007::CTA::004',
-        navigationRequestId: string,
-      ) {
-        const cursor = readCampaignCreationCursor(db, gmLocalContextId);
-        return commitGmRequestReviewNavigation(
-          db,
-          scope,
-          {
-            messageType: 'navigation.form-action',
-            protocolVersion: 2,
-            navigationRequestId,
-            sourceFormId: cursor.formId,
-            actionKey,
-            expectedProjectionRevision: cursor.revisions.projectionRevision,
-          },
-          allow,
-          allow,
-        );
-      }
-      const parentEntryIdOrNull = randomUUID();
-      navigate('CMP-006::CTA::001', randomUUID());
-      const revisions = s.vectorOf(navigate('CMP-007::CTA::004', parentEntryIdOrNull).current);
-      const child = createGmImportStore(
-        db,
-        () => ({
-          ...scope,
-          revisions,
-          masterProfileId,
-          masterAuthorityRevision: 0,
-          parentEntryIdOrNull,
-        }),
-        () => completedAt,
-      );
-      const panel = child.openPanel(randomUUID())!;
-      const dialog = child.openFinish(randomUUID(), panel.revision)!;
-      const preview = readCampaignFinishPreview(db, scope, allow, rules);
-      const { receipt } = commitCampaignFinish(
+    }
+    if (restore) {
+      restore();
+      p.reopen();
+    }
+    const { db, ownerDeviceId } = host;
+    const { campaignId } = principal;
+    const scope = { ownerDeviceId, campaignId, gmLocalContextId };
+    const completedAt = '2026-12-27T00:00:00.000Z';
+    const unexpected = (): never => {
+      throw new Error('Empty campaign has no proposals');
+    };
+    const rules = {
+      verifyInitial: unexpected,
+      reduce: unexpected,
+      buildProposal: unexpected,
+      lifecycle: { validateSettings: allow, validateVerifier: allow },
+    };
+    function navigate(
+      actionKey: 'CMP-006::CTA::001' | 'CMP-007::CTA::004',
+      navigationRequestId: string,
+    ) {
+      const cursor = readCampaignCreationCursor(db, gmLocalContextId);
+      return commitGmRequestReviewNavigation(
         db,
         scope,
         {
-          campaignId,
-          commandId: randomUUID(),
-          expectedRevisions: {
-            ...revisions,
-            projectionRevision: revisions.projectionRevision + dialog.revision,
-          },
-          expectedCampaignRevision: preview.campaignRevision,
-          finalCheckpointHash: preview.finalCheckpointHash,
-        },
-        {
-          completedAt,
-          archiveId: randomUUID(),
-          checkpointId: randomUUID(),
-          receiptId: randomUUID(),
+          messageType: 'navigation.form-action',
+          protocolVersion: 2,
+          navigationRequestId,
+          sourceFormId: cursor.formId,
+          actionKey,
+          expectedProjectionRevision: cursor.revisions.projectionRevision,
         },
         allow,
-        rules,
         allow,
       );
-      returnFinishedCampaignToMenu(db, scope, receipt.archiveId, allow);
-      const archived = db.serialize();
-      expect(readHosted).toThrow();
-      expect(() =>
-        readHostedReplicaPeer(db, principal, technicalSessionId, allow, {
-          ...before.pair,
-          peerDeviceId: randomUUID(),
-        }),
-      ).toThrow();
-      expect(readHostedReplicaPeer(db, principal, technicalSessionId, allow, before.pair)).toEqual(
-        before,
+    }
+    const parentEntryIdOrNull = randomUUID();
+    navigate('CMP-006::CTA::001', randomUUID());
+    const revisions = s.vectorOf(navigate('CMP-007::CTA::004', parentEntryIdOrNull).current);
+    const child = createGmImportStore(
+      db,
+      () => ({
+        ...scope,
+        revisions,
+        masterProfileId,
+        masterAuthorityRevision: 0,
+        parentEntryIdOrNull,
+      }),
+      () => completedAt,
+    );
+    const panel = child.openPanel(randomUUID())!;
+    const dialog = child.openFinish(randomUUID(), panel.revision)!;
+    const preview = readCampaignFinishPreview(db, scope, allow, rules);
+    const { receipt } = commitCampaignFinish(
+      db,
+      scope,
+      {
+        campaignId,
+        commandId: randomUUID(),
+        expectedRevisions: {
+          ...revisions,
+          projectionRevision: revisions.projectionRevision + dialog.revision,
+        },
+        expectedCampaignRevision: preview.campaignRevision,
+        finalCheckpointHash: preview.finalCheckpointHash,
+      },
+      {
+        completedAt,
+        archiveId: randomUUID(),
+        checkpointId: randomUUID(),
+        receiptId: randomUUID(),
+      },
+      allow,
+      rules,
+      allow,
+    );
+    returnFinishedCampaignToMenu(db, scope, receipt.archiveId, allow);
+    const archived = db.serialize();
+    expect(readHosted).toThrow();
+    expect(() =>
+      readHostedReplicaPeer(db, principal, technicalSessionId, allow, {
+        ...before.pair,
+        peerDeviceId: randomUUID(),
+      }),
+    ).toThrow();
+    expect(readHostedReplicaPeer(db, principal, technicalSessionId, allow, before.pair)).toEqual(
+      before,
+    );
+    expect(db.serialize().equals(archived)).toBe(true);
+    if (other) {
+      const peer = p.local.db.serialize();
+      const alternate = { ...p.server, technicalSessionId: other.technicalSessionId };
+      const probe = readReplicaChallenge(db, alternate, randomUUID());
+      expect(probe).toMatchObject({ offerHash: null, comparisonIndex: null });
+      const report = createReplicaReport(
+        p.local.db,
+        { ...p.client, scope: other.scope },
+        probe.challengeId,
+        probe.offerHash,
+      );
+      expect(report.body.binding).toEqual(probe.binding);
+      expect(report.body.original?.body.binding).toEqual(before);
+      expect(() => readReplicaChallenge(db, alternate, randomUUID(), report)).toThrow(
+        'FOREIGN_OWNER',
+      );
+      expect(() => answerReplicaReport(db, alternate, probe.challengeId, report)).toThrow(
+        'FOREIGN_OWNER',
       );
       expect(db.serialize().equals(archived)).toBe(true);
-      if (other) {
-        const peer = p.local.db.serialize();
-        const alternate = { ...p.server, technicalSessionId: other.technicalSessionId };
-        const probe = readReplicaChallenge(db, alternate, randomUUID());
-        expect(probe).toMatchObject({ offerHash: null, comparisonIndex: null });
-        const report = createReplicaReport(
-          p.local.db,
-          { ...p.client, scope: other.scope },
-          probe.challengeId,
-          probe.offerHash,
-        );
-        expect(report.body.binding).toEqual(probe.binding);
-        expect(report.body.original?.body.binding).toEqual(before);
-        expect(() => readReplicaChallenge(db, alternate, randomUUID(), report)).toThrow(
-          'FOREIGN_OWNER',
-        );
+      expect(p.local.db.serialize().equals(peer)).toBe(true);
+      const retained = p.prior();
+      if (stage === 'PREFIX') {
+        p.exchange('UNVERIFIED');
+        expect(db.serialize().equals(archived)).toBe(true);
+        expect(p.local.db.serialize().equals(peer)).toBe(true);
+      } else {
+        p.exchange('DIVERGENT');
+        expect(() => assertNoReplicaFailure(db, campaignId)).toThrow();
+        expect(() => assertNoReplicaFailure(p.local.db, campaignId)).toThrow();
+        p.exchange('DIVERGENT');
+        expect(readReplicaVeto(db, alternate)).toBeNull();
+        expect(readReplicaChallenge(db, alternate, randomUUID())).toMatchObject({
+          offerHash: null,
+          comparisonIndex: null,
+        });
         expect(() => answerReplicaReport(db, alternate, probe.challengeId, report)).toThrow(
           'FOREIGN_OWNER',
         );
-        expect(db.serialize().equals(archived)).toBe(true);
-        expect(p.local.db.serialize().equals(peer)).toBe(true);
-        const retained = p.prior();
-        if (stage === 'PREFIX') {
-          p.exchange('UNVERIFIED');
-          expect(db.serialize().equals(archived)).toBe(true);
-          expect(p.local.db.serialize().equals(peer)).toBe(true);
-        } else {
-          p.exchange('DIVERGENT');
-          expect(() => assertNoReplicaFailure(db, campaignId)).toThrow();
-          expect(() => assertNoReplicaFailure(p.local.db, campaignId)).toThrow();
-          p.exchange('DIVERGENT');
-        }
-        const journal = db.transaction(() => readReplicaJournal(db)).deferred();
-        expect(journal.assignments.size).toBe(0);
-        expect(journal.commands.size).toBe(0);
-        expect(journal.observedConflicts.size).toBe(stage === 'FORK' ? 1 : 0);
-        expect(p.prior()).toEqual(retained);
-      } else if (stage === 'NONE') {
-        p.exchange('UNVERIFIED');
-        expect(db.serialize().equals(archived)).toBe(true);
-      } else if (stage === 'ACCEPT') {
-        expect(p.answer().kind).toBe('WITHDRAW');
-        p.exchange('WITHDRAW');
-        expect(p.prior()).toHaveLength(0);
-      } else {
-        if (stage === 'STORE') {
-          p.exchange('STORE');
-          p.exchange('RECHECK');
-        }
-        p.exchange('STORE');
-        p.exchange('CONFIRMED');
-        expect(p.prior()).toHaveLength(p.source().target.point.versionIndex);
       }
-      expect(() => p.propose()).toThrow();
-      db.prepare('UPDATE campaign_finish SET final_checkpoint_hash=?').run('0'.repeat(64));
-      expect(() =>
-        readHostedReplicaPeer(db, principal, technicalSessionId, allow, before.pair),
-      ).toThrow();
-    },
-  );
+      const journal = db.transaction(() => readReplicaJournal(db)).deferred();
+      expect(journal.assignments).toEqual(priorJournal.assignments);
+      expect(journal.commands).toEqual(priorJournal.commands);
+      expect(journal.observedConflicts.size).toBe(fork ? 1 : 0);
+      expect(p.prior()).toEqual(retained);
+    } else if (stage === 'NONE') {
+      p.exchange('UNVERIFIED');
+      expect(db.serialize().equals(archived)).toBe(true);
+    } else if (stage === 'ACCEPT') {
+      expect(p.answer().kind).toBe('WITHDRAW');
+      p.exchange('WITHDRAW');
+      expect(p.prior()).toHaveLength(0);
+    } else {
+      if (stage === 'STORE') {
+        p.exchange('STORE');
+        p.exchange('RECHECK');
+      }
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      expect(p.prior()).toHaveLength(p.source().target.point.versionIndex);
+    }
+    expect(() => p.propose()).toThrow();
+    db.prepare('UPDATE campaign_finish SET final_checkpoint_hash=?').run('0'.repeat(64));
+    expect(() =>
+      readHostedReplicaPeer(db, principal, technicalSessionId, allow, before.pair),
+    ).toThrow();
+  });
 });
 
 describe('replica custody across separate installations', () => {
@@ -803,6 +824,31 @@ describe('replica custody across separate installations', () => {
     expect(p.poll).toThrow();
     p.time();
     expect(p.prior()).toHaveLength(0);
+  });
+
+  it('communicates a host veto even when its comparison index cannot be represented', () => {
+    const p = paired();
+    const { decide } = p.propose();
+    p.exchange('OFFER');
+    decide('ACCEPT');
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    const { db } = p.host;
+    db.exec(`INSERT INTO campaign_checkpoint_version
+      SELECT v.campaign_id,9007199254740993,v.record_json,v.version_hash,v.signature
+      FROM campaign_checkpoint_version v JOIN campaign_checkpoint_head h USING(campaign_id,version_index);
+      UPDATE campaign_checkpoint_head SET version_index=9007199254740993;`);
+    expect(db.pragma('foreign_key_check')).toEqual([]);
+    expect(readReplicaChallenge(db, p.server, randomUUID()).comparisonIndex).toBeNull();
+    expect(() => assertReplicaWritable(db, p.campaignId)).toThrow('UNAVAILABLE');
+    p.exchange('DIVERGENT');
+    expect(readReplicaVeto(db, p.server)).not.toBeNull();
+    expect(() => assertNoReplicaFailure(p.local.db, p.campaignId)).toThrow('UNAVAILABLE');
+    expect(
+      db
+        .prepare('SELECT CAST(version_index AS TEXT) AS original FROM campaign_checkpoint_head')
+        .get(),
+    ).toEqual({ original: '9007199254740993' });
   });
 
   it('keeps the original integer evidence when a retained row moves outside the safe range', () => {

@@ -101,28 +101,27 @@ function address(
   const active = addressed.find(replicaActive);
   // A lost veto can concern a withdrawn offer or even one predating our
   // restored ledger. It takes precedence over a later assignment of this pair.
-  const vetoes = [...journal.observedConflicts.values()].filter(({ offer }) =>
+  const observed = [...journal.observedConflicts.values()].filter(({ offer }) =>
     s.same(offer.body.binding.pair, pair),
   );
-  for (const { offer, conflict } of addressed) if (conflict) vetoes.push({ offer, conflict });
-  const requested = vetoes[0] ?? active;
-  const retained = (requested ?? addressed.at(-1))?.offer.body.binding.pair;
-  // An archive restored before the first offer can still verify the OPEN.
-  // Until both signatures match it, the challenge discloses no ledger data.
-  const probe =
-    purpose === 'COMPARE' &&
-    !retained &&
-    !!s.at(db, 'campaign_finish', 'campaign_id', scope.campaignId);
+  const retained = addressed.length > 0 || observed.length > 0;
+  // A different, closed assignment for this pair cannot establish the OPEN
+  // of a lost offer. Require the exact archived session even after a veto.
+  const archived = !!s.at(db, 'campaign_finish', 'campaign_id', scope.campaignId);
+  const probe = purpose === 'COMPARE' && !retained && archived;
   const binding = readHostedReplicaPeer(
     db,
     principal,
     technicalSessionId,
     c.validate,
-    probe ? pair : retained,
+    probe || retained ? pair : undefined,
   );
   if (!s.same(binding.pair, pair)) return s.fail('FOREIGN_OWNER');
   s.guarded(db, c.current, binding, 'APPLY');
-  return { parties, binding, active, addressed, requested, vetoes, probe };
+  const vetoes = observed.filter(({ offer }) => !archived || s.same(offer.body.binding, binding));
+  for (const { offer, conflict } of addressed) if (conflict) vetoes.push({ offer, conflict });
+  const requested = vetoes[0] ?? active;
+  return { parties, binding, active, addressed, requested, vetoes, archived, probe };
 }
 
 function hostVeto(
@@ -159,22 +158,30 @@ export function readReplicaChallenge(
 ) {
   return s.read(db, c.scope.ownerDeviceId, () => {
     const journal = readReplicaJournal(db);
-    const { binding, parties, requested, addressed, probe } = address(db, c, journal, 'COMPARE');
+    const { binding, parties, requested, addressed, archived } = address(db, c, journal, 'COMPARE');
     // Reveal a comparison index only to a pair with a known assignment or
     // a verified retained receipt. Never rely on the index as evidence.
-    let compare = addressed.length > 0;
-    if (!compare && previous?.body.original && previous.body.receipt) {
+    let compare = archived
+      ? !!requested && s.same(requested.offer.body.binding, binding)
+      : addressed.length > 0;
+    if (previous?.body.original && previous.body.receipt && (!compare || archived)) {
       verifyReplicaReport(previous, parties.peer, previous.body.challengeId, binding);
-      compare = !!detachedReplicaEvidence(previous, parties, journal.witness, probe).observed;
+      const known = addressed.some((a) => proofHash(a.offer) === previous.body.offerHash);
+      compare = !!detachedReplicaEvidence(previous, parties, journal.witness, archived && !known)
+        .observed;
     }
     const tip = compare
       ? s.at(db, 'campaign_checkpoint_head', 'campaign_id', c.scope.campaignId)
       : undefined;
+    // The index is only a comparison hint. Even a damaged head must reach
+    // inspectPromisedReplica, so the resulting veto can reach the recipient.
+    const index = tip?.['version_index'];
     return {
       challengeId: s.uuid(challengeId),
       binding,
       offerHash: requested ? proofHash(requested.offer) : null,
-      comparisonIndex: tip ? s.integer(tip['version_index']) : null,
+      comparisonIndex:
+        typeof index === 'number' && Number.isSafeInteger(index) && index > 0 ? index : null,
     };
   });
 }
@@ -289,9 +296,9 @@ function detachedAnswer(
   journal: ReplicaJournal,
   parties: ReplicaParties,
   report: ReplicaReport,
-  probe: boolean,
+  archived: boolean,
 ): Answer {
-  const { offer, observed } = detachedReplicaEvidence(report, parties, journal.witness, probe);
+  const { offer, observed } = detachedReplicaEvidence(report, parties, journal.witness, archived);
   if (!report.body.conflict) {
     if (!observed || journal.frozen.has(c.scope.campaignId))
       return { result: { kind: 'UNVERIFIED' } };
@@ -328,7 +335,7 @@ export function answerReplicaReport(
   report: ReplicaReport,
 ): ReplicaDelivery {
   return changeReplicaJournal<ReplicaDelivery>(db, (journal): Answer => {
-    const { binding, parties, active, addressed, vetoes, probe } = address(
+    const { binding, parties, active, addressed, vetoes, archived, probe } = address(
       db,
       c,
       journal,
@@ -353,14 +360,15 @@ export function answerReplicaReport(
         if (!s.same(witness.registration, reported.body.peerStorage.registration))
           return unavailable;
         verifyReplicaObservation(report, reported, parties);
-      } else if (report.body.original) detachedReplicaEvidence(report, parties, journal.witness);
+      } else if (report.body.original)
+        detachedReplicaEvidence(report, parties, journal.witness, archived);
       else return unavailable;
       const proof =
         exact && decision?.body.kind === 'ACCEPT' ? veto.conflict : hostVeto(db, parties, veto);
       return { result: { kind: 'DIVERGENT', conflict: proof } };
     }
     if (!known && report.body.original)
-      return detachedAnswer(db, c, journal, parties, report, probe);
+      return detachedAnswer(db, c, journal, parties, report, archived);
     const a = known ?? active;
     if (!a) return { result: { kind: offerHash === null ? 'NO_OFFER' : 'UNVERIFIED' } };
     const { offer, pending, confirmed } = a;

@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { replicaVersionHeader, retainReplicaParts } from './campaign-replica-parts.js';
 import { inspectPromisedReplica } from './campaign-replica-history.js';
-import { networkApplicationStorage as s } from './network-local-application.js';
+import { hasReplicaSchema, networkApplicationStorage as s } from './network-local-application.js';
 import { checkPublicImportSeal, sealImport } from './gm-character-import.js';
 import {
   proofHash,
@@ -438,14 +438,7 @@ function checkAccess(db: Db, campaignId: string, writing: boolean): void {
   if (!db.inTransaction)
     return db.transaction(() => checkAccess(db, campaignId, writing)).deferred();
   assertNoReplicaFailure(db, campaignId);
-  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='replica_storage_registration'").get()) {
-    if (
-      db.prepare("SELECT 1 FROM sqlite_schema WHERE name='schema_migration'").get() &&
-      db.prepare('SELECT 1 FROM schema_migration WHERE version>=33').get()
-    )
-      return s.fail();
-    return;
-  }
+  if (!hasReplicaSchema(db)) return;
   if (hasReplicaStorageHistory(db)) {
     const journal = readReplicaJournal(db);
     if (journal.frozen.has(campaignId)) return s.fail('UNAVAILABLE');

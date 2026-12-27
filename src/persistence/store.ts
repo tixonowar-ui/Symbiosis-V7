@@ -948,6 +948,12 @@ export const commitNewCampaignCheckpoint = <T>(
       )
         throw new Error(`${label} already exists; cannot create first checkpoint`);
       assertNpcIdentityUnused(database, campaignId);
+      const assertAvailable = () => {
+        assertReplicaWritable(database, campaignId);
+        if (hasReplicaIdentity(database, campaignId))
+          throw new Error(`${label} ID already belongs to a replica`);
+      };
+      assertAvailable();
       let creatorActive = true;
       let creatorFailure: { cause: unknown } | undefined;
       let expected: CampaignCheckpoint | undefined;
@@ -1027,6 +1033,8 @@ export const commitNewCampaignCheckpoint = <T>(
         const stored = readCheckpointRow(database, campaignId);
         if (stored === undefined || !checkpointsMatch(checkpointFromRow(stored), current))
           throw new Error(`${label} first checkpoint does not match its created state`);
+        // Both callbacks can change reservations or set an independent fence.
+        assertAvailable();
         saveCampaignBirth(database, current);
         return { result, checkpoint: current };
       } finally {
@@ -1117,8 +1125,10 @@ export const commitCampaignCheckpoint = <T>(
       if (!persisted && append) append();
       else {
         // A validator can fence the campaign after sealing the terminal version.
-        if (append) assertCampaignCheckpointHistory(database, checkpoint);
-        assertNoReplicaFailure(database, campaignId);
+        if (append) {
+          assertCampaignCheckpointHistory(database, checkpoint);
+          assertNoReplicaFailure(database, campaignId);
+        } else assertReplicaWritable(database, campaignId);
       }
       return { result, checkpoint };
     })

@@ -25,9 +25,10 @@ import {
   receiveReplicaDelivery,
 } from './campaign-replica-receiver.js';
 import { commitPostSaveCommand, createPostSaveHead } from './local-character-post-save.js';
+import { CAMPAIGN_REPLICA_TABLES } from './migrations/0033-campaign-replica.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 import { commitLocalNetworkTabEntry } from './network-local-tab.js';
-import { commitNewLocalCharacterCheckpoint } from './store.js';
+import { commitNewCampaignCheckpoint, commitNewLocalCharacterCheckpoint } from './store.js';
 
 function setup() {
   const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-versions-'));
@@ -248,6 +249,8 @@ it('reserves command identities in both directions across the campaign and repli
       allow,
     );
   const ownerDeviceId = p.local.ownerDeviceId;
+  const createRoot = (id: string) =>
+    commitNewCampaignCheckpoint(p.local.db, id, (create) => create('PAUSED', '{}'));
   const newProfile = (masterProfileId: string) =>
     ensureLocalGmProfile(p.local.db, { ownerDeviceId, masterProfileId }, allow);
   const enterTab = (entryCommandId: string) =>
@@ -269,6 +272,7 @@ it('reserves command identities in both directions across the campaign and repli
     expect(() => newContext(id)).toThrow('IDEMPOTENCY_CONFLICT');
     expect(() => newProfile(id)).toThrow('IDEMPOTENCY_CONFLICT');
     expect(() => enterTab(id)).toThrow('IDEMPOTENCY_CONFLICT');
+    expect(() => createRoot(id)).toThrow();
     expect(() => createCharacter(id)).toThrow('local character ID already belongs to a replica');
     expect(() => createVariant(id)).toThrow('local character ID already belongs to a replica');
     expect(p.host.db.serialize().equals(committed)).toBe(true);
@@ -278,12 +282,97 @@ it('reserves command identities in both directions across the campaign and repli
   expect(() => newContext(randomUUID())).not.toThrow();
   expect(() => newProfile(randomUUID())).not.toThrow();
   expect(() => enterTab(randomUUID())).not.toThrow();
+  expect(() => createRoot(randomUUID())).not.toThrow();
   const variantId = randomUUID();
   const saved = createVariant(variantId);
   expect(saved.replayed).toBe(false);
   const afterVariant = p.local.db.serialize();
   expect(createVariant(variantId)).toEqual({ ...saved, replayed: true });
   expect(p.local.db.serialize().equals(afterVariant)).toBe(true);
+});
+
+describe('standalone storage writes on a replica holder', () => {
+  it('refuses a second live root before creation and keeps the original copy confirmable', () => {
+    const p = setup();
+    store(p);
+    const retained = p.prior();
+    p.reopen();
+    const { db } = p.local;
+    const before = db.serialize();
+    let entered = false;
+    expect(() =>
+      commitNewCampaignCheckpoint(db, p.campaignId, (create) => {
+        entered = true;
+        return create('PAUSED', '{}');
+      }),
+    ).toThrow('UNAVAILABLE');
+    expect(entered).toBe(false);
+    expect(db.serialize().equals(before)).toBe(true);
+    p.reopen();
+    p.exchange('CONFIRMED');
+    expect(p.prior()).toEqual(retained);
+  });
+
+  it.each(['before', 'write', 'validate'] as const)(
+    'honors an independent campaign fence at %s even without a creation journal',
+    (phase) => {
+      const p = setup();
+      const { db } = p.local;
+      const id = randomUUID();
+      const before = db.serialize();
+      let entered = false;
+      const fence = () => {
+        expect(fenceReplicaFailure(db, id)).toBe(true);
+      };
+      if (phase === 'before') fence();
+      expect(() =>
+        commitNewCampaignCheckpoint(
+          db,
+          id,
+          (create) => {
+            entered = true;
+            const root = create('PAUSED', '{}');
+            if (phase === 'write') fence();
+            return root;
+          },
+          () => {
+            if (phase === 'validate') fence();
+          },
+        ),
+      ).toThrow('UNAVAILABLE');
+      expect(entered).toBe(phase !== 'before');
+      expect(db.serialize().equals(before)).toBe(true);
+      p.reopen();
+      expect(() => assertNoReplicaFailure(p.local.db, id)).toThrow('UNAVAILABLE');
+      const createRoot = (key: string) =>
+        commitNewCampaignCheckpoint(p.local.db, key, (create) => create('PAUSED', '{}'));
+      expect(() => createRoot(id)).toThrow('UNAVAILABLE');
+      expect(() => createRoot(randomUUID())).not.toThrow();
+    },
+  );
+
+  it.each(['migration 33', ...CAMPAIGN_REPLICA_TABLES] as const)(
+    'does not allocate from a partial replica schema missing %s',
+    (missing) => {
+      const p = paired();
+      const { assignmentId } = store(p);
+      const { createCharacter, createVariant } = characterWriters(p.local);
+      const { db } = p.local;
+      // Keep the connection open. Reopening would run the migrator before the allocator.
+      if (missing === 'migration 33')
+        expect(db.prepare('DELETE FROM schema_migration WHERE version=33').run().changes).toBe(1);
+      else db.exec(`ALTER TABLE ${missing} RENAME TO displaced`);
+      const damaged = db.serialize();
+      for (const id of [assignmentId, randomUUID()]) {
+        expect(() => createCharacter(id)).toThrow();
+        expect(() => createVariant(id)).toThrow();
+        expect(() =>
+          commitNewCampaignCheckpoint(db, id, (create) => create('PAUSED', '{}')),
+        ).toThrow();
+        expect(db.serialize().equals(damaged)).toBe(true);
+      }
+    },
+  );
 });
 
 describe('authenticated overlap is independent of the delivery cursor', () => {

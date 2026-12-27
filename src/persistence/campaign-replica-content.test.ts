@@ -52,7 +52,7 @@ import {
 } from './network-device-request.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 import { loadCampaignCheckpoint } from './store.js';
-import { replicaPublicIdentity } from './campaign-replica-version.js';
+import { replicaProgress, replicaPublicIdentity } from './campaign-replica-version.js';
 import {
   assertNoReplicaFailure,
   initializeReplicaStorage,
@@ -382,6 +382,28 @@ function inspectLocal(p: ReturnType<typeof paired>) {
     .deferred();
 }
 
+function firstHeaderAndReceipt(db: Database.Database) {
+  return db
+    .transaction(() => {
+      const [assignment] = readReplicaJournal(db).assignments.values();
+      const point = assignment!.confirmed!.body.target.point;
+      const first = db
+        .prepare<[string], string>(
+          `SELECT json_extract(version_json,'$.recordJson') FROM replica_retained_version
+           WHERE assignment_id=? AND version_index=1`,
+        )
+        .pluck()
+        .get(assignment!.offer.body.assignmentId);
+      return {
+        host: assignment!.parties.host,
+        headers: [replicaProgress(s.parseCanonicalObject(first!))],
+        through: point.versionIndex,
+        authorityRevisions: [point.masterAuthorityRevision],
+      };
+    })
+    .deferred();
+}
+
 function expectPeerConflict(p: ReturnType<typeof paired>, count: 1 | 2 = 2, afterVersion = 1) {
   const rows = p.local.db.prepare<[number], { first_version: number; body_json: string }>(
     "SELECT * FROM replica_content_part WHERE side='peer' AND first_version>? ORDER BY part_hash",
@@ -677,6 +699,14 @@ describe('campaign-scoped replica evidence', () => {
       ...body,
       fact: { ...s.object(body['fact']), beforeCheckpointSha256 },
     });
+    // Isolate the predecessor check before the stale placement seal can reject the edit.
+    const context = firstHeaderAndReceipt(db);
+    expect(context.through).toBe(2);
+    const otherBody = s.parseCanonicalObject(changed);
+    partialReplicaEvidence(p.campaignId, context)(body, 2);
+    partialReplicaEvidence(p.campaignId, { ...context, headers: [] })(otherBody, 2);
+    const check = partialReplicaEvidence(p.campaignId, context);
+    expect(() => check(otherBody, 2)).toThrow('SOURCE_CHANGED');
     expect(
       db
         .prepare(
@@ -738,6 +768,13 @@ describe('campaign-scoped replica evidence', () => {
          (json_extract(body_json,'$.family')<>'campaign_lobby_event' OR first_version>?)`,
       ).run(withEvent ? 3 : 2);
       expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+      // The receipt alone rules out an otherwise valid Finish, even without the v3 event.
+      const context = firstHeaderAndReceipt(db);
+      expect(context.through).toBe(3);
+      const body = s.parseCanonicalObject(finish);
+      partialReplicaEvidence(p.campaignId, { ...context, through: 2 })(body, 2);
+      const check = partialReplicaEvidence(p.campaignId, context);
+      expect(() => check(body, 2)).toThrow('SOURCE_CHANGED');
       expect(
         db
           .prepare(
@@ -745,14 +782,6 @@ describe('campaign-scoped replica evidence', () => {
           )
           .run(s.sha(finish), finish).changes,
       ).toBe(1);
-      // The journal still proves v3 even when none of its parts survived.
-      const receipt = db
-        .transaction(() => {
-          const [assignment] = readReplicaJournal(db).assignments.values();
-          return assignment!.confirmed;
-        })
-        .deferred();
-      expect(receipt?.body.target.point.versionIndex).toBe(3);
       expectPeerConflict(p, withEvent ? 2 : 1);
     },
   );

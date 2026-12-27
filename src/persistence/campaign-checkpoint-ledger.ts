@@ -561,8 +561,8 @@ export function saveCampaignBirth(db: Db, checkpoint: CampaignCheckpoint) {
 /** Capture the old materialized heads before their owner replaces them. Invoke
  * the returned writer only after its complete command and all mirror checks. */
 export function prepareCampaignBoundary(db: Db, id: string) {
-  if (!enabled(db) || !owned(db, id)) return undefined;
   assertReplicaWritable(db, id);
+  if (!enabled(db) || !owned(db, id)) return undefined;
   const before = loadCampaignCheckpoint(db, id);
   const previous = verifiedCheckpointVersions(db, before);
   if (previous.current.campaignStatus === 'IMMUTABLE_ARCHIVE') return s.fail('UNAVAILABLE');
