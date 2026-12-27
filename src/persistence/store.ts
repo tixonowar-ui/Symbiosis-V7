@@ -3,7 +3,10 @@ import {
   prepareCampaignBoundary,
   saveCampaignBirth,
 } from './campaign-checkpoint-ledger.js';
-import { networkApplicationStorage as campaignStorage } from './network-local-application.js';
+import {
+  hasReplicaIdentity,
+  networkApplicationStorage as campaignStorage,
+} from './network-local-application.js';
 import { assertReplicaWritable } from './campaign-replica-journal.js';
 import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import { assertNpcIdentityUnused } from './npc-identities.js';
@@ -191,6 +194,8 @@ const writeLocalCharacterCreate = (
   payloadJson: string,
 ): LocalCharacter => {
   assertNpcIdentityUnused(database, localCharacterId);
+  if (hasReplicaIdentity(database, localCharacterId))
+    throw new Error('local character ID already belongs to a replica');
   const label = localCharacterLabel(localCharacterId);
   const row = database
     .prepare<

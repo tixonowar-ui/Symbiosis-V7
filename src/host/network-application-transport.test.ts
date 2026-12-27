@@ -69,6 +69,57 @@ it('blocks staged writes at the holder before sending and still recovers the ori
   }
 });
 
+it('blocks a queued CANCEL when the holder detects divergence during RECOVER', async () => {
+  const h = await hostLocalNetworkFixture.host();
+  const { p, peer } = await hostLocalNetworkFixture.stageDeviceRequest(h);
+  const writes = vi.spyOn(WebSocket.prototype, 'send');
+  try {
+    const scope = p.scope();
+    const { current, outbox } = readLocalNetworkRequestDeliverySnapshot(p.db, scope);
+    const request = current.requestOrNull;
+    if (outbox?.intent.operation !== 'SUBMIT' || request === null)
+      throw Error('Missing original SUBMIT');
+    const before = h.db.serialize();
+    const recovery = peer.recover(scope, outbox);
+    const client = writes.mock.contexts[0];
+    if (!(client instanceof WebSocket)) throw Error('Missing RECOVER client socket');
+    // Hold the real response until the queued command has lost its local permission.
+    client.pause();
+    const cancel = peer.call(scope, {
+      schemaVersion: 1,
+      operation: 'DEVICE_REQUEST_CANCEL',
+      commandId: randomUUID(),
+      requestId: request.requestId,
+      technicalSessionId: request.technicalSessionId,
+      requestRevision: request.requestRevision,
+      reason: 'Withdraw',
+    });
+    const results = Promise.allSettled([recovery, cancel]);
+    await expect.poll(() => writes.mock.calls.length).toBe(2);
+    expect(writes.mock.calls[0]?.[0]).toContain('DEVICE_REQUEST_RECOVER');
+    expect(writes.mock.calls[1]?.[0]).toContain('network.peer.rpc.response');
+    fenceReplicaFailure(p.db, h.campaignId);
+    client.resume();
+    expect(await results).toMatchObject([
+      {
+        status: 'fulfilled',
+        value: {
+          operation: 'DEVICE_REQUEST_RECOVER',
+          outcome: 'ACK',
+          receipt: { commandId: request.submitCommandId, receiptId: request.submitReceiptId },
+        },
+      },
+      { status: 'rejected', reason: { code: 'UNCONFIRMED_OUTCOME' } },
+    ]);
+    expect(writes).toHaveBeenCalledTimes(2);
+    expect(peer.current(scope.networkScopeId)).toBeNull();
+    expect(h.db.serialize().equals(before)).toBe(true);
+  } finally {
+    writes.mockRestore();
+    peer.close();
+  }
+});
+
 it.each(['NET-003', 'CHR-027', 'NET-004', 'NET-005', 'NET-003 with two selected FINALs'] as const)(
   'reconciles an ordinary %s after a FINAL is assigned and preserves previously submitted copies',
   async (form) => {

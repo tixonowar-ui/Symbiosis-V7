@@ -3016,12 +3016,11 @@ function assertUnusedOutsideNpc(db: Database.Database, id: string): void {
   if (hasFinishedExportIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   assertUnusedInCampaignJournals(db, id);
 }
-/** Replay of a signed post-save export already owns the matching post-save row. */
-function assertUnusedInCampaignJournals(db: Database.Database, id: string): void {
+export function hasReplicaIdentity(db: Database.Database, id: string): boolean {
+  if (!hasStoredIdentity(db, 'schema_migration', 'version', '33')) return false;
   // The paths match the identity indexes in migration 33. A report of a
   // foreign branch is evidence only and does not reserve its command IDs.
-  if (
-    hasStoredIdentity(db, 'schema_migration', 'version', '33') &&
+  return (
     db
       .prepare(
         `SELECT 1 FROM replica_storage_event
@@ -3029,9 +3028,12 @@ function assertUnusedInCampaignJournals(db: Database.Database, id: string): void
         OR json_extract(record_json,'$.event.offer.body.assignmentId')=?
         OR json_extract(record_json,'$.event.decision.body.commandId')=? LIMIT 1`,
       )
-      .get(id, id, id)
-  )
-    return fail('IDEMPOTENCY_CONFLICT');
+      .get(id, id, id) !== undefined
+  );
+}
+/** Replay of a signed post-save export already owns the matching post-save row. */
+function assertUnusedInCampaignJournals(db: Database.Database, id: string): void {
+  if (hasReplicaIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   for (const [version, identities] of [
     ['31', CAMPAIGN_FINISH_IDENTITIES],
     ['30', IMPORT_RECIPIENT_IDENTITIES],

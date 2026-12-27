@@ -177,6 +177,30 @@ function inspectLocal(p: ReturnType<typeof paired>) {
     .deferred();
 }
 
+function expectPeerConflict(p: ReturnType<typeof paired>) {
+  const rows = p.local.db.prepare<[], { first_version: number; body_json: string }>(
+    "SELECT first_version,body_json FROM replica_content_part WHERE side='peer' AND first_version>1 ORDER BY part_hash",
+  );
+  const surviving = rows.all();
+  expect(surviving).toHaveLength(2);
+  for (const parts of [surviving, surviving.toReversed()]) {
+    const verify = partialReplicaEvidence(p.campaignId);
+    const check = (i: number) => {
+      const { first_version, body_json } = parts[i]!;
+      verify(s.parseCanonicalObject(body_json), first_version);
+    };
+    check(0);
+    expect(() => check(1)).toThrow('SOURCE_CHANGED');
+  }
+  expect(inspectLocal(p).status).toBe('DIVERGENT');
+  const stopped = p.exchange('DIVERGENT');
+  expect(stopped).toMatchObject({ conflict: { body: { side: 'peer' } } });
+  expect(rows.all()).toEqual(surviving);
+  p.reopen();
+  expect(p.time).toThrow();
+  expect(p.exchange('DIVERGENT')).toEqual(stopped);
+}
+
 describe('campaign-scoped replica evidence', () => {
   it('stores the exact first occurrence of each row and commits only unseen rows on catch-up', () => {
     const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-parts-'));
@@ -378,6 +402,74 @@ describe('campaign-scoped replica evidence', () => {
     ).toBe(1);
     expect(inspectLocal(p).status).toBe('DIVERGENT');
     expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'peer' } } });
+  });
+
+  it.each([
+    [2, 4],
+    [3, 3],
+  ] as const)('checks TIME 1 against TIME %i after moving its introduction to v%i', (next, to) => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-time-order-'));
+    directories.push(temp);
+    const p = confirmedPair(temp.path);
+    p.time();
+    p.time();
+    p.time();
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    const { db } = p.local;
+    db.exec('DELETE FROM replica_retained_version WHERE version_index BETWEEN 2 AND 4');
+    // The navigation entries before the first TIME can all appear in v2.
+    expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+    db.prepare(
+      `DELETE FROM replica_content_part WHERE side='peer' AND first_version>1 AND NOT (
+         json_extract(body_json,'$.family')='campaign_lobby_event' AND
+         json_extract(body_json,'$.fields.event_index') IN (1,?))`,
+    ).run(next);
+    expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+    // TIME 1 cannot follow TIME 2, or leave no version for a missing TIME 2.
+    expect(
+      db
+        .prepare(
+          "UPDATE replica_content_part SET first_version=? WHERE side='peer' AND first_version=2",
+        )
+        .run(to).changes,
+    ).toBe(1);
+    expectPeerConflict(p);
+  });
+
+  it('compares OPEN and its technical session even without their first version header', () => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-open-session-'));
+    directories.push(temp);
+    const p = confirmedPair(temp.path);
+    p.time();
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    const { db } = p.local;
+    db.exec(`
+      DELETE FROM replica_retained_version WHERE version_index=2;
+      DELETE FROM replica_content_part WHERE side='peer' AND first_version=2 AND
+        json_extract(body_json,'$.family') NOT IN ('hosted_network_command','hosted_technical_session');
+    `);
+    expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+    const original = db
+      .prepare<[], string>(
+        "SELECT body_json FROM replica_content_part WHERE side='peer' AND json_extract(body_json,'$.family')='hosted_technical_session'",
+      )
+      .pluck()
+      .get()!;
+    const body = s.parseCanonicalObject(original);
+    const changed = s.canonical({
+      ...body,
+      fields: { ...s.object(body['fields']), technical_session_id: randomUUID() },
+    });
+    expect(
+      db
+        .prepare(
+          "UPDATE replica_content_part SET part_hash=?,body_json=? WHERE side='peer' AND part_hash=?",
+        )
+        .run(s.sha(changed), changed, s.sha(original)).changes,
+    ).toBe(1);
+    expectPeerConflict(p);
   });
 
   it('rolls back both the retained version and the journal if a part cannot be stored', () => {

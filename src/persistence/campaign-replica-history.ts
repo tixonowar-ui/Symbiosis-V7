@@ -106,9 +106,9 @@ function committed(a: ReplicaAssignment) {
   return a.writes.map((w) => w.obligation.body.target);
 }
 
-// Only used for a delivery outside the local journal. A restored installation
-// can lack a whole assignment, or retain it with a hole before the fork. The
-// independently signed commitments still constrain each other in both cases.
+// A restored installation can lack a whole assignment or retain the SEND
+// but lose part of its source. Independently signed positions still constrain
+// each other in both cases.
 export function divergentHostEvidence(
   db: Db,
   origin: ReplicaOrigin,
@@ -254,20 +254,21 @@ function readOriginalVersions(
   if (promised) {
     // The campaign transaction may already have changed the live root. Inspect
     // only sealed rows here, including those created since the last SEND.
+    const head = s.at(db, 'campaign_checkpoint_head', 'campaign_id', id);
+    const last = versions.at(-1);
+    // The complete prefix below already commits to its head seal. A separate
+    // SQL head can survive a restore from a different branch at the same index.
+    const current =
+      !!last &&
+      head?.['version_index'] === versions.length &&
+      head['version_hash'] === s.sha(last.recordJson) &&
+      head['signature'] === last.headSignature;
     if (
-      (!contiguous || versions.length !== count) &&
-      !intactFragments(
-        origin,
-        promised,
-        versions,
-        tail,
-        stored.bodies(),
-        records,
-        s.at(db, 'campaign_checkpoint_head', 'campaign_id', id),
-      )
+      (!current || !contiguous || versions.length !== count) &&
+      !intactFragments(origin, promised, versions, tail, stored.bodies(), records, head)
     )
       return s.fail('SOURCE_CHANGED');
-    return { versions, contiguous };
+    return { versions, contiguous: contiguous && current };
   }
   if (!contiguous || versions.length !== count) return s.fail('SOURCE_CHANGED');
   if (

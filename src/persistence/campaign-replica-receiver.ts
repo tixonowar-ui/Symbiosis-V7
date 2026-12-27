@@ -307,8 +307,14 @@ function acceptBytes(
       confirmed.body.obligationHash !== proofHash(obligation) &&
       (obligation.body.previousReceiptHash !== proofHash(confirmed) ||
         obligation.body.target.point.versionIndex <= confirmed.body.target.point.versionIndex);
-  const incoming = late ? compareDelivery(a, obligation, versions) : undefined;
-  const existing = inspectRetainedReplica(db, a, context.acceptBaseline, incoming);
+  let incoming = late ? compareDelivery(a, obligation, versions) : undefined;
+  let existing = inspectRetainedReplica(db, a, context.acceptBaseline, incoming);
+  if (!incoming && existing.status === 'UNVERIFIED') {
+    // Replaying the same STORE cannot repair a gap. Its authenticated rows
+    // may still contradict surviving positions inside the original delivery.
+    incoming = compareDelivery(a, obligation, versions);
+    existing = inspectRetainedReplica(db, a, context.acceptBaseline, incoming);
+  }
   if (existing.status === 'UNVERIFIED') return s.fail('UNAVAILABLE');
   if (existing.status === 'DIVERGENT')
     return blockReplica(

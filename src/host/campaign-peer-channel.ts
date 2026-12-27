@@ -1,7 +1,7 @@
 import { Buffer, isUtf8 } from 'node:buffer';
 import { IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, types } from 'node:util';
 import WebSocket, { type RawData } from 'ws';
 import type { DeviceInstallationIdentityMaterial } from '../persistence/network-installation-identity.js';
 import { parseCampaignLanAddress, type CampaignLanAddress } from './campaign-lan-address.js';
@@ -68,7 +68,7 @@ export interface CampaignPeerClientChannel extends PublicPeerChannel {
   readonly needsHostPin: boolean;
   /** The trusted caller must actually persist this pin before confirming it here. */
   confirmHostPin(identity: CampaignPeerPublicIdentity): void;
-  call(bodyJson: string): Promise<string>;
+  call(bodyJson: string, beforeSend?: () => void): Promise<string>;
 }
 export interface CampaignPeerRpcRequest {
   readonly sequenceNumber: number;
@@ -482,9 +482,24 @@ class ServerChannel implements CampaignPeerServerChannel {
 
 interface PendingCall {
   readonly bodyJson: string;
+  readonly beforeSend: (() => void) | undefined;
   resolve(value: string): void;
   reject(error: CampaignPeerChannelError): void;
 }
+
+function allowSend(check: () => void): boolean {
+  // A pending check cannot authorize this synchronous write.
+  let result: unknown;
+  try {
+    result = check();
+  } catch (error) {
+    if (types.isPromise(error)) void error.catch(() => undefined);
+    return false;
+  }
+  if (types.isPromise(result)) void result.catch(() => undefined);
+  return result === undefined;
+}
+
 class ClientChannel implements CampaignPeerClientChannel {
   readonly #inbox: FrameInbox;
   readonly #limits: CampaignPeerChannelLimits;
@@ -551,7 +566,7 @@ class ClientChannel implements CampaignPeerClientChannel {
       throw safe;
     }
   }
-  call(bodyJson: string): Promise<string> {
+  call(bodyJson: string, beforeSend?: () => void): Promise<string> {
     try {
       this.#inbox.checked();
       if (this.#needsHostPin) return fail('INVALID_STATE');
@@ -559,7 +574,7 @@ class ClientChannel implements CampaignPeerClientChannel {
       if (this.#queue.length + (this.#active === null ? 0 : 1) >= this.#limits.maxPendingCalls)
         return fail('QUEUE_OVERFLOW');
       return new Promise((resolve, reject) => {
-        this.#queue.push({ bodyJson: body, resolve, reject });
+        this.#queue.push({ bodyJson: body, beforeSend, resolve, reject });
         this.#pump();
       });
     } catch (error) {
@@ -585,8 +600,15 @@ class ClientChannel implements CampaignPeerClientChannel {
         signatureBase64: signCampaignPeerTranscript(this.#material, transcript),
       };
       const text = encodeRpc('network.peer.rpc.request', call.bodyJson, signed);
+      const deadline = performance.now() + this.#limits.rpcTimeoutMs;
       const timer = setTimeout(() => this.#inbox.close('TIMEOUT'), this.#limits.rpcTimeoutMs);
       this.#active = { call, sequenceNumber: this.#sequenceNumber, timer };
+      if (call.beforeSend !== undefined) {
+        // The close listener owns this timer even if the check itself closes the channel.
+        if (!allowSend(call.beforeSend)) return this.#inbox.close('INVALID_STATE');
+        if (this.closed) return;
+        if (performance.now() >= deadline) return this.#inbox.close('TIMEOUT');
+      }
       void this.#inbox
         .send(text, this.#limits.rpcTimeoutMs)
         .catch((error: unknown) => this.#inbox.close(safeError(error, 'TRANSPORT_ERROR').code));

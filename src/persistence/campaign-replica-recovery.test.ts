@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { directories, paired, snapshot } from '../../tests/fixtures/replica-sites.js';
 import { answerReplicaReport } from './campaign-replica-sender.js';
 import { replicaVersionHeader } from './campaign-replica-parts.js';
-import { readReplicaJournal } from './campaign-replica-journal.js';
+import { assertReplicaWritable, readReplicaJournal } from './campaign-replica-journal.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 
 type Pair = ReturnType<typeof paired>;
@@ -41,6 +41,139 @@ function expectUnverified(p: Pair, { challengeId, report } = p.poll()) {
   expect(p.host.db.serialize().equals(host)).toBe(true);
   expect(p.local.db.serialize().equals(peer)).toBe(true);
 }
+
+// The same installation can restore two independently valid histories.
+// A shorter matching backup alone establishes no conflict.
+function forkAtSecond() {
+  const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-positions-'));
+  directories.push(temp);
+  const p = paired(temp.path);
+  const restore = snapshot(p.host);
+  p.time();
+  const other = p.source().versions[1]!;
+  restore();
+  p.reopen();
+  p.time();
+  const second = p.source().versions[1]!;
+  expect(second.sourceHash).not.toBe(other.sourceHash);
+  return { p, other, second };
+}
+
+function writeHead(p: Pair, version: ReturnType<Pair['source']>['versions'][number], index = 2) {
+  p.host.db
+    .prepare(
+      'UPDATE campaign_checkpoint_head SET version_index=?,version_hash=?,signature=? WHERE campaign_id=?',
+    )
+    .run(index, s.sha(version.recordJson), version.headSignature, p.campaignId);
+}
+
+describe('independent commitments inside a single delivery', () => {
+  it.each(['pending', 'confirmed'] as const)(
+    'compares a repeated %s STORE to an authentic intermediate row despite a lost tip',
+    (phase) => {
+      const { p, other } = forkAtSecond();
+      p.time();
+      const { cmd, decide } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      const delivery = p.exchange('STORE');
+      if (phase === 'confirmed') p.exchange('CONFIRMED');
+      const db = p.local.db;
+      db.exec(`DELETE FROM replica_retained_version WHERE version_index=3;
+        DELETE FROM replica_content_part WHERE side='peer' AND first_version=3`);
+      expect(() => p.receive(delivery)).toThrow();
+      expect(assignment(p.local, cmd.assignmentId).conflict).toBeNull();
+      db.exec("DELETE FROM replica_content_part WHERE side='peer' AND first_version=2");
+      for (const json of other.parts)
+        db.prepare("INSERT INTO replica_content_part VALUES ('peer',?,?,2,?)").run(
+          cmd.assignmentId,
+          s.sha(json),
+          json,
+        );
+      db.prepare('UPDATE replica_retained_version SET version_json=? WHERE version_index=2').run(
+        s.canonical(replicaVersionHeader(other)),
+      );
+      expect(p.poll).toThrow();
+      const prior = p.prior();
+      p.receive(delivery);
+      p.reopen();
+      expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'peer' } } });
+      expect(p.time).toThrow();
+      expect(p.prior()).toEqual(prior);
+    },
+  );
+
+  it.each(['matching', 'different'] as const)(
+    'checks a %s boundary inside a known SEND even after the host loses its tip',
+    (branch) => {
+      const { p, other, second } = forkAtSecond();
+      p.time();
+      const { cmd, decide } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const db = p.host.db;
+      const replacement = branch === 'different' ? other : second;
+      writeHead(p, replacement);
+      db.exec(`DELETE FROM campaign_replica_source WHERE version_index=3;
+        DELETE FROM campaign_checkpoint_version WHERE version_index=3;
+        DELETE FROM replica_content_part WHERE side='host' AND first_version=3`);
+      db.prepare(
+        'UPDATE campaign_checkpoint_version SET record_json=?,version_hash=?,signature=? WHERE version_index=2',
+      ).run(replacement.recordJson, s.sha(replacement.recordJson), replacement.versionSignature);
+      db.prepare(
+        'UPDATE campaign_replica_source SET previous_source_hash=?,content_json=?,source_hash=?,signature=?,head_signature=? WHERE version_index=2',
+      ).run(
+        replacement.previousSourceHash,
+        replacement.contentJson,
+        replacement.sourceHash,
+        replacement.sourceSignature,
+        replacement.headSignature,
+      );
+      db.exec("DELETE FROM replica_content_part WHERE side='host' AND first_version=2");
+      for (const json of replacement.parts)
+        db.prepare("INSERT INTO replica_content_part VALUES ('host',?,?,2,?)").run(
+          p.campaignId,
+          s.sha(json),
+          json,
+        );
+      const request = p.poll();
+      expect(request.report.body.retained?.boundary?.index).toBe(2);
+      expect(request.report.body.retained?.obligation).toEqual(
+        assignment(p.host, cmd.assignmentId).writes.at(-1)?.obligation,
+      );
+      if (branch === 'matching') expectUnverified(p, request);
+      else expectHostConflict(p, cmd.assignmentId, request);
+    },
+  );
+
+  it.each(['sync', 'write', 'older'] as const)(
+    'compares the separately sealed head to a complete promised prefix on %s',
+    (path) => {
+      const { p, other, second } = forkAtSecond();
+      const first = p.source().versions[0]!;
+      const { decide } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      if (path === 'older') {
+        writeHead(p, first, 1);
+        expectUnverified(p);
+      } else {
+        writeHead(p, other);
+        if (path === 'sync')
+          expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'host' } } });
+        else expect(() => assertReplicaWritable(p.host.db, p.campaignId)).toThrow();
+      }
+      writeHead(p, second);
+      p.reopen();
+      if (path === 'older') expect(p.time).not.toThrow();
+      else expect(p.time).toThrow();
+    },
+  );
+});
 
 describe('replica recovery across independent backups', () => {
   it.each(['PENDING', 'ACCEPT'] as const)(

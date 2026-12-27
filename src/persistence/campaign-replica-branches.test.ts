@@ -3,7 +3,8 @@ import { mkdtempDisposableSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { directories, paired, snapshot } from '../../tests/fixtures/replica-sites.js';
+import { allow, directories, paired, snapshot } from '../../tests/fixtures/replica-sites.js';
+import { createLocalGmContext, ensureLocalGmProfile } from './campaign-creation.js';
 import { readReplicaJournal } from './campaign-replica-journal.js';
 import { assertNoReplicaFailure, fenceReplicaFailure } from './replica-storage-witness.js';
 import { proofHash } from './campaign-replica-claims.js';
@@ -13,7 +14,10 @@ import {
   readReplicaChallenge,
 } from './campaign-replica-sender.js';
 import { createReplicaReport, recordReplicaDecision } from './campaign-replica-receiver.js';
+import { commitPostSaveCommand, createPostSaveHead } from './local-character-post-save.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
+import { commitLocalNetworkTabEntry } from './network-local-tab.js';
+import { commitNewLocalCharacterCheckpoint } from './store.js';
 
 function setup() {
   const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-versions-'));
@@ -132,6 +136,72 @@ describe('retained evidence after losing an assignment', () => {
   );
 });
 
+function characterWriters({ db, ownerDeviceId }: Pair['local']) {
+  const createCharacter = (id: string) =>
+    commitNewLocalCharacterCheckpoint(
+      db,
+      id,
+      randomUUID(),
+      (create) => create('FINAL', '{"immutable":"creation-proof"}'),
+      { bindOwnerToDeviceId: ownerDeviceId },
+    );
+  const { checkpoint } = createCharacter(randomUUID());
+  const { scope } = createPostSaveHead(
+    db,
+    {
+      scopeId: randomUUID(),
+      entityId: checkpoint.localCharacterId,
+      entityKind: 'LOCAL_FINAL',
+      ownerContext: 'PLAYER_LOCAL',
+      ownerDeviceId,
+      baseSnapshotSha256: checkpoint.snapshotSha256,
+      baseRevisions: s.zero(),
+      sourceBinding: {
+        kind: 'FINAL',
+        checkpointId: checkpoint.checkpointId,
+        checkpointRevision: checkpoint.checkpointRevision,
+      },
+    },
+    { formId: 'CHR-040' },
+    allow,
+  );
+  const commandId = randomUUID();
+  const receiptId = randomUUID();
+  const commandKind = 'UI-CMD-CHAR-VARIANT-CREATE';
+  const createVariant = (variantCharacterId: string) =>
+    commitPostSaveCommand(
+      db,
+      {
+        commandId,
+        receiptId,
+        commandKind,
+        scope,
+        expectedRevisions: s.zero(),
+        request: {
+          commandId,
+          workflowCommandId: commandKind,
+          payload: { sourceId: scope.entityId },
+        },
+        impact: { stateChanged: true, projectionChanged: true, actorVisibilityChanged: false },
+      },
+      allow,
+      (writer, next) => {
+        writer.createVariant(variantCharacterId, {
+          name: 'Variant',
+          description: null,
+          artAssetKeyOrLocalFile: null,
+        });
+        return {
+          commandId,
+          receiptId,
+          revisions: { ...s.vectorOf(next) },
+          result: { variantCharacterId },
+        };
+      },
+    );
+  return { createCharacter, createVariant };
+}
+
 it('reserves command identities in both directions across the campaign and replica journals', () => {
   const p = setup();
   const taken = randomUUID();
@@ -154,12 +224,56 @@ it('reserves command identities in both directions across the campaign and repli
   p.exchange('STORE');
   p.exchange('CONFIRMED');
   p.reopen();
+  const { createCharacter, createVariant } = characterWriters(p.local);
   const committed = p.host.db.serialize();
+  const peer = p.local.db.serialize();
+  const newContext = (gmLocalContextId: string) =>
+    createLocalGmContext(
+      p.host.db,
+      {
+        ownerDeviceId: p.host.ownerDeviceId,
+        masterProfileId: p.sitesAndSession.masterProfileId,
+        gmLocalContextId,
+      },
+      allow,
+    );
+  const ownerDeviceId = p.local.ownerDeviceId;
+  const newProfile = (masterProfileId: string) =>
+    ensureLocalGmProfile(p.local.db, { ownerDeviceId, masterProfileId }, allow);
+  const enterTab = (entryCommandId: string) =>
+    commitLocalNetworkTabEntry(
+      p.local.db,
+      {
+        ownerDeviceId,
+        entryCommandId,
+        networkScopeId: randomUUID(),
+        tabId: randomUUID(),
+        entryReceiptId: randomUUID(),
+        sourceContextId: randomUUID(),
+        sourceRevisions: s.zero(),
+      },
+      allow,
+    );
   for (const id of [cmd.commandId, cmd.assignmentId, decision.body.commandId]) {
     expect(() => p.time(id)).toThrow('IDEMPOTENCY_CONFLICT');
+    expect(() => newContext(id)).toThrow('IDEMPOTENCY_CONFLICT');
+    expect(() => newProfile(id)).toThrow('IDEMPOTENCY_CONFLICT');
+    expect(() => enterTab(id)).toThrow('IDEMPOTENCY_CONFLICT');
+    expect(() => createCharacter(id)).toThrow('local character ID already belongs to a replica');
+    expect(() => createVariant(id)).toThrow('local character ID already belongs to a replica');
     expect(p.host.db.serialize().equals(committed)).toBe(true);
+    expect(p.local.db.serialize().equals(peer)).toBe(true);
   }
   expect(p.time).not.toThrow();
+  expect(() => newContext(randomUUID())).not.toThrow();
+  expect(() => newProfile(randomUUID())).not.toThrow();
+  expect(() => enterTab(randomUUID())).not.toThrow();
+  const variantId = randomUUID();
+  const saved = createVariant(variantId);
+  expect(saved.replayed).toBe(false);
+  const afterVariant = p.local.db.serialize();
+  expect(createVariant(variantId)).toEqual({ ...saved, replayed: true });
+  expect(p.local.db.serialize().equals(afterVariant)).toBe(true);
 });
 
 describe('authenticated overlap is independent of the delivery cursor', () => {

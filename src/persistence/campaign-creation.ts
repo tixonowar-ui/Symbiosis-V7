@@ -1,4 +1,4 @@
-import { CampaignArchiveIntegrityError } from './network-local-application.js';
+import { CampaignArchiveIntegrityError, hasReplicaIdentity } from './network-local-application.js';
 import { hasFinishedExportIdentity } from './identity-existence.js';
 import { verifiedCampaignFinish } from './campaign-finish.js';
 import { assertReplicaWritable } from './campaign-replica-journal.js';
@@ -648,6 +648,7 @@ export function createLocalGmContext(
 
 function assertUnusedId(db: Database.Database, id: string): void {
   if (hasFinishedExportIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
+  if (hasReplicaIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   if (campaignEnemyIdentityInUse(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   if (npcIdentityInUse(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   text(id);

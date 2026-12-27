@@ -11,7 +11,10 @@ import type { JsonObject } from '@shared/wire-protocol.js';
 import type { IdentityDraftValues } from '@shared/wire-v3-protocol.js';
 import { loadDeviceId } from './device-identity.js';
 import { checkImportSeal, sealImport } from './gm-character-import.js';
-import { networkApplicationStorage as network } from './network-local-application.js';
+import {
+  hasReplicaIdentity,
+  networkApplicationStorage as network,
+} from './network-local-application.js';
 import { CAMPAIGN_CREATION_TABLES } from './migrations/0007-campaign-creation.js';
 import { NETWORK_INSTALLATION_IDENTITY_TABLES } from './migrations/0008-network-installation-identity.js';
 import { LOCAL_NETWORK_TAB_TABLES } from './migrations/0009-device-admission.js';
@@ -1159,6 +1162,8 @@ export function commitPostSaveCommand(
         if (characterId === input.commandId || characterId === input.receiptId)
           return fail('variant ID collides with command');
         assertUnusedId(db, characterId);
+        if (hasReplicaIdentity(db, characterId))
+          return fail('local character ID already belongs to a replica');
         const payloadJson = JSON.stringify({
           kind: 'LOCAL_VARIANT_PRE_IDENTITY',
           schemaVersion: 1,

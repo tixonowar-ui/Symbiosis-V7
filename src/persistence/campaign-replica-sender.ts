@@ -308,11 +308,12 @@ export function answerReplicaReport(
       };
     }
     if (journal.frozen.has(c.scope.campaignId)) return unavailable;
-    // A report for a delivery we never recorded locally may independently
-    // prove a fork. A hole earlier in the local log cannot erase that proof.
+    // A known SEND proves the tip, not every intermediate position. A
+    // shorter restored host may disagree with the peer at the signed boundary.
     if (
       observed &&
-      !a.writes.some((w) => s.same(w.obligation, report.body.retained?.obligation)) &&
+      (observed.boundary ||
+        !a.writes.some((w) => s.same(w.obligation, report.body.retained?.obligation))) &&
       conflictingRecord(db, journal, offer, parties, observed)
     ) {
       const blocked = blockReplica(db, a, proofHash(report));

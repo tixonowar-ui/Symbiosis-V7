@@ -32,6 +32,7 @@ import {
 } from './migrations/0012-campaign-admission.js';
 import {
   assertNetworkTabApplicationCanClose,
+  hasReplicaIdentity,
   networkApplicationStorage,
   NetworkApplicationStoreError,
   validateNetworkTabApplicationState,
@@ -1061,6 +1062,7 @@ function guarded(
 }
 function assertUnused(db: Database.Database, id: string): void {
   if (hasFinishedExportIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
+  if (hasReplicaIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   if (campaignEnemyIdentityInUse(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   if (npcIdentityInUse(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   for (const column of ['network_scope_id', 'tab_id', 'entry_command_id', 'entry_receipt_id']) {

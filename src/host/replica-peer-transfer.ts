@@ -469,7 +469,7 @@ export async function exchangeReplicaPeerTransfer(
     const data = frame(id, step, fields);
     budget.check();
     started = true;
-    const wire = await budget.wait(channel.call(data));
+    const wire = await budget.wait(channel.call(data, current));
     current();
     return wire;
   }

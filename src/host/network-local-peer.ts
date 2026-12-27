@@ -298,12 +298,13 @@ export function createLocalNetworkPeer(d: {
       operation === 'CAMPAIGN_CONNECTION_READ'
     )
       return channel.call(request);
+    const check = () => assertReplicaParticipation(d.database, channel.campaign.campaignId);
     try {
-      assertReplicaParticipation(d.database, channel.campaign.campaignId);
+      check();
     } catch {
       return fail('UNCONFIRMED_OUTCOME');
     }
-    return channel.call(request);
+    return channel.call(request, check);
   }
   async function call(
     scope: LocalNetworkScope,

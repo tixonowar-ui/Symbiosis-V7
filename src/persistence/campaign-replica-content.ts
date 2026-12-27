@@ -26,8 +26,13 @@ import {
   networkApplicationStorage as s,
   validatePeerLaneBindingReceipt,
 } from './network-local-application.js';
-import { replicaFact, acceptedFact, type Fields } from './campaign-replica-facts.js';
-import { assertReplicaAssets, checkedAttachment } from './campaign-replica-attachments.js';
+import {
+  replicaFact,
+  acceptedFact,
+  assertReplicaAssets,
+  checkedAttachment,
+  type Fields,
+} from './campaign-replica-facts.js';
 import { captureReplicaParts } from './campaign-replica-parts.js';
 import { npcLibraryBlockValue } from './npc-library-records.js';
 
@@ -546,15 +551,47 @@ const materializedKeys = new Map([
   ['campaign_enemy_current_version', 'template_id'],
 ]);
 
+// These writers commit one version per position. Navigation in mixed
+// journals can instead share a version with the operation that follows it.
+const separateVersions = new Set([
+  'campaign_lobby_event',
+  'campaign_lifecycle_event',
+  'gm_import_link_event',
+  'npc_attempt_event',
+  'npc_version',
+]);
+
 // Each surviving link constrains a specific slot even if the linked row
 // arrives later or never arrives. Never compare two versions of a cursor.
 export function partialReplicaEvidence(campaignId: string): (body: Fields, first: number) => void {
   const known = new Map<string, string>();
+  const chains = new Map<string, { index: number; offset: number }[]>();
   function bind(value: string, ...position: unknown[]) {
     const key = s.canonical(position);
     const previous = known.get(key);
     if (previous !== undefined && previous !== value) return s.fail('SOURCE_CHANGED');
     known.set(key, value);
+  }
+  function order(stream: string, scope: unknown, index: number, first: number) {
+    const key = s.canonical([stream, scope]);
+    const chain = chains.get(key) ?? [];
+    // Keep room for missing positions even if neither neighbour survived.
+    // Subtracting the index makes the required spacing a monotonicity check.
+    const offset = separateVersions.has(stream) ? first - index : first;
+    let low = 0;
+    let high = chain.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (chain[mid]!.index < index) low = mid + 1;
+      else high = mid;
+    }
+    const before = chain[low - 1];
+    const after = chain[low];
+    if (after?.index === index) return; // introduced() already checked this slot.
+    if ((before && before.offset > offset) || (after && after.offset < offset))
+      return s.fail('SOURCE_CHANGED');
+    chain.splice(low, 0, { index, offset });
+    chains.set(key, chain);
   }
   return (body, first) => {
     const { fields, fact } = readReplicaPart(body, campaignId);
@@ -590,6 +627,8 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
       bind(source, 'draftRevision', s.integer(fact['appliedDraftRevision']));
     if (Object.hasOwn(fields, 'context_id')) bind(s.text(fields['context_id']), 'gmContext');
     if (family === 'campaign_private_owner') bind(s.text(fact['ownerDeviceId']), 'gmOwner');
+    if (Object.hasOwn(fields, 'host_owner_device_id'))
+      bind(s.text(fields['host_owner_device_id']), 'gmOwner');
 
     function introduced(...position: unknown[]) {
       bind(String(first), 'introduced', ...position);
@@ -600,6 +639,7 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
       if (index < start) return s.fail();
       bind(s.hash(hash), 'chain', stream, scope, index);
       introduced(stream, scope, index);
+      order(stream, scope, index, first);
       if (stream === 'npc_attempt_event' || stream === 'npc_version')
         bind(String(index), 'npcHead', stream, scope, first);
     }
@@ -638,6 +678,7 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
     }
     function submissionAt(request: Fields) {
       const id = s.text(request['requestId']);
+      bind(s.text(fields['peer_device_id']), 'sessionPeer', s.text(request['technicalSessionId']));
       const closed = request['closureOrNull'] !== null;
       const submitted = { ...request, requestRevision: 0, closureOrNull: null };
       bind(digest([fields['peer_device_id'], submitted]), 'submission', id);
@@ -723,6 +764,22 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
         if (fields['open_command_id'] !== null)
           bind(s.text(fields['open_receipt_id']), 'openReview', fields['open_command_id']);
         break;
+      case 'hosted_network_peer':
+        bind(s.text(fact['hostOwnerDeviceId']), 'gmOwner');
+        break;
+      case 'hosted_import_recipient': {
+        const binding = s.object(fact['binding']);
+        const session = s.text(fields['technical_session_id']);
+        if (
+          binding['technicalSessionId'] !== session ||
+          binding['controllerSeat'] !== fields['tab_id']
+        )
+          return s.fail();
+        matching({ fields, fact }, fact['registration']);
+        bind(s.text(fields['device_id']), 'sessionPeer', session);
+        bind(s.text(binding['receiptId']), 'sessionReceipt', session);
+        break;
+      }
       case 'hosted_device_request':
         if (
           fields['request_id'] !== fact['requestId'] ||
@@ -739,11 +796,27 @@ export function partialReplicaEvidence(campaignId: string): (body: Fields, first
             return s.fail();
         }
         break;
+      case 'hosted_technical_session':
       case 'hosted_network_command': {
-        const receipt = matching({ fields, fact }, fact['receipt']);
         const operation = fields['operation'];
+        if (family === 'hosted_technical_session' || operation === 'OPEN') {
+          // Both rows are inserted atomically, even when OPEN does not
+          // advance the checkpoint. Either one proves the same binding.
+          const open = opening({ fields, fact });
+          introduced('opening', open.commandId);
+          bind('OPEN', 'networkOperation', open.commandId);
+          bind(open.commandId, 'networkReceipt', open.receiptId);
+          bind(digest(open), 'opening', open.commandId);
+          bind(open.commandId, 'sessionCommand', open.sessionId);
+          bind(open.commandId, 'openingAttempt', open.peer, open.attemptId);
+          bind(open.peer, 'sessionPeer', open.sessionId);
+          bind(open.receiptId, 'sessionReceipt', open.sessionId);
+          break;
+        }
+        const receipt = matching({ fields, fact }, fact['receipt']);
         if (receipt['operation'] !== operation) return s.fail();
-        if (operation === 'OPEN') break;
+        bind(s.text(operation), 'networkOperation', command);
+        bind(s.text(command), 'networkReceipt', fields['receipt_id']);
         const request = s.object(receipt['request']);
         if (submissionAt(request) !== (operation === 'CANCEL')) return s.fail();
         if (operation === 'CANCEL') matching({ fields, fact }, request['closureOrNull']);
@@ -1291,6 +1364,31 @@ function verifyRelations(campaignId: string, all: Facts, frontier: CampaignEvide
   assertReplicaAssets(campaignId, all, queue);
 }
 
+function opening(row: CheckedFact) {
+  const { fields, fact } = row;
+  const isSession = Object.hasOwn(fields, 'opening_command_id');
+  const receipt = isSession ? fact : matching(row, fact['receipt']);
+  if (isSession) {
+    if (fields['opening_command_id'] !== receipt['commandId']) return s.fail();
+  } else if (fields['operation'] !== 'OPEN' || receipt['operation'] !== 'OPEN') return s.fail();
+  const session = isSession
+    ? {
+        technicalSessionId: fields['technical_session_id'],
+        attemptId: fields['attempt_id'],
+        connectionRevision: fact['connectionRevision'],
+      }
+    : s.object(receipt['session']);
+  return {
+    commandId: s.text(receipt['commandId']),
+    receiptId: s.text(receipt['receiptId']),
+    host: s.text(fields['host_owner_device_id']),
+    peer: s.text(fields['peer_device_id']),
+    sessionId: s.text(session['technicalSessionId']),
+    attemptId: s.text(session['attemptId']),
+    connectionRevision: s.integer(session['connectionRevision']),
+  };
+}
+
 function verifyRequests(all: Facts, queue: CheckedFact[], scope: GmRequestReviewScope) {
   const commands = all('hosted_network_command');
   const sessions = all('hosted_technical_session');
@@ -1302,20 +1400,12 @@ function verifyRequests(all: Facts, queue: CheckedFact[], scope: GmRequestReview
     causes.set(id, s.text(fields['receipt_id']));
   };
   for (const session of sessions) {
-    const { fields, fact } = session;
+    const { fields } = session;
     const peer = by(all('hosted_network_peer'), 'peer_device_id', fields['peer_device_id']);
     const open = by(commands, 'command_id', fields['opening_command_id']);
-    const receipt = matching(open, open.fact['receipt']);
-    const result = s.object(receipt['session']);
     if (
       peer.fields['host_owner_device_id'] !== fields['host_owner_device_id'] ||
-      open.fields['operation'] !== 'OPEN' ||
-      receipt['operation'] !== 'OPEN' ||
-      open.fields['peer_device_id'] !== fields['peer_device_id'] ||
-      fact['receiptId'] !== receipt['receiptId'] ||
-      fact['commandId'] !== open.fields['command_id'] ||
-      result['technicalSessionId'] !== fields['technical_session_id'] ||
-      result['attemptId'] !== fields['attempt_id']
+      !s.same(opening(session), opening(open))
     )
       return s.fail();
   }
