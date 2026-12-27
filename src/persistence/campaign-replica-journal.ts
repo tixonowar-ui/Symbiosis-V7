@@ -55,7 +55,12 @@ export type ReplicaChange =
   | { kind: 'SEND'; assignmentId: string; decision: ReplicaDecision; obligation: ReplicaObligation }
   | { kind: 'RETAIN'; assignmentId: string; obligation: ReplicaObligation }
   | { kind: 'CONFIRM'; assignmentId: string; receipt: ReplicaConfirmation }
-  | { kind: 'FREEZE'; assignmentId: string; conflict: ReplicaConflict };
+  | {
+      kind: 'FREEZE';
+      assignmentId: string;
+      conflict: ReplicaConflict;
+      acceptance?: ReplicaDecision;
+    };
 
 const EVENT = 'REPLICA-STORAGE-EVENT/v1';
 export type ReplicaJournal = {
@@ -177,8 +182,23 @@ function reduce(journal: ReplicaJournal, event: ReplicaChange) {
       a.pending = null;
       return;
     case 'FREEZE':
-      s.object(event, [...keys, 'conflict']);
-      if (!pending && !confirmed && decision?.body.kind !== 'ACCEPT') return s.fail();
+      // The receiver can discover conflicting retained data between ACCEPT
+      // and the very first SEND. Preserve its consent without inventing a SEND.
+      if (side === 'host' && !decision) {
+        s.object(event, [...keys, 'conflict', 'acceptance']);
+        const acceptance = event.acceptance ?? s.fail();
+        if (
+          pending ||
+          confirmed ||
+          event.conflict.body.side !== 'peer' ||
+          acceptance.body.kind !== 'ACCEPT'
+        )
+          return s.fail();
+        verifyReplicaDecision(acceptance, offer, parties.peer);
+        unique(journal, acceptance.body.commandId);
+        a.decision = acceptance;
+      } else s.object(event, [...keys, 'conflict']);
+      if (a.decision?.body.kind !== 'ACCEPT') return s.fail();
       verifyReplicaConflict(event.conflict, offer, parties);
       a.conflict = event.conflict;
       journal.frozen.add(campaignId);

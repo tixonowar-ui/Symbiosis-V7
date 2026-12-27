@@ -203,7 +203,23 @@ export function answerReplicaReport(
     if (!s.same(witness.registration, peerStorage.registration)) return unavailable;
     if (a.conflict) return { result: { kind: 'DIVERGENT', conflict: a.conflict } };
     if (conflict) {
-      if (a !== known || (!pending && !confirmed)) return unavailable;
+      if (a !== known) return unavailable;
+      if (!pending && !confirmed) {
+        if (
+          conflict.body.side !== 'peer' ||
+          decision?.body.kind !== 'ACCEPT' ||
+          receipt ||
+          a.decision ||
+          journal.commands.has(decision.body.commandId)
+        )
+          return unavailable;
+        verifyReplicaDecision(decision, offer, parties.peer);
+        const blocked = blockReplica(db, a, conflict);
+        return {
+          result: { kind: 'DIVERGENT', conflict },
+          event: { ...blocked.event, acceptance: decision },
+        };
+      }
       const blocked = blockReplica(db, a, conflict);
       return { result: { kind: 'DIVERGENT', conflict }, event: blocked.event };
     }

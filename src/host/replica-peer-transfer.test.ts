@@ -107,6 +107,7 @@ interface Options {
   request?: (frame: Frame) => void;
   response?: (frame: Frame) => void;
   authorize?: () => void;
+  exchange?: (check: () => void) => void;
   grant?: () => void;
   responseBody?: string;
   capacity?: number;
@@ -140,6 +141,7 @@ async function serve(options: Options = {}) {
       await Promise.resolve();
       check();
       accepted.push(payload);
+      options.exchange?.(check);
       return {
         reply: options.responseBody ?? reply,
         stillCurrent: () => {
@@ -235,6 +237,140 @@ describe('private replica packet exchange over authenticated campaign TCP', () =
     expect(await p.task).toBe(failed);
     expect(p.accepted).toEqual([]);
     expect(p.stats.peak).toBe(0);
+  });
+
+  it.each(['REPLY', 'GET'])(
+    'drops a late %s at the shorter client deadline without waiting for a timer turn',
+    async (step) => {
+      const body = json('Запрос');
+      const answer = json('Ответ');
+      const timeoutMs = limits.timeoutMs / 2;
+      let elapsed = 0;
+      const p = await serve({
+        responseBody: answer,
+        response(frame) {
+          if (frame.step === 'READY' && elapsed === 0) elapsed = timeoutMs / 2;
+          if (frame.step === step) elapsed = timeoutMs;
+        },
+      });
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
+      try {
+        await expect(
+          exchangeReplicaPeerTransfer(p.client, body, { ...limits, timeoutMs }, () => undefined),
+        ).rejects.toThrow(failed);
+        const id = p.sent[0]?.['id'];
+        expect(p.accepted).toEqual([body]);
+        // The channel serializes the expired exchange's CANCEL before the next KEY.
+        expect(await p.run(undefined, body)).toBe(answer);
+        const frames = p.sent.filter((frame) => frame['id'] === id);
+        expect(frames.map((frame) => frame.step)).toEqual([
+          'KEY',
+          'PROVE',
+          'PUT',
+          ...(step === 'GET' ? ['GET'] : []),
+          'CANCEL',
+        ]);
+        expect(p.stats.reserved).toBe(0);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it.each(['KEY', 'CANCEL'])(
+    'bounds a stalled %s on the same client budget and scopes cancellation to its request',
+    async (stalled) => {
+      const { client, channel } = await pair();
+      const timeoutMs = channelLimits.rpcTimeoutMs / 2;
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      let failure: unknown;
+      const result = exchangeReplicaPeerTransfer(
+        client,
+        request,
+        { ...limits, timeoutMs },
+        () => undefined,
+      ).catch((error: unknown) => {
+        failure = error;
+      });
+      try {
+        const key = await channel.receiveRequest();
+        const { id, step, operation } = JSON.parse(key.bodyJson) as Frame;
+        expect(step).toBe('KEY');
+        vi.advanceTimersByTime(timeoutMs / 2);
+        if (stalled === 'CANCEL') {
+          // A malformed KEY response triggers ordinary cleanup before expiry.
+          await channel.respond(key.sequenceNumber, key.bodyJson);
+        }
+        const pending = stalled === 'CANCEL' ? await channel.receiveRequest() : null;
+        expect(failure).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(timeoutMs / 2);
+        expect(failure).toEqual(new Error(failed));
+        expect(client.closed).toBe(false);
+        if (!pending) await channel.respond(key.sequenceNumber, key.bodyJson);
+        const cancel = pending ?? (await channel.receiveRequest());
+        expect(cancel.bodyJson).toBe(json({ operation, id, step: 'CANCEL' }));
+        await channel.respond(cancel.sequenceNumber, cancel.bodyJson);
+        expect(client.closed).toBe(false);
+      } finally {
+        client.close();
+        channel.close();
+        vi.useRealTimers();
+        await result;
+      }
+    },
+  );
+
+  it('revokes a synchronous handler before the server timer runs', async () => {
+    const timeoutMs = limits.timeoutMs / 2;
+    let elapsed = 0;
+    let observed: unknown;
+    const p = await serve({
+      timeoutMs,
+      exchange(check) {
+        elapsed = timeoutMs;
+        try {
+          check();
+        } catch (error) {
+          observed = error;
+        }
+        // Even a handler ignoring revocation must not publish the result.
+      },
+    });
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
+    try {
+      await expect(p.run()).rejects.toThrow(failed);
+      expect(observed).toEqual(new Error(failed));
+      expect(await p.task).toBe(failed);
+      expect(p.received.some((frame) => frame.step === 'REPLY')).toBe(false);
+      expect(p.stats).toEqual({ reserved: 0, peak: Buffer.byteLength(request), released: 1 });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('withholds a fragment when authorization exceeds the server deadline', async () => {
+    const timeoutMs = limits.timeoutMs / 2;
+    let elapsed = 0;
+    let delivering = false;
+    const p = await serve({
+      timeoutMs,
+      request(frame) {
+        if (frame.step === 'GET' && frame.index === 1) delivering = true;
+      },
+      grant() {
+        if (delivering) elapsed = timeoutMs;
+      },
+    });
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
+    try {
+      await expect(p.run()).rejects.toThrow(failed);
+      expect(await p.task).toBe(failed);
+      expect(p.received.filter((frame) => frame.step === 'GET')).toHaveLength(1);
+      expect(p.stats.reserved).toBe(0);
+      expect(p.stats.released).toBe(2);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it.each(['timeout', 'cancel'] as const)(

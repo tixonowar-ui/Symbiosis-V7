@@ -551,7 +551,7 @@ it('upgrades a populated schema 27 without rewriting any signed import, file or 
   expect(db.prepare('SELECT * FROM gm_import_link_event').all()).toEqual([]);
 });
 
-it('binds a local offer to a seat, rolls back a failed return and replays only the original NET-028 answer', () => {
+function prepareLocalOffer() {
   openFixture();
   const { ownerDeviceId: device, gmLocalContextId: gmContextId, campaignId } = authority;
   const origin = { gmContextId, campaignId, returnFormId: 'CMP-009', gmDeliveryProof: s.sha('gm') };
@@ -616,7 +616,7 @@ it('binds a local offer to a seat, rolls back a failed return and replays only t
     },
     signatureBase64: 'fixture',
   };
-  owner.manage(command(0), () => ({ kind: 'CHALLENGE', challenge }), allow);
+  const issued = owner.manage(command(0), () => ({ kind: 'CHALLENGE', challenge }), allow);
   acceptImportProof(
     db,
     campaignId,
@@ -649,6 +649,22 @@ it('binds a local offer to a seat, rolls back a failed return and replays only t
       allow,
     );
   };
+  return { address, second, state, mutation, allow, candidateId, handoffId, offer, issued };
+}
+
+it('rejects a nested local OFFER after a replica freeze and preserves the original receipt', () => {
+  const { address, offer, issued } = prepareLocalOffer();
+  expect(fenceReplicaFailure(db, authority.campaignId)).toBe(true);
+  const before = db.serialize();
+  expect(() => db.transaction(() => offer(address)).immediate()).toThrow('UNAVAILABLE');
+  expect(store().managementReceipt(issued.commandId)).toEqual(issued);
+  expect(db.serialize().equals(before)).toBe(true);
+});
+
+it('binds a local offer to a seat, rolls back a failed return and replays only the original NET-028 answer', () => {
+  const { address, second, state, mutation, allow, candidateId, handoffId, offer } =
+    prepareLocalOffer();
+  const { ownerDeviceId: device, gmLocalContextId: gmContextId, campaignId } = authority;
   expect(() => offer({ ...address, controllerSeat: second!.controllerSeat })).toThrow();
   const saved = offer(address);
   const read = () => readLocalImportRecipient(db, address, handoffId)!;

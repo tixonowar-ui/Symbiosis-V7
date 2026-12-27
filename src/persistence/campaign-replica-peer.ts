@@ -16,6 +16,7 @@ import {
   assertCompatibleHostPins,
   networkApplicationStorage as s,
   readLocalNetworkHostPin,
+  type LocalNetworkMutationInput,
   type LocalNetworkScope,
   type NetworkPublicIdentity,
   type NetworkSessionConfirmation,
@@ -128,6 +129,30 @@ function binding(
   };
 }
 
+/** ADR 0067 permits different spellings of the same endpoint. Compare the
+ * recorded origin, preserving an exact QR hint and the original manual input. */
+function verifyOpenAddress(value: string, origin: string, campaignId: string): void {
+  const raw = value.trim();
+  const parts =
+    /^(http:\/\/)?(\[[\da-fA-F:.]+\]|[\d.]+)(?::([1-9]\d{0,4}))?(\/.*)?$/u.exec(raw) ?? s.fail();
+  const [, http, host, port, path] = parts;
+  if (
+    /\p{Cc}/u.test(value) ||
+    (!http && (!port || path)) ||
+    (path !== undefined && path !== '/' && (raw !== value || path !== `/?campaignId=${campaignId}`))
+  )
+    return s.fail();
+  const url = URL.parse(http ? raw : `http://${raw}`) ?? s.fail();
+  // URL normalizes shorthand and octal IPv4, which are not valid manual forms.
+  if (!host!.startsWith('[') && host !== url.hostname) return s.fail();
+  const mapped = /^\[::ffff:([\da-f]+):([\da-f]+)\]$/u.exec(url.hostname);
+  if (mapped !== null) {
+    const words = mapped.slice(1).map((hex) => Number.parseInt(hex, 16));
+    url.hostname = words.flatMap((word) => [word >> 8, word & 255]).join('.');
+  }
+  if (url.origin !== origin) return s.fail();
+}
+
 /** The transport supplies the live remote identity. Do not select a device's
  * last tab: distinct owners can have several concurrently valid OPENs. */
 export function readLocalReplicaPeer(
@@ -167,13 +192,21 @@ export function readLocalReplicaPeer(
           return s.fail();
         const request = s.parseCanonicalObject(intent.clientRequestJson);
         const payload = networkWorkflowPayloadValue('UI-CMD-CONNECTION-OPEN', request['payload']);
-        const original =
-          events.find(
-            ({ input }) =>
-              input.mutation.kind === 'INTENT' &&
-              input.mutation.intent.commandId === intent.commandId,
-          )?.input ?? s.fail();
+        // A retry can reuse a previous ADDRESS. Later edits cannot amend a committed OPEN.
+        let address: string | undefined;
+        let original: LocalNetworkMutationInput | undefined;
+        for (const { input } of events) {
+          const { mutation } = input;
+          if (mutation.kind === 'ADDRESS') address = mutation.addressOrQrPayload;
+          if (mutation.kind === 'INTENT' && mutation.intent.commandId === intent.commandId) {
+            original = input;
+            break;
+          }
+        }
         if (
+          original === undefined ||
+          address === undefined ||
+          payload['addressOrQrPayload'] !== address ||
           request['messageType'] !== 'command.request' ||
           request['protocolVersion'] !== 1 ||
           request['commandKind'] !== 'workflow-command' ||
@@ -189,6 +222,7 @@ export function readLocalReplicaPeer(
             payload['selectedCampaignIdOrNull'] !== campaignId)
         )
           return s.fail();
+        verifyOpenAddress(address, intent.canonicalOrigin, campaignId);
         const result = binding(parties, session, intent.commandId, intent.semanticBodyJson);
         const { commandId, receiptId, semanticBodySha256 } = result;
         const verified = ack.verifiedReceipt;

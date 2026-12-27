@@ -14,6 +14,8 @@ import {
 import { assignReplica, type AssignmentCommand } from './campaign-replica-sender.js';
 import { receiveReplicaDelivery } from './campaign-replica-receiver.js';
 import { advanceRevisions, commitCampaignCheckpoint } from './store.js';
+import { openPersistenceDatabase } from './database.js';
+import { initializeReplicaStorage } from './replica-storage-witness.js';
 import { initializeNetworkInstallation } from '../host/network-installation.js';
 import { bootstrapDeviceIdentity, resetDeviceIdentity } from './device-identity.js';
 import { readCampaignCreationCursor, returnFinishedCampaignToMenu } from './campaign-creation.js';
@@ -28,6 +30,42 @@ import {
 } from './campaign-replica-peer.js';
 
 describe('ADR 0107 authenticated OPEN for a replica', () => {
+  it('rejects a locator inconsistent with the original OPEN without changing either journal', () => {
+    const other = 'http://127.0.0.1:30112';
+    for (const address of [
+      { payload: other },
+      { payload: '127.0.0.1:30111' },
+      { origin: other },
+      {
+        draft: 'http://127.0.0.1:30111/?campaignId=' + randomUUID(),
+        selectedCampaignIdOrNull: null,
+      },
+    ]) {
+      const p = connected(sites(), 'COMMITTED', address);
+      const local = p.local.db.serialize();
+      const host = p.host.db.serialize();
+      expect(p.readLocal).toThrow();
+      expect(p.local.db.serialize().equals(local)).toBe(true);
+      expect(p.host.db.serialize().equals(host)).toBe(true);
+    }
+  });
+
+  it('uses the original manual or QR locator after later address edits', () => {
+    const source = sites();
+    for (const draft of [
+      '127.0.0.1:30111',
+      '[::ffff:127.0.0.1]:30111',
+      'http://127.0.0.1:30111/?campaignId=' + source.principal.campaignId,
+    ]) {
+      const p = connected(source, 'RECOVERED', {
+        draft,
+        selectedCampaignIdOrNull: null,
+        afterOpen: '127.0.0.1:30112',
+      });
+      assertReplicaPeerBinding(p.readLocal(), p.readHosted());
+    }
+  });
+
   it.each(['COMMITTED', 'REPLAY', 'RECOVERED'] as const)(
     'compares both journals after %s without a hero or a write',
     (mode) => {
@@ -404,6 +442,43 @@ describe('replica custody across separate installations', () => {
     expect(() => p.propose()).toThrow();
   });
 
+  it('freezes both journals on a retained row after ACCEPT before the very first SEND', () => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-pre-send-'));
+    directories.push(temp);
+    const p = paired(temp.path);
+    const { cmd, decide } = p.propose();
+    p.exchange('OFFER');
+    decide('ACCEPT');
+    p.local.db
+      .prepare("INSERT INTO replica_retained_version VALUES (?,1,1,'{}')")
+      .run(cmd.assignmentId);
+    const original = p.prior();
+    const peer = p.poll().report.body;
+    expect(peer.decision?.body.kind).toBe('ACCEPT');
+    expect(peer.conflict?.body.side).toBe('peer');
+    expect(peer.receipt).toBeNull();
+    p.reopen();
+    const result = p.exchange('DIVERGENT');
+    expect(result).toEqual({ kind: 'DIVERGENT', conflict: peer.conflict });
+    p.reopen();
+    expect(p.time).toThrow();
+    expect(p.exchange('DIVERGENT')).toEqual(result);
+    expect(p.prior()).toEqual(original);
+    const history = p.host.db
+      .prepare<[], { record_json: string }>(
+        'SELECT record_json FROM replica_storage_event ORDER BY sequence',
+      )
+      .all()
+      .map((row) => s.object(s.parseCanonicalObject(row.record_json)['event']));
+    expect(history.map((e) => e['kind'])).toEqual(['OPEN', 'FREEZE']);
+    expect(history[1]).toEqual({
+      kind: 'FREEZE',
+      assignmentId: cmd.assignmentId,
+      acceptance: peer.decision,
+      conflict: peer.conflict,
+    });
+  });
+
   it.each(['foreign campaign', 'changed bytes', 'different receipts'] as const)(
     'freezes both sides after %s and preserves evidence after a file reopen',
     (damage) => {
@@ -599,6 +674,105 @@ describe('replica custody across separate installations', () => {
     p.time();
     expect(p.prior()).toHaveLength(0);
   });
+
+  it('keeps the original integer evidence when a retained row moves outside the safe range', () => {
+    const p = paired();
+    const { decide } = p.propose();
+    p.exchange('OFFER');
+    decide('ACCEPT');
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    p.local.db.exec('UPDATE replica_retained_version SET version_index=9007199254740993');
+    p.exchange('DIVERGENT');
+    expect(p.time).toThrow();
+    expect(
+      p.local.db
+        .prepare('SELECT CAST(version_index AS TEXT) AS original FROM replica_retained_version')
+        .get(),
+    ).toEqual({ original: '9007199254740993' });
+  });
+
+  it.each([
+    ['peer', 'obligation'],
+    ['host', 'obligation'],
+    ['peer', 'successor'],
+    ['host', 'successor'],
+    ['host', 'missing source'],
+  ] as const)(
+    'compares a surviving authentic %s row to its %s after a gap',
+    async (side, proof) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-branches-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const host = p.host.db;
+      const alternate = join(temp.path, 'branch.sqlite');
+      await host.backup(alternate);
+      // Both branches originate from the same registered installation before
+      // any offer. Repeating the same in-game time creates distinct receipts.
+      const branch = openPersistenceDatabase(alternate);
+      const other = (() => {
+        try {
+          expect(
+            initializeReplicaStorage(branch, {
+              kind: 'FILE',
+              path: host.name + '.witness',
+              fresh: false,
+            }),
+          ).not.toBeNull();
+          p.host.db = branch;
+          p.time();
+          p.time();
+          return p.source().versions[2]!;
+        } finally {
+          p.host.db = host;
+          branch.close();
+        }
+      })();
+      p.time();
+      p.time();
+      if (proof === 'successor') p.time();
+      expect(p.source().versions[2]!.sourceHash).not.toBe(other.sourceHash);
+      const { decide } = p.propose();
+      p.exchange('OFFER');
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      if (side === 'peer') {
+        p.local.db.exec('DELETE FROM replica_retained_version WHERE version_index=2');
+        p.local.db
+          .prepare('UPDATE replica_retained_version SET version_json=? WHERE version_index=3')
+          .run(s.canonical(other));
+      } else {
+        host.exec('DELETE FROM campaign_replica_source WHERE version_index=2');
+        host
+          .prepare(
+            'UPDATE campaign_checkpoint_version SET record_json=?,version_hash=?,signature=? WHERE version_index=3',
+          )
+          .run(other.recordJson, s.sha(other.recordJson), other.versionSignature);
+        if (proof === 'missing source')
+          host.exec('DELETE FROM campaign_replica_source WHERE version_index=3');
+        else
+          host
+            .prepare(
+              `UPDATE campaign_replica_source SET previous_source_hash=?,content_json=?,source_hash=?,signature=?,head_signature=?
+        WHERE version_index=3`,
+            )
+            .run(
+              other.previousSourceHash,
+              other.contentJson,
+              other.sourceHash,
+              other.sourceSignature,
+              other.headSignature,
+            );
+      }
+      const prior = p.prior();
+      expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side } } });
+      p.reopen();
+      expect(p.time).toThrow();
+      p.exchange('DIVERGENT');
+      expect(p.prior()).toEqual(prior);
+    },
+  );
 
   it.each([
     ['host', 1, 'split'],

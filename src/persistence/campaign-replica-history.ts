@@ -45,20 +45,57 @@ export interface ReplicaHistory {
 }
 
 type Fragment = readonly [number, ReplicaVersion];
+type RecordOnly = readonly [number, string, string];
 
 // Only used when a full comparison is impossible. A hole is insufficient
 // evidence. A row failing its own commitment is positive evidence even if it
 // precedes the first complete delivery or follows the missing row.
 function intactFragments(
   origin: ReplicaOrigin,
+  assignment: ReplicaAssignment,
   prefix: readonly ReplicaVersion[],
   tail: readonly Fragment[],
+  records: readonly RecordOnly[] = [],
 ) {
   const key = replicaPublicKey(origin.host);
   try {
     return s.safe(() => {
-      for (const [index, item] of prefix.entries()) verifyReplicaRow(key, origin, index + 1, item);
-      for (const [index, item] of tail) verifyReplicaRow(key, origin, index, item);
+      // Two individually authentic branches can still be incompatible. Match
+      // both ends of every available link, even when the previous item is
+      // known only from an obligation or the next row's predecessor field.
+      const versions = new Map<number, string>();
+      const sources = new Map<number, string>();
+      function bind(chain: Map<number, string>, index: number, value: string) {
+        const known = chain.get(index);
+        if (known !== undefined && known !== value) return s.fail('SOURCE_CHANGED');
+        chain.set(index, value);
+      }
+      for (const { obligation } of assignment.writes) {
+        const { point } = obligation.body.target;
+        bind(versions, point.versionIndex, point.versionHash);
+        bind(sources, point.versionIndex, point.sourceHash);
+      }
+      function record(index: number, json: string, hash: string) {
+        const body = s.parseCanonicalObject(json);
+        if (body['versionIndex'] !== index || body['campaignId'] !== origin.campaignId)
+          return s.fail();
+        bind(versions, index, hash);
+        if (index > 1) bind(versions, index - 1, s.hash(body['previousVersionHashOrNull']));
+        else if (body['previousVersionHashOrNull'] !== null) return s.fail();
+      }
+      function row(index: number, item: ReplicaVersion) {
+        record(index, item.recordJson, verifyReplicaRow(key, origin, index, item));
+        bind(sources, index, item.sourceHash);
+        if (index > 1) bind(sources, index - 1, s.hash(item.previousSourceHash));
+      }
+      for (const [offset, item] of prefix.entries()) row(offset + 1, item);
+      for (const [index, item] of tail) row(index, item);
+      for (const [index, json, signature] of records)
+        record(
+          index,
+          json,
+          verifyReplicaRecord(key, origin.campaignId, index, json, signature).versionHash,
+        );
       return true;
     });
   } catch (error) {
@@ -71,11 +108,12 @@ function readOriginalVersions(
   db: Db,
   origin: ReplicaOrigin,
   count: number,
-  prefixOnly = false,
+  promised?: ReplicaAssignment,
 ): ReplicaVersion[] {
   const versions: ReplicaVersion[] = [];
   const id = origin.campaignId;
   const tail: Fragment[] = [];
+  const records: RecordOnly[] = [];
   const rows = db
     .prepare<[string, number], Row>(
       `SELECT v.version_index,v.version_hash,v.record_json,v.signature AS version_signature,
@@ -92,8 +130,7 @@ function readOriginalVersions(
     const versionSignature = s.text(row['version_signature']);
     if (s.sha(recordJson) !== row['version_hash']) return s.fail('SOURCE_CHANGED');
     if (row['registration_id'] === null) {
-      const key = replicaPublicKey(origin.host);
-      s.safe(() => verifyReplicaRecord(key, id, index, recordJson, versionSignature));
+      records.push([index, recordJson, versionSignature]);
       continue;
     }
     if (row['registration_id'] !== origin.registrationId) return s.fail('SOURCE_CHANGED');
@@ -110,8 +147,8 @@ function readOriginalVersions(
     if (index === versions.length + 1) versions.push(item);
     else tail.push([index, item]);
   }
-  if (prefixOnly) {
-    if (versions.length !== count && !intactFragments(origin, versions, tail))
+  if (promised) {
+    if (versions.length !== count && !intactFragments(origin, promised, versions, tail, records))
       return s.fail('SOURCE_CHANGED');
     return versions;
   }
@@ -225,7 +262,7 @@ export function inspectPromisedReplica(db: Db, a: ReplicaAssignment): Inspection
   });
   let versions: ReplicaVersion[];
   try {
-    versions = readOriginalVersions(db, origin, count, true);
+    versions = readOriginalVersions(db, origin, count, a);
   } catch (error) {
     if (error instanceof NetworkApplicationStoreError) return divergent(expected, null);
     throw error;
@@ -283,7 +320,9 @@ export function inspectRetainedReplica(
   const expected = a.writes.at(-1)?.obligation.body.target;
   const rows = db
     .prepare<[string], Row>(
-      'SELECT * FROM replica_retained_version WHERE assignment_id=? ORDER BY version_index',
+      `SELECT CAST(v.version_index AS TEXT) AS version_index,
+        CAST(v.storage_sequence AS TEXT) AS storage_sequence,v.version_json
+       FROM replica_retained_version v WHERE assignment_id=? ORDER BY v.version_index`,
     )
     .iterate(id);
   const divergent = (evidence: unknown): Inspection => ({
@@ -293,16 +332,17 @@ export function inspectRetainedReplica(
   const tail: Fragment[] = [];
   let writeIndex = 0;
   for (const row of rows) {
-    const index = s.integer(row['version_index']);
-    const json = s.text(row['version_json']);
-    while (
-      writeIndex < a.writes.length &&
-      index > a.writes[writeIndex]!.obligation.body.target.point.versionIndex
-    )
-      writeIndex++;
-    const write = a.writes[writeIndex];
-    if (!write || row['storage_sequence'] !== write.sequence) return divergent(row);
     try {
+      // Keep out-of-range SQLite integers exact in the conflict evidence.
+      const index = s.integer(Number(s.text(row['version_index'])));
+      const json = s.text(row['version_json']);
+      while (
+        writeIndex < a.writes.length &&
+        index > a.writes[writeIndex]!.obligation.body.target.point.versionIndex
+      )
+        writeIndex++;
+      const write = a.writes[writeIndex];
+      if (!write || row['storage_sequence'] !== String(write.sequence)) return divergent(row);
       const item = s.parseCanonicalObject(json);
       const record = s.parseCanonicalObject(s.text(item['recordJson']));
       if (record['campaignId'] !== origin.campaignId || record['versionIndex'] !== index)
@@ -315,7 +355,10 @@ export function inspectRetainedReplica(
     }
   }
   if (!expected) return { status: 'CONFIRMED', versions };
-  if (versions.length !== expected.point.versionIndex && !intactFragments(origin, versions, tail)) {
+  if (
+    versions.length !== expected.point.versionIndex &&
+    !intactFragments(origin, a, versions, tail)
+  ) {
     return divergent({ expected, observed: s.sha(s.canonical({ versions, tail })) });
   }
   for (const write of a.writes) {

@@ -1592,11 +1592,13 @@ export function createGmImportStore(
                     handoffIdOrNull: null,
                   }
               : option;
-          // A local handoff also owns the signed BEGIN_IMPORT and panel return.
+          // A local handoff owns the combined checkpoint, but even a nested
+          // OFFER must enforce the campaign's write fence before appending.
           const saveVersion =
             nested && option.kind === 'OFFER' && 'handoffId' in option
               ? undefined
               : prepareCampaignBoundary(db, a.campaignId);
+          if (!saveVersion) assertReplicaWritable(db, a.campaignId);
           const receipt = appendLink(
             db,
             link,

@@ -193,6 +193,13 @@ export function connected(
     | 'WRONG_BODY'
     | 'WRONG_SCOPE'
     | 'PENDING' = 'COMMITTED',
+  address: {
+    readonly draft?: string;
+    readonly payload?: string;
+    readonly origin?: string;
+    readonly afterOpen?: string;
+    readonly selectedCampaignIdOrNull?: string | null;
+  } = {},
 ) {
   const { host, local, principal } = source;
   const { db, ownerDeviceId } = local;
@@ -216,6 +223,8 @@ export function connected(
   const commandId = randomUUID();
   const technicalSessionId = randomUUID();
   const canonicalOrigin = 'http://127.0.0.1:30111';
+  const { draft = canonicalOrigin, payload = draft } = address;
+  const { selectedCampaignIdOrNull = campaignId } = address;
   let current = readLocalNetworkApplication(db, scope);
   function mutate(mutation: LocalNetworkMutation) {
     current = commitLocalNetworkMutation(
@@ -243,7 +252,7 @@ export function connected(
     plannedAttemptIdOrNull: attemptId,
     singleCandidateOrNull: null,
   });
-  mutate({ kind: 'ADDRESS', addressOrQrPayload: canonicalOrigin });
+  mutate({ kind: 'ADDRESS', addressOrQrPayload: draft });
   commitLocalNetworkHostPin(
     db,
     scope,
@@ -282,8 +291,8 @@ export function connected(
       contextId: randomUUID(),
       expectedDraftRevision: current.draftRevision,
       attemptId,
-      addressOrQrPayload: canonicalOrigin,
-      selectedCampaignIdOrNull: campaignId,
+      addressOrQrPayload: payload,
+      selectedCampaignIdOrNull,
     },
   });
   mutate({
@@ -293,7 +302,7 @@ export function connected(
       commandId,
       clientRequestJson,
       attemptId,
-      canonicalOrigin,
+      canonicalOrigin: address.origin ?? canonicalOrigin,
       campaignId,
       semanticBodyJson,
     },
@@ -346,6 +355,15 @@ export function connected(
         },
       },
     });
+  if (address.afterOpen !== undefined) {
+    mutate({
+      kind: 'NAVIGATE',
+      targetFormId: 'NET-002',
+      plannedAttemptIdOrNull: null,
+      singleCandidateOrNull: null,
+    });
+    mutate({ kind: 'ADDRESS', addressOrQrPayload: address.afterOpen });
+  }
   const readLocal = () => readLocalReplicaPeer(db, scope, host.identity, campaignId);
   const readHosted = () => readHostedReplicaPeer(host.db, principal, technicalSessionId, allow);
   return { ...source, scope, technicalSessionId, readLocal, readHosted, receipt };

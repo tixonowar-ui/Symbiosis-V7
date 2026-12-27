@@ -40,6 +40,13 @@ function requireCurrent(check: Check) {
   if (result !== undefined) unavailable();
 }
 
+// A timer cannot interrupt synchronous validation or a handler running in the same turn.
+function remaining(deadline: number) {
+  const ms = Math.ceil(deadline - performance.now());
+  if (!(ms > 0)) unavailable();
+  return ms;
+}
+
 function chunkLimit(limits: Limits) {
   for (const n of [limits.maxChunkBytes, limits.maxStagedBytes, limits.timeoutMs])
     if (!Number.isSafeInteger(n) || n <= 0) unavailable();
@@ -179,6 +186,7 @@ interface Stage {
   readonly sessionHash: string;
   readonly challenge: string;
   readonly valid: Check;
+  readonly deadline: number;
   readonly timer: ReturnType<typeof setTimeout>;
   state: 'KEY' | 'PUT' | 'BUSY' | 'GET';
   next: number;
@@ -196,6 +204,7 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
   readonly exchange: (c: C, request: string, stillCurrent: Check) => Result | Promise<Result>;
 }) {
   const maximum = chunkLimit(d.limits);
+  const { timeoutMs } = d.limits;
   const stages = new Map<C, Stage>();
 
   function release(stage: Stage) {
@@ -219,8 +228,10 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
   }
 
   function allocate(stage: Stage, length: number, text?: string) {
+    remaining(stage.deadline);
     if (stage.bytes || !d.reserve(length)) unavailable();
     try {
+      remaining(stage.deadline);
       stage.bytes = text === undefined ? Buffer.alloc(length) : Buffer.from(text);
     } catch {
       d.release(length);
@@ -229,19 +240,26 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
   }
 
   function check(c: C, stage: Stage) {
+    remaining(stage.deadline);
     if (c.channel !== stage.channel || stage.channel.closed || stages.get(c) !== stage)
       unavailable();
     requireCurrent(stage.valid);
-    if (stage.replyCurrent) requireCurrent(stage.replyCurrent);
+    if (stage.replyCurrent) {
+      remaining(stage.deadline);
+      requireCurrent(stage.replyCurrent);
+    }
     if (c.channel !== stage.channel || stage.channel.closed || stages.get(c) !== stage)
       unavailable();
+    remaining(stage.deadline);
   }
 
-  function begin(c: C, text: string, id: string) {
+  function begin(c: C, text: string, id: string, deadline: number) {
     if (stages.has(c) || c.channel.closed) unavailable();
     const hello = decode(text, id, 'KEY', 'publicKey');
+    remaining(deadline);
     const valid = d.authorize(c);
     requireCurrent(valid);
+    remaining(deadline);
     const clientKey = r.text(hello['publicKey'], 'publicKey');
     const keys = createImportSealKey();
     const sessionHash = session(c.channel, id, clientKey, keys.publicKey);
@@ -249,7 +267,7 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
     const challengeSeal = sealMeta(clientKey, context(sessionHash, 'KEY'), { challenge });
     const response = frame(id, 'KEY', { publicKey: keys.publicKey, bytes: challengeSeal });
     if (stages.has(c)) unavailable();
-    const timer = setTimeout(() => retire(c, stage), d.limits.timeoutMs);
+    const timer = setTimeout(() => retire(c, stage), remaining(deadline));
     timer.unref();
     const stage: Stage = {
       channel: c.channel,
@@ -259,6 +277,7 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
       sessionHash,
       challenge,
       valid,
+      deadline,
       timer,
       state: 'KEY',
       next: 0,
@@ -288,10 +307,11 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
     stage.size = Math.min(maximum, r.integer(proof['chunkBytes'], 'chunkBytes', 1));
     allocate(stage, length);
     stage.state = 'PUT';
-    check(c, stage);
-    return frame(id, 'READY', {
+    const output = frame(id, 'READY', {
       bytes: sealMeta(clientKey, context(sessionHash, 'READY'), { nonce, chunkBytes: stage.size }),
     });
+    check(c, stage);
+    return output;
   }
 
   async function put(c: C, stage: Stage, text: string) {
@@ -317,6 +337,7 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
     } finally {
       d.release(reserved);
     }
+    remaining(stage.deadline);
     stage.replyCurrent = answer.stillCurrent;
     if (typeof stage.replyCurrent !== 'function') unavailable();
     current();
@@ -325,7 +346,6 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
     allocate(stage, meta.length, reply);
     stage.state = 'GET';
     stage.next = 0;
-    current();
     return frame(id, 'REPLY', { bytes: sealMeta(clientKey, context(sessionHash, 'REPLY'), meta) });
   }
 
@@ -340,17 +360,19 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
     const output = frame(id, 'GET', { index, bytes: bytes.toString('base64') });
     check(c, stage);
     if (++stage.next * size >= source.length) close(c);
+    remaining(stage.deadline);
     return output;
   }
 
   async function respond(c: C, text: string) {
+    const startedAt = performance.now();
     let stage = stages.get(c);
     try {
       assertCampaignPeerRpcBodyFits(text);
       const message = parse(text) as Record<string, unknown>;
       const id = r.uuid(message['id'], 'id');
       if (message['step'] === 'KEY') {
-        const started = begin(c, text, id);
+        const started = begin(c, text, id, startedAt + timeoutMs);
         stage = started.stage;
         stages.set(c, stage);
         check(c, stage);
@@ -371,8 +393,11 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
       switch (stage.state) {
         case 'KEY':
           return prove(c, stage, text);
-        case 'PUT':
-          return await put(c, stage, text);
+        case 'PUT': {
+          const output = await put(c, stage, text);
+          check(c, stage);
+          return output;
+        }
         case 'GET':
           return get(c, stage, text);
         case 'BUSY':
@@ -389,6 +414,36 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
 
 const busy = new WeakSet<CampaignPeerClientChannel>();
 
+function clientDeadline(deadline: number) {
+  let expired = false;
+  let interrupt: ((error: Error) => void) | undefined;
+  const timer = setTimeout(() => {
+    expired = true;
+    interrupt?.(new Error('Replica transfer unavailable'));
+  }, remaining(deadline));
+
+  function check() {
+    if (expired) unavailable();
+    remaining(deadline);
+  }
+
+  // Only one RPC is outstanding. Racing every fragment against the same
+  // promise would retain a handler for every fragment until the very end.
+  async function wait(pending: Promise<string>) {
+    const timeout = new Promise<never>((_, reject) => {
+      interrupt = reject;
+      check();
+    });
+    try {
+      return await Promise.race([timeout, pending]);
+    } finally {
+      interrupt = undefined;
+    }
+  }
+
+  return { check, wait, stop: () => clearTimeout(timer) };
+}
+
 export async function exchangeReplicaPeerTransfer(
   channel: CampaignPeerClientChannel,
   request: string,
@@ -396,26 +451,32 @@ export async function exchangeReplicaPeerTransfer(
   stillCurrent: Check,
 ): Promise<string> {
   if (busy.has(channel)) return unavailable();
-  busy.add(channel);
+  const startedAt = performance.now();
+  const maximum = chunkLimit(limits);
   const id = randomUUID();
+  const budget = clientDeadline(startedAt + limits.timeoutMs);
+  busy.add(channel);
   let started = false;
   const current = () => {
+    budget.check();
     if (channel.closed || channel.needsHostPin) unavailable();
     requireCurrent(stillCurrent);
     if (channel.closed || channel.needsHostPin) unavailable();
+    budget.check();
   };
   async function call(step: string, fields: Record<string, unknown>) {
     current();
     const data = frame(id, step, fields);
+    budget.check();
     started = true;
-    const wire = await channel.call(data);
+    const wire = await budget.wait(channel.call(data));
     current();
     return wire;
   }
   try {
     current();
-    const maximum = chunkLimit(limits);
     const meta = packet(request, limits);
+    budget.check();
     const keys = createImportSealKey();
     const hello = decode(
       await call('KEY', { publicKey: keys.publicKey }),
@@ -444,6 +505,7 @@ export async function exchangeReplicaPeerTransfer(
     );
     const size = r.integer(confirmed['chunkBytes'], 'chunkBytes', 1);
     if (confirmed['nonce'] !== nonce || size > maximum) unavailable();
+    budget.check();
     const source = Buffer.from(request);
     let response: string;
     try {
@@ -462,7 +524,9 @@ export async function exchangeReplicaPeerTransfer(
     const reply = openMeta(keys, context(sessionHash, 'REPLY'), manifest['bytes'], 'length digest');
     const digest = r.text(reply['digest'], 'digest');
     if (!/^[a-f0-9]{64}$/u.test(digest)) unavailable();
+    budget.check();
     const target = Buffer.alloc(verifySize(reply['length'], limits));
+    let result: string;
     try {
       for (let index = 0; index * size < target.length; index++) {
         const part = decode(await call('GET', { index }), id, 'GET', 'index bytes');
@@ -476,23 +540,25 @@ export async function exchangeReplicaPeerTransfer(
           part['bytes'],
         );
       }
-      const result = recoverPacket(target, digest);
-      current();
-      return result;
+      budget.check();
+      result = recoverPacket(target, digest);
     } finally {
       target.fill(0);
     }
+    current();
+    return result;
   } catch {
-    // CANCEL only retires the transport buffer, never a durable application operation.
+    // Queue only this exchange's CANCEL. Its acknowledgement gets no extra
+    // time and a late failure must not close a channel now used by a successor.
     if (started && !channel.closed)
       try {
-        await channel.call(frame(id, 'CANCEL'));
+        await budget.wait(channel.call(frame(id, 'CANCEL')));
       } catch {
-        // A broken channel must release its reservation in the receiver's finally block.
-        channel.close();
+        // The receiver also retires its own stage on disconnect or expiry.
       }
     return unavailable();
   } finally {
+    budget.stop();
     busy.delete(channel);
   }
 }
