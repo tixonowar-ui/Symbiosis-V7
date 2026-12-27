@@ -5,6 +5,7 @@ import {
 } from './campaign-checkpoint-ledger.js';
 import { networkApplicationStorage as campaignStorage } from './network-local-application.js';
 import { assertReplicaWritable } from './campaign-replica-journal.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import { assertNpcIdentityUnused } from './npc-identities.js';
 import { createHash } from 'node:crypto';
 
@@ -1108,8 +1109,12 @@ export const commitCampaignCheckpoint = <T>(
         )
           throw new Error('campaign checkpoint validation changed the saved state');
       }
-      if (!persisted) append?.();
-      else if (append) assertCampaignCheckpointHistory(database, checkpoint);
+      if (!persisted && append) append();
+      else {
+        // A validator can fence the campaign after sealing the terminal version.
+        if (append) assertCampaignCheckpointHistory(database, checkpoint);
+        assertNoReplicaFailure(database, campaignId);
+      }
       return { result, checkpoint };
     })
     .immediate();

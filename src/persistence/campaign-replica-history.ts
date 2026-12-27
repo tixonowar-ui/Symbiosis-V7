@@ -9,6 +9,7 @@ import {
   type CampaignPrivateOwnerValidator,
   readActiveLocalGmContext,
 } from './campaign-creation.js';
+import { checkPublicImportSeal } from './gm-character-import.js';
 import { verifiedCampaignFinish } from './campaign-finish.js';
 import {
   NetworkApplicationStoreError,
@@ -66,15 +67,79 @@ function guardedCompatibility(db: Db, accept: ReplicaCompatibility): ReplicaComp
   };
 }
 
+type Position = {
+  index: number;
+  versionHash: string;
+  sourceHash: string;
+  previousSourceHash: string | null;
+};
+
+export interface ReplicaComparison {
+  targets: readonly ReplicaTarget[];
+  positions: readonly Position[];
+}
+
+// Bind only attributes proved at the same position. Any matching entries
+// rule out that particular contradiction, never establish a complete prefix.
+function sealedPositions(proof: ReplicaComparison) {
+  const values = new Map<string, string>();
+  function bind(index: number, field: string, value: string) {
+    const key = index + '/' + field;
+    const known = values.get(key);
+    if (known !== undefined && known !== value) return s.fail('SOURCE_CHANGED');
+    values.set(key, value);
+  }
+  for (const { point, versionsHash } of proof.targets) {
+    bind(point.versionIndex, 'version', point.versionHash);
+    bind(point.versionIndex, 'source', point.sourceHash);
+    bind(point.versionIndex, 'prefix', versionsHash);
+  }
+  for (const pos of proof.positions) {
+    bind(pos.index, 'version', pos.versionHash);
+    bind(pos.index, 'source', pos.sourceHash);
+    if (pos.previousSourceHash !== null) bind(pos.index - 1, 'source', pos.previousSourceHash);
+  }
+  return bind;
+}
+
+function committed(a: ReplicaAssignment) {
+  return a.writes.map((w) => w.obligation.body.target);
+}
+
+// Only used for a delivery outside the local journal. A restored installation
+// can lack a whole assignment, or retain it with a hole before the fork. The
+// independently signed commitments still constrain each other in both cases.
+export function divergentHostEvidence(
+  db: Db,
+  origin: ReplicaOrigin,
+  assignments: Iterable<ReplicaAssignment>,
+  remote: ReplicaComparison,
+) {
+  const targets = [...remote.targets];
+  for (const a of assignments) {
+    if (a.side === 'host' && s.same(assignmentOrigin(a), origin)) targets.push(...committed(a));
+  }
+  const proof = { targets, positions: remote.positions };
+  try {
+    // Never use this diagnostic read to authorize a delivery or confirmation.
+    readOriginalVersions(db, origin, null, proof);
+    return false;
+  } catch (error) {
+    if (error instanceof NetworkApplicationStoreError) return true;
+    throw error;
+  }
+}
+
 // A hole is insufficient evidence. A row failing its own commitment is positive
 // evidence even after a gap or beyond the most recent delivery obligation.
 function intactFragments(
   origin: ReplicaOrigin,
-  assignment: ReplicaAssignment,
+  proof: ReplicaComparison,
   prefix: readonly ReplicaVersion[],
   tail: readonly Fragment[],
   parts: Iterable<readonly [number, Row]>,
   records: readonly RecordOnly[] = [],
+  head?: Row,
 ) {
   const key = replicaPublicKey(origin.host);
   try {
@@ -83,31 +148,32 @@ function intactFragments(
       // both ends of every available link, even when the previous item is
       // known only from an obligation or the next row's predecessor field.
       const progress: ReturnType<typeof replicaProgress>[] = [];
-      const versions = new Map<number, string>();
-      const sources = new Map<number, string>();
-      function bind(chain: Map<number, string>, index: number, value: string) {
-        const known = chain.get(index);
-        if (known !== undefined && known !== value) return s.fail('SOURCE_CHANGED');
-        chain.set(index, value);
-      }
-      for (const { obligation } of assignment.writes) {
-        const { point } = obligation.body.target;
-        bind(versions, point.versionIndex, point.versionHash);
-        bind(sources, point.versionIndex, point.sourceHash);
+      const bind = sealedPositions(proof);
+      if (head) {
+        const { campaignId } = origin;
+        const versionIndex = s.integer(head['version_index']);
+        const versionHash = s.hash(head['version_hash']);
+        checkPublicImportSeal(
+          key,
+          'CAMPAIGN-CHECKPOINT-HEAD/v1',
+          { campaignId, versionIndex, versionHash },
+          s.text(head['signature']),
+        );
+        bind(versionIndex, 'version', versionHash);
       }
       function record(index: number, json: string, hash: string) {
         const body = s.parseCanonicalObject(json);
         if (body['versionIndex'] !== index || body['campaignId'] !== origin.campaignId)
           return s.fail();
         progress.push(replicaProgress(body));
-        bind(versions, index, hash);
-        if (index > 1) bind(versions, index - 1, s.hash(body['previousVersionHashOrNull']));
+        bind(index, 'version', hash);
+        if (index > 1) bind(index - 1, 'version', s.hash(body['previousVersionHashOrNull']));
         else if (body['previousVersionHashOrNull'] !== null) return s.fail();
       }
       function row(index: number, item: ReplicaVersion) {
         record(index, item.recordJson, verifyReplicaRow(key, origin, index, item));
-        bind(sources, index, item.sourceHash);
-        if (index > 1) bind(sources, index - 1, s.hash(item.previousSourceHash));
+        bind(index, 'source', item.sourceHash);
+        if (index > 1) bind(index - 1, 'source', s.hash(item.previousSourceHash));
       }
       for (const [offset, item] of prefix.entries()) row(offset + 1, item);
       for (const [index, item] of tail) row(index, item);
@@ -120,7 +186,7 @@ function intactFragments(
       const checkIntroduction = checkReplicaProgress(progress);
       const checkPart = partialReplicaEvidence(origin.campaignId);
       for (const [first, body] of parts) {
-        checkPart(body);
+        checkPart(body, first);
         checkIntroduction(first, s.text(body['family']), s.hash(body['sourceHash']));
       }
       return true;
@@ -134,8 +200,8 @@ function intactFragments(
 function readOriginalVersions(
   db: Db,
   origin: ReplicaOrigin,
-  count: number,
-  promised?: ReplicaAssignment,
+  count: number | null,
+  promised?: ReplicaComparison,
 ) {
   const versions: ReplicaVersion[] = [];
   const id = origin.campaignId;
@@ -190,7 +256,15 @@ function readOriginalVersions(
     // only sealed rows here, including those created since the last SEND.
     if (
       (!contiguous || versions.length !== count) &&
-      !intactFragments(origin, promised, versions, tail, stored.bodies(), records)
+      !intactFragments(
+        origin,
+        promised,
+        versions,
+        tail,
+        stored.bodies(),
+        records,
+        s.at(db, 'campaign_checkpoint_head', 'campaign_id', id),
+      )
     )
       return s.fail('SOURCE_CHANGED');
     return { versions, contiguous };
@@ -306,7 +380,10 @@ export function inspectPromisedReplica(db: Db, a: ReplicaAssignment): Inspection
   let versions: ReplicaVersion[];
   let contiguous: boolean;
   try {
-    ({ versions, contiguous } = readOriginalVersions(db, origin, count, a));
+    ({ versions, contiguous } = readOriginalVersions(db, origin, count, {
+      targets: committed(a),
+      positions: [],
+    }));
   } catch (error) {
     if (error instanceof NetworkApplicationStoreError) return divergent(expected, null);
     throw error;
@@ -358,6 +435,7 @@ export function inspectRetainedReplica(
   db: Db,
   a: ReplicaAssignment,
   acceptBaseline: ReplicaCompatibility,
+  incoming?: ReplicaComparison,
 ): Inspection {
   if (!db.inTransaction || a.side !== 'peer') return s.fail('INVALID_INPUT');
   const id = a.offer.body.assignmentId;
@@ -434,9 +512,13 @@ export function inspectRetainedReplica(
     }
   }
   if (!expected) return { status: 'CONFIRMED', versions };
+  const proof = {
+    targets: [...committed(a), ...(incoming?.targets ?? [])],
+    positions: incoming?.positions ?? [],
+  };
   if (
-    versions.length !== expected.point.versionIndex &&
-    !intactFragments(origin, a, versions, tail, stored.bodies())
+    (incoming || versions.length !== expected.point.versionIndex) &&
+    !intactFragments(origin, proof, versions, tail, stored.bodies())
   ) {
     return divergent({
       expected,

@@ -134,7 +134,17 @@ it('keeps the original GM panel readable after a replica freeze without opening 
   openFixture();
   const id = randomUUID();
   const panel = store().openPanel(id)!;
-  expect(fenceReplicaFailure(db, authority.campaignId)).toBe(true);
+  const nextId = randomUUID();
+  const guarded = createGmImportStore(
+    db,
+    () => {
+      if (db.prepare('SELECT 1 FROM gm_import_event WHERE request_id=?').get(nextId))
+        expect(fenceReplicaFailure(db, authority.campaignId)).toBe(true);
+      return authority;
+    },
+    () => committedAt,
+  );
+  expect(() => guarded.beginImport(nextId, panel.revision)).toThrow('UNAVAILABLE');
   reopen();
   const owner = store();
   const before = db.serialize();
@@ -639,11 +649,11 @@ function prepareLocalOffer() {
     allow,
   );
   const handoffId = randomUUID();
-  const offer = (selected: LocalImportAddress) => {
+  const offer = (selected: LocalImportAddress, clock?: () => string) => {
     const message = { campaignId, selection: selected, candidateId, expectedRevisions: revisions };
     const requestSha256 = postSaveSha256(canonicalPostSaveJson(message));
     expect(requestSha256).toBe(reconnectFingerprint(message));
-    return store().manage(
+    return store(clock).manage(
       { ...command(2), requestSha256 },
       () => ({ kind: 'OFFER', address: selected, handoffId }),
       allow,
@@ -652,10 +662,14 @@ function prepareLocalOffer() {
   return { address, second, state, mutation, allow, candidateId, handoffId, offer, issued };
 }
 
-it('rejects a nested local OFFER after a replica freeze and preserves the original receipt', () => {
+it('rolls back a nested local OFFER fenced by its clock and preserves the old receipt', () => {
   const { address, offer, issued } = prepareLocalOffer();
-  expect(fenceReplicaFailure(db, authority.campaignId)).toBe(true);
   const before = db.serialize();
+  const clock = () => {
+    expect(fenceReplicaFailure(db, authority.campaignId)).toBe(true);
+    return committedAt;
+  };
+  expect(() => db.transaction(() => offer(address, clock)).immediate()).toThrow('UNAVAILABLE');
   expect(() => db.transaction(() => offer(address)).immediate()).toThrow('UNAVAILABLE');
   expect(store().managementReceipt(issued.commandId)).toEqual(issued);
   expect(db.serialize().equals(before)).toBe(true);

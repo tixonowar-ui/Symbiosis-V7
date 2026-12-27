@@ -147,6 +147,7 @@ import {
 } from '../../src/persistence/store.js';
 import { createCampaignAdmissionRules } from '../../src/host/campaign-admission-service.js';
 import { randomUUID } from 'node:crypto';
+import WebSocket from 'ws';
 import { createServer } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9972,6 +9973,41 @@ const gmLifecycleCases = () => {
         });
         expect(h.db.serialize().equals(before)).toBe(true);
         expect(p.state().requestOrNull).toEqual(request);
+      });
+      it('blocks a prepared NET009 retry at the holder while keeping status reads available', async () => {
+        const scope = p.scope();
+        // Stop the browser polls so every frame belongs to the resumed peer.
+        p.disconnect();
+        gm.runtime.close();
+        const saved = readLocalCampaignConnection(p.db, scope);
+        const disconnect = saved.statusOrNull?.disconnectOrNull;
+        if (!disconnect) throw Error('Missing authenticated GM disconnect');
+        const intent = {
+          commandId: attempt,
+          expectedConnectionRevision: saved.revision,
+          canonicalOrigin: saved.lastAuthenticatedEndpoint,
+          disconnectCommandIdOrNull: disconnect.disconnectCommandId,
+        };
+        prepareLocalCampaignReconnect(p.db, scope, intent, () => {});
+        fenceReplicaFailure(p.db, h.campaignId);
+        const peer = createLocalNetworkPeer({ database: p.db, baseline, config });
+        const writes = vi.spyOn(WebSocket.prototype, 'send');
+        try {
+          await peer.reconnect(scope, intent.canonicalOrigin, h.campaignId);
+          const before = h.db.serialize();
+          writes.mockClear();
+          await expect(peer.retryConnection(scope, intent, () => {})).rejects.toMatchObject({
+            code: 'UNCONFIRMED_OUTCOME',
+          });
+          expect(writes).not.toHaveBeenCalled();
+          expect(await peer.readConnection(scope, () => {})).toEqual(saved.statusOrNull);
+          expect(writes).toHaveBeenCalled();
+          expect(readLocalCampaignConnection(p.db, scope).pendingOrNull).toEqual(intent);
+          expect(h.db.serialize().equals(before)).toBe(true);
+        } finally {
+          writes.mockRestore();
+          peer.close();
+        }
       });
       it('uses real NET009 controls for a pinned pre-Start retry', async () => {
         await p.send(retry);

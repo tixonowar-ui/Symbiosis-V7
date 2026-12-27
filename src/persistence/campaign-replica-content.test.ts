@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
-import { directories, paired } from '../../tests/fixtures/replica-sites.js';
+import { directories, paired, snapshot } from '../../tests/fixtures/replica-sites.js';
 import { initializeNetworkInstallation } from '../host/network-installation.js';
 import { createNpcHostSupport } from '../host/npc-application.js';
 import { loadNpcArtCatalog } from '../host/npc-art.js';
@@ -28,8 +28,13 @@ import {
   partialReplicaEvidence,
 } from './campaign-replica-content.js';
 import { replicaFact } from './campaign-replica-facts.js';
-import { inspectPromisedReplica, readVerifiedReplicaSource } from './campaign-replica-history.js';
+import {
+  inspectPromisedReplica,
+  inspectRetainedReplica,
+  readVerifiedReplicaSource,
+} from './campaign-replica-history.js';
 import { assertReplicaWritable, readReplicaJournal } from './campaign-replica-journal.js';
+import { storedReplicaParts } from './campaign-replica-parts.js';
 import { createReplicaReport } from './campaign-replica-receiver.js';
 import { openPersistenceDatabase } from './database.js';
 import { bootstrapDeviceIdentity } from './device-identity.js';
@@ -162,6 +167,16 @@ function confirmedPair(root?: string) {
   return pair;
 }
 
+function inspectLocal(p: ReturnType<typeof paired>) {
+  const { db } = p.local;
+  return db
+    .transaction(() => {
+      const [assignment] = readReplicaJournal(db).assignments.values();
+      return inspectRetainedReplica(db, assignment!, p.client.acceptBaseline);
+    })
+    .deferred();
+}
+
 describe('campaign-scoped replica evidence', () => {
   it('stores the exact first occurrence of each row and commits only unseen rows on catch-up', () => {
     const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-parts-'));
@@ -288,6 +303,82 @@ describe('campaign-scoped replica evidence', () => {
       expect(p.exchange('DIVERGENT')).toEqual(stopped);
     },
   );
+
+  it.each([
+    ['campaign_lobby_event', 'campaign_lobby_head'],
+    ['gm_request_queue_event', 'gm_request_queue_view'],
+  ] as const)('compares a surviving %s to a genuine %s from a fork', (event, head) => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-orphan-head-'));
+    directories.push(temp);
+    const p = confirmedPair(temp.path);
+    const restore = snapshot(p.host);
+    const other = p.time();
+    const replacement = p
+      .source()
+      .versions[1]!.parts.find((part) => s.parseCanonicalObject(part)['family'] === head)!;
+    restore();
+    p.reopen();
+    expect(p.time().commandId).not.toBe(other.commandId);
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    const { db } = p.local;
+    db.exec('DELETE FROM replica_retained_version WHERE version_index=2');
+    // Keep only the materialized row and the event it references. No later
+    // predecessor, mirror or manifest can explain a conflict in this pair.
+    db.prepare(
+      `DELETE FROM replica_content_part WHERE first_version=2 AND
+       NOT (json_extract(body_json,'$.family')=? OR
+         (json_extract(body_json,'$.family')=? AND
+          json_extract(body_json,'$.fields.kind') IN ('TIME','LOBBY_SOURCE')))`,
+    ).run(head, event);
+    const rows = db.prepare('SELECT * FROM replica_content_part WHERE first_version=2');
+    expect(rows.all()).toHaveLength(2);
+    expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+    expect(
+      db
+        .prepare(
+          "UPDATE replica_content_part SET part_hash=?,body_json=? WHERE first_version=2 AND json_extract(body_json,'$.family')=?",
+        )
+        .run(s.sha(replacement), replacement, head).changes,
+    ).toBe(1);
+    const conflict = rows.all();
+    expect(inspectLocal(p).status).toBe('DIVERGENT');
+    expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'peer' } } });
+    expect(rows.all()).toEqual(conflict);
+    p.reopen();
+    expect(p.time).toThrow();
+  });
+
+  it.each([
+    [2, 1],
+    [3, 2],
+  ] as const)('rejects a TIME first seen at v%i when moved into missing v%i', (from, to) => {
+    const p = confirmedPair();
+    p.time();
+    p.time();
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    const { db } = p.local;
+    db.prepare('DELETE FROM replica_retained_version WHERE version_index BETWEEN ? AND ?').run(
+      to,
+      from,
+    );
+    expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+    // Remove the matching mirror and head as well, so only the event's
+    // intrinsic lower bound remains. v3 still references TIME 1 in case one.
+    db.prepare(
+      `DELETE FROM replica_content_part WHERE first_version BETWEEN ? AND ?
+       AND NOT (first_version=? AND json_extract(body_json,'$.family')='campaign_lobby_event')`,
+    ).run(to, from, from);
+    expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+    expect(
+      db
+        .prepare('UPDATE replica_content_part SET first_version=? WHERE first_version=?')
+        .run(to, from).changes,
+    ).toBe(1);
+    expect(inspectLocal(p).status).toBe('DIVERGENT');
+    expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'peer' } } });
+  });
 
   it('rolls back both the retained version and the journal if a part cannot be stored', () => {
     const p = confirmedPair();
@@ -495,8 +586,13 @@ describe('campaign-scoped replica evidence', () => {
         })
         .deferred();
       const fragment = partialReplicaEvidence(campaignId);
-      for (const { family, sourceHash, fields, fact } of content.entries.toReversed())
-        fragment({ family, sourceHash, fields, fact });
+      const parts = storedReplicaParts(db, 'host', campaignId);
+      const positions = new Map<string, number>();
+      for (const [first, part] of parts.bodies()) positions.set(s.sha(s.canonical(part)), first);
+      for (const { family, sourceHash, fields, fact } of content.entries.toReversed()) {
+        const body = { family, sourceHash, fields, fact };
+        fragment(body, positions.get(s.sha(s.canonical(body))) ?? s.fail());
+      }
       const operation = content.entries.find((e) => e.family === 'npc_operation')!;
       const manifest = db
         .prepare<[number], string>(
@@ -645,6 +741,25 @@ describe('campaign-scoped replica evidence', () => {
     };
     const fact = replicaFact('campaign_lifecycle_event', {}, original);
     expect(fact).toEqual(common);
+    // The first lifecycle event can follow a write by another journal.
+    // Its receipt proves a stronger lower bound than its own event index.
+    const body = {
+      family: 'campaign_lifecycle_event',
+      sourceHash: s.sha('source'),
+      fields: {
+        campaign_id: request.campaignId,
+        event_index: 1,
+        state_revision: receipt.campaignRevision,
+        command_id: request.commandId,
+        receipt_id: receipt.receiptId,
+        checkpoint_id: receipt.checkpointId,
+        kind: 'PASSWORD',
+        record_sha256: s.sha(s.canonical(original)),
+      },
+      fact,
+    };
+    expect(() => partialReplicaEvidence(request.campaignId)(body, 3)).not.toThrow();
+    expect(() => partialReplicaEvidence(request.campaignId)(body, 2)).toThrow();
     expect(
       replicaFact(
         'campaign_lifecycle_event',

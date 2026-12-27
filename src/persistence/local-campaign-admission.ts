@@ -40,6 +40,7 @@ import {
 } from './network-local-tab.js';
 import { admissionReviewStorage } from './campaign-admission-review.js';
 import { assertReplicaParticipation } from './campaign-replica-journal.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import type { RevisionTriple } from './store.js';
 import { readAppliedMigrationVersion } from './migrations/index.js';
 import {
@@ -1365,6 +1366,7 @@ export function prepareLocalAdmissionDecision(
         if (tabs.activeAnchor(db, scope.ownerDeviceId)?.tabId !== pointer?.tabId)
           return s.fail('SOURCE_CHANGED');
         s.guarded(db, guard, saved, 'APPLY');
+        assertNoReplicaFailure(db, proposal.campaignId);
         return saved;
       })
       .immediate(),
@@ -1977,6 +1979,8 @@ export function commitLocalLobbyEvent(
         mirror(db, readJournal(db, scope, requestId) ?? s.fail(), id, presentation.application);
         const saved = readInTransaction(db, scope, requestId) ?? s.fail();
         s.guarded(db, guard, saved, 'APPLY');
+        if (payload.kind === 'READY_INTENT')
+          assertNoReplicaFailure(db, current.record.publication.gmDecision.campaignId);
         return saved;
       })
       .immediate(),

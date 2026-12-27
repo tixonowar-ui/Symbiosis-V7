@@ -38,6 +38,9 @@ CREATE TABLE replica_storage_event (
   record_hash TEXT NOT NULL UNIQUE CHECK(length(record_hash)=64),
   signature TEXT NOT NULL CHECK(length(signature)=88)
 ) STRICT;
+CREATE INDEX replica_offer_command ON replica_storage_event(json_extract(record_json,'$.event.offer.body.commandId'));
+CREATE INDEX replica_offer_assignment ON replica_storage_event(json_extract(record_json,'$.event.offer.body.assignmentId'));
+CREATE INDEX replica_decision_command ON replica_storage_event(json_extract(record_json,'$.event.decision.body.commandId'));
 CREATE TABLE replica_retained_version (
   assignment_id TEXT NOT NULL,
   version_index INTEGER NOT NULL CHECK(version_index>=1),

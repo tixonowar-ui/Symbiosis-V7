@@ -6,6 +6,7 @@ import {
 import type Database from 'better-sqlite3';
 import { loadDeviceId } from './device-identity.js';
 import { assertReplicaWritable } from './campaign-replica-journal.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import {
   networkApplicationStorage as s,
   type NetworkStoreGuard,
@@ -2560,6 +2561,7 @@ function commit(db: Db, device: string, c: Command, guard: Guard) {
         const { signature } = appendSeatEvent(db, body);
         transition(h, c, r, signature);
         if (!s.same(history(db, device).state, h.state)) return s.fail('SOURCE_CHANGED');
+        assertNoReplicaFailure(db, origin.campaignId);
         return { receipt: r, replayed: false };
       })
       .immediate(),

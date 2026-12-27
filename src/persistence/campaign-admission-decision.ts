@@ -1,4 +1,5 @@
 import { commitReceiptBoundary } from './campaign-checkpoint-ledger.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import { campaignSourcesInUse } from './gm-character-import.js';
 import {
   importedCampaignStream,
@@ -246,6 +247,7 @@ export function enterPublishedAdmissionView(
         });
         const after = readAdmissionDecision(db, scope, batchId, validate, rules);
         s.guarded(db, guard, after, 'APPLY');
+        assertNoReplicaFailure(db, scope.campaignId);
         return { event: saved.event, current: after, replayed: false };
       })
       .immediate(),

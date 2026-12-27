@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { createAdmissionStoreFixture } from '../../tests/fixtures/admission-store.js';
+import { replicaProgress } from './campaign-replica-version.js';
 import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
 import { gmRequestReviewRefreshEventId, readLocalGmProfile } from './campaign-creation.js';
 import {
@@ -45,12 +46,39 @@ function capture({ db, scope: { campaignId } }: ReturnType<typeof setup>) {
   return db
     .transaction(() => {
       const checkpoint = loadCampaignCheckpoint(db, campaignId);
-      const { frontier, link } = verifiedCheckpointVersions(db, checkpoint);
+      const { frontier, link, origin } = verifiedCheckpointVersions(db, checkpoint);
       const versionIndex = link!.versionIndex;
       const content = buildReplicaContent(db, campaignId, versionIndex, frontier);
       const fragment = partialReplicaEvidence(campaignId);
-      for (const { family, sourceHash, fields, fact } of content.entries.toReversed())
-        fragment({ family, sourceHash, fields, fact });
+      // This fixture may predate replica registration. The original signed
+      // checkpoint history still records the first appearance of each row.
+      const first = new Map<string, number>();
+      for (const row of db
+        .prepare<[string], { record_json: string }>(
+          'SELECT record_json FROM campaign_checkpoint_version WHERE campaign_id=? ORDER BY version_index',
+        )
+        .iterate(campaignId)) {
+        const version = replicaProgress(s.parseCanonicalObject(row.record_json));
+        for (const [family, hashes] of version.frontier)
+          for (const hash of hashes) {
+            const key = family + '/' + hash;
+            if (!first.has(key)) first.set(key, version.versionIndex);
+          }
+      }
+      const inspect = () => {
+        for (const { family, sourceHash, fields, fact } of content.entries.toReversed())
+          fragment(
+            { family, sourceHash, fields, fact },
+            first.get(family + '/' + sourceHash) ?? s.fail(),
+          );
+      };
+      // A migrated first checkpoint includes work predating the ledger.
+      // Its archived document is readable, but it cannot prove a new origin.
+      if (origin === 'MIGRATED') expect(inspect).toThrow('CORRUPT_STORAGE');
+      else {
+        expect(origin).toBe('CREATED');
+        inspect();
+      }
       const check = (v: unknown) =>
         assertReplicaContent(v, campaignId, versionIndex, frontier, checkpoint);
       const canonical = s.canonical(content);

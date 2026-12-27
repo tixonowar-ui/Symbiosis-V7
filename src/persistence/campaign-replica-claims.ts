@@ -285,7 +285,7 @@ export function verifyReplicaObligation(
     return s.fail();
 }
 
-function obligationForAssignment(
+export function obligationForAssignment(
   value: ReplicaObligation,
   offer: ReplicaOffer,
   decision: ReplicaDecision,
@@ -362,7 +362,12 @@ export function verifyReplicaObservation(
   };
   return {
     target,
-    boundary: { index: boundary.index, sourceHash: verifiedBoundaryHash(origin, boundary) },
+    boundary: {
+      index: boundary.index,
+      versionHash: boundary.versionHash,
+      previousSourceHash: boundary.previousSourceHash,
+      sourceHash: verifiedBoundaryHash(origin, boundary),
+    },
   };
 }
 

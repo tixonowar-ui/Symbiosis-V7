@@ -278,6 +278,33 @@ export function createLocalNetworkPeer(d: {
     // Once bytes arrived, a later close cannot prove their correlation, validity or checksum.
     return !(handoffRead === 'HANDOFF_READ' && channel.closed) && live(scope) === channel;
   }
+  function send(
+    channel: CampaignPeerClientChannel,
+    operation:
+      | DeviceAdmissionPeerCommand['operation']
+      | AdmissionPeerCommand['operation']
+      | CampaignConnectionPeerCommand['operation'],
+    request: string,
+  ): Promise<string> {
+    // A prepared intent or an earlier transfer chunk can predate the local veto.
+    // Keep reconciliation available without resending the original mutation.
+    if (
+      operation === 'CONNECTION_RECOVER' ||
+      operation === 'DEVICE_REQUEST_RECOVER' ||
+      operation === 'ADMISSION_PLAYER_RECOVER' ||
+      operation === 'ADMISSION_PUBLICATION_BEGIN' ||
+      operation === 'ADMISSION_LOBBY_BEGIN' ||
+      operation === 'ADMISSION_PUBLICATION_CHUNK' ||
+      operation === 'CAMPAIGN_CONNECTION_READ'
+    )
+      return channel.call(request);
+    try {
+      assertReplicaParticipation(d.database, channel.campaign.campaignId);
+    } catch {
+      return fail('UNCONFIRMED_OUTCOME');
+    }
+    return channel.call(request);
+  }
   async function call(
     scope: LocalNetworkScope,
     command: DeviceAdmissionPeerCommand,
@@ -293,7 +320,7 @@ export function createLocalNetworkPeer(d: {
     try {
       const request = encodeDeviceAdmissionPeerCommand(command, limits);
       awaitingReply = true;
-      const wire = await channel.call(request);
+      const wire = await send(channel, command.operation, request);
       awaitingReply = false;
       const response = decodeDeviceAdmissionPeerResponse(wire);
       owned(scope);
@@ -317,15 +344,8 @@ export function createLocalNetworkPeer(d: {
     let awaitingPeer = false;
     try {
       const request = encodeAdmissionPeerCommand(command);
-      // A prepared intent can predate the local veto. Recovering a receipt is
-      // still allowed; transmitting a fresh decision or readiness is not.
-      if (
-        command.operation === 'ADMISSION_LOBBY_READY' ||
-        command.operation === 'ADMISSION_PLAYER_DECIDE'
-      )
-        assertReplicaParticipation(d.database, channel.campaign.campaignId);
       awaitingPeer = true;
-      const wire = await channel.call(request);
+      const wire = await send(channel, command.operation, request);
       awaitingPeer = false;
       const response = decodeAdmissionPeerResponse(wire, admissionLimits);
       owned(scope);
@@ -353,7 +373,7 @@ export function createLocalNetworkPeer(d: {
       target = channels.get(scope.networkScopeId)!.target,
       before = readLocalCampaignConnection(d.database, scope);
     const response = decodeCampaignConnectionPeerResponse(
-      await channel.call(encodeCampaignConnectionPeerCommand(command)),
+      await send(channel, command.operation, encodeCampaignConnectionPeerCommand(command)),
     );
     owned(scope);
     if (live(scope) !== channel || response.operation !== command.operation)

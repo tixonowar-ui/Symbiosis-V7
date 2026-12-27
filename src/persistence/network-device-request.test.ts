@@ -10,7 +10,8 @@ import {
   readFinishedCampaignCharacters,
   readFinishedCampaignCharacterSource,
 } from './campaign-archive-character.js';
-import { commitCampaignLifecycleCommand } from './campaign-lifecycle.js';
+import { commitCampaignLifecycleCommand, commitCampaignReconnect } from './campaign-lifecycle.js';
+import { fenceReplicaFailure } from './replica-storage-witness.js';
 import {
   commitCampaignFinish,
   readCampaignFinish,
@@ -623,6 +624,96 @@ function reviewStoreSetup(filename = ':memory:') {
   return { p, submitted, input, seed };
 }
 
+function prepareReconnect() {
+  const gmLocalContextId = randomUUID();
+  const masterProfileId = randomUUID();
+  const p = setup(':memory:', false, undefined, { gmLocalContextId, masterProfileId });
+  const { db, principal } = p;
+  const scope = { ...gmScope(p), gmLocalContextId };
+  const { campaignId } = scope;
+  const submitted = submission(p, connect(p));
+  commitHostedNetworkCommand(db, principal, submitted, allow, allow);
+  const route = ['CMP-006::CTA::001', 'CMP-007::CTA::003', 'CMP-008::CTA::007'] as const;
+  for (const actionKey of route) {
+    const cursor = readCampaignCreationCursor(db, gmLocalContextId);
+    commitGmRequestReviewNavigation(
+      db,
+      scope,
+      {
+        messageType: 'navigation.form-action',
+        protocolVersion: 2,
+        navigationRequestId: randomUUID(),
+        sourceFormId: cursor.formId,
+        actionKey,
+        expectedProjectionRevision: cursor.revisions.projectionRevision,
+      },
+      allow,
+      allow,
+    );
+  }
+  const rules = {
+    ...reviewStoreRules,
+    buildProposal: (): never => {
+      throw new Error('Pending requests have no proposal');
+    },
+    lifecycle: { validateSettings: allow, validateVerifier: allow },
+  };
+  const disconnectCommandId = randomUUID();
+  const committedAt = '2026-11-02T03:04:05.000Z';
+  commitCampaignLifecycleCommand(
+    db,
+    scope,
+    {
+      workflowCommandId: 'UI-CMD-CLIENT-DISCONNECT',
+      commandId: disconnectCommandId,
+      campaignId,
+      deviceId: principal.peerIdentity.ownerDeviceId,
+      selectedControllerSeatOrNull: null,
+      reason: 'Connection test',
+      expectedCampaignRevision: loadCampaignCheckpoint(db, campaignId).stateRevision,
+    },
+    { receiptId: randomUUID(), checkpointId: randomUUID(), committedAt },
+    null,
+    allow,
+    rules,
+    allow,
+  );
+  const request = { commandId: randomUUID(), disconnectCommandId };
+  const confirmedAt = '2026-11-02T03:04:06.000Z';
+  const retry = (guard: Parameters<typeof commitCampaignReconnect>[7]) =>
+    commitCampaignReconnect(db, scope, principal, request, confirmedAt, allow, rules, guard);
+  return { db, campaignId, retry };
+}
+
+it.each(['before', 'after'] as const)('rolls back a reconnect fenced %s the insert', (when) => {
+  const { db, campaignId, retry } = prepareReconnect();
+  const before = db.serialize();
+  let fenced = false;
+  expect(() =>
+    retry((status, phase) => {
+      if (phase !== 'APPLY' || !status.disconnectOrNull) return;
+      const stage = status.disconnectOrNull.retryReceiptOrNull === null ? 'before' : 'after';
+      if (stage === when) {
+        fenceReplicaFailure(db, campaignId);
+        fenced = true;
+      }
+    }),
+  ).toThrow('UNAVAILABLE');
+  expect(fenced).toBe(true);
+  expect(db.serialize().equals(before)).toBe(true);
+  expect(() => retry(allow)).toThrow('UNAVAILABLE');
+});
+
+it('replays a committed reconnect receipt after the campaign is fenced', () => {
+  const { db, campaignId, retry } = prepareReconnect();
+  const accepted = retry(allow);
+  expect(accepted.replayed).toBe(false);
+  const before = db.serialize();
+  fenceReplicaFailure(db, campaignId);
+  expect(retry(allow)).toEqual({ ...accepted, replayed: true });
+  expect(db.serialize().equals(before)).toBe(true);
+});
+
 describe('CMP-013 terminal checkpoint and immutable archive', () => {
   const completedAt = '2026-11-02T03:04:05.000Z';
   const unexpected = (): never => {
@@ -1182,6 +1273,17 @@ describe('CMP-013 terminal checkpoint and immutable archive', () => {
     expect(loadCampaignCheckpoint(db, scope.campaignId)).toEqual(before);
     expect(readCampaignFinish(db, scope)).toBeNull();
     expect(readHostedPausedCampaignIds(db, allow)).toEqual([scope.campaignId]);
+  });
+  it('rolls back a terminal version fenced during the seat release', () => {
+    const { db, scope, commit } = prepare();
+    const original = db.serialize();
+    expect(() =>
+      commit(allow, () => {
+        fenceReplicaFailure(db, scope.campaignId);
+      }),
+    ).toThrow('UNAVAILABLE');
+    expect(db.serialize().equals(original)).toBe(true);
+    expect(readCampaignFinish(db, scope)).toBeNull();
   });
   it('rolls back failures, silent dropped writes and AFTER-trigger damage at each write boundary', () => {
     const { db, scope, commit, before } = prepare();
@@ -2514,6 +2616,22 @@ describe('GM request review persistence', () => {
         },
       ),
     ).toThrow();
+    expect(p.db.serialize().equals(before)).toBe(true);
+    expect(() =>
+      commitGmRequestReviewConnectionRefresh(
+        p.db,
+        gmScope(p),
+        { eventId: randomUUID(), connectionFactsSha256: deniedHash },
+        allow,
+        (source) => {
+          if (source.connectionFactsSha256OrNull === deniedHash)
+            fenceReplicaFailure(p.db, p.principal.campaignId);
+        },
+      ),
+    ).toThrow('UNAVAILABLE');
+    expect(commitGmRequestReviewConnectionRefresh(p.db, gmScope(p), input, allow, allow)).toEqual(
+      result,
+    );
     expect(p.db.serialize().equals(before)).toBe(true);
   });
   it('refuses existing CREATE identities and a corrupt current checkpoint before queue writes', () => {

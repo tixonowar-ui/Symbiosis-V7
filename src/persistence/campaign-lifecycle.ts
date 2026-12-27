@@ -26,6 +26,7 @@ import {
 } from './network-local-application.js';
 import { advanceRevisions, commitCampaignCheckpoint } from './store.js';
 import { assertReplicaWritable } from './campaign-replica-journal.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import {
   campaignCheckpointParts,
   planCampaignLifecycleEvent,
@@ -421,6 +422,7 @@ export function commitCampaignReconnect(
         )
           return s.fail('SOURCE_CHANGED');
         s.guarded(db, guard, after, 'APPLY');
+        assertNoReplicaFailure(db, receipt.campaignId);
         return { receipt, status: after, replayed: false };
       })
       .immediate(),

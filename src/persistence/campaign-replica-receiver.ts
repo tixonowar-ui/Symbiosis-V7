@@ -14,6 +14,8 @@ import {
   hasReplicaVersionArray,
   replicaBoundary,
   replicaPublicIdentity,
+  replicaPublicKey,
+  verifyReplicaRow,
   verifyReplicaVersions,
   type ReplicaVersion,
 } from './campaign-replica-version.js';
@@ -31,6 +33,7 @@ import {
   targetFor,
   verifyReplicaOffer,
   verifyReplicaObligation,
+  obligationForAssignment,
   verifyReplicaConflict,
   verifyReplicaWithdrawal,
   type ReplicaOffer,
@@ -46,6 +49,7 @@ import {
   inspectRetainedReplica,
   assertReplicaArea,
   type ReplicaCompatibility,
+  type ReplicaComparison,
 } from './campaign-replica-history.js';
 import { assertNoReplicaFailure, fenceReplicaFailure } from './replica-storage-witness.js';
 
@@ -250,6 +254,43 @@ export function recordReplicaDecision(
   });
 }
 
+// A delayed STORE may no longer follow the current receipt. Its independently
+// sealed positions can still disprove the retained history. Untrusted wire
+// bytes must not enter the local corruption classifier.
+function compareDelivery(
+  a: ReplicaAssignment,
+  obligation: ReplicaObligation,
+  versions: readonly ReplicaVersion[],
+): ReplicaComparison {
+  const { offer, parties } = a;
+  const { target } = obligationForAssignment(
+    obligation,
+    offer,
+    a.decision ?? s.fail(),
+    parties.host,
+  );
+  const origin = assignmentOrigin(a);
+  const key = replicaPublicKey(parties.host);
+  const start = target.point.versionIndex - versions.length;
+  if (start < 0 || !versions.length) return s.fail('INVALID_INPUT');
+  const positions = versions.map((v, offset) => {
+    const index = start + offset + 1;
+    const versionHash = verifyReplicaRow(key, origin, index, v);
+    if (offset && v.previousSourceHash !== versions[offset - 1]?.sourceHash)
+      return s.fail('SOURCE_CHANGED');
+    return {
+      index,
+      versionHash,
+      sourceHash: v.sourceHash,
+      previousSourceHash: v.previousSourceHash,
+    };
+  });
+  const last = positions.at(-1) ?? s.fail();
+  if (last.versionHash !== target.point.versionHash || last.sourceHash !== target.point.sourceHash)
+    return s.fail('SOURCE_CHANGED');
+  return { targets: [target], positions };
+}
+
 function acceptBytes(
   db: Db,
   context: LocalReplicaScope,
@@ -260,9 +301,29 @@ function acceptBytes(
   const { decision, confirmed, pending, offer, parties } = a;
   if (!decision || decision.body.kind !== 'ACCEPT' || !hasReplicaVersionArray(versions))
     return s.fail('UNAVAILABLE');
-  const existing = inspectRetainedReplica(db, a, context.acceptBaseline);
+  const late = pending
+    ? !s.same(pending, obligation)
+    : confirmed &&
+      confirmed.body.obligationHash !== proofHash(obligation) &&
+      (obligation.body.previousReceiptHash !== proofHash(confirmed) ||
+        obligation.body.target.point.versionIndex <= confirmed.body.target.point.versionIndex);
+  const incoming = late ? compareDelivery(a, obligation, versions) : undefined;
+  const existing = inspectRetainedReplica(db, a, context.acceptBaseline, incoming);
   if (existing.status === 'UNVERIFIED') return s.fail('UNAVAILABLE');
-  if (existing.status === 'DIVERGENT') return blockReplica(db, a, existing.evidenceHash).event;
+  if (existing.status === 'DIVERGENT')
+    return blockReplica(
+      db,
+      a,
+      incoming
+        ? s.sha(
+            s.canonical({
+              observed: incoming,
+              commitment: proofHash(obligation),
+              retained: existing.evidenceHash,
+            }),
+          )
+        : existing.evidenceHash,
+    ).event;
   const old = existing.versions;
   if (pending || confirmed?.body.obligationHash === proofHash(obligation)) {
     if (pending && !s.same(pending, obligation)) return s.fail('SOURCE_CHANGED');

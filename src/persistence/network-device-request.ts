@@ -1,5 +1,6 @@
 import { prepareCampaignBoundary } from './campaign-checkpoint-ledger.js';
 import { assertReplicaWritable } from './campaign-replica-journal.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import {
   CampaignArchiveIntegrityError,
   readCampaignArchiveCandidates,
@@ -871,6 +872,7 @@ function viewMutation(
         if (s.changes(db) !== before + added.rowWrites) return s.fail('SOURCE_CHANGED');
         const verified = gmSource(db, scope, validate);
         s.guarded(db, guard, verified, 'APPLY');
+        assertNoReplicaFailure(db, scope.campaignId);
         return {
           event: deliveredViewEvent(added.event),
           current: verified.viewOrNull ?? s.fail(),
@@ -950,6 +952,7 @@ export function commitGmRequestReviewConnectionRefresh(
           return s.fail('SOURCE_CHANGED');
         const verified = gmSource(db, scope, validate);
         s.guarded(db, guard, verified, 'APPLY');
+        assertNoReplicaFailure(db, scope.campaignId);
         return {
           changed: saved.event.changed,
           current: verified.viewOrNull ?? s.fail(),

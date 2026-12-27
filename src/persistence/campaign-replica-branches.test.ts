@@ -5,8 +5,14 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { directories, paired, snapshot } from '../../tests/fixtures/replica-sites.js';
 import { readReplicaJournal } from './campaign-replica-journal.js';
-import { answerReplicaReport, readReplicaChallenge } from './campaign-replica-sender.js';
-import { createReplicaReport } from './campaign-replica-receiver.js';
+import { assertNoReplicaFailure, fenceReplicaFailure } from './replica-storage-witness.js';
+import { proofHash } from './campaign-replica-claims.js';
+import {
+  answerReplicaReport,
+  assignReplica,
+  readReplicaChallenge,
+} from './campaign-replica-sender.js';
+import { createReplicaReport, recordReplicaDecision } from './campaign-replica-receiver.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 
 function setup() {
@@ -122,6 +128,166 @@ describe('retained evidence after losing an assignment', () => {
       expect(readJournal(p).assignments.size).toBe(0);
       expect(p.propose).toThrow();
       expect(p.time).not.toThrow();
+    },
+  );
+});
+
+it('reserves command identities in both directions across the campaign and replica journals', () => {
+  const p = setup();
+  const taken = randomUUID();
+  p.time(taken);
+  const { binding, challengeId, report } = p.poll();
+  const offer = {
+    assignmentId: randomUUID(),
+    commandId: taken,
+    binding,
+    target: p.source().target,
+  };
+  const before = p.host.db.serialize();
+  expect(() =>
+    assignReplica(p.host.db, p.server, offer, challengeId, report, () => undefined),
+  ).toThrow('IDEMPOTENCY_CONFLICT');
+  expect(p.host.db.serialize().equals(before)).toBe(true);
+  const { cmd, decide } = p.propose();
+  p.exchange('OFFER');
+  const decision = decide('ACCEPT');
+  p.exchange('STORE');
+  p.exchange('CONFIRMED');
+  p.reopen();
+  const committed = p.host.db.serialize();
+  for (const id of [cmd.commandId, cmd.assignmentId, decision.body.commandId]) {
+    expect(() => p.time(id)).toThrow('IDEMPOTENCY_CONFLICT');
+    expect(p.host.db.serialize().equals(committed)).toBe(true);
+  }
+  expect(p.time).not.toThrow();
+});
+
+describe('authenticated overlap is independent of the delivery cursor', () => {
+  it.each(['confirmed', 'lost ACK', 'longer', 'shorter', 'missing assignment'] as const)(
+    'persists a fork despite the missing first source header (%s)',
+    (phase) => {
+      const p = setup();
+      if (phase !== 'missing assignment') store(p);
+      const restore = [snapshot(p.host), snapshot(p.local)];
+      p.time();
+      if (phase === 'longer') p.time();
+      if (phase === 'missing assignment') store(p);
+      else {
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
+      }
+      const other = snapshot(p.local);
+      for (const reset of restore) reset();
+      p.reopen();
+      p.time();
+      if (phase === 'shorter') p.time();
+      if (phase !== 'missing assignment') {
+        p.exchange('STORE');
+        if (phase !== 'lost ACK') p.exchange('CONFIRMED');
+      }
+      other();
+      p.reopen();
+      const original = p.prior();
+      const db = p.host.db;
+      db.exec(
+        'CREATE TEMP TABLE saved AS SELECT * FROM campaign_replica_source WHERE version_index=1',
+      );
+      expect(
+        db.prepare('DELETE FROM campaign_replica_source WHERE version_index=1').run().changes,
+      ).toBe(1);
+      const reply = p.exchange('DIVERGENT');
+      expect(reply).toMatchObject({ conflict: { body: { side: 'host' } } });
+      db.exec('INSERT INTO campaign_replica_source SELECT * FROM saved');
+      p.reopen();
+      expect(p.time).toThrow();
+      expect(p.exchange('DIVERGENT')).toEqual(reply);
+      expect(p.prior()).toEqual(original);
+    },
+  );
+
+  it.each([
+    'pending',
+    'confirmed',
+    'shorter',
+    'longer',
+    'gap',
+    'invalid signature',
+    'unchanged',
+  ] as const)('compares a delayed delivery at the shared signed positions (%s)', (phase) => {
+    const p = setup();
+    store(p);
+    const restore = [snapshot(p.host), snapshot(p.local)];
+    p.time();
+    if (phase === 'longer') p.time();
+    const late = p.answer();
+    if (late.kind !== 'STORE') throw new Error('Missing competing delivery');
+    if (phase === 'unchanged') {
+      p.receive(late);
+      p.exchange('CONFIRMED');
+    } else {
+      for (const reset of restore) reset();
+      p.reopen();
+    }
+    p.time();
+    if (phase === 'shorter') p.time();
+    p.exchange('STORE');
+    if (phase !== 'pending') p.exchange('CONFIRMED');
+    if (phase === 'gap')
+      p.local.db.exec('DELETE FROM replica_retained_version WHERE version_index=1');
+    const original = p.prior();
+    if (phase === 'invalid signature' || phase === 'unchanged') {
+      const before = p.local.db.serialize();
+      const obligation =
+        phase === 'invalid signature'
+          ? { ...late.obligation, signature: late.versions[0]!.versionSignature }
+          : late.obligation;
+      expect(() => p.receive({ ...late, obligation })).toThrow();
+      expect(p.local.db.serialize().equals(before)).toBe(true);
+      p.exchange('CONFIRMED');
+      expect(p.time).not.toThrow();
+    } else {
+      p.receive(late);
+      p.reopen();
+      const reply = p.exchange('DIVERGENT');
+      expect(reply).toMatchObject({ conflict: { body: { side: 'peer' } } });
+      p.reopen();
+      expect(p.time).toThrow();
+      expect(p.exchange('DIVERGENT')).toEqual(reply);
+    }
+    expect(p.prior()).toEqual(original);
+  });
+
+  it.each(['host', 'peer'] as const)(
+    'rolls back a new %s decision if its callback fences the campaign',
+    (side) => {
+      const p = setup();
+      const db = side === 'host' ? p.host.db : p.local.db;
+      const fence = () => {
+        fenceReplicaFailure(db, p.campaignId);
+      };
+      let attempt: () => unknown;
+      if (side === 'host') {
+        const { binding, challengeId, report } = p.poll();
+        const command = {
+          binding,
+          target: p.source().target,
+          assignmentId: randomUUID(),
+          commandId: randomUUID(),
+        };
+        attempt = () => assignReplica(db, p.server, command, challengeId, report, fence);
+      } else {
+        const { offer } = p.propose();
+        p.exchange('OFFER');
+        attempt = () =>
+          recordReplicaDecision(db, p.client, proofHash(offer), randomUUID(), 'ACCEPT', fence);
+      }
+      const original = db.serialize();
+      expect(attempt).toThrow();
+      expect(db.serialize().equals(original)).toBe(true);
+      p.reopen();
+      expect(() =>
+        assertNoReplicaFailure(side === 'host' ? p.host.db : p.local.db, p.campaignId),
+      ).toThrow();
     },
   );
 });

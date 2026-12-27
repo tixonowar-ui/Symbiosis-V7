@@ -353,6 +353,7 @@ export function changeReplicaJournal<T>(
       return { result, nextHeadHash: previous.headHash };
     }
     const now = readReplicaJournal(db);
+    const reserved = new Set(now.commands);
     const { registration, headHash: previousHash } = previous;
     reduce(now, event);
     // Validate the entire transition before fencing. Any subsequent failure,
@@ -362,6 +363,15 @@ export function changeReplicaJournal<T>(
       fenceReplicaFailure(db, a.offer.body.binding.pair.campaignId);
     } else if (event.kind === 'OBSERVED_CONFLICT') {
       fenceReplicaFailure(db, event.report.body.binding.pair.campaignId);
+    } else {
+      // A caller can establish a veto without changing SQLite. Recheck after
+      // all plan callbacks and before advancing either durable witness.
+      const offer =
+        event.kind === 'OPEN'
+          ? event.offer
+          : (now.assignments.get(event.assignmentId) ?? s.fail()).offer;
+      for (const id of now.commands) if (!reserved.has(id)) s.assertUnused(db, id);
+      assertNoReplicaFailure(db, offer.body.binding.pair.campaignId);
     }
     const sequence = now.length;
     const body = {

@@ -1,5 +1,6 @@
 import { prepareCampaignBoundary, commitReceiptBoundary } from './campaign-checkpoint-ledger.js';
 import { assertReplicaWritable } from './campaign-replica-journal.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import type Database from 'better-sqlite3';
 import {
   importRecipientAddressValue,
@@ -1375,6 +1376,7 @@ export function createGmImportStore(
         equal(authority(), a);
         equal(history(a).cursor, cursor);
         if (s.changes(db) !== before + 2) unavailable();
+        assertNoReplicaFailure(db, a.campaignId);
         return cursor;
       })
       .immediate();
@@ -1612,7 +1614,8 @@ export function createGmImportStore(
             freshId(request.commandId),
             readHostTime(),
           );
-          saveVersion?.();
+          if (saveVersion) saveVersion();
+          else assertNoReplicaFailure(db, a.campaignId);
           return receipt;
         })
         .immediate();

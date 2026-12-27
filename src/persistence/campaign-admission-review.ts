@@ -3,6 +3,7 @@ import {
   prepareCampaignBoundary,
 } from './campaign-checkpoint-ledger.js';
 import { assertReplicaWritable } from './campaign-replica-journal.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import type Database from 'better-sqlite3';
 import { campaignCheckpointParts } from './campaign-lifecycle-state.js';
 import { loadCampaignCheckpoint, readRevisions, type CampaignCheckpoint } from './store.js';
@@ -825,7 +826,8 @@ export function commitAdmissionReviewOpenWithView(...args: Parameters<typeof ope
         const source = readGmRequestReviewSource(db, scope, validate),
           review = readInTransaction(db, source, opened.review.current.admissionBatchId, rules);
         s.guarded(db, guard, source, 'APPLY');
-        if (opened.kind === 'CREATED') saveVersion?.();
+        if (saveVersion) saveVersion();
+        else assertNoReplicaFailure(db, scope.campaignId);
         return { kind: opened.kind, review, viewOrNull: saved.current, entryOrNull: saved.event };
       })
       .immediate(),
@@ -922,6 +924,7 @@ export function commitAdmissionViewValues(
           rules,
         );
         s.guarded(db, guard, after, saved.replayed ? 'REPLAY' : 'APPLY');
+        if (!saved.replayed) assertNoReplicaFailure(db, scope.campaignId);
         return { ...saved, review: after };
       })
       .immediate(),
@@ -974,6 +977,7 @@ export function commitAdmissionViewNavigation(
           rules,
         );
         s.guarded(db, guard, after, saved.replayed ? 'REPLAY' : 'APPLY');
+        if (!saved.replayed) assertNoReplicaFailure(db, scope.campaignId);
         return { event: saved.event, replayed: saved.replayed, review: after };
       })
       .immediate(),

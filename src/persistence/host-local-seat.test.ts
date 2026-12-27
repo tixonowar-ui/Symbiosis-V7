@@ -112,7 +112,7 @@ function installSeatIdentity(db: ReturnType<typeof openPersistenceDatabase>) {
   return device;
 }
 
-it('preserves a pending curtain and its BEGIN receipt when the campaign freezes before ACK', () => {
+it('preserves the curtain and BEGIN receipt when the ACK guard freezes the campaign', () => {
   const db = openPersistenceDatabase(':memory:');
   try {
     const device = installSeatIdentity(db);
@@ -153,8 +153,16 @@ it('preserves a pending curtain and its BEGIN receipt when the campaign freezes 
       recipientProof: sha('candidate'),
       decision: 'ACTIVATE_TARGET' as const,
     };
-    fenceReplicaFailure(db, origin.campaignId);
     const before = db.serialize();
+    let fenced = false;
+    expect(() =>
+      ackHostLocalSeatHandoff(db, device, ack, (_state, phase) => {
+        if (phase !== 'APPLY') return;
+        fenceReplicaFailure(db, origin.campaignId);
+        fenced = true;
+      }),
+    ).toThrow('UNAVAILABLE');
+    expect(fenced).toBe(true);
     expect(beginHostLocalSeatHandoff(db, device, begin, allow)).toEqual({
       ...started,
       replayed: true,

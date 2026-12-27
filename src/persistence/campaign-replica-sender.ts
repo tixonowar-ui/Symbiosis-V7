@@ -30,6 +30,7 @@ import {
   type ReplicaWithdrawal,
 } from './campaign-replica-claims.js';
 import {
+  divergentHostEvidence,
   readVerifiedReplicaSource,
   inspectReplicaSource,
   isReplicaPrefix,
@@ -212,6 +213,29 @@ function compareHistory(
   return { ahead, divergent };
 }
 
+function conflictingRecord(
+  db: Db,
+  journal: ReplicaJournal,
+  offer: ReplicaOffer,
+  parties: ReplicaParties,
+  observed: NonNullable<ReturnType<typeof verifyReplicaObservation>>,
+) {
+  const { target, boundary } = observed;
+  return divergentHostEvidence(
+    db,
+    {
+      registrationId: offer.body.hostStorage.registration.registrationId,
+      host: parties.host,
+      campaignId: offer.body.binding.pair.campaignId,
+    },
+    journal.assignments.values(),
+    {
+      targets: [offer.body.target, target],
+      positions: boundary ? [boundary] : [],
+    },
+  );
+}
+
 // The original signed proposal only explains an observation. Never insert an
 // OPEN or reuse the offer, command or decision IDs in this installation.
 function detachedAnswer(
@@ -227,15 +251,17 @@ function detachedAnswer(
   if (!report.body.conflict) {
     if (!observed || journal.frozen.has(c.scope.campaignId))
       return { result: { kind: 'UNVERIFIED' } };
-    const source = readVerifiedReplicaSource(db, c);
-    const { ahead, divergent } = compareHistory(source, observed);
-    const initial = offer.body.target;
-    const differentStart =
-      initial.point.versionIndex <= source.versions.length &&
-      !isReplicaPrefix(source.versions, initial);
-    if (!divergent && !differentStart) {
-      if (ahead && !observed.boundary) return { result: { kind: 'RECHECK' } };
-      return { result: { kind: 'UNVERIFIED' } };
+    if (!conflictingRecord(db, journal, offer, parties, observed)) {
+      const source = readVerifiedReplicaSource(db, c);
+      const { ahead, divergent } = compareHistory(source, observed);
+      const initial = offer.body.target;
+      const differentStart =
+        initial.point.versionIndex <= source.versions.length &&
+        !isReplicaPrefix(source.versions, initial);
+      if (!divergent && !differentStart) {
+        if (ahead && !observed.boundary) return { result: { kind: 'RECHECK' } };
+        return { result: { kind: 'UNVERIFIED' } };
+      }
     }
   }
   const { conflict } = blockReplica(
@@ -282,6 +308,19 @@ export function answerReplicaReport(
       };
     }
     if (journal.frozen.has(c.scope.campaignId)) return unavailable;
+    // A report for a delivery we never recorded locally may independently
+    // prove a fork. A hole earlier in the local log cannot erase that proof.
+    if (
+      observed &&
+      !a.writes.some((w) => s.same(w.obligation, report.body.retained?.obligation)) &&
+      conflictingRecord(db, journal, offer, parties, observed)
+    ) {
+      const blocked = blockReplica(db, a, proofHash(report));
+      return {
+        result: { kind: 'DIVERGENT', conflict: blocked.conflict },
+        event: { ...blocked.event, report },
+      };
+    }
     // Check our own sealed bytes even if a stale report names a different
     // offer. A broken source may no longer support full authoritative replay.
     if (active?.writes.length) {

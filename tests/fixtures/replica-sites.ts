@@ -421,7 +421,7 @@ export function paired(root?: string, openSettings = true) {
       allow,
     );
   }
-  const time = () => {
+  const time = (commandId: string = randomUUID()) => {
     const expectedLobbySnapshotRevision = readCampaignLobby(
       host.db,
       scope,
@@ -434,7 +434,7 @@ export function paired(root?: string, openSettings = true) {
       { kind: 'GM', ownerDeviceId, gmLocalContextId },
       {
         workflowCommandId: 'UI-CMD-CAMPAIGN-INITIAL-TIME-SET',
-        commandId: randomUUID(),
+        commandId,
         campaignId,
         dayNumber: 2,
         hour: 11,
