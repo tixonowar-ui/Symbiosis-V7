@@ -311,7 +311,8 @@ function handoffJournalPresent(db: Database.Database, currentDeviceOnly: boolean
           version !== 29 &&
           version !== 30 &&
           version !== 31 &&
-          version !== 32) ||
+          version !== 32 &&
+          version !== 33) ||
         count !== 2
       )
         return s.fail();

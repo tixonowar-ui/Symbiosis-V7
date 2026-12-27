@@ -4,6 +4,7 @@ import {
   saveCampaignBirth,
 } from './campaign-checkpoint-ledger.js';
 import { networkApplicationStorage as campaignStorage } from './network-local-application.js';
+import { assertReplicaWritable } from './campaign-replica-journal.js';
 import { assertNpcIdentityUnused } from './npc-identities.js';
 import { createHash } from 'node:crypto';
 
@@ -290,6 +291,11 @@ export const advanceRevisions = (
   impact: RevisionImpact,
 ): RevisionTriple => {
   const keys = Object.keys(impact);
+  if (scope.entity === 'campaign') {
+    if (!database.inTransaction)
+      return database.transaction(() => advanceRevisions(database, scope, impact)).immediate();
+    assertReplicaWritable(database, scope.entityId);
+  }
   if (
     keys.length !== IMPACT_NAMES.length ||
     IMPACT_NAMES.some((name) => !Object.hasOwn(impact, name) || typeof impact[name] !== 'boolean')

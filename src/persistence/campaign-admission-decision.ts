@@ -1160,7 +1160,8 @@ export function readCampaignAdmissionAvailability(
       version !== 29 &&
       version !== 30 &&
       version !== 31 &&
-      version !== 32
+      version !== 32 &&
+      version !== 33
     )
       return s.fail();
     return readGmRequestReviewSourceWith(db, scope, validate, (source) => {

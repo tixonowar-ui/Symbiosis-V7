@@ -20,6 +20,9 @@ import { GM_LINK_COMMANDS, gmImportProjectionValue } from '@shared/gm-import.js'
 import { importedBinding, type ImportedEdit } from '../../src/shared/campaign-admission-review.js';
 import { importedOwnerAdmissionValue } from '../../src/shared/campaign-admission-import.js';
 import { processImportedAdmission } from '../../src/persistence/campaign-admission-import.js';
+import { initializeReplicaStorage } from '../../src/persistence/replica-storage-witness.js';
+import { assertReplicaContent } from '../../src/persistence/campaign-replica-content.js';
+import type { CampaignEvidence } from '../../src/persistence/campaign-checkpoint-evidence.js';
 import { planPlacement } from '../../src/persistence/campaign-admission-player.js';
 import { admissionDecisionStorage } from '../../src/persistence/campaign-admission-decision.js';
 import { readLocalGmProfile } from '../../src/persistence/campaign-creation.js';
@@ -134,7 +137,11 @@ import { migration0010 } from '../../src/persistence/migrations/0010-network-app
 import { migration0011 } from '../../src/persistence/migrations/0011-device-request-review.js';
 import { readCampaignAdmissionAvailability } from '../../src/persistence/campaign-admission-decision.js';
 import { verifiedCampaignFinish } from '../../src/persistence/campaign-finish.js';
-import { advanceRevisions, commitCampaignCheckpoint } from '../../src/persistence/store.js';
+import {
+  advanceRevisions,
+  commitCampaignCheckpoint,
+  type CampaignCheckpoint,
+} from '../../src/persistence/store.js';
 import { createCampaignAdmissionRules } from '../../src/host/campaign-admission-service.js';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -173,6 +180,7 @@ import {
   type NetworkGmDecisionRequest,
 } from '../../src/persistence/network-device-request.js';
 import {
+  networkApplicationStorage as replicaFields,
   readLocalNetworkApplication,
   readLocalNetworkApplicationEvent,
   readLocalNetworkZeroSeatReturn,
@@ -1016,7 +1024,7 @@ async function submitConnectedPlayer(
         h.db.prepare('SELECT * FROM hosted_network_command WHERE command_id=?').get(commandId),
       ).toEqual(originalHostedSubmit);
       expect(h.db.prepare('SELECT MAX(version) AS version FROM schema_migration').get()).toEqual({
-        version: 32,
+        version: 33,
       });
     });
   if (loseFirstBindingAck)
@@ -1885,7 +1893,7 @@ const transportCases = () => {
             db.prepare("UPDATE hosted_import_recipient SET signature=printf('%088d',0)").run()
               .changes,
           ).toBe(1);
-        expect(applyMigrations(db)).toBe(32);
+        expect(applyMigrations(db)).toBe(33);
         const before = db.serialize();
         const advance = () =>
           commitCampaignCheckpoint(db, h.campaignId, () =>
@@ -2066,7 +2074,8 @@ const transportCases = () => {
         resize || outcome === 'PROPOSED' ? mkdtempSync(join(tmpdir(), 'master-import-')) : null;
       if (directory) dirs.push(directory);
       const path = directory ? join(directory, 'host.sqlite') : ':memory:';
-      let h = ordinary?.h ?? (await host({ capacity: 1, path }));
+      const replica = upgradeAfterExport === undefined;
+      let h = ordinary?.h ?? (await host({ capacity: 1, path, replica }));
       const p = await connectedPlayer(h);
       let gm = ordinary?.gm ?? gmClient(h);
       const workflows = [
@@ -2202,7 +2211,7 @@ const transportCases = () => {
         gm.runtime.close();
         gm.gmScheduler.close();
         await h.close();
-        h = await host({ path, port, campaignId });
+        h = await host({ path, port, campaignId, replica });
         gm = gmClient(h);
         gm.c.executableReview = workflows;
         expect(readImportRecipient(h.db, address)?.receiptOrNull).toEqual(committed);
@@ -2230,6 +2239,7 @@ const transportCases = () => {
       const receipt = claimed.importedRecipient.offerOrNull!.receiptOrNull!;
       expect(receipt).toMatchObject({ candidateId, decision: 'CLAIM' });
       expect(claimed.importedRecipient.admissionOrNull).toBeNull();
+      if (replica) expectReplicaClaim(h.db, h.campaignId, claim.commandId);
       const { campaignCharacterId, admissionBatchId, ownerClaimReceiptId } = receipt;
       expect(copies()).toMatchObject([
         {
@@ -3166,7 +3176,7 @@ const transportCases = () => {
     'MASTER_IMPORT sharing a device with %s',
     (kind) => {
       const mixed = kind === 'MIXED';
-      const suite = createAdmissionScenario(kind, undefined, mixed ? 2 : 3);
+      const suite = createAdmissionScenario(kind, undefined, mixed ? 2 : 3, true);
       it(
         mixed
           ? 'recovers the owner and an interrupted registration after CMP-014 lowers the limit below occupied places'
@@ -4260,6 +4270,69 @@ const transportCases = () => {
     ).toEqual({ count: 1 });
   }, 30000);
 };
+function expectReplicaClaim(db: Database.Database, campaignId: string, commandId: string) {
+  const saved = db
+    .prepare<[string], { content_json: string; record_json: string; version_index: number }>(
+      `SELECT s.content_json,v.record_json,v.version_index FROM campaign_replica_source s
+      JOIN campaign_checkpoint_version v USING(campaign_id,version_index)
+      JOIN campaign_checkpoint_head h USING(campaign_id,version_index)
+      WHERE v.campaign_id=?`,
+    )
+    .get(campaignId);
+  if (!saved) throw new Error('Missing portable claim');
+  const { acceptedReceiptFrontier: frontier, checkpoint } = JSON.parse(saved.record_json) as {
+    acceptedReceiptFrontier: CampaignEvidence;
+    checkpoint: CampaignCheckpoint;
+  };
+  const versionIndex = saved.version_index;
+  const content: unknown = JSON.parse(saved.content_json);
+  assertReplicaContent(content, campaignId, versionIndex, frontier, checkpoint);
+  expect(saved.content_json).not.toMatch(
+    /Valid fixture secret|verifierSha256|passwordTransitionOrNull|privateKeyPkcs8Base64|canonicalWitnessText|exportDocument|documentText|clientRequestJson|localHandoffId/u,
+  );
+  const event = content.entries.find(
+    (e) => e.family === 'master_admission_event' && e.fields['command_id'] === commandId,
+  );
+  if (!event) throw new Error('Missing MASTER_IMPORT admission event');
+  const mirror = content.entries.find(
+    (e) =>
+      e.family === 'gm_request_queue_event' &&
+      e.fields['kind'] === 'SOURCE_ADVANCE' &&
+      replicaFields.object(replicaFields.object(e.fact?.['mutation'])['cause'])['commandId'] ===
+        commandId,
+  );
+  if (!mirror) throw new Error('Missing MASTER_IMPORT source reference');
+  const { family, fields, sourceHash, fact } = mirror;
+  const mutation = replicaFields.object(fact?.['mutation']);
+  const cause = replicaFields.object(mutation['cause']);
+  expect(cause['recordSha256']).toBe(event.fields['record_sha256']);
+  // The receiving side must check the actual edge even when this entry's
+  // own checksum has been updated after substituting its referenced digest.
+  const body = {
+    family,
+    fields,
+    sourceHash,
+    fact: {
+      ...fact,
+      mutation: {
+        ...mutation,
+        cause: { ...cause, recordSha256: replicaFields.sha('unrelated event') },
+      },
+    },
+  };
+  const changed = {
+    ...body,
+    factHash: replicaFields.sha(replicaFields.canonical({ campaignId, versionIndex, ...body })),
+  };
+  const replaced = {
+    ...content,
+    entries: content.entries.map((e) => (e === mirror ? changed : e)),
+  };
+  expect(() =>
+    assertReplicaContent(replaced, campaignId, versionIndex, frontier, checkpoint),
+  ).toThrow();
+}
+
 async function host(
   options: {
     path?: string;
@@ -4268,6 +4341,7 @@ async function host(
     capacity?: number;
     limits?: Partial<DeviceAdmissionPeerRuntimeLimits>;
     legacySchema?: 10 | 11 | 31;
+    replica?: boolean;
   } = {},
 ) {
   const preparePhase = phaseDiagnostics.begin('host.prepare');
@@ -4297,6 +4371,22 @@ async function host(
   phaseDiagnostics.end(openPhase);
   bootstrapDeviceIdentity(db);
   initializeNetworkInstallation(db);
+  if (options.replica && options.legacySchema === undefined) {
+    const witness = initializeReplicaStorage(
+      db,
+      db.memory
+        ? { kind: 'MEMORY' }
+        : {
+            kind: 'FILE',
+            path: db.name + '.replica',
+            fresh: options.campaignId === undefined,
+          },
+    );
+    if (!witness) {
+      db.close();
+      throw new Error('Expected registered replica storage');
+    }
+  }
   const http = createServer((_request, response) => {
     response.writeHead(404);
     response.end();
@@ -5198,6 +5288,7 @@ function createAdmissionScenario(
   scenario: AdmissionScenario,
   existing?: () => SubmittedSite,
   capacity?: number,
+  replica = false,
 ) {
   let h: Awaited<ReturnType<typeof host>>,
     p: Awaited<ReturnType<typeof client>>,
@@ -5265,7 +5356,9 @@ function createAdmissionScenario(
     });
   };
   beforeEach(async () => {
-    h = existing ? existing().h : await host(capacity === undefined ? {} : { capacity });
+    h = existing
+      ? existing().h
+      : await host(capacity === undefined ? { replica } : { capacity, replica });
   });
   beforeEach(async () => {
     p = existing ? existing().p : await connectedPlayer(h, twoSources);

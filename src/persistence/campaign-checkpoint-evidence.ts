@@ -71,22 +71,32 @@ const TABLES = [
 ];
 export type CampaignEvidence = readonly (readonly [string, readonly string[]])[];
 
-/** Keep the original table order and digest algorithm for every existing Finish seal. */
-export function campaignEvidence(db: Database.Database, id: string): CampaignEvidence {
-  return TABLES.map((query) => {
-    const hashes: string[] = [];
+export const campaignEvidenceFamilies = TABLES.map((query) => query.split(' ')[0]!);
+
+/** Reuse the exact campaign-scoped joins. Callers must never serialize private rows. */
+export function* campaignEvidenceRows(db: Database.Database, id: string) {
+  for (const [index, query] of TABLES.entries()) {
+    const family = campaignEvidenceFamilies[index]!;
     for (const row of db
       .prepare<[string], Record<string, unknown>>('SELECT * FROM ' + query)
-      .iterate(id)) {
-      if (Buffer.isBuffer(row['bytes'])) {
-        const digest = createHash('sha256').update(row['bytes']).digest('hex');
-        if (digest !== row['sha256']) return s.fail();
-        row['bytes'] = digest;
-      }
-      hashes.push(s.sha(s.canonical(row)));
-    }
-    return [query.split(' ')[0]!, hashes.sort()] as const;
-  });
+      .iterate(id))
+      yield { family, row };
+  }
+}
+
+export function campaignEvidenceRowHash(row: Record<string, unknown>): string {
+  if (!Buffer.isBuffer(row['bytes'])) return s.sha(s.canonical(row));
+  const digest = createHash('sha256').update(row['bytes']).digest('hex');
+  if (digest !== row['sha256']) return s.fail();
+  return s.sha(s.canonical({ ...row, bytes: digest }));
+}
+
+/** Keep the original table order and digest algorithm for every existing Finish seal. */
+export function campaignEvidence(db: Database.Database, id: string): CampaignEvidence {
+  const hashes = new Map(campaignEvidenceFamilies.map((family) => [family, [] as string[]]));
+  for (const { family, row } of campaignEvidenceRows(db, id))
+    hashes.get(family)!.push(campaignEvidenceRowHash(row));
+  return campaignEvidenceFamilies.map((family) => [family, hashes.get(family)!.sort()] as const);
 }
 
 // Only approved operations in mixed journals advance the receipt frontier.

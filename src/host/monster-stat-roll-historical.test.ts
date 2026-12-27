@@ -32,6 +32,10 @@ import { migration0029 } from '../persistence/migrations/0029-master-import-admi
 import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
 import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
 import { migration0032 } from '../persistence/migrations/0032-campaign-checkpoint-history.js';
+import {
+  CAMPAIGN_REPLICA_TABLES,
+  migration0033,
+} from '../persistence/migrations/0033-campaign-replica.js';
 
 vi.mock('node:crypto', async (original) => {
   const actual = await original<typeof NodeCrypto>();
@@ -72,7 +76,7 @@ for (const [kind, gzipSha256, inflatedSha256] of [
     'bf668fce4379cd3b941279065dabd000bd07c9ef4634dd235fb77cfa4d49fe93',
   ],
 ] as const)
-  it(`preserves genuine delivered259 ${kind} schema23 V1/V2/open attempt and exact original receipts through32 and physical reopen`, () => {
+  it(`preserves genuine delivered259 ${kind} schema23 V1/V2/open attempt and exact original receipts through33 and physical reopen`, () => {
     const root = join(process.cwd(), 'tests/fixtures/enemy-versioned-v2'),
       metadata = r.record(
         JSON.parse(readFileSync(join(root, 'metadata.json'), 'utf8')),
@@ -154,6 +158,7 @@ for (const [kind, gzipSha256, inflatedSha256] of [
         ],
         campaign_checkpoint_version: [],
         campaign_checkpoint_head: [],
+        ...Object.fromEntries(CAMPAIGN_REPLICA_TABLES.map((name) => [name, []] as const)),
         schema_migration: [
           ...(before['schema_migration'] ?? []),
           {
@@ -201,6 +206,11 @@ for (const [kind, gzipSha256, inflatedSha256] of [
             name: migration0032.name,
             checksum_sha256: hash(migration0032.sql),
           },
+          {
+            version: migration0033.version,
+            name: migration0033.name,
+            checksum_sha256: hash(migration0033.sql),
+          },
         ],
       };
       vi.mocked(randomInt).mockClear();
@@ -231,7 +241,7 @@ for (const [kind, gzipSha256, inflatedSha256] of [
           readCurrent,
           validateOwner: () => undefined,
         });
-      expect(readAppliedMigrationVersion(database())).toBe(32);
+      expect(readAppliedMigrationVersion(database())).toBe(33);
       expect(rows(database())).toEqual(expected);
       const originalResult = r.record(f['originalCommitResult'], '$.originalResult'),
         newResult = r.record(f['newVersionResult'], '$.newResult');

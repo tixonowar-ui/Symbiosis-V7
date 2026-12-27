@@ -442,7 +442,7 @@ for (const mode of ['MANUAL', 'AUTO'] as const)
           W: null,
           C: null,
         });
-        expect(readAppliedMigrationVersion(f.db)).toBe(32);
+        expect(readAppliedMigrationVersion(f.db)).toBe(33);
         const initial = h.view().enemyAuthoring?.attemptOrNull;
         expect(initial?.kind === 'CUSTOM_MONSTER' && initial.statsOrNull).toBeNull();
         vi.mocked(randomInt).mockClear();
@@ -859,7 +859,7 @@ function verifyAutoRollHistory(variant: 'legacy' | 'current') {
     expect(f.db.serialize().equals(replayBytes)).toBe(true);
     expect(randomInt).toHaveBeenCalledTimes(expectedCalls);
     if (variant === 'current') {
-      expect(readAppliedMigrationVersion(f.db)).toBe(32);
+      expect(readAppliedMigrationVersion(f.db)).toBe(33);
       return;
     }
     removeEmptyImportSchema(f.db);

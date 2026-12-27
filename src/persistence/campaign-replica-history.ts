@@ -1,0 +1,296 @@
+import type Database from 'better-sqlite3';
+import {
+  admissionDecisionStorage,
+  type AdmissionPublicationRules,
+} from './campaign-admission-decision.js';
+import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
+import {
+  type GmRequestReviewScope,
+  type CampaignPrivateOwnerValidator,
+  readActiveLocalGmContext,
+} from './campaign-creation.js';
+import { verifiedCampaignFinish } from './campaign-finish.js';
+import {
+  NetworkApplicationStoreError,
+  networkApplicationStorage as s,
+} from './network-local-application.js';
+import { loadCampaignCheckpoint, type CampaignCheckpoint } from './store.js';
+import {
+  replicaPublicIdentity,
+  verifyReplicaVersions,
+  type ReplicaOrigin,
+  type ReplicaVersion,
+} from './campaign-replica-version.js';
+import { targetFor, type ReplicaTarget } from './campaign-replica-claims.js';
+import { readReplicaStorageWitness } from './replica-storage-witness.js';
+import type { ReplicaAssignment } from './campaign-replica-journal.js';
+
+type Db = Database.Database;
+type Row = Record<string, unknown>;
+export type ReplicaCompatibility = (baselineVersion: string) => boolean;
+export type ReplicaSourceScope = {
+  readonly scope: GmRequestReviewScope;
+  readonly validate: CampaignPrivateOwnerValidator;
+  readonly rules: AdmissionPublicationRules;
+  readonly acceptBaseline: ReplicaCompatibility;
+};
+
+export interface ReplicaHistory {
+  readonly origin: ReplicaOrigin;
+  readonly target: ReplicaTarget;
+  readonly versions: readonly ReplicaVersion[];
+}
+
+function readOriginalVersions(
+  db: Db,
+  origin: ReplicaOrigin,
+  count: number,
+  prefixOnly = false,
+): ReplicaVersion[] {
+  const versions: ReplicaVersion[] = [];
+  const id = origin.campaignId;
+  const rows = db
+    .prepare<[string, number], Row>(
+      `SELECT v.version_index,v.version_hash,v.record_json,v.signature AS version_signature,
+            r.registration_id,r.previous_source_hash,r.content_json,r.source_hash,
+            r.signature AS source_signature,r.head_signature
+     FROM campaign_checkpoint_version v
+     JOIN campaign_replica_source r USING(campaign_id,version_index)
+     WHERE v.campaign_id=? AND v.version_index<=? ORDER BY v.version_index`,
+    )
+    .iterate(id, count);
+  for (const row of rows) {
+    // A missing half of a version ends the contiguous prefix on either side of the join.
+    if (row['version_index'] !== versions.length + 1) break;
+    if (
+      row['registration_id'] !== origin.registrationId ||
+      s.sha(s.text(row['record_json'])) !== row['version_hash']
+    )
+      return s.fail('SOURCE_CHANGED');
+    versions.push({
+      recordJson: s.text(row['record_json']),
+      versionSignature: s.text(row['version_signature']),
+      headSignature: s.text(row['head_signature']),
+      contentJson: s.text(row['content_json']),
+      previousSourceHash:
+        row['previous_source_hash'] === null ? null : s.hash(row['previous_source_hash']),
+      sourceHash: s.hash(row['source_hash']),
+      sourceSignature: s.text(row['source_signature']),
+    });
+  }
+  if (prefixOnly) return versions;
+  if (versions.length !== count) return s.fail('SOURCE_CHANGED');
+  if (
+    s.at(db, 'campaign_checkpoint_head', 'campaign_id', id)?.['signature'] !==
+      versions.at(-1)?.headSignature ||
+    db
+      .prepare('SELECT 1 FROM campaign_replica_source WHERE campaign_id=? AND version_index>?')
+      .get(id, count)
+  )
+    return s.fail('SOURCE_CHANGED');
+  return versions;
+}
+
+/** Never derive the transferred frontier from live auxiliary navigation.
+ * A later OPEN may already exist when a previously promised prefix is sent. */
+export function readVerifiedReplicaSource(db: Db, context: ReplicaSourceScope): ReplicaHistory {
+  const { scope, validate, rules, acceptBaseline } = context;
+  const { ownerDeviceId, gmLocalContextId, campaignId } = scope;
+  return s.read(db, ownerDeviceId, () => {
+    const witness = readReplicaStorageWitness(db) ?? s.fail('UNAVAILABLE');
+    const { registrationId } = witness.registration;
+    const host = replicaPublicIdentity(db, ownerDeviceId);
+    if (witness.registration.installationFingerprint !== host.keyFingerprintSha256) return s.fail();
+    const archived = verifiedCampaignFinish(db, scope);
+    const proof: { roots?: ReadonlyMap<number, CampaignCheckpoint> } = {};
+    if (!archived) {
+      const active = readActiveLocalGmContext(db, ownerDeviceId);
+      if (active?.gmLocalContextId !== gmLocalContextId) return s.fail('FOREIGN_OWNER');
+      const { historyOrNull, source } = admissionDecisionStorage.readSourceAndHistory(
+        db,
+        scope,
+        validate,
+        () => rules,
+        (roots) => {
+          proof.roots = roots;
+        },
+      );
+      if (
+        !historyOrNull ||
+        !proof.roots ||
+        source.currentCampaign.checkpointSha256 !== s.sha(historyOrNull.checkpoint.snapshotJson)
+      )
+        return s.fail('SOURCE_CHANGED');
+    }
+    const current = verifiedCheckpointVersions(
+      db,
+      loadCampaignCheckpoint(db, campaignId),
+      proof.roots,
+    );
+    const { authority, link } = current;
+    if (
+      !link ||
+      current.origin !== 'CREATED' ||
+      authority.gmLocalContextId !== gmLocalContextId ||
+      authority.ownerDeviceId !== ownerDeviceId ||
+      authority.installationFingerprint !== host.keyFingerprintSha256 ||
+      (current.current.campaignStatus === 'IMMUTABLE_ARCHIVE') !== !!archived
+    )
+      return s.fail('UNAVAILABLE');
+    const origin = { campaignId, registrationId, host };
+    const versions = readOriginalVersions(db, origin, link.versionIndex);
+    const point = verifyReplicaVersions(origin, versions, acceptBaseline);
+    if (
+      point.masterAuthorityRevision !== authority.masterAuthorityRevision ||
+      point.versionHash !== link.versionHash
+    )
+      return s.fail('SOURCE_CHANGED');
+    return { origin, target: targetFor(point, versions), versions };
+  });
+}
+
+export function assignmentOrigin(a: ReplicaAssignment): ReplicaOrigin {
+  const { hostStorage, binding } = a.offer.body;
+  return {
+    campaignId: binding.pair.campaignId,
+    host: a.parties.host,
+    registrationId: hostStorage.registration.registrationId,
+  };
+}
+
+// A commitment is checked against every retained byte and its place in a verified
+// sequence. Equality of a checkpoint digest alone says nothing about receipts.
+export function isReplicaPrefix(versions: readonly ReplicaVersion[], target: ReplicaTarget) {
+  const n = target.point.versionIndex;
+  if (n > versions.length) return false;
+  const item = versions[n - 1] ?? s.fail();
+  return (
+    target.point.versionHash === s.sha(item.recordJson) &&
+    target.point.sourceHash === item.sourceHash &&
+    s.same(target, targetFor(target.point, versions.slice(0, n)))
+  );
+}
+
+type Inspection =
+  | { status: 'CONFIRMED'; versions: readonly ReplicaVersion[] }
+  | { status: 'UNVERIFIED' }
+  | { status: 'DIVERGENT'; evidenceHash: string };
+
+/** Detect damage even when the live campaign can no longer be replayed. A
+ * match here only removes a veto. Sending still needs full authoritative replay. */
+export function inspectPromisedReplica(db: Db, a: ReplicaAssignment): Inspection {
+  const expected = a.writes.at(-1)?.obligation.body.target;
+  if (a.side !== 'host' || !expected) return s.fail('INVALID_INPUT');
+  const origin = assignmentOrigin(a);
+  const count = expected.point.versionIndex;
+  const divergent = (target: ReplicaTarget, observed: string | null): Inspection => ({
+    status: 'DIVERGENT',
+    evidenceHash: s.sha(s.canonical({ expected: target, observed })),
+  });
+  let versions: ReplicaVersion[];
+  try {
+    versions = readOriginalVersions(db, origin, count, true);
+  } catch (error) {
+    if (error instanceof NetworkApplicationStoreError) return divergent(expected, null);
+    throw error;
+  }
+  // The last complete commitment covers every byte before it, even if a later
+  // delivery is incomplete. Never compare a partial delivery to its full hash.
+  const available = a.writes.findLast(
+    (write) => write.obligation.body.target.point.versionIndex <= versions.length,
+  );
+  if (!available) return { status: 'UNVERIFIED' };
+  const { target } = available.obligation.body;
+  if (!isReplicaPrefix(versions, target)) {
+    const prefix = versions.slice(0, target.point.versionIndex);
+    return divergent(target, targetFor(target.point, prefix).versionsHash);
+  }
+  if (versions.length !== count) return { status: 'UNVERIFIED' };
+  return { status: 'CONFIRMED', versions };
+}
+
+export function inspectReplicaSource(a: ReplicaAssignment, source: ReplicaHistory): Inspection {
+  const { origin, versions } = source;
+  if (a.side !== 'host' || !s.same(origin, assignmentOrigin(a))) return { status: 'UNVERIFIED' };
+  for (const item of a.writes) {
+    const target = item.obligation.body.target;
+    if (target.point.versionIndex > versions.length) return { status: 'UNVERIFIED' };
+    if (!isReplicaPrefix(versions, target))
+      return {
+        status: 'DIVERGENT',
+        evidenceHash: s.sha(s.canonical({ target, observed: source.target })),
+      };
+  }
+  return { status: 'CONFIRMED', versions };
+}
+
+/** Do not reissue an initial copy over an unowned retained row, even if a
+ * changed assignment ID would otherwise leave the requested area empty. */
+export function assertReplicaArea(db: Db, assignments: ReadonlyMap<string, ReplicaAssignment>) {
+  for (const r of db
+    .prepare<[], Row>('SELECT DISTINCT assignment_id FROM replica_retained_version')
+    .iterate()) {
+    const a = assignments.get(s.uuid(r['assignment_id']));
+    if (!a || a.side !== 'peer' || !a.writes.length) return s.fail('UNAVAILABLE');
+  }
+}
+
+export function inspectRetainedReplica(
+  db: Db,
+  a: ReplicaAssignment,
+  acceptBaseline: ReplicaCompatibility,
+): Inspection {
+  if (!db.inTransaction || a.side !== 'peer') return s.fail('INVALID_INPUT');
+  const id = a.offer.body.assignmentId;
+  const origin = assignmentOrigin(a);
+  const versions: ReplicaVersion[] = [];
+  const expected = a.writes.at(-1)?.obligation.body.target;
+  const rows = db
+    .prepare<[string], Row>(
+      'SELECT * FROM replica_retained_version WHERE assignment_id=? ORDER BY version_index',
+    )
+    .iterate(id);
+  const divergent = (evidence: unknown): Inspection => ({
+    status: 'DIVERGENT',
+    evidenceHash: s.sha(s.canonical({ id, evidence })),
+  });
+  let writeIndex = 0;
+  for (const row of rows) {
+    const index = s.integer(row['version_index']);
+    const json = s.text(row['version_json']);
+    while (
+      writeIndex < a.writes.length &&
+      index > a.writes[writeIndex]!.obligation.body.target.point.versionIndex
+    )
+      writeIndex++;
+    const write = a.writes[writeIndex];
+    if (!write || row['storage_sequence'] !== write.sequence) return divergent(row);
+    try {
+      const item = s.parseCanonicalObject(json);
+      const record = s.parseCanonicalObject(s.text(item['recordJson']));
+      if (record['campaignId'] !== origin.campaignId || record['versionIndex'] !== index)
+        return divergent(row);
+      // Check row ownership beyond a gap, but never shift later bytes into it.
+      if (index === versions.length + 1) versions.push(item as ReplicaVersion);
+    } catch {
+      return divergent(row);
+    }
+  }
+  if (!expected) return { status: 'CONFIRMED', versions };
+  for (const write of a.writes) {
+    const target = write.obligation.body.target;
+    if (target.point.versionIndex > versions.length) return { status: 'UNVERIFIED' };
+    if (!isReplicaPrefix(versions, target)) {
+      const prefix = versions.slice(0, target.point.versionIndex);
+      return divergent({
+        sequence: write.sequence,
+        versionsHash: targetFor(target.point, prefix).versionsHash,
+      });
+    }
+  }
+  // An unsupported baseline is not a competing history. The caller must not
+  // infer a conflict from an inability to read a complete old version.
+  const point = verifyReplicaVersions(origin, versions, acceptBaseline);
+  if (!s.same(point, expected.point)) return divergent(point);
+  return { status: 'CONFIRMED', versions };
+}

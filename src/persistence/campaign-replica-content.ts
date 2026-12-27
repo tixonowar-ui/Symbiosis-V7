@@ -1,0 +1,1446 @@
+import type Database from 'better-sqlite3';
+import { LOCAL_IMAGE_MAX_BYTES, localImageMediaType } from '@shared/local-image.js';
+import {
+  admissionReviewStateValue,
+  admissionReviewMutationValue,
+} from '@shared/campaign-admission-review.js';
+import {
+  admissionProposalValue,
+  admissionGmDecisionRequestValue,
+  admissionPlayerDecisionRequestValue,
+} from '@shared/campaign-admission-proposal.js';
+import {
+  importedAdmissionDecisionValue,
+  importedPlayerDecisionReceiptValue,
+} from '@shared/campaign-admission-import.js';
+import { loadCampaignCheckpoint, type CampaignCheckpoint } from './store.js';
+import {
+  campaignEvidenceFamilies,
+  campaignEvidenceRowHash,
+  campaignEvidenceRows,
+  type CampaignEvidence,
+} from './campaign-checkpoint-evidence.js';
+import { networkApplicationStorage as s } from './network-local-application.js';
+import { replicaFact, acceptedFact, type Fields } from './campaign-replica-facts.js';
+import { assertReplicaAssets } from './campaign-replica-attachments.js';
+
+interface Entry {
+  readonly family: string;
+  readonly sourceHash: string;
+  readonly fields: Fields;
+  readonly fact: Fields | null;
+  readonly factHash: string;
+}
+export interface ReplicaContent {
+  readonly campaignId: string;
+  readonly versionIndex: number;
+  readonly entries: readonly Entry[];
+}
+
+// A closed list of campaign-owned rows. Only these rows can be verified by
+// hashing the original representation on both installations.
+const DOC = ' record_json record_sha256';
+const exact = new Map<string, string>([
+  [
+    'campaign_creation_command',
+    'command_id campaign_id draft_id receipt_id request_json receipt_json journal_sha256',
+  ],
+  [
+    'hosted_device_request_decision',
+    'command_id receipt_id host_owner_device_id campaign_id request_id peer_device_id request_revision' +
+      DOC,
+  ],
+  [
+    'campaign_admission_batch',
+    'admission_batch_id campaign_id request_id owner_device_id context_id open_command_id open_receipt_id' +
+      DOC,
+  ],
+  [
+    'campaign_admission_player_decision',
+    'admission_batch_id campaign_id command_id receipt_id decision' + DOC,
+  ],
+  [
+    'campaign_admission_checkpoint_event',
+    'campaign_id state_revision admission_batch_id command_id kind' + DOC,
+  ],
+  [
+    'campaign_admission_copy',
+    'campaign_character_id campaign_id admission_batch_id review_copy_id source_uuid' + DOC,
+  ],
+  [
+    'campaign_admission_group',
+    'group_id campaign_id admission_batch_id origin group_draft_id' + DOC,
+  ],
+  [
+    'campaign_admission_controller',
+    'campaign_character_id campaign_id admission_batch_id owner_device_id local_controller_seat_id input_lane_id' +
+      DOC,
+  ],
+  [
+    'campaign_admission_head',
+    'admission_batch_id head_command_id event_index terminal_command_id terminal_record_sha256' +
+      DOC,
+  ],
+  ['campaign_admission_identity', 'identity_id admission_batch_id kind' + DOC],
+  [
+    'campaign_admission_inventory',
+    'instance_id campaign_character_id review_item_id profile_id' + DOC,
+  ],
+  ['campaign_lobby_head', 'campaign_id event_index command_id record_sha256'],
+  ['campaign_peace_scene', 'campaign_id scene_id checkpoint_id start_command_id' + DOC],
+  ['campaign_lifecycle_head', 'campaign_id event_index command_id record_sha256'],
+  ['campaign_disconnect_retry', 'command_id campaign_id device_id disconnect_command_id' + DOC],
+  ['npc_attempt_event', 'campaign_id draft_id revision operation_id' + DOC],
+  ['npc_attempt_head', 'campaign_id draft_id revision record_sha256'],
+  ['npc_identity_reservation', 'candidate_npc_uuid campaign_id draft_id create_operation_id'],
+  [
+    'npc_child_identity',
+    'child_id campaign_id owner_npc_uuid origin_draft_id origin_operation_id ordinal kind item_instance_id weapon_variant_id',
+  ],
+  ['npc_art', 'campaign_id asset_sha256' + DOC],
+  ['npc_version', 'campaign_id npc_uuid version library_revision operation_id' + DOC],
+  ['npc_current_head', 'campaign_id npc_uuid version record_sha256'],
+  ['npc_library_checkpoint', 'campaign_id library_revision checkpoint_id' + DOC],
+  ['npc_operation', 'operation_id campaign_id receipt_id kind' + DOC],
+  ['campaign_enemy_template', 'template_id campaign_id kind' + DOC],
+  ['campaign_enemy_version', 'version_id template_id campaign_id version' + DOC],
+  ['campaign_enemy_history', 'history_id template_id version_id campaign_id' + DOC],
+  ['campaign_enemy_current_version', 'template_id version_id'],
+  ['campaign_enemy_art_upload', 'command_id campaign_id media_type sha256 bytes'],
+  ['gm_import_head', 'campaign_id gm_context_id revision record_sha256'],
+  [
+    'gm_import_link',
+    'candidate_id campaign_id reserved_source_uuid revision digest status owner_claim_receipt_id admission_batch_id campaign_character_id',
+  ],
+  ['master_admission_head', 'campaign_id sequence record_sha256'],
+  ['master_admission_identity', 'identity_id campaign_id sequence'],
+  [
+    'master_admission_controller',
+    'campaign_character_id campaign_id sequence owner_device_id local_controller_seat_id input_lane_id',
+  ],
+]);
+
+// The version seal, not a purported hash of a redacted SQL row, authenticates
+// the link from each of these local facts to its sourceHash.
+const local = new Map<string, string>([
+  ['campaign_private_owner', 'campaign_id context_id profile_id'],
+  ['campaign_draft', 'draft_id context_id status record_sha256'],
+  ['campaign_draft_update', 'update_id draft_id journal_sha256'],
+  ['gm_request_queue_view', 'context_id campaign_id owner_device_id head_event_id record_sha256'],
+  [
+    'gm_request_queue_event',
+    'event_id context_id campaign_id owner_device_id event_index kind record_sha256',
+  ],
+  ['gm_admission_view', 'context_id campaign_id owner_device_id head_event_id record_sha256'],
+  [
+    'gm_admission_view_event',
+    'event_id context_id campaign_id owner_device_id event_index kind open_command_id open_receipt_id record_sha256',
+  ],
+  [
+    'hosted_device_request',
+    'request_id host_owner_device_id campaign_id peer_device_id technical_session_id submit_command_id closed record_sha256',
+  ],
+  [
+    'hosted_device_request_lane_binding',
+    'request_id host_owner_device_id campaign_id peer_device_id command_id receipt_id kind record_sha256',
+  ],
+  ['hosted_network_peer', 'host_owner_device_id peer_device_id key_fingerprint record_sha256'],
+  [
+    'hosted_technical_session',
+    'technical_session_id host_owner_device_id campaign_id peer_device_id attempt_id opening_command_id record_sha256',
+  ],
+  [
+    'hosted_network_command',
+    'command_id receipt_id host_owner_device_id campaign_id peer_device_id operation record_sha256',
+  ],
+  [
+    'hosted_import_recipient',
+    'technical_session_id campaign_id device_id tab_id player_id command_id receipt_id',
+  ],
+  [
+    'campaign_admission_event',
+    'command_id receipt_id admission_batch_id event_index kind record_sha256',
+  ],
+  [
+    'campaign_admission_gm_decision',
+    'admission_batch_id campaign_id command_id receipt_id decision player_command_id player_record_sha256 record_sha256',
+  ],
+  ['campaign_lobby_event', 'campaign_id event_index command_id receipt_id kind record_sha256'],
+  [
+    'campaign_lifecycle_event',
+    'campaign_id event_index state_revision command_id receipt_id checkpoint_id kind record_sha256',
+  ],
+  [
+    'gm_import_event',
+    'campaign_id gm_context_id revision request_id opened_import_id record_sha256',
+  ],
+  ['gm_import_candidate', 'candidate_id import_id command_id receipt_id campaign_id source_uuid'],
+  [
+    'gm_import_link_event',
+    'campaign_id candidate_id revision command_id receipt_id challenge_id offer_id',
+  ],
+  [
+    'master_admission_event',
+    'campaign_id sequence admission_batch_id candidate_id command_id receipt_id checkpoint_revision record_sha256',
+  ],
+  [
+    'campaign_finish',
+    'campaign_id archive_id command_id receipt_id checkpoint_id completed_at final_checkpoint_hash',
+  ],
+]);
+
+const mixed = [
+  'gm_request_queue_event',
+  'master_admission_event',
+  'gm_import_event',
+  'hosted_network_command',
+];
+const families = [...campaignEvidenceFamilies, 'campaign_finish'];
+const digest = (value: unknown) => s.sha(s.canonical(value));
+const columns = (family: string) => (exact.get(family) ?? local.get(family) ?? s.fail()).split(' ');
+
+function entry(campaignId: string, versionIndex: number, family: string, row: Fields): Entry {
+  const sourceHash = campaignEvidenceRowHash(row);
+  const fields: Fields = {};
+  for (const key of columns(family)) {
+    const value = row[key];
+    fields[key] = key === 'bytes' && Buffer.isBuffer(value) ? value.toString('base64') : value;
+  }
+  let fact: Fields | null = null;
+  if (local.has(family)) {
+    const record =
+      family === 'gm_import_candidate'
+        ? { fileSha256: s.sha(s.text(row['document_text'])) }
+        : family === 'campaign_draft_update'
+          ? s.parseCanonicalObject(s.text(row['event_json']))
+          : row['record_sha256'] === undefined
+            ? s.parseCanonicalObject(s.text(row['record_json']))
+            : s.object(s.checked(row));
+    fact = replicaFact(family, fields, record);
+    if (family === 'gm_import_link_event')
+      fields['record_sha256'] = s.sha(s.text(row['record_json']));
+  }
+  const body = { family, sourceHash, fields, fact };
+  return { ...body, factHash: digest({ campaignId, versionIndex, ...body }) };
+}
+
+/** Capture at append, before mutable heads or navigation can advance. No SQL
+ * from the receiving installation participates in the portable verification. */
+export function buildReplicaContent(
+  db: Database.Database,
+  campaignId: string,
+  versionIndex: number,
+  frontier: CampaignEvidence,
+): ReplicaContent {
+  if (!db.inTransaction) return s.fail('INVALID_INPUT');
+  const entries: Entry[] = [];
+  for (const { family, row } of campaignEvidenceRows(db, campaignId))
+    entries.push(entry(campaignId, versionIndex, family, row));
+  const finish = s.at(db, 'campaign_finish', 'campaign_id', campaignId);
+  if (finish) entries.push(entry(campaignId, versionIndex, 'campaign_finish', finish));
+  entries.sort(
+    (a, b) =>
+      families.indexOf(a.family) - families.indexOf(b.family) ||
+      (a.sourceHash < b.sourceHash ? -1 : a.sourceHash > b.sourceHash ? 1 : 0),
+  );
+  const content = { campaignId, versionIndex, entries };
+  assertReplicaContent(
+    content,
+    campaignId,
+    versionIndex,
+    frontier,
+    loadCampaignCheckpoint(db, campaignId),
+  );
+  return content;
+}
+
+function readEntry(
+  value: unknown,
+  campaignId: string,
+  versionIndex: number,
+  family: string,
+  hash: string,
+) {
+  const r = s.object(value, ['family', 'sourceHash', 'fields', 'fact', 'factHash']);
+  const names = columns(family);
+  if (family === 'gm_import_link_event') names.push('record_sha256');
+  const fields = s.object(r['fields'], names);
+  for (const [key, v] of Object.entries(fields)) {
+    if (v !== null) {
+      if (typeof v === 'number') s.integer(v);
+      else if (key.endsWith('sha256')) s.hash(v);
+      else s.text(v);
+    }
+  }
+  if (
+    r['family'] !== family ||
+    r['sourceHash'] !== s.hash(hash) ||
+    (Object.hasOwn(fields, 'campaign_id') && fields['campaign_id'] !== campaignId) ||
+    digest({ campaignId, versionIndex, family, sourceHash: hash, fields, fact: r['fact'] }) !==
+      r['factHash']
+  )
+    return s.fail();
+  if (local.has(family)) {
+    const fact = s.object(r['fact']);
+    if (!s.same(replicaFact(family, fields, fact), fact)) return s.fail();
+    return { fields, fact };
+  }
+  const raw =
+    family === 'campaign_enemy_art_upload'
+      ? { ...fields, bytes: Buffer.from(s.text(fields['bytes']), 'base64') }
+      : fields;
+  if (r['fact'] !== null || campaignEvidenceRowHash(raw) !== hash) return s.fail();
+  return {
+    fields,
+    fact: Object.hasOwn(fields, 'record_json') ? s.object(s.checked(fields)) : ({} as Fields),
+  };
+}
+
+export interface CheckedFact {
+  readonly fields: Fields;
+  readonly fact: Fields;
+}
+export type Facts = (name: string) => CheckedFact[];
+
+/** This verifies structure and evidence, not sender identity. The caller must
+ * authenticate the complete canonical envelope against the pinned authority. */
+export function assertReplicaContent(
+  value: unknown,
+  campaignId: string,
+  versionIndex: number,
+  frontier: CampaignEvidence,
+  checkpoint?: CampaignCheckpoint,
+): asserts value is ReplicaContent {
+  const content = s.object(value, ['campaignId', 'versionIndex', 'entries']);
+  const entries = content['entries'];
+  const names = [
+    ...campaignEvidenceFamilies,
+    ...mixed.map((f) => f + '.accepted'),
+    'campaign_finish',
+  ];
+  if (
+    content['campaignId'] !== s.text(campaignId) ||
+    content['versionIndex'] !== s.integer(versionIndex) ||
+    !versionIndex ||
+    !Array.isArray(entries) ||
+    !Array.isArray(frontier) ||
+    frontier.length !== names.length
+  )
+    return s.fail();
+  const byFamily = new Map<string, CheckedFact[]>();
+  const accepted = new Map(mixed.map((f) => [f + '.accepted', [] as string[]]));
+  let position = 0;
+  for (const [index, family] of names.entries()) {
+    const expected: unknown = frontier[index];
+    if (
+      !Array.isArray(expected) ||
+      expected.length !== 2 ||
+      expected[0] !== family ||
+      !Array.isArray(expected[1])
+    )
+      return s.fail();
+    const hashes: readonly unknown[] = expected[1] as unknown[];
+    const subset = accepted.get(family);
+    if (subset) {
+      if (!s.same(subset, hashes)) return s.fail();
+      continue;
+    }
+    const rows: CheckedFact[] = [];
+    let previous = '';
+    for (const candidate of hashes) {
+      const hash = s.hash(candidate);
+      if (hash < previous) return s.fail();
+      previous = hash;
+      const item = readEntry(entries[position++], campaignId, versionIndex, family, hash);
+      rows.push(item);
+      if (acceptedFact(family, item.fields, item.fact))
+        (accepted.get(family + '.accepted') ?? s.fail()).push(hash);
+    }
+    byFamily.set(family, rows);
+  }
+  if (position !== entries.length) return s.fail();
+  const all: Facts = (family) => byFamily.get(family) ?? s.fail();
+  verifyRelations(campaignId, all, frontier);
+  assertReplicaAssets(campaignId, all);
+  if (checkpoint) verifyRoot(campaignId, all, checkpoint);
+}
+
+function one(rows: CheckedFact[]) {
+  if (rows.length !== 1) return s.fail();
+  return rows[0]!;
+}
+
+function by(rows: CheckedFact[], key: string, value: unknown) {
+  return one(rows.filter((r) => r.fields[key] === value));
+}
+
+function matching(event: CheckedFact, receipt: unknown) {
+  const record = s.object(receipt);
+  if (
+    s.text(record['commandId']) !== event.fields['command_id'] ||
+    s.text(record['receiptId']) !== event.fields['receipt_id']
+  )
+    return s.fail();
+  return record;
+}
+
+function chain(
+  events: CheckedFact[],
+  head: CheckedFact[],
+  index: 'event_index' | 'revision' | 'sequence',
+  previous: string,
+  cursor = false,
+) {
+  const sorted = [...events].sort(
+    (a, b) => s.integer(a.fields[index]) - s.integer(b.fields[index]),
+  );
+  let prev: string | null = null;
+  for (const [i, row] of sorted.entries()) {
+    if (row.fields[index] !== i + (cursor ? 0 : 1) || row.fact[previous] !== prev) return s.fail();
+    prev = s.hash(row.fields['record_sha256']);
+  }
+  const last = sorted.at(-1);
+  if (head.length !== Number(!!last)) return s.fail();
+  if (last) {
+    const { fields } = one(head);
+    if (cursor) {
+      if (fields['head_event_id'] !== last.fields['event_id']) return s.fail();
+    } else {
+      if (fields[index] !== last.fields[index] || fields['record_sha256'] !== prev) return s.fail();
+      // Lobby and lifecycle heads repeat the command. The import head owns
+      // its GM context. Migration 0029 binds a claim by sequence and digest,
+      // with the command checked independently by its queue source event.
+      if (index === 'event_index' && fields['command_id'] !== last.fields['command_id'])
+        return s.fail();
+      if (index === 'revision' && fields['gm_context_id'] !== last.fields['gm_context_id'])
+        return s.fail();
+    }
+  }
+  return sorted;
+}
+
+function verifyAdmissionMirrors(all: Facts, queue: CheckedFact[]) {
+  // Partial batches have no checkpoint yet. Their edits still require one
+  // source event each, including imported edits on the same campaign.
+  const expected = new Map<string, Fields>();
+  for (const [family, kind] of [
+    ['campaign_admission_event', 'REVIEW_EDIT'],
+    ['campaign_admission_gm_decision', 'GM_DECISION'],
+    ['campaign_admission_player_decision', 'PLAYER_DECISION'],
+    ['master_admission_event', 'MASTER_IMPORT'],
+  ] as const) {
+    for (const { fields } of all(family)) {
+      const commandId = s.text(fields['command_id']);
+      if (expected.has(commandId)) return s.fail();
+      expected.set(commandId, {
+        kind,
+        commandId,
+        admissionBatchId: fields['admission_batch_id'],
+        recordSha256: fields['record_sha256'],
+      });
+    }
+  }
+  for (const event of queue) {
+    const mutation = s.object(event.fact['mutation']);
+    if (mutation['kind'] !== event.fields['kind']) return s.fail();
+    if (mutation['kind'] !== 'SOURCE_ADVANCE') continue;
+    const cause = s.object(mutation['cause']);
+    const commandId = s.text(cause['commandId']);
+    if (!s.same(expected.get(commandId) ?? s.fail(), cause)) return s.fail();
+    expected.delete(commandId);
+  }
+  if (expected.size) return s.fail();
+}
+
+function verifyRelations(campaignId: string, all: Facts, frontier: CampaignEvidence) {
+  const birth = one(all('campaign_creation_command'));
+  const request = s.parseCanonicalObject(s.text(birth.fields['request_json']));
+  const receipt = matching(birth, s.parseCanonicalObject(s.text(birth.fields['receipt_json'])));
+  const creationResult = s.object(receipt['result']);
+  const owner = one(all('campaign_private_owner'));
+  const draft = one(all('campaign_draft'));
+  if (
+    digest({ request, receipt }) !== birth.fields['journal_sha256'] ||
+    request['commandId'] !== receipt['commandId'] ||
+    creationResult['campaignId'] !== campaignId ||
+    creationResult['creationReceiptId'] !== receipt['receiptId'] ||
+    creationResult['status'] !== 'PAUSED' ||
+    creationResult['gmLocalContextId'] !== owner.fields['context_id'] ||
+    draft.fields['context_id'] !== owner.fields['context_id'] ||
+    draft.fields['draft_id'] !== birth.fields['draft_id'] ||
+    draft.fields['status'] !== 'COMMITTED' ||
+    draft.fact['committedCampaignId'] !== campaignId ||
+    all('campaign_draft_update').some((e) => e.fields['draft_id'] !== draft.fields['draft_id'])
+  )
+    return s.fail();
+  const queue = chain(
+    all('gm_request_queue_event'),
+    all('gm_request_queue_view'),
+    'event_index',
+    'previousEventSha256OrNull',
+    true,
+  );
+  chain(
+    all('gm_admission_view_event'),
+    all('gm_admission_view'),
+    'event_index',
+    'previousSha256OrNull',
+    true,
+  );
+  for (const phase of ['lobby', 'lifecycle']) {
+    const events = chain(
+      all('campaign_' + phase + '_event'),
+      all('campaign_' + phase + '_head'),
+      'event_index',
+      phase === 'lobby' ? 'previousSha256OrNull' : 'previousEventSha256OrNull',
+    );
+    const mirrors = queue.filter((e) => e.fields['kind'] === phase.toUpperCase() + '_SOURCE');
+    if (events.length !== mirrors.length) return s.fail();
+    for (const [index, event] of events.entries()) {
+      const result = matching(event, event.fact['receipt']);
+      const command = s.object(event.fact['request']);
+      const cause = s.object(s.object(mirrors[index]!.fact['mutation'])['cause']);
+      if (
+        cause['commandId'] !== result['commandId'] ||
+        command['commandId'] !== result['commandId'] ||
+        cause['recordSha256'] !== event.fields['record_sha256'] ||
+        command['campaignId'] !== campaignId ||
+        result['campaignId'] !== campaignId ||
+        result['workflowCommandId'] !== command['workflowCommandId'] ||
+        (phase === 'lifecycle' &&
+          (event.fields['checkpoint_id'] !== result['checkpointId'] ||
+            event.fields['state_revision'] !== result['campaignRevision']))
+      )
+        return s.fail();
+    }
+    if (phase === 'lobby') {
+      const starts = events.filter((e) => e.fields['kind'] === 'START');
+      const scenes = all('campaign_peace_scene');
+      if (starts.length !== scenes.length || starts.length > 1) return s.fail();
+      if (starts.length) {
+        const start = one(starts);
+        if (
+          events.at(-1) !== start ||
+          one(scenes).fields['start_command_id'] !== start.fields['command_id'] ||
+          !s.same(one(scenes).fact, s.object(start.fact['receipt'])['scene'])
+        )
+          return s.fail();
+      }
+    }
+  }
+  for (const retry of all('campaign_disconnect_retry')) {
+    const origin = by(
+      all('campaign_lifecycle_event'),
+      'command_id',
+      retry.fields['disconnect_command_id'],
+    );
+    if (
+      origin.fields['kind'] !== 'DISCONNECT' ||
+      s.object(origin.fact['request'])['deviceId'] !== retry.fields['device_id'] ||
+      retry.fact['commandId'] !== retry.fields['command_id']
+    )
+      return s.fail();
+  }
+  for (const finish of all('campaign_finish')) {
+    const r = matching(finish, finish.fact['receipt']);
+    if (
+      r['archiveId'] !== finish.fields['archive_id'] ||
+      r['checkpointId'] !== finish.fields['checkpoint_id'] ||
+      r['finalCheckpointHash'] !== finish.fields['final_checkpoint_hash'] ||
+      finish.fact['historySha256'] !== digest(frontier.slice(0, campaignEvidenceFamilies.length))
+    )
+      return s.fail();
+  }
+  verifyRequests(all);
+  verifyAdmissionMirrors(all, queue);
+  verifyAdmissions(all);
+  verifyImports(all);
+}
+
+function verifyRequests(all: Facts) {
+  const commands = all('hosted_network_command');
+  const sessions = all('hosted_technical_session');
+  const requests = all('hosted_device_request');
+  for (const session of sessions) {
+    const { fields, fact } = session;
+    const peer = by(all('hosted_network_peer'), 'peer_device_id', fields['peer_device_id']);
+    const open = by(commands, 'command_id', fields['opening_command_id']);
+    const receipt = matching(open, open.fact['receipt']);
+    const result = s.object(receipt['session']);
+    if (
+      peer.fields['host_owner_device_id'] !== fields['host_owner_device_id'] ||
+      open.fields['operation'] !== 'OPEN' ||
+      receipt['operation'] !== 'OPEN' ||
+      open.fields['peer_device_id'] !== fields['peer_device_id'] ||
+      fact['receiptId'] !== receipt['receiptId'] ||
+      fact['commandId'] !== open.fields['command_id'] ||
+      result['technicalSessionId'] !== fields['technical_session_id'] ||
+      result['attemptId'] !== fields['attempt_id']
+    )
+      return s.fail();
+  }
+  for (const { fields, fact } of all('hosted_import_recipient')) {
+    const session = by(sessions, 'technical_session_id', fields['technical_session_id']);
+    const binding = s.object(fact['binding']);
+    if (
+      session.fields['peer_device_id'] !== fields['device_id'] ||
+      binding['technicalSessionId'] !== fields['technical_session_id'] ||
+      binding['receiptId'] !== session.fact['receiptId'] ||
+      binding['controllerSeat'] !== fields['tab_id']
+    )
+      return s.fail();
+    matching({ fields, fact }, fact['registration']);
+  }
+  for (const command of commands) {
+    const receipt = matching(command, command.fact['receipt']);
+    if (receipt['operation'] !== command.fields['operation']) return s.fail();
+    if (receipt['operation'] === 'OPEN') {
+      by(sessions, 'opening_command_id', command.fields['command_id']);
+      continue;
+    }
+    const result = s.object(receipt['request']);
+    const request = by(requests, 'request_id', result['requestId']);
+    if (
+      command.fields['peer_device_id'] !== request.fields['peer_device_id'] ||
+      result['submitCommandId'] !== request.fields['submit_command_id'] ||
+      !s.same(result['batch'], request.fact['batch'])
+    )
+      return s.fail();
+    if (receipt['operation'] === 'CANCEL') {
+      if (!s.same(result, request.fact)) return s.fail();
+      matching(command, result['closureOrNull']);
+    }
+  }
+  for (const { fields, fact } of requests) {
+    const session = by(sessions, 'technical_session_id', fields['technical_session_id']);
+    const submit = by(commands, 'command_id', fields['submit_command_id']);
+    if (
+      fields['peer_device_id'] !== session.fields['peer_device_id'] ||
+      fields['request_id'] !== fact['requestId'] ||
+      fact['technicalSessionId'] !== fields['technical_session_id'] ||
+      submit.fields['operation'] !== 'SUBMIT' ||
+      submit.fields['receipt_id'] !== fact['submitReceiptId'] ||
+      fields['closed'] !== Number(fact['closureOrNull'] !== null)
+    )
+      return s.fail();
+    if (fact['closureOrNull'] !== null)
+      by(commands, 'command_id', s.object(fact['closureOrNull'])['commandId']);
+  }
+  for (const name of ['hosted_device_request_decision', 'hosted_device_request_lane_binding']) {
+    for (const row of all(name)) {
+      const request = by(requests, 'request_id', row.fields['request_id']);
+      const receipt = matching(row, row.fact['receipt']);
+      if (request.fields['peer_device_id'] !== row.fields['peer_device_id']) return s.fail();
+      if (name === 'hosted_device_request_decision') {
+        const result = matching(row, receipt['result']);
+        if (
+          result['requestRevision'] !== row.fields['request_revision'] ||
+          result['requestId'] !== row.fields['request_id']
+        )
+          return s.fail();
+      } else if (
+        row.fields['kind'] === 'SUBMITTED_BATCH' &&
+        !s.same(receipt, by(commands, 'command_id', row.fields['command_id']).fact['receipt'])
+      )
+        return s.fail();
+    }
+  }
+}
+
+function verifyReview(
+  batch: CheckedFact,
+  request: CheckedFact,
+  head: CheckedFact,
+  identities: CheckedFact[],
+) {
+  const submitted = s.object(request.fact['batch']);
+  const candidates = submitted['candidates'];
+  const opened = admissionReviewStateValue(batch.fact['initialState']);
+  const current = admissionReviewStateValue(head.fact);
+  const receipt = s.object(batch.fact['receipt']);
+  if (
+    !Array.isArray(candidates) ||
+    candidates.length !== opened.copies.length ||
+    current.copies.length !== opened.copies.length ||
+    current.admissionBatchId !== batch.fields['admission_batch_id'] ||
+    opened.admissionBatchId !== current.admissionBatchId ||
+    opened.requestId !== request.fields['request_id'] ||
+    current.requestId !== opened.requestId ||
+    opened.reviewRevision !== 0 ||
+    receipt['campaignId'] !== batch.fields['campaign_id'] ||
+    receipt['admissionBatchId'] !== current.admissionBatchId ||
+    receipt['requestId'] !== current.requestId ||
+    receipt['requestOwnerDeviceId'] !== request.fields['peer_device_id']
+  )
+    return s.fail();
+  const expected = new Map<string, Fields>();
+  const reserve = (identityId: string, kind: string, reviewCopyIdOrNull: string | null) => {
+    if (expected.has(identityId)) return s.fail();
+    expected.set(identityId, {
+      admissionBatchId: current.admissionBatchId,
+      identityId,
+      kind,
+      reviewCopyIdOrNull,
+    });
+  };
+  const reviewed = current.copies.map((copy, i) => {
+    const original = opened.copies[i]!;
+    const descriptor = s.object(s.object(candidates[i])['descriptor']);
+    const { reviewCopyId, sourceUuid, sourceSnapshotId, snapshotChecksum } = copy;
+    if (
+      reviewCopyId !== original.reviewCopyId ||
+      sourceUuid !== original.sourceUuid ||
+      sourceSnapshotId !== original.sourceSnapshotId ||
+      snapshotChecksum !== original.snapshotChecksum ||
+      sourceUuid !== descriptor['sourceUuid'] ||
+      sourceSnapshotId !== descriptor['sourceSnapshotId'] ||
+      snapshotChecksum !== descriptor['sourceChecksum']
+    )
+      return s.fail();
+    reserve(reviewCopyId, 'REVIEW_COPY', null);
+    for (const item of copy.reviewItemIdentities)
+      reserve(item.reviewItemId, 'REVIEW_ITEM', reviewCopyId);
+    return { reviewCopyId, sourceUuid, sourceSnapshotId, snapshotChecksum };
+  });
+  for (const id of current.groupDraftIds) reserve(id, 'GROUP_DRAFT', null);
+  if (!s.same(receipt['reviewCopies'], reviewed)) return s.fail();
+  for (const item of identities) {
+    const id = s.text(item.fields['identity_id']);
+    const original = expected.get(id) ?? s.fail();
+    if (original['kind'] !== item.fields['kind'] || !s.same(original, item.fact)) return s.fail();
+    expected.delete(id);
+  }
+  if (expected.size) return s.fail();
+  return current;
+}
+
+function verifyBinding(row: CheckedFact, binding: Fields) {
+  if (
+    row.fields['campaign_character_id'] !== binding['campaignCharacterId'] ||
+    row.fields['owner_device_id'] !== binding['deviceId'] ||
+    row.fields['local_controller_seat_id'] !== binding['localControllerSeatId'] ||
+    row.fields['input_lane_id'] !== binding['inputLaneId']
+  )
+    return s.fail();
+}
+
+function verifyAdmissions(all: Facts) {
+  const batches = all('campaign_admission_batch');
+  const transitions = all('campaign_admission_checkpoint_event');
+  const copies = all('campaign_admission_copy');
+  for (const family of [
+    'campaign_admission_event',
+    'campaign_admission_head',
+    'campaign_admission_identity',
+    'campaign_admission_gm_decision',
+    'campaign_admission_player_decision',
+    'campaign_admission_checkpoint_event',
+    'campaign_admission_copy',
+    'campaign_admission_group',
+    'campaign_admission_controller',
+  ]) {
+    for (const row of all(family))
+      by(batches, 'admission_batch_id', row.fields['admission_batch_id']);
+  }
+  for (const item of all('campaign_admission_inventory'))
+    by(copies, 'campaign_character_id', item.fields['campaign_character_id']);
+  for (const batch of batches) {
+    const id = batch.fields['admission_batch_id'];
+    const scope = (name: string) => all(name).filter((r) => r.fields['admission_batch_id'] === id);
+    const head = one(scope('campaign_admission_head'));
+    const req = by(all('hosted_device_request'), 'request_id', batch.fields['request_id']);
+    const receipt = s.object(batch.fact['receipt']);
+    if (
+      s.object(req.fact['batch'])['batchSha256'] !== batch.fact['submittedBatchSha256'] ||
+      receipt['commandId'] !== batch.fields['open_command_id'] ||
+      receipt['receiptId'] !== batch.fields['open_receipt_id']
+    )
+      return s.fail();
+    const review = verifyReview(batch, req, head, scope('campaign_admission_identity'));
+    let state = digest(s.object(batch.fact['initialState']));
+    let command = receipt['commandId'];
+    const edits = scope('campaign_admission_event').sort(
+      (a, b) => s.integer(a.fields['event_index']) - s.integer(b.fields['event_index']),
+    );
+    for (const [index, { fields, fact }] of edits.entries()) {
+      const mutation = admissionReviewMutationValue(fact['mutation']);
+      if (
+        fields['event_index'] !== index + 1 ||
+        fact['reviewRevision'] !== index + 1 ||
+        mutation.kind !== fields['kind'] ||
+        fact['beforeStateSha256'] !== state ||
+        fact['receiptId'] !== fields['receipt_id'] ||
+        s.object(fact['request'])['commandId'] !== fields['command_id']
+      )
+        return s.fail();
+      state = s.hash(fact['afterStateSha256']);
+      command = fields['command_id'];
+    }
+    if (
+      head.fields['event_index'] !== edits.length ||
+      review.reviewRevision !== edits.length ||
+      head.fields['head_command_id'] !== command ||
+      head.fields['record_sha256'] !== state
+    )
+      return s.fail();
+    const decisions = scope('campaign_admission_gm_decision');
+    const players = scope('campaign_admission_player_decision');
+    const copies = scope('campaign_admission_copy');
+    const changes = scope('campaign_admission_checkpoint_event');
+    const controllers = scope('campaign_admission_controller');
+    const groups = scope('campaign_admission_group');
+    if (!players.length && (controllers.length || groups.length)) return s.fail();
+    if (!decisions.length) {
+      if (
+        head.fields['terminal_command_id'] !== null ||
+        head.fields['terminal_record_sha256'] !== null ||
+        players.length ||
+        changes.length ||
+        copies.length
+      )
+        return s.fail();
+      continue;
+    }
+    const gm = one(decisions);
+    const result = matching(gm, gm.fact['receipt']);
+    const request = admissionGmDecisionRequestValue(gm.fact['request']);
+    const published = gm.fact['copies'];
+    const accepted = gm.fields['decision'] === 'ACCEPT';
+    if (
+      head.fields['terminal_command_id'] !== gm.fields['command_id'] ||
+      head.fields['terminal_record_sha256'] !== gm.fields['record_sha256'] ||
+      gm.fact['reviewStateSha256'] !== state ||
+      request.campaignId !== batch.fields['campaign_id'] ||
+      request.admissionBatchId !== id ||
+      request.decision !== gm.fields['decision'] ||
+      request.commandId !== gm.fields['command_id'] ||
+      request.reviewRevision !== review.reviewRevision ||
+      result['requestOwnerDeviceId'] !== receipt['requestOwnerDeviceId'] ||
+      result['requestId'] !== review.requestId ||
+      result['decision'] !== request.decision ||
+      result['reviewRevision'] !== review.reviewRevision ||
+      result['campaignId'] !== request.campaignId ||
+      result['admissionBatchId'] !== id ||
+      players.length !== Number(gm.fields['player_command_id'] !== null) ||
+      players.length !== Number(gm.fields['player_record_sha256'] !== null) ||
+      changes.length !== Number(accepted) + players.length ||
+      !Array.isArray(published) ||
+      published.length !== copies.length ||
+      accepted !== copies.length > 0
+    )
+      return s.fail();
+    if (!accepted) {
+      if (
+        players.length ||
+        gm.fact['proposalOrNull'] !== null ||
+        result['proposalChecksumOrNull'] !== null ||
+        !s.same(result['campaignCharacterIds'], [])
+      )
+        return s.fail();
+      continue;
+    }
+    const proposal = admissionProposalValue(gm.fact['proposalOrNull']);
+    const { proposalChecksum, ...proposalBody } = proposal;
+    if (
+      digest(proposalBody) !== proposalChecksum ||
+      proposal.campaignId !== request.campaignId ||
+      proposal.admissionBatchId !== id ||
+      proposal.reviewRevision !== review.reviewRevision ||
+      proposal.ownerProvenance.requestId !== review.requestId ||
+      proposal.ownerProvenance.requestOwnerDeviceId !== receipt['requestOwnerDeviceId'] ||
+      proposal.fullCampaignCopyDiffs.length !== copies.length ||
+      copies.length !== review.copies.length ||
+      proposalChecksum !== result['proposalChecksumOrNull'] ||
+      proposal.proposalRevision !== result['proposalRevisionOrNull'] ||
+      !s.same(
+        result['campaignCharacterIds'],
+        proposal.fullCampaignCopyDiffs.map((c) => c.campaignCharacterIdOrNull),
+      )
+    )
+      return s.fail();
+    {
+      const change = by(transitions, 'command_id', gm.fields['command_id']);
+      if (
+        change.fields['kind'] !== 'GM_ACCEPT' ||
+        change.fields['admission_batch_id'] !== id ||
+        change.fact['receiptId'] !== gm.fields['receipt_id']
+      )
+        return s.fail();
+    }
+    for (const [index, value] of (published as unknown[]).entries()) {
+      const copy = s.object(value);
+      const character = copy['campaignCharacterId'];
+      const row = by(copies, 'campaign_character_id', character);
+      const diff = proposal.fullCampaignCopyDiffs[index]!;
+      const source = review.copies[index]!;
+      if (
+        character !== diff.campaignCharacterIdOrNull ||
+        diff.reviewCopyIdOrNull !== source.reviewCopyId ||
+        diff.sourceUuid !== source.sourceUuid ||
+        diff.sourceSnapshotChecksum !== source.snapshotChecksum ||
+        copy['reviewCopyId'] !== source.reviewCopyId ||
+        copy['sourceUuid'] !== source.sourceUuid ||
+        row.fields['review_copy_id'] !== source.reviewCopyId ||
+        row.fields['source_uuid'] !== source.sourceUuid ||
+        copy['sourceSnapshotId'] !== source.sourceSnapshotId ||
+        copy['sourceSnapshotChecksum'] !== source.snapshotChecksum ||
+        copy['proposalChecksum'] !== proposalChecksum ||
+        copy['ownerDeviceId'] !== receipt['requestOwnerDeviceId'] ||
+        !s.same(copy['sheet'], diff.afterSheet)
+      )
+        return s.fail();
+      const items = copy['inventoryInstances'];
+      const instances = all('campaign_admission_inventory').filter(
+        (r) => r.fields['campaign_character_id'] === character,
+      );
+      if (!s.same(copy, row.fact) || !Array.isArray(items) || items.length !== instances.length)
+        return s.fail();
+      if (instances.length !== diff.afterSheet.inventoryReview.entries.length) return s.fail();
+      for (const [i, item] of (items as unknown[]).entries()) {
+        const instance = s.object(item);
+        const saved = by(instances, 'instance_id', instance['instanceId']);
+        const reviewItem = diff.afterSheet.inventoryReview.entries[i]!;
+        const profile =
+          instance['weaponProfileOrNull'] === null
+            ? null
+            : s.object(instance['weaponProfileOrNull']);
+        if (
+          !s.same(saved.fact, item) ||
+          saved.fields['review_item_id'] !== reviewItem.reviewItemId ||
+          instance['reviewItemId'] !== reviewItem.reviewItemId ||
+          saved.fields['profile_id'] !== (profile?.['profileId'] ?? null) ||
+          !s.same(profile?.['profile'] ?? null, reviewItem.weaponProfileOrNull)
+        )
+          return s.fail();
+      }
+    }
+    for (const player of players) {
+      const answer = matching(player, player.fact['receipt']);
+      const decision = admissionPlayerDecisionRequestValue(player.fact['request']);
+      const accepts = decision.decision === 'ACCEPT';
+      const created = player.fact['createdGroups'];
+      const outcomes = answer['copies'];
+      const bindings = decision.controllerPreparationOrNull?.controllerBindings ?? [];
+      const change = by(changes, 'command_id', player.fields['command_id']);
+      if (
+        decision.commandId !== player.fields['command_id'] ||
+        decision.decision !== player.fields['decision'] ||
+        decision.campaignId !== proposal.campaignId ||
+        decision.admissionBatchId !== id ||
+        decision.proposalRevision !== proposal.proposalRevision ||
+        decision.proposalChecksum !== proposalChecksum ||
+        answer['proposalChecksum'] !== proposalChecksum ||
+        answer['decision'] !== decision.decision ||
+        answer['campaignId'] !== proposal.campaignId ||
+        answer['admissionBatchId'] !== id ||
+        change.fields['kind'] !== (accepts ? 'PLAYER_ACCEPT' : 'PLAYER_DECLINE') ||
+        change.fields['state_revision'] !== s.increment(decision.expectedCampaignRevision) ||
+        change.fields['state_revision'] !== answer['campaignRevision'] ||
+        !Array.isArray(outcomes) ||
+        outcomes.length !== copies.length ||
+        !Array.isArray(created) ||
+        created.length !== groups.length ||
+        bindings.length !== (accepts ? copies.length : 0) ||
+        controllers.length !== bindings.length ||
+        gm.fields['player_command_id'] !== player.fields['command_id'] ||
+        gm.fields['player_record_sha256'] !== player.fields['record_sha256'] ||
+        change.fact['receiptId'] !== player.fields['receipt_id']
+      )
+        return s.fail();
+      for (const item of created as unknown[]) {
+        const group = s.object(item);
+        const row = by(groups, 'group_id', group['groupId']);
+        if (
+          !s.same(group, row.fact) ||
+          group['admissionBatchId'] !== id ||
+          row.fields['origin'] !== group['origin'] ||
+          row.fields['group_draft_id'] !== group['groupDraftIdOrNull']
+        )
+          return s.fail();
+      }
+      for (const [i, outcome] of (outcomes as unknown[]).entries()) {
+        const controller = bindings[i] ?? null;
+        const diff = proposal.fullCampaignCopyDiffs[i]!;
+        const copy = s.object(outcome);
+        if (
+          copy['campaignCharacterId'] !== diff.campaignCharacterIdOrNull ||
+          copy['occupiesCampaignPlace'] !== accepts ||
+          copy['lifecycleState'] !==
+            (!accepts ? 'DECLINED' : diff.blockers.length ? 'PROPOSED' : 'ACTIVE') ||
+          !s.same(copy['controllerBindingOrNull'], controller)
+        )
+          return s.fail();
+        if (!controller) continue;
+        const row = by(controllers, 'campaign_character_id', copy['campaignCharacterId']);
+        verifyBinding(row, s.object(controller));
+        if (
+          !s.same(row.fact, {
+            schemaVersion: 1,
+            campaignId: proposal.campaignId,
+            admissionBatchId: id,
+            playerCommandId: decision.commandId,
+            binding: controller,
+          })
+        )
+          return s.fail();
+      }
+    }
+  }
+}
+
+function verifyImports(all: Facts) {
+  const commits = chain(
+    all('gm_import_event'),
+    all('gm_import_head'),
+    'revision',
+    'previousSha256',
+  ).filter((r) => s.object(r.fact['operation'])['kind'] === 'COMMIT');
+  const candidates = all('gm_import_candidate');
+  const events = chain(
+    all('master_admission_event'),
+    all('master_admission_head'),
+    'sequence',
+    'previousSha256',
+  );
+  const links = all('gm_import_link');
+  if (commits.length !== candidates.length || links.length !== candidates.length) return s.fail();
+  for (const event of all('gm_import_link_event'))
+    by(candidates, 'candidate_id', event.fields['candidate_id']);
+  for (const { fields, fact } of candidates) {
+    const id = fields['candidate_id'];
+    const commit = by(commits, 'request_id', fields['command_id']);
+    const result = matching({ fields, fact }, s.object(commit.fact['cursor'])['receipt']);
+    const operation = s.object(commit.fact['operation']);
+    if (
+      result['candidateId'] !== id ||
+      result['importId'] !== fields['import_id'] ||
+      result['sourceUuid'] !== fields['source_uuid'] ||
+      operation['sourceUuid'] !== fields['source_uuid'] ||
+      result['status'] !== 'PENDING_OWNER_LINK' ||
+      result['documentChecksum'] !== operation['documentChecksum'] ||
+      operation['fileSha256'] !== fact['fileSha256']
+    )
+      return s.fail();
+    const link = by(links, 'candidate_id', id);
+    const stream = all('gm_import_link_event')
+      .filter((e) => e.fields['candidate_id'] === id)
+      .sort((a, b) => s.integer(a.fields['revision']) - s.integer(b.fields['revision']));
+    let previous: string | null = null;
+    let offer: CheckedFact | null = null;
+    let challenge: CheckedFact | null = null;
+    let proof = false;
+    let status = 'WAITING';
+    for (const [index, event] of stream.entries()) {
+      if (
+        event.fact['previousSha256'] !== previous ||
+        event.fields['revision'] !== index + 1 ||
+        (status !== 'WAITING' && status !== 'OFFERED')
+      )
+        return s.fail();
+      const action = s.object(event.fact['action']);
+      previous = s.hash(event.fields['record_sha256']);
+      switch (action['kind']) {
+        case 'CHALLENGE': {
+          const value = s.object(action['challenge']);
+          const descriptor = s.object(value['descriptor']);
+          if (
+            proof ||
+            value['candidateId'] !== id ||
+            value['challengeId'] !== event.fields['challenge_id'] ||
+            value['campaignId'] !== fields['campaign_id'] ||
+            descriptor['exportChecksum'] !== result['documentChecksum'] ||
+            descriptor['exportBytesSha256'] !== fact['fileSha256'] ||
+            descriptor['sourceUuid'] !== fields['source_uuid']
+          )
+            return s.fail();
+          challenge = event;
+          break;
+        }
+        case 'PROOF': {
+          const confirmation = s.object(action['confirmation']);
+          if (
+            !challenge ||
+            proof ||
+            confirmation['challengeId'] !== challenge.fields['challenge_id'] ||
+            confirmation['commandId'] !== event.fields['command_id']
+          )
+            return s.fail();
+          proof = true;
+          break;
+        }
+        case 'OFFER':
+          if (!proof || offer || action['offerId'] !== event.fields['offer_id']) return s.fail();
+          offer = event;
+          status = 'OFFERED';
+          break;
+        case 'REVOKE':
+          if (!offer || action['offerId'] !== offer.fields['offer_id']) return s.fail();
+          offer = null;
+          status = 'WAITING';
+          break;
+        case 'CLOSE':
+          if (proof || offer) return s.fail();
+          status = 'CLOSED';
+          break;
+        case 'DECIDE': {
+          const r = s.object(action['receipt']);
+          if (
+            !offer ||
+            r['offerId'] !== offer.fields['offer_id'] ||
+            r['offerRevision'] !== offer.fields['revision'] ||
+            r['candidateId'] !== id ||
+            r['requestSha256'] !== event.fact['requestSha256'] ||
+            r['commandId'] !== event.fields['command_id'] ||
+            r['ownerClaimReceiptId'] !== event.fields['receipt_id'] ||
+            r['ownerClaimReceiptId'] !== link.fields['owner_claim_receipt_id'] ||
+            r['admissionBatchId'] !== link.fields['admission_batch_id'] ||
+            r['campaignCharacterId'] !== link.fields['campaign_character_id']
+          )
+            return s.fail();
+          status = s.text(r['decision']);
+          if (status === 'CLAIM') {
+            const claim = by(events, 'command_id', r['commandId']);
+            if (
+              claim.fields['receipt_id'] !== r['ownerClaimReceiptId'] ||
+              s.object(claim.fact['operation'])['kind'] !== 'CLAIM'
+            )
+              return s.fail();
+          } else if (status !== 'DECLINE') return s.fail();
+          break;
+        }
+        default:
+          return s.fail();
+      }
+    }
+    if (
+      link.fields['digest'] !== previous ||
+      link.fields['reserved_source_uuid'] !==
+        (status === 'DECLINE' || status === 'CLOSED' ? null : fields['source_uuid']) ||
+      (link.fields['owner_claim_receipt_id'] !== null) !==
+        (status === 'CLAIM' || status === 'DECLINE') ||
+      (link.fields['campaign_character_id'] !== null) !== (status === 'CLAIM') ||
+      (link.fields['admission_batch_id'] !== null) !== (status === 'CLAIM') ||
+      link.fields['revision'] !== stream.length ||
+      link.fields['status'] !== status
+    )
+      return s.fail();
+  }
+  const allocations = new Map<string, number>();
+  for (const { fields, fact } of events) {
+    const link = by(links, 'candidate_id', fields['candidate_id']);
+    const ids = fact['allocated'];
+    const operation = s.object(fact['operation']);
+    const writesCheckpoint =
+      operation['kind'] !== 'GM' ||
+      ['ACCEPT', 'REJECT'].includes(s.text(s.object(operation['operation'])['kind']));
+    if (
+      writesCheckpoint !== (fields['checkpoint_revision'] !== null) ||
+      link.fields['status'] !== 'CLAIM' ||
+      link.fields['admission_batch_id'] !== fields['admission_batch_id'] ||
+      link.fields['campaign_character_id'] !== fact['campaignCharacterId'] ||
+      link.fields['owner_claim_receipt_id'] !== fact['ownerClaimReceiptId'] ||
+      !Array.isArray(ids)
+    )
+      return s.fail();
+    for (const id of ids as unknown[]) {
+      if (allocations.has(s.text(id))) return s.fail();
+      allocations.set(s.text(id), s.integer(fields['sequence']));
+    }
+  }
+  for (const { fields } of all('master_admission_identity')) {
+    const id = s.text(fields['identity_id']);
+    if (allocations.get(id) !== fields['sequence'] || !allocations.delete(id)) return s.fail();
+  }
+  if (allocations.size) return s.fail();
+  for (const { fields } of all('master_admission_controller')) {
+    const event = by(events, 'sequence', fields['sequence']);
+    if (
+      event.fact['campaignCharacterId'] !== fields['campaign_character_id'] ||
+      s.object(event.fact['operation'])['kind'] !== 'PLAYER'
+    )
+      return s.fail();
+  }
+}
+
+// No ordering across independent journals is inferred here. Only transitions
+// that actually wrote a root own a campaign state revision.
+function verifyRoot(campaignId: string, all: Facts, checkpoint: CampaignCheckpoint) {
+  const snapshot = s.object(JSON.parse(checkpoint.snapshotJson) as unknown, [
+    'campaign',
+    'campaignCharacterCopies',
+  ]);
+  const campaign = s.object(snapshot['campaign'], ['campaignId', 'lifecycleState', 'payloadJson']);
+  const payload = s.parseCanonicalObject(s.text(campaign['payloadJson']));
+  // The cover is embedded in the root and must pass the same byte checks as the original draft.
+  const cover = s.object(payload['metadata'], ['title', 'description', 'art'])['art'];
+  if (cover !== null) {
+    const art = s.object(cover, ['kind', 'mediaType', 'bytesBase64']);
+    const encoded = s.text(art['bytesBase64']);
+    if (art['kind'] !== 'local-file' || encoded.length > 4 * Math.ceil(LOCAL_IMAGE_MAX_BYTES / 3))
+      return s.fail();
+    const bytes = Buffer.from(encoded, 'base64');
+    const mediaType = localImageMediaType(bytes);
+    if (
+      !mediaType ||
+      mediaType !== art['mediaType'] ||
+      bytes.length > LOCAL_IMAGE_MAX_BYTES ||
+      bytes.toString('base64') !== encoded
+    )
+      return s.fail();
+  }
+  const birth = one(all('campaign_creation_command'));
+  const receipt = s.parseCanonicalObject(s.text(birth.fields['receipt_json']));
+  const initial = s.object(receipt['result']);
+  const scenes = all('campaign_peace_scene');
+  const finish = all('campaign_finish');
+  const terminal = campaign['lifecycleState'] === 'IMMUTABLE_ARCHIVE';
+  if (
+    checkpoint.campaignId !== campaignId ||
+    campaign['campaignId'] !== campaignId ||
+    payload['campaignId'] !== campaignId ||
+    payload['creationCommandId'] !== birth.fields['command_id'] ||
+    payload['creationReceiptId'] !== birth.fields['receipt_id'] ||
+    payload['baselineVersion'] !== initial['baselineVersion'] ||
+    payload['createdAt'] !== initial['createdAt'] ||
+    finish.length !== Number(terminal) ||
+    scenes.length !== Number(Object.hasOwn(payload, 'peaceScene')) ||
+    (scenes.length && !s.same(one(scenes).fact, payload['peaceScene']))
+  )
+    return s.fail();
+
+  const revisions = new Set<number>();
+  const note = (raw: unknown, after?: unknown) => {
+    const revision = s.integer(raw);
+    if (
+      !revision ||
+      revisions.has(revision) ||
+      revision > checkpoint.stateRevision ||
+      (revision === checkpoint.stateRevision &&
+        after !== undefined &&
+        digest(checkpoint) !== s.hash(after))
+    )
+      return s.fail();
+    revisions.add(revision);
+    return revision;
+  };
+  for (const e of [
+    ...all('campaign_admission_checkpoint_event'),
+    ...all('campaign_lifecycle_event'),
+  ])
+    note(e.fields['state_revision'], e.fact['afterCheckpointSha256']);
+  for (const e of all('master_admission_event')) {
+    if (
+      e.fields['checkpoint_revision'] !== null &&
+      note(e.fields['checkpoint_revision']) !== s.increment(s.integer(e.fact['observedRevision']))
+    )
+      return s.fail();
+  }
+  for (const e of all('campaign_lobby_event')) {
+    if (s.integer(e.fact['campaignRevision']) > checkpoint.stateRevision) return s.fail();
+    if (e.fields['kind'] !== 'START') continue;
+    const r = s.object(e.fact['receipt']);
+    const revision = note(r['campaignRevision']);
+    if (
+      revision !== s.increment(s.integer(e.fact['campaignRevision'])) ||
+      (revision === checkpoint.stateRevision &&
+        r['checkpointSha256'] !== s.sha(checkpoint.snapshotJson))
+    )
+      return s.fail();
+  }
+  for (const e of all('npc_operation')) {
+    if (e.fact['versionOrNull'] === null) continue;
+    const after = s.object(e.fact['afterCheckpoint']);
+    note(after['stateRevision'], digest(after));
+  }
+  if (terminal) {
+    const e = one(finish);
+    const r = s.object(e.fact['receipt']);
+    if (
+      note(r['campaignRevision'], e.fact['afterCheckpointSha256']) !== checkpoint.stateRevision ||
+      r['finalCheckpointHash'] !== s.sha(checkpoint.snapshotJson)
+    )
+      return s.fail();
+  }
+  if (revisions.size !== checkpoint.stateRevision) return s.fail();
+
+  const copies = snapshot['campaignCharacterCopies'];
+  if (!Array.isArray(copies)) return s.fail();
+  const byId = new Map<string, Fields>();
+  for (const value of copies as unknown[]) {
+    const row = s.object(value, [
+      'campaignCharacterId',
+      'sourceUuid',
+      'lifecycleState',
+      'payloadJson',
+    ]);
+    const data = s.parseCanonicalObject(s.text(row['payloadJson']));
+    const id = s.text(row['campaignCharacterId']);
+    if (
+      byId.has(id) ||
+      id !== data['campaignCharacterId'] ||
+      row['sourceUuid'] !== data['sourceUuid'] ||
+      data['campaignId'] !== campaignId
+    )
+      return s.fail();
+    const admission = data['admission'] == null ? null : s.object(data['admission']);
+    const rejected =
+      data['gmDecision'] != null && s.object(data['gmDecision'])['decision'] === 'REJECT';
+    const state = admission?.['lifecycleState'] ?? (rejected ? 'DECLINED' : 'PROPOSED');
+    if (row['lifecycleState'] !== (terminal && state === 'ACTIVE' ? 'ARCHIVED' : state))
+      return s.fail();
+    byId.set(id, data);
+  }
+  for (const copy of all('campaign_admission_copy')) {
+    const id = s.text(copy.fields['campaign_character_id']);
+    const observed = byId.get(id) ?? s.fail();
+    const decision = all('campaign_admission_player_decision').find(
+      (e) => e.fields['admission_batch_id'] === copy.fields['admission_batch_id'],
+    );
+    if (decision) {
+      const results = s.object(decision.fact['receipt'])['copies'];
+      if (!Array.isArray(results)) return s.fail();
+      const result =
+        (results as unknown[])
+          .map((v) => s.object(v))
+          .find((v) => v['campaignCharacterId'] === id) ?? s.fail();
+      if (
+        !s.same(observed, {
+          ...copy.fact,
+          admission: { ...result, playerCommandId: decision.fields['command_id'] },
+        })
+      )
+        return s.fail();
+    } else if (!s.same(observed, copy.fact)) return s.fail();
+    byId.delete(id);
+  }
+  const master = all('master_admission_event');
+  for (const claim of master.filter((e) => s.object(e.fact['operation'])['kind'] === 'CLAIM')) {
+    const id = s.text(claim.fact['campaignCharacterId']);
+    const data = byId.get(id) ?? s.fail();
+    const owner = s.object(data['ownerProvenance']);
+    const batch = claim.fields['admission_batch_id'];
+    const events = master.filter((e) => e.fields['admission_batch_id'] === batch);
+    const player = events.find((e) => s.object(e.fact['operation'])['kind'] === 'PLAYER');
+    if (
+      data['admissionBatchId'] !== batch ||
+      owner['ownerClaimReceiptId'] !== claim.fields['receipt_id'] ||
+      owner['candidateId'] !== claim.fields['candidate_id'] ||
+      (data['admission'] !== null) !== !!player
+    )
+      return s.fail();
+    if (data['gmDecision'] !== null) {
+      const gm = s.object(data['gmDecision']);
+      const event = by(events, 'receipt_id', gm['receiptId']);
+      const op = s.object(s.object(event.fact['operation'])['operation']);
+      if (
+        op['kind'] !== gm['decision'] ||
+        (op['kind'] === 'ACCEPT' && op['previewChecksum'] !== data['proposalChecksum'])
+      )
+        return s.fail();
+    }
+    if (player) verifyImportedResult(all, player, data, initial, snapshot);
+    byId.delete(id);
+  }
+  if (byId.size) return s.fail();
+}
+
+// MASTER_IMPORT stores its player result in the admitted copy. The receipt
+// also depends on seats and capacity at that revision, before later admissions.
+function verifyImportedResult(
+  all: Facts,
+  event: CheckedFact,
+  copy: Fields,
+  initial: Fields,
+  snapshot: Fields,
+) {
+  const op = s.object(event.fact['operation']);
+  const decision = importedAdmissionDecisionValue(op['decision']);
+  const evaluatedCampaignRevision = s.integer(event.fact['observedRevision']);
+  const { playerCommandId, ...result } = s.object(copy['admission']);
+  const accepted = decision.decision === 'ACCEPT';
+  const controllers = all('master_admission_controller').filter(
+    (c) => c.fields['sequence'] === event.fields['sequence'],
+  );
+  if (
+    controllers.length !== Number(accepted) ||
+    result['campaignCharacterId'] !== copy['campaignCharacterId']
+  )
+    return s.fail();
+  if (accepted) verifyBinding(one(controllers), s.object(result['controllerBindingOrNull']));
+  if (
+    playerCommandId !== decision.commandId ||
+    decision.commandId !== event.fields['command_id'] ||
+    decision.proposalChecksum !== copy['proposalChecksum'] ||
+    decision.expectedCampaignRevision !== evaluatedCampaignRevision ||
+    decision.admissionBatchId !== event.fields['admission_batch_id'] ||
+    decision.ownerClaimReceiptId !== event.fact['ownerClaimReceiptId']
+  )
+    return s.fail();
+  let activePlayerCapacity = s.integer(initial['activePlayerCapacity']);
+  const capacityEvents = all('campaign_lifecycle_event')
+    .filter(
+      (e) =>
+        e.fields['kind'] === 'CAPACITY' &&
+        s.integer(e.fields['state_revision']) <= evaluatedCampaignRevision,
+    )
+    .sort((a, b) => s.integer(a.fields['state_revision']) - s.integer(b.fields['state_revision']));
+  for (const e of capacityEvents)
+    activePlayerCapacity = s.integer(s.object(e.fact['request'])['newCapacity']);
+  const prior = new Set(
+    [
+      ...all('campaign_admission_checkpoint_event').filter(
+        (e) =>
+          e.fields['kind'] === 'PLAYER_ACCEPT' &&
+          s.integer(e.fields['state_revision']) <= evaluatedCampaignRevision,
+      ),
+      ...all('master_admission_event').filter(
+        (e) =>
+          s.object(e.fact['operation'])['kind'] === 'PLAYER' &&
+          s.integer(e.fields['checkpoint_revision']) <= evaluatedCampaignRevision,
+      ),
+    ].map((e) => s.text(e.fields['command_id'])),
+  );
+  let occupiedCampaignPlaceCount = 0,
+    activePcCount = 0;
+  for (const row of snapshot['campaignCharacterCopies'] as unknown[]) {
+    const data = s.parseCanonicalObject(s.text(s.object(row)['payloadJson']));
+    if (data['admission'] == null) continue;
+    const admission = s.object(data['admission']);
+    if (!prior.has(s.text(admission['playerCommandId']))) continue;
+    if (admission['occupiesCampaignPlace']) occupiedCampaignPlaceCount++;
+    if (admission['lifecycleState'] === 'ACTIVE') activePcCount++;
+  }
+  importedPlayerDecisionReceiptValue({
+    ...decision,
+    receiptId: event.fields['receipt_id'],
+    timestamp: event.fact['timestamp'],
+    requestSha256: op['requestSha256'],
+    workflowCommandId: 'UI-CMD-ADMISSION-PLAYER-DECIDE',
+    capacityProofOrNull: accepted
+      ? {
+          activePlayerCapacity,
+          occupiedCampaignPlaceCount,
+          activePcCount,
+          candidateCount: 1,
+          fitsCurrentCapacity: occupiedCampaignPlaceCount < activePlayerCapacity,
+          evaluatedCampaignRevision,
+        }
+      : null,
+    controllerProofOrNull: accepted
+      ? {
+          ownerProvenance: copy['ownerProvenance'],
+          controllerBindings: [result['controllerBindingOrNull']],
+          valid: true,
+          evaluatedCampaignRevision,
+        }
+      : null,
+    campaignRevision: event.fields['checkpoint_revision'],
+    copies: [result],
+  });
+  if (
+    Object.hasOwn(event.fact, 'localRosterSha256') &&
+    event.fact['localRosterSha256'] !==
+      digest({ sheet: copy['sheet'], lifecycleState: result['lifecycleState'] })
+  )
+    return s.fail();
+}

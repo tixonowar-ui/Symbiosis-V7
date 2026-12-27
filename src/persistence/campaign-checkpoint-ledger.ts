@@ -16,6 +16,8 @@ import {
   type CampaignEvidence,
 } from './campaign-checkpoint-evidence.js';
 import { readCampaignOwnerBinding, readLocalGmProfile } from './campaign-creation.js';
+import { saveReplicaSource } from './campaign-replica-version.js';
+import { assertReplicaWritable } from './campaign-replica-journal.js';
 import { readCampaignLifecycleLedger } from './campaign-lifecycle-ledger.js';
 import { campaignCheckpointParts } from './campaign-lifecycle-state.js';
 import { readCampaignLobbyLedger } from './campaign-lobby.js';
@@ -79,7 +81,7 @@ export function bindLegacyCheckpointOrigins(db: Db) {
 function enabled(db: Db) {
   if (!db.inTransaction) return s.fail('INVALID_INPUT');
   const version = readAppliedMigrationVersion(db);
-  if (version === 32) return true;
+  if (version === 32 || version === 33) return true;
   if (
     db
       .prepare(
@@ -526,6 +528,8 @@ function append(
   )
     return s.fail('SOURCE_CHANGED');
   verifyHead(db, id, current, link);
+  if (origin === 'CREATED' && readAppliedMigrationVersion(db) === 33)
+    saveReplicaSource(db, id, owner, link, frontier, headSignature);
 }
 
 // Generic persistence callers can create roots outside the campaign runtime.
@@ -548,6 +552,7 @@ function owned(db: Db, id: string) {
 export function saveCampaignBirth(db: Db, checkpoint: CampaignCheckpoint) {
   const id = checkpoint.campaignId;
   if (!enabled(db) || !owned(db, id)) return;
+  assertReplicaWritable(db, id);
   const current = source(db, id);
   if (current.finished || current.lobbyLength !== 0) return s.fail();
   append(db, checkpoint, 'CREATED', null, current, evidence(db, id));
@@ -557,11 +562,13 @@ export function saveCampaignBirth(db: Db, checkpoint: CampaignCheckpoint) {
  * the returned writer only after its complete command and all mirror checks. */
 export function prepareCampaignBoundary(db: Db, id: string) {
   if (!enabled(db) || !owned(db, id)) return undefined;
+  assertReplicaWritable(db, id);
   const before = loadCampaignCheckpoint(db, id);
   const previous = verifiedCheckpointVersions(db, before);
   if (previous.current.campaignStatus === 'IMMUTABLE_ARCHIVE') return s.fail('UNAVAILABLE');
   return () => {
     if (!db.inTransaction) return s.fail('SOURCE_CHANGED');
+    assertReplicaWritable(db, id);
     previous.assertUnchanged();
     const checkpoint = loadCampaignCheckpoint(db, id);
     const frontier = evidence(db, id);

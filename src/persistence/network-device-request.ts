@@ -1,4 +1,5 @@
 import { prepareCampaignBoundary } from './campaign-checkpoint-ledger.js';
+import { assertReplicaWritable } from './campaign-replica-journal.js';
 import {
   CampaignArchiveIntegrityError,
   readCampaignArchiveCandidates,
@@ -291,7 +292,8 @@ function reviewSchema(db: Database.Database): void {
     r['version'] !== 29 &&
     r['version'] !== 30 &&
     r['version'] !== 31 &&
-    r['version'] !== 32
+    r['version'] !== 32 &&
+    r['version'] !== 33
   )
     return s.fail();
 }
@@ -849,6 +851,7 @@ function viewMutation(
             queue: source.queue,
           };
         }
+        assertReplicaWritable(db, scope.campaignId);
         s.assertUnused(db, eventId);
         s.guarded(db, guard, source, 'APPLY');
         // The outer store owns its public stale result; the structural cursor reader uses another error family.
@@ -936,6 +939,7 @@ export function commitGmRequestReviewConnectionRefresh(
           s.guarded(db, guard, source, 'REPLAY');
           return { changed: false, current: state.viewOrNull, queue: source.queue };
         }
+        assertReplicaWritable(db, scope.campaignId);
         s.guarded(db, guard, source, 'APPLY');
         const before = s.changes(db),
           saved = appendGmRequestReviewEventInTransaction(db, scope, {
@@ -1656,6 +1660,7 @@ export function commitHostedNetworkCommand(
           s.owner(db, p.hostOwnerDeviceId);
           return known;
         }
+        assertReplicaWritable(db, p.campaignId);
         if (
           (campaign.status !== 'PAUSED' || campaign.firstStartCompleted) &&
           i.operation !== 'CANCEL'
@@ -1720,7 +1725,8 @@ export function commitHostedNetworkCommand(
                 schemaVersion === 29 ||
                 schemaVersion === 30 ||
                 schemaVersion === 31 ||
-                schemaVersion === 32) &&
+                schemaVersion === 32 ||
+                schemaVersion === 33) &&
               i.batch.schemaVersion !== 2
             )
               return s.fail('INVALID_INPUT');
@@ -1757,7 +1763,8 @@ export function commitHostedNetworkCommand(
               schemaVersion === 29 ||
               schemaVersion === 30 ||
               schemaVersion === 31 ||
-              schemaVersion === 32
+              schemaVersion === 32 ||
+              schemaVersion === 33
             ) {
               if (admissionRules === undefined) assertNoCampaignAdmissionEvidence(db);
               else {
@@ -1823,7 +1830,8 @@ export function commitHostedNetworkCommand(
                 schemaVersion === 29 ||
                 schemaVersion === 30 ||
                 schemaVersion === 31 ||
-                schemaVersion === 32
+                schemaVersion === 32 ||
+                schemaVersion === 33
                   ? !released.has(r.requestId) &&
                     ['PENDING', 'IN_REVIEW'].includes(
                       readCurrentRequest(db, p, r.requestId).requestStatus,
@@ -1957,6 +1965,7 @@ export function commitHostedNetworkCommand(
         if (i.operation === 'SUBMIT')
           candidateBaselineGuard(db, campaign, i.batch, 'APPLY', validateCandidateBaseline);
         s.owner(db, p.hostOwnerDeviceId);
+        if (i.operation === 'OPEN') assertReplicaWritable(db, p.campaignId);
         saveVersion?.();
         return verified;
       })

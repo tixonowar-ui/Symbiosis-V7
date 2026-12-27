@@ -1,0 +1,273 @@
+import type Database from 'better-sqlite3';
+import { networkApplicationStorage as s } from './network-local-application.js';
+import type { HostedNetworkPrincipal } from './network-device-request.js';
+import {
+  readHostedReplicaPeer,
+  type ReplicaPeerBinding,
+  type ReplicaPair,
+} from './campaign-replica-peer.js';
+import {
+  changeReplicaJournal,
+  readReplicaJournal,
+  replicaActive,
+  type ReplicaAssignment,
+  type ReplicaJournal,
+  type ReplicaChange,
+} from './campaign-replica-journal.js';
+import { replicaPublicIdentity } from './campaign-replica-version.js';
+import {
+  makeReplicaProof,
+  proofHash,
+  verifyReplicaReport,
+  verifyReplicaDecision,
+  verifyReplicaConfirmation,
+  type ReplicaOffer,
+  type ReplicaReport,
+  type ReplicaTarget,
+  type ReplicaObligation,
+  type ReplicaWithdrawal,
+} from './campaign-replica-claims.js';
+import {
+  readVerifiedReplicaSource,
+  inspectReplicaSource,
+  inspectPromisedReplica,
+  type ReplicaSourceScope,
+  type ReplicaHistory,
+} from './campaign-replica-history.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
+import { blockReplica, type ReplicaDelivery } from './campaign-replica-receiver.js';
+
+type Db = Database.Database;
+
+export interface HostedReplicaScope extends ReplicaSourceScope {
+  readonly principal: HostedNetworkPrincipal;
+  readonly technicalSessionId: string;
+  readonly current: (binding: ReplicaPeerBinding) => void;
+  readonly safeForAssignment: () => boolean;
+}
+
+export interface AssignmentCommand {
+  readonly assignmentId: string;
+  readonly commandId: string;
+  readonly target: ReplicaTarget;
+  readonly binding: ReplicaPeerBinding;
+}
+
+function safe(db: Db, c: HostedReplicaScope): boolean {
+  let result: unknown;
+  s.guarded(
+    db,
+    () => {
+      result = c.safeForAssignment();
+    },
+    {},
+    'APPLY',
+  );
+  if (typeof result !== 'boolean') return s.fail('INVALID_INPUT');
+  return result;
+}
+
+function address(db: Db, c: HostedReplicaScope, journal: ReplicaJournal) {
+  const { principal, scope, technicalSessionId } = c;
+  if (
+    scope.ownerDeviceId !== principal.hostOwnerDeviceId ||
+    scope.campaignId !== principal.campaignId
+  )
+    return s.fail('FOREIGN_OWNER');
+  const parties = {
+    host: replicaPublicIdentity(db, scope.ownerDeviceId),
+    peer: s.identity(principal.peerIdentity),
+  };
+  const pair: ReplicaPair = {
+    campaignId: scope.campaignId,
+    hostDeviceId: scope.ownerDeviceId,
+    hostFingerprint: parties.host.keyFingerprintSha256,
+    peerDeviceId: parties.peer.ownerDeviceId,
+    peerFingerprint: parties.peer.keyFingerprintSha256,
+  };
+  const addressed = [...journal.assignments.values()].filter(
+    (a) => a.side === 'host' && s.same(a.offer.body.binding.pair, pair),
+  );
+  const active = addressed.find(replicaActive);
+  const binding = readHostedReplicaPeer(
+    db,
+    principal,
+    technicalSessionId,
+    c.validate,
+    (active ?? addressed.at(-1))?.offer.body.binding.pair,
+  );
+  if (!s.same(binding.pair, pair)) return s.fail('FOREIGN_OWNER');
+  s.guarded(db, c.current, binding, 'APPLY');
+  return { parties, binding, active, addressed };
+}
+
+/** A fresh challenge per authenticated poll prevents an earlier absence report
+ * from authorizing delivery after the recipient has acquired an obligation. */
+export function readReplicaChallenge(db: Db, c: HostedReplicaScope, challengeId: string) {
+  return s.read(db, c.scope.ownerDeviceId, () => {
+    const journal = readReplicaJournal(db);
+    const { binding, active } = address(db, c, journal);
+    return {
+      challengeId: s.uuid(challengeId),
+      binding,
+      offerHash: active ? proofHash(active.offer) : null,
+    };
+  });
+}
+
+export function assignReplica(
+  db: Db,
+  c: HostedReplicaScope,
+  cmd: AssignmentCommand,
+  challengeId: string,
+  report: ReplicaReport,
+  authorize: (command: AssignmentCommand) => void,
+): ReplicaOffer {
+  return changeReplicaJournal(db, (journal) => {
+    const { parties, binding, active, addressed } = address(db, c, journal);
+    const { campaignId } = binding.pair;
+    assertNoReplicaFailure(db, campaignId);
+    if (journal.frozen.has(campaignId)) return s.fail('UNAVAILABLE');
+    s.object(cmd, ['assignmentId', 'commandId', 'binding', 'target']);
+    if (!s.same(cmd.binding, binding)) return s.fail('SOURCE_CHANGED');
+    const old = addressed.find((a) => a.offer.body.commandId === cmd.commandId);
+    s.guarded(db, authorize, cmd, old ? 'REPLAY' : 'APPLY');
+    if (old) {
+      const { assignmentId, commandId, target, binding } = old.offer.body;
+      if (!s.same(cmd, { assignmentId, commandId, binding, target }))
+        return s.fail('INVALID_INPUT');
+      return { result: old.offer };
+    }
+    verifyReplicaReport(report, parties.peer, challengeId, binding);
+    if (s.at(db, 'campaign_finish', 'campaign_id', campaignId)) return s.fail('UNAVAILABLE');
+    if (active || report.body.offerHash !== null || !safe(db, c)) return s.fail('UNAVAILABLE');
+    const { target } = readVerifiedReplicaSource(db, c);
+    if (!s.same(cmd.target, target)) return s.fail('SOURCE_CHANGED');
+    const offer: ReplicaOffer = makeReplicaProof(db, c.scope.ownerDeviceId, {
+      kind: 'OFFER',
+      ...cmd,
+      hostStorage: journal.witness,
+      peerStorage: report.body.witness,
+      availability: report,
+    });
+    return { result: offer, event: { kind: 'OPEN', parties, offer } };
+  });
+}
+
+type Answer = { result: ReplicaDelivery; event?: ReplicaChange };
+function withdraw(db: Db, a: ReplicaAssignment): Answer {
+  const { offer, parties } = a;
+  const withdrawal: ReplicaWithdrawal = makeReplicaProof(db, parties.host.ownerDeviceId, {
+    kind: 'WITHDRAW',
+    offerHash: proofHash(offer),
+  });
+  return {
+    result: { kind: 'WITHDRAW', withdrawal },
+    event: { kind: 'WITHDRAW', assignmentId: offer.body.assignmentId, withdrawal },
+  };
+}
+
+function store(
+  a: ReplicaAssignment,
+  source: ReplicaHistory,
+  obligation: ReplicaObligation,
+): ReplicaDelivery {
+  const start = a.confirmed?.body.target.point.versionIndex ?? 0;
+  return {
+    kind: 'STORE',
+    obligation,
+    versions: source.versions.slice(start, obligation.body.target.point.versionIndex),
+  };
+}
+
+/** This runs in the same executor as campaign changes. A second version may
+ * already exist while we are waiting for an earlier receiver acknowledgement. */
+export function answerReplicaReport(
+  db: Db,
+  c: HostedReplicaScope,
+  challengeId: string,
+  report: ReplicaReport,
+): ReplicaDelivery {
+  return changeReplicaJournal<ReplicaDelivery>(db, (journal): Answer => {
+    const { binding, parties, active: a, addressed } = address(db, c, journal);
+    verifyReplicaReport(report, parties.peer, challengeId, binding);
+    const { offerHash, decision, receipt, conflict, witness } = report.body;
+    const known = addressed.find((x) => proofHash(x.offer) === offerHash);
+    if (known?.withdrawal) return { result: { kind: 'WITHDRAW', withdrawal: known.withdrawal } };
+    if (known?.decision?.body.kind === 'DECLINE' && s.same(known.decision, decision))
+      return { result: { kind: 'DECLINED' } };
+    if (!a) return { result: { kind: offerHash === null ? 'NO_OFFER' : 'UNVERIFIED' } };
+    const { offer, pending, confirmed } = a;
+    const { assignmentId, peerStorage } = offer.body;
+    const unavailable: Answer = { result: { kind: 'UNVERIFIED' } };
+    if (!s.same(witness.registration, peerStorage.registration)) return unavailable;
+    if (a.conflict) return { result: { kind: 'DIVERGENT', conflict: a.conflict } };
+    if (conflict) {
+      if (a !== known || (!pending && !confirmed)) return unavailable;
+      const blocked = blockReplica(db, a, conflict);
+      return { result: { kind: 'DIVERGENT', conflict }, event: blocked.event };
+    }
+    if (journal.frozen.has(c.scope.campaignId)) return unavailable;
+    if (a.writes.length) {
+      const prior = inspectPromisedReplica(db, a);
+      if (prior.status === 'DIVERGENT') {
+        const blocked = blockReplica(db, a, prior.evidenceHash);
+        return { result: { kind: 'DIVERGENT', conflict: blocked.conflict }, event: blocked.event };
+      }
+      if (prior.status === 'UNVERIFIED') return unavailable;
+    }
+    // A failed attempt to journal a proven conflict may only be retried
+    // above. The marker alone grants no permission to send or acknowledge.
+    assertNoReplicaFailure(db, c.scope.campaignId);
+    if (offerHash !== null && known !== a) return unavailable;
+    if (!pending && !confirmed && s.at(db, 'campaign_finish', 'campaign_id', c.scope.campaignId))
+      return withdraw(db, a);
+    if (decision) {
+      verifyReplicaDecision(decision, offer, parties.peer);
+      if (a.decision && !s.same(a.decision, decision)) return unavailable;
+      if (decision.body.kind === 'DECLINE') {
+        if (receipt || pending || confirmed) return unavailable;
+        return { result: { kind: 'DECLINED' }, event: { kind: 'DECIDE', assignmentId, decision } };
+      }
+    }
+    const source = readVerifiedReplicaSource(db, c);
+    const checked = inspectReplicaSource(a, source);
+    if (checked.status === 'DIVERGENT') {
+      const blocked = blockReplica(db, a, checked.evidenceHash);
+      return { result: { kind: 'DIVERGENT', conflict: blocked.conflict }, event: blocked.event };
+    }
+    if (checked.status === 'UNVERIFIED') return unavailable;
+    if (!pending && !confirmed) {
+      if (!s.same(binding, offer.body.binding) || !s.same(source.target, offer.body.target))
+        return withdraw(db, a);
+      if (!decision) return { result: { kind: 'OFFER', offer } };
+      if (!safe(db, c)) return withdraw(db, a);
+    }
+    if (!decision || known !== a) return unavailable;
+    if (pending) {
+      if (receipt && !s.same(receipt, confirmed)) {
+        verifyReplicaConfirmation(receipt, offer, pending, parties.peer);
+        return {
+          result: { kind: s.same(receipt.body.target, source.target) ? 'CONFIRMED' : 'RECHECK' },
+          event: { kind: 'CONFIRM', assignmentId, receipt },
+        };
+      }
+      if (!s.same(receipt, confirmed)) return unavailable;
+      return { result: store(a, source, pending) };
+    }
+    if (!s.same(receipt, confirmed)) return unavailable;
+    if (confirmed && s.same(confirmed.body.target, source.target))
+      return { result: { kind: 'CONFIRMED' } };
+    const obligation: ReplicaObligation = makeReplicaProof(db, c.scope.ownerDeviceId, {
+      kind: 'OBLIGATION',
+      offerHash: proofHash(offer),
+      acceptanceHash: proofHash(decision),
+      previousReceiptHash: confirmed ? proofHash(confirmed) : null,
+      target: source.target,
+    });
+    return {
+      result: store(a, source, obligation),
+      event: { kind: 'SEND', assignmentId, decision, obligation },
+    };
+  });
+}

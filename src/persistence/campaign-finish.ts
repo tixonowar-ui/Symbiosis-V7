@@ -216,7 +216,7 @@ function source(
   validate: CampaignPrivateOwnerValidator,
   rules: AdmissionPublicationRules,
 ) {
-  if (![31, 32].includes(readAppliedMigrationVersion(db))) return s.fail('UNAVAILABLE');
+  if (![31, 32, 33].includes(readAppliedMigrationVersion(db))) return s.fail('UNAVAILABLE');
   if (s.at(db, 'campaign_finish', 'campaign_id', scope.campaignId) !== undefined)
     return s.fail('UNAVAILABLE');
   active(db, scope);
@@ -296,7 +296,7 @@ export function verifiedCampaignFinish(
     return null;
   }
   const scope = checkedScope(value);
-  if (![31, 32].includes(readAppliedMigrationVersion(db))) return s.fail();
+  if (![31, 32, 33].includes(readAppliedMigrationVersion(db))) return s.fail();
   const event = s.parseCanonicalObject(s.text(row['record_json'])) as unknown as FinishEvent;
   checkImportSeal(db, scope.ownerDeviceId, PURPOSE, event, s.text(row['signature']));
   const { binding, profile } = owner(db, scope);

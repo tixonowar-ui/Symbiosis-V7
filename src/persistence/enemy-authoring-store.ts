@@ -260,7 +260,8 @@ function schema(db: Database.Database): boolean {
     version !== 29 &&
     version !== 30 &&
     version !== 31 &&
-    version !== 32
+    version !== 32 &&
+    version !== 33
   )
     return s.fail('SOURCE_CHANGED');
   for (const table of tables) db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();

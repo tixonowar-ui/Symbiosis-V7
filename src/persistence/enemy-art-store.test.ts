@@ -37,7 +37,7 @@ function openFixture(schema: 31 | 'CURRENT' = 'CURRENT') {
   else {
     db = new Database(filename, { fileMustExist: true });
     configurePersistenceDatabase(db);
-    expect(applyMigrations(db)).toBe(32);
+    expect(applyMigrations(db)).toBe(33);
   }
   const views = db
     .prepare<[], GmRequestReviewScope>(

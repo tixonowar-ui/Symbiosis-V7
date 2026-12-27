@@ -112,7 +112,7 @@ function openFixture(schema: 31 | 'CURRENT' | 'LATE_IDENTITY' = 'CURRENT') {
   const profile = readLocalGmProfile(db, scope.ownerDeviceId)!;
   initializeNetworkInstallation(db);
   if (schema === 'CURRENT') reopen();
-  expect(readAppliedMigrationVersion(db)).toBe(schema === 31 ? 31 : 32);
+  expect(readAppliedMigrationVersion(db)).toBe(schema === 31 ? 31 : 33);
   authority = {
     ...scope,
     masterProfileId: profile.masterProfileId,
@@ -516,7 +516,7 @@ it('upgrades a populated schema 27 without rewriting any signed import, file or 
   const original = eventRow(request.commandId);
   expect(owner.readCommittedDocument(receipt.importId)).toBe(documentText);
   reopen();
-  expect(readAppliedMigrationVersion(db)).toBe(32);
+  expect(readAppliedMigrationVersion(db)).toBe(33);
   expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   const after = store();
   expect(domainRows()).toEqual(before);

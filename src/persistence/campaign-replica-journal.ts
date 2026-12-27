@@ -1,0 +1,372 @@
+import type Database from 'better-sqlite3';
+import { inspectPromisedReplica } from './campaign-replica-history.js';
+import { networkApplicationStorage as s } from './network-local-application.js';
+import { checkPublicImportSeal, sealImport } from './gm-character-import.js';
+import {
+  verifyReplicaOffer,
+  verifyReplicaDecision,
+  verifyReplicaWithdrawal,
+  verifyReplicaObligation,
+  verifyReplicaConfirmation,
+  verifyReplicaConflict,
+  type ReplicaOffer,
+  type ReplicaDecision,
+  type ReplicaWithdrawal,
+  type ReplicaObligation,
+  type ReplicaConfirmation,
+  type ReplicaConflict,
+  type ReplicaParties,
+} from './campaign-replica-claims.js';
+import {
+  assertNoReplicaFailure,
+  commitReplicaStorageHead,
+  fenceReplicaFailure,
+  hasReplicaStorageHistory,
+  readReplicaStorageWitness,
+  replicaStorageGenesis,
+  type ReplicaStorageWitness,
+} from './replica-storage-witness.js';
+import {
+  replicaPublicIdentity,
+  replicaPublicKey,
+  type ReplicaVersion,
+} from './campaign-replica-version.js';
+
+type Db = Database.Database;
+type Row = Record<string, unknown>;
+type Side = 'host' | 'peer';
+
+export interface ReplicaAssignment {
+  readonly side: Side;
+  readonly parties: ReplicaParties;
+  readonly offer: ReplicaOffer;
+  decision: ReplicaDecision | null;
+  withdrawal: ReplicaWithdrawal | null;
+  pending: ReplicaObligation | null;
+  confirmed: ReplicaConfirmation | null;
+  conflict: ReplicaConflict | null;
+  readonly writes: { sequence: number; obligation: ReplicaObligation }[];
+}
+
+export type ReplicaChange =
+  | { kind: 'OPEN'; parties: ReplicaParties; offer: ReplicaOffer }
+  | { kind: 'DECIDE'; assignmentId: string; decision: ReplicaDecision }
+  | { kind: 'WITHDRAW'; assignmentId: string; withdrawal: ReplicaWithdrawal }
+  | { kind: 'SEND'; assignmentId: string; decision: ReplicaDecision; obligation: ReplicaObligation }
+  | { kind: 'RETAIN'; assignmentId: string; obligation: ReplicaObligation }
+  | { kind: 'CONFIRM'; assignmentId: string; receipt: ReplicaConfirmation }
+  | { kind: 'FREEZE'; assignmentId: string; conflict: ReplicaConflict };
+
+const EVENT = 'REPLICA-STORAGE-EVENT/v1';
+export type ReplicaJournal = {
+  readonly witness: ReplicaStorageWitness;
+  readonly assignments: Map<string, ReplicaAssignment>;
+  readonly commands: Set<string>;
+  readonly frozen: Set<string>;
+  length: number;
+};
+
+export function replicaActive(a: ReplicaAssignment) {
+  return !a.withdrawal && a.decision?.body.kind !== 'DECLINE';
+}
+
+function unique(journal: ReplicaJournal, id: string) {
+  if (journal.commands.has(id)) return s.fail('INVALID_INPUT');
+  journal.commands.add(id);
+}
+
+function open(journal: ReplicaJournal, event: Extract<ReplicaChange, { kind: 'OPEN' }>) {
+  s.object(event, ['kind', 'parties', 'offer']);
+  const { parties, offer } = event;
+  verifyReplicaOffer(offer, parties);
+  const {
+    binding: { pair },
+    assignmentId,
+    commandId,
+    hostStorage,
+    peerStorage,
+  } = offer.body;
+  const { registration } = journal.witness;
+  const side = registration.ownerDeviceId === pair.hostDeviceId ? 'host' : 'peer';
+  if (
+    !s.same(registration, (side === 'host' ? hostStorage : peerStorage).registration) ||
+    journal.frozen.has(pair.campaignId)
+  )
+    return s.fail('FOREIGN_OWNER');
+  // A changed device key or a replaced storage registration is not a blank slot.
+  for (const other of journal.assignments.values()) {
+    const existing = other.offer.body.binding.pair;
+    if (existing.campaignId !== pair.campaignId || !replicaActive(other)) continue;
+    if (
+      side === 'peer' ||
+      other.side === 'peer' ||
+      existing.peerDeviceId === pair.peerDeviceId ||
+      existing.peerFingerprint === pair.peerFingerprint
+    )
+      return s.fail('UNAVAILABLE');
+  }
+  unique(journal, assignmentId);
+  unique(journal, commandId);
+  journal.assignments.set(assignmentId, {
+    side,
+    parties,
+    offer,
+    decision: null,
+    withdrawal: null,
+    pending: null,
+    confirmed: null,
+    conflict: null,
+    writes: [],
+  });
+}
+
+function reduce(journal: ReplicaJournal, event: ReplicaChange) {
+  journal.length = s.increment(journal.length);
+  if (event.kind === 'OPEN') return open(journal, event);
+  const a = journal.assignments.get(s.uuid(event.assignmentId)) ?? s.fail();
+  const { parties, offer, decision, pending, confirmed, side } = a;
+  const { campaignId } = offer.body.binding.pair;
+  if (
+    !replicaActive(a) ||
+    a.conflict ||
+    (journal.frozen.has(campaignId) && event.kind !== 'FREEZE')
+  )
+    return s.fail('UNAVAILABLE');
+  const keys = ['kind', 'assignmentId'];
+  switch (event.kind) {
+    case 'DECIDE':
+      s.object(event, [...keys, 'decision']);
+      if (decision || (side === 'host' && event.decision.body.kind !== 'DECLINE')) return s.fail();
+      verifyReplicaDecision(event.decision, offer, parties.peer);
+      unique(journal, event.decision.body.commandId);
+      a.decision = event.decision;
+      return;
+    case 'WITHDRAW':
+      s.object(event, [...keys, 'withdrawal']);
+      if (pending || confirmed) return s.fail();
+      verifyReplicaWithdrawal(event.withdrawal, offer, parties.host);
+      a.withdrawal = event.withdrawal;
+      return;
+    case 'SEND':
+    case 'RETAIN': {
+      const sending = event.kind === 'SEND';
+      s.object(event, [...keys, 'obligation', ...(sending ? ['decision'] : [])]);
+      if (sending !== (side === 'host') || pending) return s.fail();
+      if (sending) {
+        if (!decision) {
+          verifyReplicaDecision(event.decision, offer, parties.peer);
+          unique(journal, event.decision.body.commandId);
+          a.decision = event.decision;
+        } else if (!s.same(event.decision, decision)) return s.fail();
+      }
+      verifyReplicaObligation(
+        event.obligation,
+        offer,
+        a.decision ?? s.fail(),
+        confirmed,
+        parties.host,
+      );
+      a.pending = event.obligation;
+      a.writes.push({ sequence: journal.length, obligation: event.obligation });
+      return;
+    }
+    case 'CONFIRM':
+      s.object(event, [...keys, 'receipt']);
+      verifyReplicaConfirmation(event.receipt, offer, pending ?? s.fail(), parties.peer);
+      a.confirmed = event.receipt;
+      a.pending = null;
+      return;
+    case 'FREEZE':
+      s.object(event, [...keys, 'conflict']);
+      if (!pending && !confirmed && decision?.body.kind !== 'ACCEPT') return s.fail();
+      verifyReplicaConflict(event.conflict, offer, parties);
+      a.conflict = event.conflict;
+      journal.frozen.add(campaignId);
+      return;
+    default:
+      return s.fail();
+  }
+}
+
+/** Re-read the complete local assignment chain. Never export this log: distinct
+ * campaigns and the two roles on the same installation share its sequence. */
+export function readReplicaJournal(db: Db): ReplicaJournal {
+  if (!db.inTransaction) return s.fail('INVALID_INPUT');
+  const witness = readReplicaStorageWitness(db) ?? s.fail('UNAVAILABLE');
+  const { registration } = witness;
+  const key = replicaPublicKey(replicaPublicIdentity(db, registration.ownerDeviceId));
+  const result: ReplicaJournal = {
+    witness,
+    assignments: new Map(),
+    commands: new Set(),
+    frozen: new Set(),
+    length: 0,
+  };
+  let previousHash = replicaStorageGenesis(registration);
+  for (const row of db
+    .prepare<[], Row>('SELECT * FROM replica_storage_event ORDER BY sequence')
+    .iterate()) {
+    const sequence = s.increment(result.length);
+    const json = s.text(row['record_json']);
+    const hash = s.sha(json);
+    if (
+      row['sequence'] !== sequence ||
+      row['previous_hash'] !== previousHash ||
+      row['record_hash'] !== hash
+    )
+      return s.fail();
+    const event = s.object(s.parseCanonicalObject(json)['event']);
+    const body = {
+      schemaVersion: 1,
+      registrationId: registration.registrationId,
+      sequence,
+      previousHash,
+      event,
+    };
+    if (s.canonical(body) !== json) return s.fail();
+    checkPublicImportSeal(key, EVENT, body, s.text(row['signature']));
+    reduce(result, event as ReplicaChange);
+    previousHash = hash;
+  }
+  if (previousHash !== witness.headHash) return s.fail('SOURCE_CHANGED');
+  return result;
+}
+
+interface WritePlan<T> {
+  readonly result: T;
+  readonly event?: ReplicaChange;
+  readonly versions?: readonly ReplicaVersion[];
+}
+
+function persistVersions(
+  db: Db,
+  a: ReplicaAssignment,
+  sequence: number,
+  versions: readonly ReplicaVersion[],
+) {
+  const start = a.confirmed?.body.target.point.versionIndex ?? 0;
+  if (!versions.length || start + versions.length !== a.pending?.body.target.point.versionIndex)
+    return s.fail();
+  const id = a.offer.body.assignmentId;
+  const before = s.changes(db);
+  const write = db.prepare('INSERT INTO replica_retained_version VALUES (?,?,?,?)');
+  const read = db.prepare<[string, number], Row>(
+    'SELECT * FROM replica_retained_version WHERE assignment_id=? AND version_index=?',
+  );
+  for (const [offset, v] of versions.entries()) {
+    const index = start + offset + 1;
+    const json = s.canonical(v);
+    if (
+      write.run(id, index, sequence, json).changes !== 1 ||
+      !s.same(read.get(id, index), {
+        assignment_id: id,
+        version_index: index,
+        storage_sequence: sequence,
+        version_json: json,
+      })
+    )
+      return s.fail('SOURCE_CHANGED');
+  }
+  if (s.changes(db) !== before + versions.length) return s.fail('SOURCE_CHANGED');
+}
+
+/** One local decision at a time. Neither signing a proposal nor replaying an
+ * earlier request is evidence that bytes have reached the other installation. */
+export function changeReplicaJournal<T>(
+  db: Db,
+  plan: (journal: ReplicaJournal) => WritePlan<T>,
+): T {
+  return commitReplicaStorageHead(db, (previous) => {
+    const stamp = s.changes(db);
+    const journal = readReplicaJournal(db);
+    if (!s.same(journal.witness, previous)) return s.fail('SOURCE_CHANGED');
+    const { result, event, versions } = plan(journal);
+    if (s.changes(db) !== stamp || !db.inTransaction) return s.fail('SOURCE_CHANGED');
+    if (!event) {
+      if (versions) return s.fail();
+      return { result, nextHeadHash: previous.headHash };
+    }
+    const now = readReplicaJournal(db);
+    const { registration, headHash: previousHash } = previous;
+    reduce(now, event);
+    const sequence = now.length;
+    const body = {
+      schemaVersion: 1,
+      registrationId: registration.registrationId,
+      sequence,
+      previousHash,
+      event,
+    };
+    const json = s.canonical(body);
+    const hash = s.sha(json);
+    const signature = sealImport(db, registration.ownerDeviceId, EVENT, body);
+    checkPublicImportSeal(
+      replicaPublicKey(replicaPublicIdentity(db, registration.ownerDeviceId)),
+      EVENT,
+      body,
+      signature,
+    );
+    const saved = db
+      .prepare('INSERT INTO replica_storage_event VALUES (?,?,?,?,?) RETURNING *')
+      .get(sequence, previousHash, json, hash, signature);
+    if (
+      !s.same(saved, {
+        sequence,
+        previous_hash: previousHash,
+        record_json: json,
+        record_hash: hash,
+        signature,
+      }) ||
+      s.changes(db) !== stamp + 1
+    )
+      return s.fail('SOURCE_CHANGED');
+    if (event.kind === 'RETAIN')
+      persistVersions(
+        db,
+        now.assignments.get(event.assignmentId) ?? s.fail(),
+        sequence,
+        versions ?? s.fail(),
+      );
+    else if (versions) return s.fail();
+    return { result, nextHeadHash: hash };
+  });
+}
+
+/** Earlier schemas have no replica history. A partial registration or a broken
+ * independent seal cannot be treated as an empty ledger after a restart. */
+export function assertReplicaWritable(db: Db, campaignId: string): void {
+  if (!db.inTransaction)
+    return db.transaction(() => assertReplicaWritable(db, campaignId)).deferred();
+  assertNoReplicaFailure(db, campaignId);
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='replica_storage_registration'").get()) {
+    if (
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE name='schema_migration'").get() &&
+      db.prepare('SELECT 1 FROM schema_migration WHERE version>=33').get()
+    )
+      return s.fail();
+    return;
+  }
+  if (hasReplicaStorageHistory(db)) {
+    const journal = readReplicaJournal(db);
+    if (journal.frozen.has(campaignId)) return s.fail('UNAVAILABLE');
+    for (const a of journal.assignments.values()) {
+      if (a.offer.body.binding.pair.campaignId !== campaignId || !replicaActive(a)) continue;
+      if (a.side === 'peer') return s.fail('UNAVAILABLE');
+      if (!a.writes.length) continue;
+      const { status } = inspectPromisedReplica(db, a);
+      // The enclosing campaign transaction must roll back. Preserve a proven
+      // conflict outside it even if the damaged bytes are restored before sync.
+      if (status === 'DIVERGENT') fenceReplicaFailure(db, campaignId);
+      if (status !== 'CONFIRMED') return s.fail('UNAVAILABLE');
+    }
+    return;
+  }
+  if (
+    db
+      .prepare(
+        'SELECT 1 FROM replica_storage_event UNION ALL SELECT 1 FROM replica_retained_version UNION ALL SELECT 1 FROM campaign_replica_source LIMIT 1',
+      )
+      .get()
+  )
+    return s.fail('UNAVAILABLE');
+}
