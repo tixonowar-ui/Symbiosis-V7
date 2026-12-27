@@ -20,6 +20,7 @@ import {
   readCampaignDraft,
   readCampaignCreationCursor,
   navigateCampaignDraft,
+  type GmRequestReviewScope,
   type RedactedCampaignDraftRequest,
 } from './campaign-creation.js';
 import { verifiedCheckpointVersions } from './campaign-checkpoint-ledger.js';
@@ -29,6 +30,7 @@ import {
   assertReplicaContent,
   buildReplicaContent,
   partialReplicaEvidence,
+  readReplicaPart,
 } from './campaign-replica-content.js';
 import { replicaFact } from './campaign-replica-facts.js';
 import {
@@ -191,7 +193,7 @@ function navigateGm(p: ReturnType<typeof paired>, actionKey: ActionKey, id = ran
   ).current;
 }
 
-function changeCapacity(p: ReturnType<typeof paired>) {
+function changeCapacity(p: ReturnType<typeof paired>, newCapacity = 4) {
   const { db } = p.host;
   const { scope, rules, validate: allow } = p.server;
   const steps = ['NET-016::CTA::001', 'CMP-007::CTA::003', 'CMP-008::CTA::005'] as const;
@@ -204,7 +206,7 @@ function changeCapacity(p: ReturnType<typeof paired>) {
       campaignId: p.campaignId,
       commandId: randomUUID(),
       expectedCampaignRevision: 0,
-      newCapacity: 4,
+      newCapacity,
     },
     {
       receiptId: randomUUID(),
@@ -567,6 +569,35 @@ describe('campaign-scoped replica evidence', () => {
     expectPeerConflict(p, 1);
   });
 
+  it('rejects two independent writers of the same version even when only a lifecycle head survives', () => {
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-writers-'));
+    directories.push(temp);
+    const p = confirmedPair(temp.path);
+    const restore = snapshot(p.host);
+    const finish = finishPart(p);
+    restore();
+    p.reopen();
+    changeCapacity(p);
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    const { db } = p.local;
+    db.exec(`
+      DELETE FROM replica_retained_version WHERE version_index=2;
+      DELETE FROM replica_content_part WHERE side='peer' AND first_version=2
+        AND json_extract(body_json,'$.family') NOT IN ('campaign_lifecycle_head','campaign_lifecycle_event');
+    `);
+    expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+    expect(
+      db
+        .prepare(
+          `UPDATE replica_content_part SET part_hash=?,body_json=? WHERE side='peer' AND first_version=2
+      AND json_extract(body_json,'$.family')='campaign_lifecycle_event'`,
+        )
+        .run(s.sha(finish), finish).changes,
+    ).toBe(1);
+    expectPeerConflict(p);
+  });
+
   it.each(['TIME event', 'signed receipt alone'] as const)(
     'rejects Finish v2 contradicted by a v3 %s after header loss',
     (evidence) => {
@@ -840,25 +871,13 @@ describe('campaign-scoped replica evidence', () => {
     p.exchange('CONFIRMED');
   });
 
-  it('links NPC_SOURCE to CREATE before the first NPC commit', async () => {
+  async function npcDraftWriter() {
     const catalog = await loadNpcAuthoringSourceCatalog(process.cwd());
     const art = await loadNpcArtCatalog(process.cwd());
-    const db = openPersistenceDatabase(':memory:');
-    try {
-      // One operation already includes two complete roots. Use a cover larger
-      // than this manifest so inlining either copy would break the assertion.
-      const large = Buffer.concat([
-        Buffer.from(cover.bytesBase64, 'base64'),
-        Buffer.alloc(96 * 1024, 23),
-      ]).toString('base64');
-      const { campaignId, gmScope } = birth(db, { ...cover, bytesBase64: large });
+    return (db: Database.Database, gmScope: GmRequestReviewScope, enterLobby: ActionKey) => {
       const allow = () => undefined;
       const source = () => readGmRequestReviewSource(db, gmScope, allow);
-      for (const actionKey of [
-        'CMP-006::CTA::001',
-        'CMP-007::CTA::004',
-        'GM-001::CTA::004',
-      ] as const) {
+      for (const actionKey of [enterLobby, 'CMP-007::CTA::004', 'GM-001::CTA::004'] as const) {
         const cursor = readCampaignCreationCursor(db, gmScope.gmLocalContextId);
         commitGmRequestReviewNavigation(
           db,
@@ -884,6 +903,7 @@ describe('campaign-scoped replica evidence', () => {
           verifyInitial: noAdmission,
           reduce: noAdmission,
           buildProposal: noAdmission,
+          lifecycle: { validateSettings: allow, validateVerifier: allow },
         }),
       );
       const operationId = randomUUID();
@@ -903,6 +923,106 @@ describe('campaign-scoped replica evidence', () => {
         navigationRequestId: operationId,
         expectedProjectionRevision: source().viewOrNull!.projectionRevision,
       });
+      return operationId;
+    };
+  }
+
+  function npcOperationPart(p: ReturnType<typeof paired>, version: number) {
+    const parts = p.source().versions[version - 1]!.parts;
+    return parts.find((part) => s.parseCanonicalObject(part)['family'] === 'npc_operation')!;
+  }
+
+  it.each(['TIME', 'CAPACITY'] as const)(
+    'checks a headerless NPC draft against the root signed by %s at v2',
+    async (prior) => {
+      const createDraft = await npcDraftWriter();
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-npc-root-'));
+      directories.push(temp);
+      const p = confirmedPair(temp.path);
+      const restore = snapshot(p.host);
+      changeCapacity(p);
+      createDraft(p.host.db, p.server.scope, 'CMP-008::CTA::009');
+      const other = npcOperationPart(p, 3);
+      const fields = s.object(s.parseCanonicalObject(other)['fields']);
+      expect(s.parseCanonicalObject(s.text(fields['record_json']))).toMatchObject({
+        kind: 'CREATE',
+        versionOrNull: null,
+        beforeCheckpoint: { stateRevision: 1 },
+        afterCheckpoint: { stateRevision: 1 },
+      });
+
+      restore();
+      p.reopen();
+      if (prior === 'TIME') {
+        p.time();
+        p.time();
+      } else {
+        // Same state revision as the fork, different root bytes.
+        changeCapacity(p, 3);
+        createDraft(p.host.db, p.server.scope, 'CMP-008::CTA::009');
+      }
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const { db } = p.local;
+      db.exec('DELETE FROM replica_retained_version WHERE version_index=3');
+      db.prepare(
+        "DELETE FROM replica_content_part WHERE side='peer' AND first_version=3 AND json_extract(body_json,'$.family')<>?",
+      ).run(prior === 'TIME' ? 'campaign_lobby_event' : 'npc_operation');
+      expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+      expect(
+        db
+          .prepare(
+            "UPDATE replica_content_part SET part_hash=?,body_json=? WHERE side='peer' AND first_version=3",
+          )
+          .run(s.sha(other), other).changes,
+      ).toBe(1);
+      expect(inspectLocal(p).status).toBe('DIVERGENT');
+      expect(p.exchange('DIVERGENT')).toMatchObject({ conflict: { body: { side: 'peer' } } });
+    },
+  );
+
+  it('compares CREATE with the GM queue head without a header or NPC_SOURCE event', async () => {
+    const createDraft = await npcDraftWriter();
+    const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-npc-head-'));
+    directories.push(temp);
+    const p = confirmedPair(temp.path);
+    const restore = snapshot(p.host);
+    const first = createDraft(p.host.db, p.server.scope, 'NET-016::CTA::001');
+    const other = npcOperationPart(p, 2);
+    restore();
+    p.reopen();
+    expect(createDraft(p.host.db, p.server.scope, 'NET-016::CTA::001')).not.toBe(first);
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    const { db } = p.local;
+    db.exec(`
+      DELETE FROM replica_retained_version WHERE version_index=2;
+      DELETE FROM replica_content_part WHERE side='peer' AND first_version=2
+        AND json_extract(body_json,'$.family') NOT IN ('npc_operation','gm_request_queue_view');
+    `);
+    expect(inspectLocal(p)).toEqual({ status: 'UNVERIFIED' });
+    expect(
+      db
+        .prepare(
+          "UPDATE replica_content_part SET part_hash=?,body_json=? WHERE side='peer' AND first_version=2 AND json_extract(body_json,'$.family')='npc_operation'",
+        )
+        .run(s.sha(other), other).changes,
+    ).toBe(1);
+    expectPeerConflict(p);
+  });
+
+  it('links NPC_SOURCE to CREATE before the first NPC commit', async () => {
+    const createDraft = await npcDraftWriter();
+    const db = openPersistenceDatabase(':memory:');
+    try {
+      // One operation already includes two complete roots. Use a cover larger
+      // than this manifest so inlining either copy would break the assertion.
+      const large = Buffer.concat([
+        Buffer.from(cover.bytesBase64, 'base64'),
+        Buffer.alloc(96 * 1024, 23),
+      ]).toString('base64');
+      const { campaignId, gmScope } = birth(db, { ...cover, bytesBase64: large });
+      const operationId = createDraft(db, gmScope, 'CMP-006::CTA::001');
       const { checkpoint, frontier, versionIndex, content } = db
         .transaction(() => {
           const checkpoint = loadCampaignCheckpoint(db, campaignId);
@@ -940,6 +1060,20 @@ describe('campaign-scoped replica evidence', () => {
       expect(manifest).toContain(s.sha(stored));
       const row = s.parseCanonicalObject(stored);
       expect(s.object(row['fields'])['record_json'] === original).toBe(true);
+      const projected = readReplicaPart(row, campaignId);
+      const root = s.sha(s.canonical(checkpoint));
+      expect(projected).toMatchObject({
+        fields: { record_json: null },
+        fact: {
+          beforeCheckpoint: null,
+          afterCheckpoint: null,
+          beforeRevision: checkpoint.stateRevision,
+          afterRevision: checkpoint.stateRevision,
+          beforeDigest: root,
+          afterDigest: root,
+        },
+      });
+      expect(s.canonical(projected)).not.toContain(large);
       const mirror = content.entries.find(
         (e) => e.family === 'gm_request_queue_event' && e.fields['kind'] === 'NPC_SOURCE',
       )!;

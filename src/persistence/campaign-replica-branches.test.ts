@@ -13,7 +13,11 @@ import {
   assignReplica,
   readReplicaChallenge,
 } from './campaign-replica-sender.js';
-import { createReplicaReport, recordReplicaDecision } from './campaign-replica-receiver.js';
+import {
+  createReplicaReport,
+  recordReplicaDecision,
+  receiveReplicaDelivery,
+} from './campaign-replica-receiver.js';
 import { commitPostSaveCommand, createPostSaveHead } from './local-character-post-save.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 import { commitLocalNetworkTabEntry } from './network-local-tab.js';
@@ -402,6 +406,50 @@ describe('authenticated overlap is independent of the delivery cursor', () => {
       expect(db.serialize().equals(original)).toBe(true);
       p.reopen();
       expect(() => assertNoReplicaFailure(p.host.db, p.campaignId)).toThrow('UNAVAILABLE');
+    },
+  );
+
+  it.each(['REPORT', 'ACCEPT', 'DECLINE', 'STORE'] as const)(
+    'withholds %s on a late recipient fence even when no new journal event is needed',
+    (route) => {
+      const p = setup();
+      const { offer, decide } = p.propose();
+      p.exchange('OFFER');
+      const commandId = randomUUID();
+      const choice = route === 'DECLINE' ? 'DECLINE' : 'ACCEPT';
+      decide(choice, commandId);
+      const stored = route === 'REPORT' || route === 'STORE' ? p.exchange('STORE') : null;
+      if (stored) {
+        p.exchange('CONFIRMED');
+        p.time();
+      }
+      const db = p.local.db;
+      const before = db.serialize();
+      const fence = () => {
+        fenceReplicaFailure(db, p.campaignId);
+      };
+      let reads = 0;
+      const client = {
+        ...p.client,
+        current: () => {
+          reads++;
+        },
+        acceptBaseline: (version: string) => {
+          // REPORT performs a separate read after verifying committed storage.
+          if (route === 'STORE' || reads === 2) fence();
+          return p.client.acceptBaseline(version);
+        },
+      };
+      const replay = () => {
+        if (route === 'REPORT')
+          return createReplicaReport(db, client, randomUUID(), proofHash(offer));
+        if (route === 'STORE') return receiveReplicaDelivery(db, client, stored!);
+        return recordReplicaDecision(db, client, proofHash(offer), commandId, choice, fence);
+      };
+      expect(replay).toThrow('UNAVAILABLE');
+      expect(db.serialize().equals(before)).toBe(true);
+      p.reopen();
+      expect(() => assertNoReplicaFailure(p.local.db, p.campaignId)).toThrow('UNAVAILABLE');
     },
   );
 

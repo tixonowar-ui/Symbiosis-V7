@@ -239,18 +239,25 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
     }
   }
 
-  function check(c: C, stage: Stage) {
+  function checkStage(c: C, stage: Stage) {
     remaining(stage.deadline);
     if (c.channel !== stage.channel || stage.channel.closed || stages.get(c) !== stage)
       unavailable();
+  }
+
+  // The handler may return this check as its reply guard or call it from a wrapper.
+  function checkRequest(c: C, stage: Stage) {
+    checkStage(c, stage);
     requireCurrent(stage.valid);
+    checkStage(c, stage);
+  }
+
+  function check(c: C, stage: Stage) {
+    checkRequest(c, stage);
     if (stage.replyCurrent) {
-      remaining(stage.deadline);
       requireCurrent(stage.replyCurrent);
+      checkStage(c, stage);
     }
-    if (c.channel !== stage.channel || stage.channel.closed || stages.get(c) !== stage)
-      unavailable();
-    remaining(stage.deadline);
   }
 
   function begin(c: C, text: string, id: string, deadline: number) {
@@ -329,18 +336,18 @@ export function createReplicaPeerTransfer<C extends Connection>(d: {
     target.fill(0);
     stage.bytes = null;
     stage.state = 'BUSY';
-    const current = () => check(c, stage);
+    const requestCurrent = () => checkRequest(c, stage);
     let answer: Result;
     try {
-      current();
-      answer = await d.exchange(c, request, current);
+      requestCurrent();
+      answer = await d.exchange(c, request, requestCurrent);
     } finally {
       d.release(reserved);
     }
     remaining(stage.deadline);
     stage.replyCurrent = answer.stillCurrent;
     if (typeof stage.replyCurrent !== 'function') unavailable();
-    current();
+    check(c, stage);
     const { reply } = answer;
     const meta = packet(reply, d.limits);
     allocate(stage, meta.length, reply);

@@ -107,7 +107,7 @@ interface Options {
   request?: (frame: Frame) => void;
   response?: (frame: Frame) => void;
   authorize?: () => void;
-  exchange?: (check: () => void) => void;
+  exchange?: (check: () => void) => () => void;
   grant?: () => void;
   responseBody?: string;
   capacity?: number;
@@ -141,12 +141,9 @@ async function serve(options: Options = {}) {
       await Promise.resolve();
       check();
       accepted.push(payload);
-      options.exchange?.(check);
       return {
         reply: options.responseBody ?? reply,
-        stillCurrent: () => {
-          options.grant?.();
-        },
+        stillCurrent: options.exchange?.(check) ?? options.grant ?? (() => undefined),
       };
     },
   });
@@ -211,6 +208,42 @@ describe('private replica packet exchange over authenticated campaign TCP', () =
     expect(await p.run(undefined, exact)).toBe(reply);
     expect(p.accepted[1]).toBe(exact);
     expect(p.stats.peak).toBe(limits.maxStagedBytes);
+  });
+
+  it.each(['direct', 'wrapped'])(
+    'delivers every fragment with a %s request check and retires it after the last GET',
+    async (mode) => {
+      let current!: () => void;
+      const p = await serve({
+        exchange(check) {
+          current = check;
+          return mode === 'direct' ? check : () => check();
+        },
+      });
+      expect(await p.run()).toBe(reply);
+      expect(p.accepted).toEqual([request]);
+      expect(p.received.filter((frame) => frame.step === 'GET').length).toBeGreaterThan(1);
+      expect(current).toThrow(failed);
+      expect(p.stats.reserved).toBe(0);
+    },
+  );
+
+  it('stops a wrapped reply check from delivering the next fragment after revocation', async () => {
+    let revoked = false;
+    const p = await serve({
+      request(frame) {
+        if (frame.step === 'GET' && frame.index === 1) revoked = true;
+      },
+      exchange: (check) => () => {
+        check();
+        if (revoked) throw new Error('private delivery revoked');
+      },
+    });
+    await expect(p.run()).rejects.toThrow(failed);
+    expect(await p.task).toBe(failed);
+    expect(p.received.filter((frame) => frame.step === 'GET')).toHaveLength(1);
+    expect(p.stats.reserved).toBe(0);
+    expect(p.stats.released).toBe(2);
   });
 
   it.each(['request', 'response'] as const)(
@@ -334,6 +367,7 @@ describe('private replica packet exchange over authenticated campaign TCP', () =
           observed = error;
         }
         // Even a handler ignoring revocation must not publish the result.
+        return () => undefined;
       },
     });
     const clock = vi.spyOn(performance, 'now').mockImplementation(() => elapsed);

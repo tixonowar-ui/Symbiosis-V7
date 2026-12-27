@@ -299,7 +299,7 @@ export function answerReplicaReport(
     if (a.conflict) return { result: { kind: 'DIVERGENT', conflict: a.conflict } };
     const observed = known ? verifyReplicaObservation(report, offer, parties) : null;
     if (conflict) {
-      if (!known || decision?.body.kind !== 'ACCEPT') return unavailable;
+      if (!known) return unavailable;
       // A peer may not have received an earlier withdrawn offer. Its evidence
       // must survive even if the decision ID names a different local command.
       const blocked = blockReplica(db, a, conflict);

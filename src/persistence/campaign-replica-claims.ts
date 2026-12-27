@@ -176,7 +176,7 @@ export function verifyReplicaReport(
       !b.offerHash ||
       b.decision !== null ||
       b.receipt !== null ||
-      b.conflict !== null)
+      (b.conflict !== null && b.conflict.body.side !== 'host'))
   )
     return s.fail();
   if (Object.hasOwn(b, 'original') && (!b.original || !b.offerHash || (!b.receipt && !b.conflict)))
@@ -344,7 +344,8 @@ export function verifyReplicaObservation(
   if (report.body.withdrawal) verifyReplicaWithdrawal(report.body.withdrawal, offer, parties.host);
   if (decision !== null) verifyReplicaDecision(decision, offer, parties.peer);
   if (conflict !== null) {
-    if (decision?.body.kind !== 'ACCEPT') return s.fail();
+    // Relaying the host's own veto is independent of permission to store.
+    if (conflict.body.side !== 'host' && decision?.body.kind !== 'ACCEPT') return s.fail();
     verifyReplicaConflict(conflict, offer, parties);
   }
   if (receipt === null) return null;

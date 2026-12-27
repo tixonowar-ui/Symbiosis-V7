@@ -170,7 +170,10 @@ function reduce(journal: ReplicaJournal, event: ReplicaChange) {
   const { campaignId } = offer.body.binding.pair;
   // A restored peer may have stored a different branch of a closed offer.
   // The only late transition is a permanent veto, never reactivation.
-  const lateConflict = event.kind === 'FREEZE' && side === 'host' && event.report !== undefined;
+  const hostVeto =
+    event.kind === 'FREEZE' && side === 'peer' && event.conflict.body.side === 'host';
+  const lateConflict =
+    event.kind === 'FREEZE' && ((side === 'host' && event.report !== undefined) || hostVeto);
   if (
     (!replicaActive(a) && !lateConflict) ||
     a.conflict ||
@@ -240,7 +243,9 @@ function reduce(journal: ReplicaJournal, event: ReplicaChange) {
           return s.fail();
       } else {
         s.object(event, [...keys, 'conflict']);
-        if (decision?.body.kind !== 'ACCEPT') return s.fail();
+        // A host can prove its own conflict even if this installation's
+        // restored history predates consent or records a different decision.
+        if (!hostVeto && decision?.body.kind !== 'ACCEPT') return s.fail();
       }
       verifyReplicaConflict(event.conflict, offer, parties);
       a.conflict = event.conflict;

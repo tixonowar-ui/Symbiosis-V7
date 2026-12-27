@@ -111,15 +111,19 @@ function local(db: Db, context: LocalReplicaScope) {
 
 function find(journal: ReplicaJournal, binding: ReplicaPeerBinding, hash: string | null) {
   let active: ReplicaAssignment | null = null;
+  let veto: ReplicaAssignment | null = null;
   let exact: ReplicaAssignment | null = null;
   for (const a of journal.assignments.values()) {
     const pair = a.offer.body.binding.pair;
     if (pair.campaignId !== binding.pair.campaignId) continue;
     if (!s.same(pair, binding.pair) || a.side !== 'peer') return s.fail('FOREIGN_OWNER');
     if (replicaActive(a)) active = a;
+    if (a.conflict) veto = a;
     if (hash !== null && proofHash(a.offer) === hash) exact = a;
   }
-  return exact ?? active;
+  // A restored branch can retain a signed conflict on an already closed
+  // offer. Its withdrawal stays effective even when a newer offer exists.
+  return exact ?? veto ?? active;
 }
 
 /** Never announce a successful write until a separate transaction has read the
@@ -201,6 +205,9 @@ export function createReplicaReport(
         : null;
       if (s.at(db, 'campaign', 'campaign_id', context.campaignId)) return s.fail('FOREIGN_OWNER');
       if (s.changes(db) !== before || !db.inTransaction) return s.fail('SOURCE_CHANGED');
+      // Checking the retained baseline may set a failure marker outside
+      // SQLite. Only the conflict itself may still be reported in that case.
+      if (!a?.conflict) assertNoReplicaFailure(db, binding.pair.campaignId);
       return makeReplicaProof(db, context.scope.ownerDeviceId, {
         kind: 'REPORT' as const,
         challengeId: s.uuid(challengeId),
@@ -236,6 +243,7 @@ export function recordReplicaDecision(
     if (proofHash(a.offer) !== offerHash || a.conflict) return s.fail('SOURCE_CHANGED');
     assertNoReplicaFailure(db, context.campaignId);
     s.guarded(db, verifyContext, a.offer, a.decision ? 'REPLAY' : 'APPLY');
+    assertNoReplicaFailure(db, binding.pair.campaignId);
     const decision: ReplicaDecision = makeReplicaProof(db, parties.peer.ownerDeviceId, {
       kind,
       offerHash,
@@ -333,6 +341,7 @@ function acceptBytes(
           )
         : existing.evidenceHash,
     ).event;
+  assertNoReplicaFailure(db, offer.body.binding.pair.campaignId);
   const old = existing.versions;
   if (pending || confirmed?.body.obligationHash === proofHash(obligation)) {
     if (pending && !s.same(pending, obligation)) return s.fail('SOURCE_CHANGED');
@@ -368,8 +377,15 @@ export function receiveReplicaDelivery(
     const a = find(journal, binding, null);
     if (a?.conflict) return { result: undefined };
     if (delivery.kind === 'DIVERGENT') {
-      if (!a || a.decision?.body.kind !== 'ACCEPT') return s.fail('UNAVAILABLE');
-      return { result: undefined, event: blockReplica(db, a, delivery.conflict).event };
+      const { conflict } = delivery;
+      const matched = find(journal, binding, conflict.body.offerHash);
+      if (
+        !matched ||
+        proofHash(matched.offer) !== conflict.body.offerHash ||
+        (conflict.body.side !== 'host' && matched.decision?.body.kind !== 'ACCEPT')
+      )
+        return s.fail('UNAVAILABLE');
+      return { result: undefined, event: blockReplica(db, matched, conflict).event };
     }
     assertNoReplicaFailure(db, context.campaignId);
     if (s.at(db, 'campaign', 'campaign_id', context.campaignId)) return s.fail('FOREIGN_OWNER');

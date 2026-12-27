@@ -40,7 +40,8 @@ import {
 } from './campaign-replica-facts.js';
 import type { replicaProgress, ReplicaOrigin } from './campaign-replica-version.js';
 import { captureReplicaParts } from './campaign-replica-parts.js';
-import { npcLibraryBlockValue } from './npc-library-records.js';
+import { npcSourceEventId } from './npc-gm-source.js';
+import { npcLibraryBlockValue, npcScopeValue } from './npc-library-records.js';
 
 export interface ReplicaEntry {
   readonly family: string;
@@ -591,6 +592,89 @@ function refreshIdentity(event: CheckedFact, scope: GmRequestReviewScope) {
   return { id, receipt };
 }
 
+// A checkpoint absorbs pending navigation, OPEN and materialized cursors.
+// Only tables written by one *committing* operation identify the writer.
+// Several rows may describe that operation (notably a CLAIM and its link).
+function versionWriter(family: string, fields: Fields, fact: Fields) {
+  switch (family) {
+    case 'campaign_lobby_event':
+    case 'campaign_lobby_head':
+    case 'campaign_peace_scene':
+      return 'LOBBY_SOURCE';
+    case 'campaign_lifecycle_event':
+    case 'campaign_lifecycle_head':
+      return 'LIFECYCLE_SOURCE';
+    case 'campaign_finish':
+      return 'FINISH';
+    case 'hosted_device_request':
+    case 'hosted_device_request_lane_binding':
+    case 'hosted_device_request_decision':
+      return 'REQUEST_REFRESH';
+    case 'hosted_network_command':
+      return acceptedFact(family, fields, fact) ? 'REQUEST_REFRESH' : null;
+    case 'hosted_import_recipient':
+      return 'REGISTRATION';
+    case 'campaign_admission_batch':
+      return 'REVIEW_OPEN';
+    case 'campaign_admission_head':
+      if (fields['terminal_command_id'] !== null) return 'GM_DECISION';
+      return fields['event_index'] === 0 ? 'REVIEW_OPEN' : 'REVIEW_EDIT';
+    case 'campaign_admission_event':
+      return 'REVIEW_EDIT';
+    case 'campaign_admission_checkpoint_event':
+      return fields['kind'] === 'GM_ACCEPT' ? 'GM_DECISION' : 'PLAYER_DECISION';
+    case 'campaign_admission_gm_decision':
+      return fields['player_command_id'] === null ? 'GM_DECISION' : 'PLAYER_DECISION';
+    case 'campaign_admission_copy':
+    case 'campaign_admission_inventory':
+      return 'GM_DECISION';
+    case 'campaign_admission_player_decision':
+    case 'campaign_admission_group':
+    case 'campaign_admission_controller':
+      return 'PLAYER_DECISION';
+    case 'gm_request_queue_event': {
+      const kind = fields['kind'];
+      if (
+        kind === 'LOBBY_SOURCE' ||
+        kind === 'LIFECYCLE_SOURCE' ||
+        kind === 'NPC_SOURCE' ||
+        kind === 'ENEMY_AUTHORING' ||
+        kind === 'REQUEST_REFRESH'
+      )
+        return kind;
+      if (kind === 'SOURCE_ADVANCE') {
+        const source = s.object(s.object(fact['mutation'])['cause'])['kind'];
+        // MASTER_IMPORT also advances this cursor for navigation.
+        if (source === 'REVIEW_EDIT' || source === 'GM_DECISION' || source === 'PLAYER_DECISION')
+          return source;
+      }
+      return null;
+    }
+    case 'gm_import_event':
+      return acceptedFact(family, fields, fact) ? 'IMPORT_COMMIT' : null;
+    case 'gm_import_candidate':
+      return 'IMPORT_COMMIT';
+    case 'gm_import_link':
+      if (fields['revision'] === 0) return 'IMPORT_COMMIT';
+      return fields['status'] === 'CLAIM' ? 'MASTER_IMPORT' : 'IMPORT_LINK';
+    case 'gm_import_link_event': {
+      const action = s.object(fact['action']);
+      return action['kind'] === 'DECIDE' && s.object(action['receipt'])['decision'] === 'CLAIM'
+        ? 'MASTER_IMPORT'
+        : 'IMPORT_LINK';
+    }
+    case 'master_admission_identity':
+    case 'master_admission_controller':
+      return 'MASTER_IMPORT';
+    case 'master_admission_event':
+      return acceptedFact(family, fields, fact) ? 'MASTER_IMPORT' : null;
+    default:
+      if (family.startsWith('npc_')) return 'NPC_SOURCE';
+      if (family.startsWith('campaign_enemy_')) return 'ENEMY_AUTHORING';
+      return null;
+  }
+}
+
 // Each surviving link constrains a specific slot even if the linked row
 // arrives later or never arrives. Never compare two versions of a cursor.
 export function partialReplicaEvidence(
@@ -666,6 +750,8 @@ export function partialReplicaEvidence(
     for (const header of surviving.headers) {
       const { versionIndex, authority, state, lobby } = header;
       observeVersion(versionIndex, header.archived);
+      bind(String(header.archived), 'archived', versionIndex);
+      if (header.archived) bind('FINISH', 'writer', versionIndex);
       observe('state', versionIndex, state);
       observe('lobby', versionIndex, lobby);
       // The event links cover the entire checkpoint. START and Finish also
@@ -698,6 +784,14 @@ export function partialReplicaEvidence(
     const template = fields['template_id'];
     if (!s.integer(first) || birthFamilies.has(family) !== (first === 1)) return s.fail();
     observeVersion(first, family === 'campaign_finish');
+    const writer = versionWriter(family, fields, fact);
+    if (writer !== null) {
+      bind(writer, 'writer', first);
+      bind(String(writer === 'FINISH'), 'archived', first);
+      if (batch !== undefined && batch !== null) bind(s.text(batch), 'writerBatch', first);
+      if (candidate !== undefined && candidate !== null)
+        bind(s.text(candidate), 'writerCandidate', first);
+    }
     if (immutableEvidenceFamily(family)) {
       for (const key of immutableKeys.get(family) ?? s.fail()) {
         const values = key.split(' ').map((name) => fields[name]);
@@ -821,7 +915,10 @@ export function partialReplicaEvidence(
     // identifies the same receipt and first version as its writer.
     function refreshAt(id: unknown, receipt: unknown, current = true) {
       bind(s.text(receipt), 'refreshReceipt', s.text(id));
-      if (current) introduced('refresh', id);
+      if (current) {
+        bind(s.text(id), 'refresh', first);
+        introduced('refresh', id);
+      }
     }
     function requestAt(id: string, revision: number, writer: unknown) {
       if (revision >= first - 1) return s.fail();
@@ -897,7 +994,6 @@ export function partialReplicaEvidence(
         bind(s.hash(fact['beforeCheckpointSha256']), 'checkpoint', index - 1);
         bind(s.hash(fact['afterCheckpointSha256']), 'checkpoint', index);
       }
-      if (family === 'npc_operation') bind(s.hash(fact['afterDigest']), 'checkpoint', index);
       if (family === 'campaign_lobby_event') {
         const receipt = s.object(fact['receipt']);
         bind(s.hash(receipt['checkpointSha256']), 'snapshot', index);
@@ -1324,10 +1420,27 @@ export function partialReplicaEvidence(
         introduced('NPC_SOURCE', fields['operation_id']);
         break;
       case 'npc_operation': {
-        mirror('NPC_SOURCE', fields['operation_id'], record);
-        bind(s.hash(fact['attemptEventSha256']), 'attempt', fields['operation_id']);
-        if (fact['versionOrNull'] !== null) {
-          checkpoint(fact['afterRevision']);
+        const scope = npcScopeValue(fact['scope']);
+        const operationId = s.text(fields['operation_id']);
+        if (operationId !== fact['operationId']) return s.fail();
+        const cause = { operationId, recordSha256: s.hash(record) };
+        mirror('NPC_SOURCE', operationId, record);
+        bind(npcSourceEventId(scope, cause), 'queueHead', first);
+        bind(s.hash(fact['attemptEventSha256']), 'attempt', operationId);
+
+        // Even a draft observes the full root on both sides of its boundary.
+        // Only a commit owns a write and advances the library.
+        const before = s.integer(fact['beforeRevision']);
+        const after = s.integer(fact['afterRevision']);
+        bind(s.hash(fact['beforeDigest']), 'checkpoint', before);
+        bind(s.hash(fact['afterDigest']), 'checkpoint', after);
+        if (fact['versionOrNull'] === null) {
+          if (before !== after) return s.fail();
+          observe('state', first - 1, before);
+          observe('state', first, after);
+        } else {
+          if (after !== s.increment(before)) return s.fail();
+          checkpoint(after);
           library(s.integer(s.object(fact['anchorOrNull'])['libraryRevision']));
           const ref = s.object(fact['versionOrNull']);
           position('npc_version', ref['npcUuid'], s.integer(ref['version']), ref['sha256']);

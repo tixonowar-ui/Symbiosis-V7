@@ -5,7 +5,11 @@ import { describe, expect, it } from 'vitest';
 import { directories, paired, snapshot } from '../../tests/fixtures/replica-sites.js';
 import { answerReplicaReport } from './campaign-replica-sender.js';
 import { replicaVersionHeader } from './campaign-replica-parts.js';
-import { assertReplicaWritable, readReplicaJournal } from './campaign-replica-journal.js';
+import {
+  assertReplicaParticipation,
+  assertReplicaWritable,
+  readReplicaJournal,
+} from './campaign-replica-journal.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
 
 type Pair = ReturnType<typeof paired>;
@@ -219,6 +223,67 @@ describe('replica recovery across independent backups', () => {
       p.exchange('CONFIRMED');
       expect(assignment(p.host, cmd.assignmentId).writes).toHaveLength(0);
       expect(assignment(p.host, current.cmd.assignmentId).confirmed).not.toBeNull();
+    },
+  );
+
+  it.each(['OPEN', 'DECLINE', 'WITHDRAW', 'REPLACEMENT'] as const)(
+    'retains a signed host veto on the exact offer after the recipient restores %s',
+    (phase) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-veto-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { cmd, decide } = p.propose();
+      p.exchange('OFFER');
+      const originalHost = snapshot(p.host);
+      const originalPeer = snapshot(p.local);
+      if (phase === 'DECLINE') {
+        decide('DECLINE');
+        p.exchange('DECLINED');
+      }
+      if (phase === 'WITHDRAW' || phase === 'REPLACEMENT') {
+        decide('ACCEPT');
+        p.time();
+        p.exchange('WITHDRAW');
+      }
+      const newer = phase === 'REPLACEMENT' ? p.propose() : null;
+      if (newer) p.exchange('OFFER');
+      const restore = snapshot(p.local);
+      originalHost();
+      originalPeer();
+      p.reopen();
+      decide('ACCEPT');
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      p.host.db
+        .prepare("UPDATE campaign_replica_source SET content_json='{}' WHERE version_index=1")
+        .run();
+      restore();
+      p.reopen();
+      const prior = assignment(p.local, cmd.assignmentId);
+      const other = newer ? assignment(p.local, newer.cmd.assignmentId) : null;
+      const result = p.answer();
+      if (result.kind !== 'DIVERGENT') throw new Error('Expected signed host conflict');
+      const invalid = { ...result, conflict: { ...result.conflict, signature: 'invalid' } };
+      const untouched = p.local.db.serialize();
+      expect(() => p.receive(invalid)).toThrow();
+      expect(p.local.db.serialize().equals(untouched)).toBe(true);
+      assertReplicaParticipation(p.local.db, p.campaignId);
+      p.receive(result);
+      p.reopen();
+      expect(() => assertReplicaParticipation(p.local.db, p.campaignId)).toThrow('UNAVAILABLE');
+      expect(assignment(p.local, cmd.assignmentId)).toEqual({
+        ...prior,
+        conflict: result.conflict,
+      });
+      if (newer) expect(assignment(p.local, newer.cmd.assignmentId)).toEqual(other);
+      const frozen = p.local.db.serialize();
+      const report = p.poll().report;
+      expect(report.body.conflict).toEqual(result.conflict);
+      expect(report.body.decision).toEqual(prior.withdrawal ? null : prior.decision);
+      expect(report.body.withdrawal ?? null).toEqual(prior.withdrawal);
+      expect(p.exchange('DIVERGENT')).toEqual(result);
+      expect(p.local.db.serialize().equals(frozen)).toBe(true);
+      expect(p.prior()).toHaveLength(0);
     },
   );
 

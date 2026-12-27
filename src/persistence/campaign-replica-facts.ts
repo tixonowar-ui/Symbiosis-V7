@@ -384,15 +384,18 @@ export function checkedAttachment(
     return { fields: { ...fields, record_json: null }, fact: {} };
   }
   if (family === 'npc_operation') {
-    const after = fact['versionOrNull'] === null ? null : s.object(fact['afterCheckpoint']);
+    const before = s.object(fact['beforeCheckpoint']);
+    const after = s.object(fact['afterCheckpoint']);
     return {
       fields: { ...fields, record_json: null },
       fact: {
         ...fact,
         beforeCheckpoint: null,
         afterCheckpoint: null,
-        afterRevision: after?.['stateRevision'] ?? null,
-        afterDigest: after ? s.sha(s.canonical(after)) : null,
+        beforeRevision: s.integer(before['stateRevision']),
+        beforeDigest: s.sha(s.canonical(before)),
+        afterRevision: s.integer(after['stateRevision']),
+        afterDigest: s.sha(s.canonical(after)),
       },
     };
   }
