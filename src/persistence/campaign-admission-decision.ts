@@ -1505,6 +1505,7 @@ export const admissionDecisionStorage = {
       state: GmRequestReviewViewState,
     ) => AdmissionPublicationRules | null,
     observeRoots?: (roots: ReadonlyMap<number, CampaignCheckpoint>) => void,
+    batchScope: 'PUBLISHED' | 'ALL_BATCHES' = 'PUBLISHED',
   ): { source: GmRequestReviewSource; historyOrNull: AdmissionHistory | null } {
     const { source, observed } = readGmRequestReviewSourceWith(
       db,
@@ -1512,7 +1513,13 @@ export const admissionDecisionStorage = {
       validate,
       (current, state) => {
         const rules = rulesFor(current, state);
-        return rules === null ? null : verifyCampaignHistory(db, current, rules, observeRoots);
+        if (rules === null) return null;
+        const history = verifyCampaignHistory(db, current, rules, observeRoots);
+        // Pending and rejected reviews have receipts but no checkpoint event.
+        // Their initial state and edits still need the same verified queue events.
+        if (batchScope === 'ALL_BATCHES')
+          readAvailabilityFromHistory(db, scope, current, rules, history);
+        return history;
       },
     );
     return { source, historyOrNull: observed };

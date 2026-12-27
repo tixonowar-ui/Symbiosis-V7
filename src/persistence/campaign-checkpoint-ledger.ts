@@ -17,6 +17,7 @@ import {
 } from './campaign-checkpoint-evidence.js';
 import { readCampaignOwnerBinding, readLocalGmProfile } from './campaign-creation.js';
 import { saveReplicaSource } from './campaign-replica-version.js';
+import { assertReplicaSourcePrefix } from './campaign-replica-history.js';
 import { assertReplicaWritable } from './campaign-replica-journal.js';
 import { readCampaignLifecycleLedger } from './campaign-lifecycle-ledger.js';
 import { campaignCheckpointParts } from './campaign-lifecycle-state.js';
@@ -472,6 +473,8 @@ function append(
   checkPublicImportSeal(current.publicKey, VERSION, signed, signature);
   checkPublicImportSeal(current.publicKey, HEAD, signed, headSignature);
   verifyHead(db, id, current, previous);
+  const capture = origin === 'CREATED' && readAppliedMigrationVersion(db) === 33;
+  if (capture && previous) assertReplicaSourcePrefix(db, id, owner, previous.versionIndex);
   const before = s.changes(db);
   if (!previous) {
     const changed =
@@ -528,8 +531,7 @@ function append(
   )
     return s.fail('SOURCE_CHANGED');
   verifyHead(db, id, current, link);
-  if (origin === 'CREATED' && readAppliedMigrationVersion(db) === 33)
-    saveReplicaSource(db, id, owner, link, frontier, headSignature);
+  if (capture) saveReplicaSource(db, id, owner, link, frontier, headSignature);
 }
 
 // Generic persistence callers can create roots outside the campaign runtime.

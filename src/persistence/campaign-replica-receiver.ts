@@ -23,6 +23,7 @@ import {
   changeReplicaJournal,
   readReplicaJournal,
   replicaActive,
+  unexpectedReplicaStorage,
   type ReplicaAssignment,
   type ReplicaJournal,
   type ReplicaChange,
@@ -131,8 +132,10 @@ function find(journal: ReplicaJournal, binding: ReplicaPeerBinding, hash: string
 function verifyStored(db: Db, context: LocalReplicaScope) {
   changeReplicaJournal(db, (journal) => {
     const { binding, parties } = local(db, context);
-    const a = find(journal, binding, null);
-    if (!a || a.conflict) return { result: undefined };
+    const current = find(journal, binding, null);
+    if (current?.conflict) return { result: undefined };
+    const a = unexpectedReplicaStorage(db, journal, binding.pair.campaignId) ?? current;
+    if (!a) return { result: undefined };
     const checked = inspectRetainedReplica(db, a, context.acceptBaseline);
     if (checked.status === 'DIVERGENT') {
       if (!a.pending && !a.confirmed && a.decision?.body.kind !== 'ACCEPT') return s.fail();
@@ -214,9 +217,9 @@ export function createReplicaReport(
         binding,
         witness: journal.witness,
         offerHash: a ? proofHash(a.offer) : null,
-        // A restored host can still ask about this exact closed offer.
-        // Return its original withdrawal, never the consent it superseded.
-        decision: a?.withdrawal ? null : (a?.decision ?? null),
+        // A withdrawal supersedes consent. Only a signed peer veto carries
+        // both records, as evidence of the original custody boundary.
+        decision: a?.withdrawal && a.conflict?.body.side !== 'peer' ? null : (a?.decision ?? null),
         ...(a?.withdrawal ? { withdrawal: a.withdrawal } : {}),
         receipt: a?.confirmed ?? null,
         conflict: a?.conflict ?? null,
@@ -400,6 +403,12 @@ export function receiveReplicaDelivery(
       )
         return s.fail('UNAVAILABLE');
       return { result: undefined, event: blockReplica(db, matched, conflict).event };
+    }
+    const unexpected = unexpectedReplicaStorage(db, journal, binding.pair.campaignId);
+    if (unexpected) {
+      const prior = inspectRetainedReplica(db, unexpected, context.acceptBaseline);
+      if (prior.status !== 'DIVERGENT') return s.fail('UNAVAILABLE');
+      return { result: undefined, event: blockReplica(db, unexpected, prior.evidenceHash).event };
     }
     assertNoReplicaFailure(db, context.campaignId);
     if (s.at(db, 'campaign', 'campaign_id', context.campaignId)) return s.fail('FOREIGN_OWNER');

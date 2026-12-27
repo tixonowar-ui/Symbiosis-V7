@@ -211,6 +211,29 @@ function intactFragments(
   }
 }
 
+/** Validate the prefix while its head is still current. Before any SEND,
+ * losing a part or a source header must not allow the same row to be signed
+ * with a different introduction point by the next campaign transaction. */
+export function assertReplicaSourcePrefix(
+  db: Db,
+  campaignId: string,
+  ownerDeviceId: string,
+  count: number,
+) {
+  const witness = readReplicaStorageWitness(db);
+  if (!witness) return;
+  const host = replicaPublicIdentity(db, ownerDeviceId);
+  const origin = { campaignId, registrationId: witness.registration.registrationId, host };
+  const key = replicaPublicKey(host);
+  const { versions } = readOriginalVersions(db, origin, count);
+  let previous: string | null = null;
+  for (const [i, version] of versions.entries()) {
+    if (version.previousSourceHash !== previous) return s.fail('SOURCE_CHANGED');
+    verifyReplicaRow(key, origin, i + 1, version);
+    previous = version.sourceHash;
+  }
+}
+
 function readOriginalVersions(
   db: Db,
   origin: ReplicaOrigin,
@@ -328,6 +351,7 @@ export function readVerifiedReplicaSource(db: Db, context: ReplicaSourceScope): 
         (roots) => {
           proof.roots = roots;
         },
+        'ALL_BATCHES',
       );
       if (
         !historyOrNull ||

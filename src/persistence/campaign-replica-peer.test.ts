@@ -21,7 +21,11 @@ import {
   type AssignmentCommand,
 } from './campaign-replica-sender.js';
 import { proofHash } from './campaign-replica-claims.js';
-import { assertReplicaWritable, readReplicaJournal } from './campaign-replica-journal.js';
+import {
+  assertReplicaParticipation,
+  assertReplicaWritable,
+  readReplicaJournal,
+} from './campaign-replica-journal.js';
 import { replicaVersionHeader } from './campaign-replica-parts.js';
 import { createReplicaReport, receiveReplicaDelivery } from './campaign-replica-receiver.js';
 import { advanceRevisions, commitCampaignCheckpoint } from './store.js';
@@ -357,6 +361,14 @@ describe('ADR 0107 authenticated OPEN for a replica', () => {
     );
     returnFinishedCampaignToMenu(db, scope, receipt.archiveId, allow);
     const archived = db.serialize();
+    const archiveRows = () =>
+      db
+        .prepare(
+          'SELECT * FROM campaign_finish JOIN campaign_checkpoint USING(campaign_id) WHERE campaign_id=?',
+        )
+        .get(campaignId);
+    const originalArchive = archiveRows();
+    expect(originalArchive).toBeDefined();
     expect(readHosted).toThrow();
     expect(() =>
       readHostedReplicaPeer(db, principal, technicalSessionId, allow, {
@@ -429,6 +441,7 @@ describe('ADR 0107 authenticated OPEN for a replica', () => {
       p.exchange('CONFIRMED');
       expect(p.prior()).toHaveLength(p.source().target.point.versionIndex);
     }
+    expect(archiveRows()).toEqual(originalArchive);
     expect(() => p.propose()).toThrow();
     db.prepare('UPDATE campaign_finish SET final_checkpoint_hash=?').run('0'.repeat(64));
     expect(() =>
@@ -825,6 +838,97 @@ describe('replica custody across separate installations', () => {
     p.time();
     expect(p.prior()).toHaveLength(0);
   });
+
+  it.each(['header', 'part', 'two histories'] as const)(
+    'blocks a restored accepted area after withdrawal without reviving it (%s)',
+    (phase) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'replica-closed-area-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      const { cmd, offer, decide } = p.propose();
+      p.exchange('OFFER');
+      const decision = decide('ACCEPT');
+      const restore = [snapshot(p.host), snapshot(p.local)];
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      const earlier = p.time();
+      p.exchange('STORE');
+      p.exchange('CONFIRMED');
+      type Row = Record<string, string | number>;
+      const versions = p.local.db
+        .prepare<[], Row>('SELECT * FROM replica_retained_version ORDER BY version_index')
+        .all();
+      const parts = p.local.db
+        .prepare<[], Row>(
+          "SELECT * FROM replica_content_part WHERE side='peer' ORDER BY first_version,part_hash",
+        )
+        .all();
+      expect(versions.map((row) => row['storage_sequence'])).toEqual([3, 5]);
+      expect(parts.length).toBeGreaterThan(0);
+
+      for (const reset of restore) reset();
+      p.reopen();
+      expect(p.time().receiptId).not.toBe(earlier.receiptId);
+      p.exchange('WITHDRAW');
+      const local = () => p.local.db.transaction(() => readReplicaJournal(p.local.db)).deferred();
+      const closed = local().assignments.get(cmd.assignmentId)!;
+      expect(closed.withdrawal).toBeTruthy();
+      const participate = () => assertReplicaParticipation(p.local.db, p.campaignId);
+      participate();
+      const replacement = phase === 'two histories' ? p.propose() : null;
+      if (replacement) {
+        p.exchange('OFFER');
+        replacement.decide('ACCEPT');
+        p.exchange('STORE');
+        p.exchange('CONFIRMED');
+      }
+      const other = replacement && local().assignments.get(replacement.cmd.assignmentId);
+      const { db } = p.local;
+      if (phase !== 'part') {
+        const insert = db.prepare(
+          'INSERT INTO replica_retained_version VALUES (@assignment_id,@version_index,@storage_sequence,@version_json)',
+        );
+        for (const row of replacement ? versions : versions.slice(0, 1)) insert.run(row);
+      }
+      if (phase !== 'header') {
+        const insert = db.prepare(
+          'INSERT INTO replica_content_part VALUES (@side,@owner_id,@part_hash,@first_version,@body_json,@placement_json)',
+        );
+        for (const row of replacement ? parts : parts.slice(0, 1)) insert.run(row);
+      }
+      expect(db.pragma('foreign_key_check')).toEqual([]);
+      const retained = p.prior();
+      const remaining = () =>
+        p.local.db
+          .prepare(
+            "SELECT * FROM replica_content_part WHERE side='peer' ORDER BY owner_id,part_hash",
+          )
+          .all();
+      const bytes = remaining();
+      p.reopen();
+      if (phase === 'header') expect(participate).toThrow('UNAVAILABLE');
+      if (phase === 'part') p.receive({ kind: 'WITHDRAW', withdrawal: closed.withdrawal! });
+      const { report } = p.poll();
+      expect(report.body).toMatchObject({
+        decision,
+        withdrawal: closed.withdrawal,
+        receipt: null,
+        conflict: { body: { side: 'peer', offerHash: proofHash(offer) } },
+      });
+      const reply = p.exchange('DIVERGENT');
+      p.reopen();
+      expect(p.time).toThrow();
+      expect(participate).toThrow('UNAVAILABLE');
+      expect(p.exchange('DIVERGENT')).toEqual(reply);
+      expect(local().assignments.get(cmd.assignmentId)).toEqual({
+        ...closed,
+        conflict: report.body.conflict,
+      });
+      if (replacement) expect(local().assignments.get(replacement.cmd.assignmentId)).toEqual(other);
+      expect(p.prior()).toEqual(retained);
+      expect(remaining()).toEqual(bytes);
+    },
+  );
 
   it('communicates a host veto even when its comparison index cannot be represented', () => {
     const p = paired();

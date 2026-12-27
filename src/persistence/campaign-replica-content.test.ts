@@ -429,6 +429,46 @@ function expectPeerConflict(p: ReturnType<typeof paired>, count: 1 | 2 = 2, afte
 }
 
 describe('campaign-scoped replica evidence', () => {
+  it.each(['lost part', 'prior source', 'latest source'] as const)(
+    'refuses a second introduction or a broken chain before first assignment (%s)',
+    (phase) => {
+      const temp = mkdtempDisposableSync(join(tmpdir(), 'replica-pre-assignment-'));
+      directories.push(temp);
+      const p = paired(temp.path);
+      p.time();
+      const before = p.source();
+      p.reopen();
+      expect(p.sitesAndSession.readLocal()).toEqual(p.sitesAndSession.readHosted());
+      const db = p.host.db;
+      const undo = snapshot(p.host);
+      if (phase === 'lost part') {
+        expect(
+          db
+            .prepare(
+              `DELETE FROM replica_content_part WHERE side='host' AND first_version=2
+          AND json_extract(body_json,'$.family')='campaign_lobby_event'`,
+            )
+            .run().changes,
+        ).toBe(1);
+      } else {
+        expect(
+          db
+            .prepare('UPDATE campaign_replica_source SET source_hash=? WHERE version_index=?')
+            .run('0'.repeat(64), phase === 'prior source' ? 1 : 2).changes,
+        ).toBe(1);
+      }
+      const damaged = db.serialize();
+      expect(p.time).toThrow();
+      expect(p.source).toThrow();
+      expect(db.serialize().equals(damaged)).toBe(true);
+      undo();
+      p.reopen();
+      expect(p.source()).toEqual(before);
+      p.time();
+      expect(p.source().versions).toHaveLength(3);
+    },
+  );
+
   it('stores the exact first occurrence of each row and commits only unseen rows on catch-up', () => {
     const temp = mkdtempDisposableSync(join(tmpdir(), 'symbiosis-parts-'));
     directories.push(temp);

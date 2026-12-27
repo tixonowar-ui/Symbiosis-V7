@@ -369,7 +369,7 @@ export function connected(
     });
     mutate({ kind: 'ADDRESS', addressOrQrPayload: address.afterOpen });
   }
-  const readLocal = () => readLocalReplicaPeer(db, scope, host.identity, campaignId);
+  const readLocal = () => readLocalReplicaPeer(local.db, scope, host.identity, campaignId);
   const readHosted = () => readHostedReplicaPeer(host.db, principal, technicalSessionId, allow);
   return { ...source, scope, technicalSessionId, readLocal, readHosted, receipt };
 }

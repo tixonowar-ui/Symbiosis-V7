@@ -173,7 +173,10 @@ function reduce(journal: ReplicaJournal, event: ReplicaChange) {
   const hostVeto =
     event.kind === 'FREEZE' && side === 'peer' && event.conflict.body.side === 'host';
   const lateConflict =
-    event.kind === 'FREEZE' && ((side === 'host' && event.report !== undefined) || hostVeto);
+    event.kind === 'FREEZE' &&
+    ((side === 'host' && event.report !== undefined) ||
+      hostVeto ||
+      (side === 'peer' && a.withdrawal !== null && decision?.body.kind === 'ACCEPT'));
   if (
     (!replicaActive(a) && !lateConflict) ||
     a.conflict ||
@@ -422,6 +425,31 @@ export function changeReplicaJournal<T>(
   });
 }
 
+/** A locally accepted assignment has a dedicated area. RETAIN must be
+ * atomic with its rows. Even after WITHDRAW, surviving bytes with no such
+ * journal entry contradict that history. An unrelated area proves nothing. */
+export function unexpectedReplicaStorage(db: Db, journal: ReplicaJournal, campaignId: string) {
+  for (const [id, a] of journal.assignments) {
+    if (
+      a.side !== 'peer' ||
+      a.decision?.body.kind !== 'ACCEPT' ||
+      a.writes.length ||
+      a.offer.body.binding.pair.campaignId !== campaignId
+    )
+      continue;
+    if (
+      db
+        .prepare(
+          `SELECT 1 FROM replica_retained_version WHERE assignment_id=?
+        UNION ALL SELECT 1 FROM replica_content_part WHERE side='peer' AND owner_id=? LIMIT 1`,
+        )
+        .get(id, id)
+    )
+      return a;
+  }
+  return null;
+}
+
 /** Earlier schemas have no replica history. A partial registration or a broken
  * independent seal cannot be treated as an empty ledger after a restart. */
 export function assertReplicaWritable(db: Db, campaignId: string): void {
@@ -442,6 +470,10 @@ function checkAccess(db: Db, campaignId: string, writing: boolean): void {
   if (hasReplicaStorageHistory(db)) {
     const journal = readReplicaJournal(db);
     if (journal.frozen.has(campaignId)) return s.fail('UNAVAILABLE');
+    if (unexpectedReplicaStorage(db, journal, campaignId)) {
+      fenceReplicaFailure(db, campaignId);
+      return s.fail('UNAVAILABLE');
+    }
     for (const a of journal.assignments.values()) {
       if (a.offer.body.binding.pair.campaignId !== campaignId || !replicaActive(a)) continue;
       if (a.side === 'peer') {

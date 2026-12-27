@@ -171,7 +171,7 @@ function acceptForReview(site: ReturnType<typeof selectedRequest>) {
   );
 }
 
-function reviewPair() {
+function editedReview(status: 'PENDING' | 'REJECTED') {
   const site = selectedRequest();
   const { pair, requestId, gm, timestamp, body } = site;
   const { db } = pair.host;
@@ -258,6 +258,7 @@ function reviewPair() {
       allow,
     );
   }
+  if (status === 'PENDING') return { pair, review };
   commitAdmissionGmDecision(
     db,
     scope,
@@ -280,10 +281,48 @@ function reviewPair() {
     randomUUID,
     allow,
   );
+  return { pair, review };
+}
+
+function reviewPair() {
+  const { pair } = editedReview('REJECTED');
   pair.exchange('STORE');
   pair.exchange('CONFIRMED');
   return pair;
 }
+
+it.each(['PENDING', 'REJECTED'] as const)(
+  'replays the initial state and edits of a %s review before sending its receipts',
+  (status) => {
+    const { pair, review } = editedReview(status);
+    const { db } = pair.host;
+    const head = db.transaction(() => readReplicaJournal(db).witness.headHash);
+    const original = head.deferred();
+    Object.assign(pair.server.rules, {
+      verifyInitial: () => {
+        throw new Error('Incompatible initial review');
+      },
+    });
+    expect(pair.answer).toThrow('INVALID_INPUT');
+    const revisions: number[] = [];
+    Object.assign(pair.server.rules, {
+      ...review,
+      reduce: (request, before, mutation, receiptId) => {
+        revisions.push(before.reviewRevision);
+        const next = review.reduce(request, before, mutation, receiptId);
+        // Preserve the revision but omit the group allocated by the second edit.
+        if (before.reviewRevision === 1) return { ...next, groupDraftIds: before.groupDraftIds };
+        return next;
+      },
+    } satisfies AdmissionReviewRules);
+    expect(pair.answer).toThrow('CORRUPT_STORAGE');
+    expect(revisions).toEqual([0, 1]);
+    expect(head.deferred()).toBe(original);
+    Object.assign(pair.server.rules, review);
+    pair.exchange('STORE');
+    pair.exchange('CONFIRMED');
+  },
+);
 
 function inspectLocal(pair: ReturnType<typeof paired>) {
   const { db } = pair.local;

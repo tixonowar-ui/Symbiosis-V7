@@ -174,9 +174,10 @@ export function verifyReplicaReport(
     Object.hasOwn(b, 'withdrawal') &&
     (!b.withdrawal ||
       !b.offerHash ||
-      b.decision !== null ||
       b.receipt !== null ||
-      (b.conflict !== null && b.conflict.body.side !== 'host'))
+      (b.conflict?.body.side === 'peer'
+        ? b.decision?.body.kind !== 'ACCEPT'
+        : b.decision !== null || (b.conflict !== null && b.conflict.body.side !== 'host')))
   )
     return s.fail();
   if (Object.hasOwn(b, 'original') && (!b.original || !b.offerHash || (!b.receipt && !b.conflict)))
