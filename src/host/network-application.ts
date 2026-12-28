@@ -5642,7 +5642,10 @@ export function createGmNetworkRuntime(d: {
         source.viewOrNull !== null &&
         (campaignPanelForm(source.viewOrNull.formId) ||
           npcForm(source.viewOrNull.formId) ||
-          enemyForm(source.viewOrNull.formId))
+          enemyForm(source.viewOrNull.formId) ||
+          (source.cursor.kind === 'QUEUE' &&
+            source.viewOrNull.formId === 'NET-017' &&
+            (c.executableReview ?? []).some(isCampaignLifecycleWorkflow)))
         ? admissionService().rules
         : null;
     });
@@ -5850,6 +5853,7 @@ export function createGmNetworkRuntime(d: {
     c: CampaignConnection,
     source: GmRequestReviewSource,
     connections?: ReturnType<typeof d.campaignNetwork.requestConnectionFacts>,
+    verifiedHistory?: SynchronousLifecycleRead['history'],
   ): GmPresentation {
     const { scope: own, viewOrNull: view, queue } = source;
     if (view?.formId !== 'NET-017') unavailable();
@@ -5857,11 +5861,13 @@ export function createGmNetworkRuntime(d: {
     const importedReviews: JsonObject[] = [];
     if (hasImportedClaims(own.campaignId)) {
       const service = admissionService();
-      const history = db
-        .transaction(() =>
-          admissionDecisionStorage.readHistory(db, own, validateOwner, service.rules),
-        )
-        .deferred();
+      const history =
+        verifiedHistory ??
+        db
+          .transaction(() =>
+            admissionDecisionStorage.readHistory(db, own, validateOwner, service.rules),
+          )
+          .deferred();
       const master = history.imported ?? unavailable();
       if (master.active) {
         const imported = master.batches.get(master.active.admissionBatchId) ?? unavailable();
@@ -5994,18 +6000,29 @@ export function createGmNetworkRuntime(d: {
           history: historyOrNull ?? unavailable(),
         },
       );
-    return withLifecycle(
-      c,
-      source.viewOrNull?.formId === 'NET-017'
-        ? queuePresentation(c, source)
-        : await d.campaignPresentation(c),
-    );
+    return source.viewOrNull?.formId === 'NET-017'
+      ? presentQueue(c, source, historyOrNull)
+      : withLifecycle(c, await d.campaignPresentation(c));
   };
   /** Decorate only a live base payload; dialog payloads and stored observations remain untouched. */
   type SynchronousLifecycleRead = {
     readonly source: GmRequestReviewSource;
     readonly history: ReturnType<typeof admissionDecisionStorage.readHistory>;
   };
+  // NET-017 and its lifecycle marker use the same verified history. A connection
+  // refresh that writes a new event must acquire a new pair before reaching here.
+  function presentQueue(
+    c: CampaignConnection,
+    source: GmRequestReviewSource,
+    history: SynchronousLifecycleRead['history'] | null,
+    facts?: ReturnType<typeof d.campaignNetwork.requestConnectionFacts>,
+  ): GmPresentation {
+    return withLifecycle(
+      c,
+      queuePresentation(c, source, facts, history ?? undefined),
+      history === null ? undefined : { source, history },
+    );
+  }
   function withLifecycle(
     c: CampaignConnection,
     value: GmPresentation,
@@ -6027,7 +6044,7 @@ export function createGmNetworkRuntime(d: {
           gmImportApplication(c).confirm(value.base.formId, value.revisions);
         } else exact(cursor.revisions, value.revisions);
         if (verifiedRead !== undefined) exact(verifiedRead.source.scope, own);
-        // A panel builder can reuse its complete paired replay only before any await/write.
+        // A synchronous projection can reuse its paired replay only before any await/write.
         const history =
           verifiedRead?.history ??
           admissionDecisionStorage.readHistory(db, own, validateOwner, admissionService().rules);
@@ -6260,7 +6277,7 @@ export function createGmNetworkRuntime(d: {
       );
     return facts === null
       ? d.campaignPresentation(c).then((value) => withLifecycle(c, value))
-      : withLifecycle(c, queuePresentation(c, source, facts));
+      : presentQueue(c, source, historyOrNull, facts);
   };
   async function sendNavigationSnapshot(
     c: CampaignConnection,
@@ -6305,25 +6322,20 @@ export function createGmNetworkRuntime(d: {
     const npc = source.viewOrNull !== null && npcForm(source.viewOrNull.formId);
     const enemy = source.viewOrNull !== null && enemyForm(source.viewOrNull.formId);
     if (facts === null && !lobby && !npc && !enemy) return Promise.resolve();
-    const base = enemy
-      ? enemyPresentation(c)
-      : npc
-        ? npcPresentation(c, historyOrNull ?? undefined)
-        : lobby
-          ? campaignPanelPresentation(c, source, historyOrNull ?? unavailable())
-          : inAdmission(c)
-            ? admissionPresentation(c)
-            : queuePresentation(c, source, facts ?? undefined);
-    const p = withLifecycle(
-      c,
-      base,
-      lobby || npc || enemy
-        ? {
-            source,
-            history: historyOrNull ?? unavailable(),
-          }
-        : undefined,
-    );
+    let p: GmPresentation;
+    if (lobby || npc || enemy) {
+      const history = historyOrNull ?? unavailable();
+      const base = enemy
+        ? enemyPresentation(c)
+        : npc
+          ? npcPresentation(c, history)
+          : campaignPanelPresentation(c, source, history);
+      p = withLifecycle(c, base, { source, history });
+    } else {
+      p = inAdmission(c)
+        ? withLifecycle(c, admissionPresentation(c))
+        : presentQueue(c, source, historyOrNull, facts ?? undefined);
+    }
     const hash = presentationHash(c, p),
       watched = watchers.get(c);
     // Build, hash, validate and send this fresh projection in one synchronous read boundary.
@@ -6408,7 +6420,7 @@ export function createGmNetworkRuntime(d: {
           );
         }
         committed = true;
-        sendSnapshot(c, send, await snapshot(c, m.navigationRequestId, 'FORM_ACTION'));
+        await sendNavigationSnapshot(c, own, send, m.navigationRequestId);
       } else if (
         m.messageType === 'network.admission-review.edit' ||
         m.messageType === 'network.admission-view.replace'
@@ -6493,7 +6505,17 @@ export function createGmNetworkRuntime(d: {
           appliedRevisions = admissionApplied(own, m.draftUpdateId);
         }
         committed = true;
-        const p = withLifecycle(c, await publication(c));
+        // As for navigation, cross the commit boundary before the fresh synchronous
+        // read. If publication itself yields, recheck scope and lifecycle after it.
+        await Promise.resolve();
+        exact(scope(c), own);
+        const value = publication(c);
+        let p: GmPresentation;
+        if (value instanceof Promise) {
+          const resolved = await value;
+          exact(scope(c), own);
+          p = withLifecycle(c, resolved);
+        } else p = value;
         const result: HostToClientV3Message = {
           messageType: 'network.admission-draft.result',
           protocolVersion: 3,

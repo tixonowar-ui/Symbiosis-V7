@@ -2266,9 +2266,8 @@ const transportCases = () => {
         await visitGmPanel(gm, 'CMP-007', 'CMP-007::CTA::006');
         await gm.nav();
       }
-      const view = async () => {
-        const current = await gm.runtime.project(gm.c),
-          active = current.layers?.at(-1) ?? current.base;
+      const reviewView = (current: Awaited<ReturnType<typeof gm.runtime.project>>) => {
+        const active = current.layers?.at(-1) ?? current.base;
         return {
           id: active.formId,
           p: active.roleFilteredPayload,
@@ -2276,6 +2275,7 @@ const transportCases = () => {
           actions: active.availableActionKeys,
         };
       };
+      const view = async () => reviewView(await gm.runtime.project(gm.c));
       const queue = await view();
       expect(queue.id).toBe('NET-017');
       expect(queue.p['importedReviews']).toMatchObject([
@@ -2288,15 +2288,16 @@ const transportCases = () => {
           requestIdOrNull: null,
         },
       ]);
-      // Bind each action to the exact projection just checked. Read again
-      // after every intervening send, even a refused update.
+      // Drive the next action from the addressed response, just as a GM client does.
+      // Keep the original request for retries after a mismatched binding or checksum.
+      // Re-read after independent commands, explicit rollback checks and restarts.
       type ReviewView = Awaited<ReturnType<typeof view>>;
       const edit = async (
         sourceFormId: 'NET-017' | 'NET-019' | 'NET-020' | 'NET-022' | 'GM-019',
         values: ImportedEdit,
-        checked?: ReviewView,
+        checked: ReviewView,
       ) => {
-        const { id, p: payload, revisions } = checked ?? (await view());
+        const { id, p: payload, revisions } = checked;
         expect(id).toBe(sourceFormId);
         const binding = importedBinding(
           sourceFormId === 'NET-017' ? (payload['importedReviews'] as JsonObject[])[0] : payload,
@@ -2314,9 +2315,67 @@ const transportCases = () => {
           values,
         } as const;
         await gm.send({ ...update, ownerClaimReceiptId: randomUUID() });
-        expect(gm.sent[0]?.messageType).toBe('network.admission-draft.refusal');
+        expect(gm.sent[0]).toMatchObject({
+          messageType: 'network.admission-draft.refusal',
+          draftUpdateId: update.draftUpdateId,
+          contextId: update.contextId,
+          campaignId: update.campaignId,
+          admissionBatchId,
+          presentationUnchanged: true,
+        });
+        if (resize && checked === queue) {
+          // Schedule a fault from the actual INSERT, before the first post-commit
+          // continuation. Neither the cursor nor the campaign checkpoint moves.
+          const db = h.db;
+          const head = db.prepare<[string], { record_sha256: string }>(
+            'SELECT record_sha256 FROM master_admission_head WHERE campaign_id=?',
+          );
+          const change = db.prepare(
+            'UPDATE master_admission_head SET record_sha256=? WHERE campaign_id=?',
+          );
+          const fault: { saved?: string; changed?: number; outside?: boolean } = {};
+          db.function('interrupt_import_publication', () => {
+            queueMicrotask(() => {
+              fault.outside = !db.inTransaction;
+              const saved = head.get(h.campaignId);
+              if (!saved) return;
+              fault.saved = saved.record_sha256;
+              fault.changed = change.run('0'.repeat(64), h.campaignId).changes;
+            });
+            return 1;
+          });
+          db.exec(`CREATE TEMP TRIGGER hold_import_response AFTER INSERT ON master_admission_event
+            BEGIN SELECT interrupt_import_publication(); END`);
+          try {
+            await expect(gm.send(update)).rejects.toThrow(
+              'Network publication failed after durable acknowledgement',
+            );
+            expect(fault).toMatchObject({ outside: true, changed: 1 });
+            expect(gm.sent).toEqual([]);
+            expect(
+              db
+                .prepare('SELECT COUNT(*) AS n FROM master_admission_event WHERE command_id=?')
+                .get(update.draftUpdateId),
+            ).toEqual({ n: 1 });
+          } finally {
+            db.exec('DROP TRIGGER hold_import_response');
+            if (fault.saved !== undefined) change.run(fault.saved, h.campaignId);
+          }
+        }
         await gm.send(update);
-        expect(gm.sent[0]?.messageType).toBe('network.admission-draft.result');
+        const result = gm.sent[0];
+        expect(result).toMatchObject({
+          messageType: 'network.admission-draft.result',
+          protocolVersion: 3,
+          projectionRole: 'gm',
+          draftUpdateId: update.draftUpdateId,
+          contextId: update.contextId,
+          campaignId: update.campaignId,
+          admissionBatchId,
+        });
+        if (result?.messageType !== 'network.admission-draft.result')
+          throw new Error('Missing addressed draft result');
+        return reviewView({ ...result.presentation, revisions: result.revisions });
       };
       const nav = async (
         sourceFormId: FormActionIntentV2Message['sourceFormId'],
@@ -2326,27 +2385,36 @@ const transportCases = () => {
         const { id, revisions, actions } = checked ?? (await view());
         expect(id).toBe(sourceFormId);
         expect(actions).toContain(actionKey);
+        const navigationRequestId = randomUUID();
         await gm.send({
           messageType: 'navigation.form-action',
           protocolVersion: 2,
-          navigationRequestId: randomUUID(),
+          navigationRequestId,
           sourceFormId,
           actionKey,
           expectedProjectionRevision: revisions.projectionRevision,
         });
-        expect(gm.sent[0]?.messageType).toBe('projection.snapshot');
+        const result = gm.sent[0];
+        expect(result).toMatchObject({
+          messageType: 'projection.snapshot',
+          protocolVersion: 2,
+          projectionRole: 'gm',
+          presentation: {
+            assignment: { correlationId: navigationRequestId, reason: 'FORM_ACTION' },
+          },
+        });
+        if (result?.messageType !== 'projection.snapshot' || result.protocolVersion !== 2)
+          throw new Error('Missing addressed navigation response');
+        return reviewView({ ...result.presentation, revisions: result.revisions });
       };
-      await edit('NET-017', { kind: 'OPEN', actionKey: 'NET-017::CTA::001' }, queue);
-      await nav('NET-018', 'NET-018::CTA::004');
-      const reviewPreview = await view();
+      const opened = await edit('NET-017', { kind: 'OPEN', actionKey: 'NET-017::CTA::001' }, queue);
+      const reviewPreview = await nav('NET-018', 'NET-018::CTA::004', opened);
       expect(reviewPreview.actions).not.toContain('NET-021::CTA::005');
       if (outcome === 'GM_REJECTED') {
-        await nav('NET-021', 'NET-021::CTA::002', reviewPreview);
-        const rejection = await view();
+        const rejection = await nav('NET-021', 'NET-021::CTA::002', reviewPreview);
         expect(rejection.actions).not.toContain('NET-022::CTA::003');
         const reason = 'Персонаж не подходит для этой кампании.';
-        await edit('NET-022', { kind: 'REASON', reason }, rejection);
-        const current = await view();
+        const current = await edit('NET-022', { kind: 'REASON', reason }, rejection);
         expect(current.actions).toContain('NET-022::CTA::003');
         const reject = {
           messageType: 'command.request',
@@ -2389,10 +2457,13 @@ const transportCases = () => {
         ]);
         return;
       }
-      await nav('NET-021', 'NET-021::CTA::001', reviewPreview);
-      await edit('NET-017', { kind: 'OPEN', actionKey: 'NET-017::CTA::001' });
-      await nav('NET-018', 'NET-018::CTA::003');
-      let groupView = await view();
+      const returned = await nav('NET-021', 'NET-021::CTA::001', reviewPreview);
+      const reopened = await edit(
+        'NET-017',
+        { kind: 'OPEN', actionKey: 'NET-017::CTA::001' },
+        returned,
+      );
+      let groupView = await nav('NET-018', 'NET-018::CTA::003', reopened);
       const draft = admissionReviewInputsValue(groupView.p['reviewDraft']);
       if (outcome === 'ACTIVE') {
         const before = groupView;
@@ -2422,7 +2493,7 @@ const transportCases = () => {
         groupView = await view();
         expect(groupView).toEqual(before);
       }
-      await edit(
+      const assigned = await edit(
         'NET-020',
         {
           kind: 'EDIT',
@@ -2434,11 +2505,10 @@ const transportCases = () => {
         },
         groupView,
       );
-      await nav('NET-020', 'NET-020::CTA::002');
-      await nav('NET-018', 'NET-018::CTA::002');
-      const inventoryView = await view();
+      const afterGroup = await nav('NET-020', 'NET-020::CTA::002', assigned);
+      const inventoryView = await nav('NET-018', 'NET-018::CTA::002', afterGroup);
       const inputs = admissionReviewInputsValue(inventoryView.p['reviewDraft']);
-      await edit(
+      let weaponView = await edit(
         'NET-019',
         {
           kind: 'EDIT',
@@ -2458,21 +2528,19 @@ const transportCases = () => {
         },
         inventoryView,
       );
-      let weaponView = await view();
       const weaponRequests = weaponView.p['validatedWeaponRequests'] as readonly {
         requestId: string;
         validationReceiptId: string;
       }[];
       for (const { requestId, validationReceiptId } of weaponRequests) {
-        await nav('NET-019', 'NET-019::CTA::004', weaponView);
+        const weapon = await nav('NET-019', 'NET-019::CTA::004', weaponView);
         const input = {
           weaponReviewInput: { kind: 'VALIDATED_REQUEST', requestId, validationReceiptId },
           decision: 'APPROVE',
           overrideProfileOrNull: null,
           reasonOrNull: null,
         } as const;
-        await edit('GM-019', { kind: 'WEAPON_DRAFT', input });
-        const preview = await view();
+        const preview = await edit('GM-019', { kind: 'WEAPON_DRAFT', input }, weapon);
         expect(preview.p['requestIdOrNull']).toBeNull();
         expect(preview.p['weaponRequestIdOrNull']).toBe(requestId);
         expect(preview.actions).toContain('GM-019::CTA::005');
@@ -2495,9 +2563,8 @@ const transportCases = () => {
         expect(gm.sent[0]?.messageType).toBe('command.result');
         weaponView = await view();
       }
-      await nav('NET-019', 'NET-019::CTA::002', weaponView);
-      await nav('NET-018', 'NET-018::CTA::004');
-      const ready = await view();
+      const afterInventory = await nav('NET-019', 'NET-019::CTA::002', weaponView);
+      const ready = await nav('NET-018', 'NET-018::CTA::004', afterInventory);
       expect(ready.p['missingRequiredFields']).toEqual([]);
       expect(ready.p['fullCampaignCopyDiffs']).toMatchObject([
         {
@@ -2562,7 +2629,10 @@ const transportCases = () => {
         ...publish,
         payload: { ...publish.payload, previewChecksumOrNull: '0'.repeat(64) },
       });
-      expect(gm.sent[0]?.messageType).toBe('command.refusal');
+      expect(gm.sent[0]).toMatchObject({
+        messageType: 'command.refusal',
+        commandId: publish.commandId,
+      });
       await gm.send(publish);
       expect(gm.sent[0]?.messageType).toBe('command.result');
       expect(h.db.prepare('SELECT * FROM master_admission_controller').all()).toEqual([]);
@@ -8417,6 +8487,77 @@ const gmReviewCases = () => {
     expect(h.db.prepare('SELECT COUNT(*) AS n FROM campaign_character_copy').get()).toEqual({
       n: 0,
     });
+  });
+  it('replays NET-017 with a fresh lifecycle pair after a connection-only revision', async () => {
+    const h = await host(),
+      { p, batch } = await submittedPlayer(h),
+      gm = gmClient(h);
+    gm.c.executableReview = [
+      ...NETWORK_GM_REQUEST_REVIEW_WORKFLOW_IDS,
+      ...CAMPAIGN_LIFECYCLE_WORKFLOW_IDS,
+    ];
+    const entering = await gm.nav();
+    const before = gm.view();
+    gm.runtime.unwatch(gm.c);
+    p.disconnect();
+    await expect
+      .poll(() => h.runtime.requestConnectionFacts(h.campaignId, [batch.requestId])[0]!.connected)
+      .toBe(false);
+
+    // Observe real pairs. An unchanged campaign checkpoint alone cannot distinguish
+    // history from before and after the connection event.
+    const used: number[] = [];
+    const read = admissionDecisionStorage.readSourceAndHistory.bind(admissionDecisionStorage);
+    const spy = vi
+      .spyOn(admissionDecisionStorage, 'readSourceAndHistory')
+      .mockImplementation((...args) => {
+        const pair = read(...args);
+        const history = pair.historyOrNull;
+        if (history === null || pair.source.viewOrNull?.formId !== 'NET-017') return pair;
+        const lifecycle = history.lifecycleOrNull;
+        if (lifecycle === undefined) return pair;
+        const revision = pair.source.viewOrNull.projectionRevision;
+        return {
+          source: pair.source,
+          historyOrNull: {
+            ...history,
+            get lifecycleOrNull() {
+              used.push(revision);
+              return lifecycle;
+            },
+          },
+        };
+      });
+    try {
+      await gm.send(entering);
+    } finally {
+      spy.mockRestore();
+    }
+    const revisions = {
+      ...vector(before),
+      projectionRevision: before.projectionRevision + 1,
+    };
+    expect(used).toContain(revisions.projectionRevision);
+    expect(used).not.toContain(before.projectionRevision);
+    expect(gm.sent[0]).toMatchObject({
+      messageType: 'projection.snapshot',
+      projectionRole: 'gm',
+      revisions,
+      presentation: {
+        assignment: { correlationId: entering.navigationRequestId, reason: 'FORM_ACTION' },
+        base: {
+          formId: 'NET-017',
+          roleFilteredPayload: {
+            requests: [{ connectionState: 'LOST' }],
+            currentCampaignLifecycle: revisions,
+          },
+        },
+      },
+    });
+    expect(gm.view().requestQueueRevision).toBe(before.requestQueueRevision);
+    const settled = h.db.serialize();
+    await gm.send(entering);
+    expect(h.db.serialize().equals(settled)).toBe(true);
   });
   it('seals a disconnected owner as a technical view revision on explicit GM reconnect without rewriting campaign or SUBMIT', async () => {
     const h = await host(),
