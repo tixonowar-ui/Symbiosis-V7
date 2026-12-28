@@ -19,6 +19,7 @@ import { openPersistenceDatabase } from '../persistence/database.js';
 import { readHostLocalTerminalApplicant } from '../persistence/host-local-seat.js';
 import { readHostLocalRoster } from '../persistence/local-seat-roster.js';
 import { readCampaignCreationCursor } from '../persistence/campaign-creation.js';
+import { fenceReplicaFailure } from '../persistence/replica-storage-witness.js';
 import { readLocalNetworkRequestDeliverySnapshot } from '../persistence/network-local-application.js';
 import { campaignLobbyPlayerProjectionValue } from '../shared/campaign-lobby-presentation.js';
 import { hostAdmittedCopyProjectionValue } from '../shared/host-admitted-copy.js';
@@ -27,6 +28,7 @@ import type { CommandReceipt } from '../shared/wire-protocol.js';
 import {
   commitLocalLobbyEvent,
   localLobbyState,
+  prepareLocalAdmissionDecision,
   readLocalAdmission,
 } from '../persistence/local-campaign-admission.js';
 
@@ -37,13 +39,17 @@ describe.each([
   'CANCELLED',
   'PRELIMINARY_REJECTED',
   'FINAL_REJECTED',
+  'FROZEN_ADMISSION',
+  'FROZEN_READY',
   'MIXED_START',
 ] as const)('host-local addressed return after %s', (status) => {
   let site: Awaited<ReturnType<typeof createHostLocalRequestSite>>;
+  const mixed =
+    status === 'MIXED_START' || status === 'FROZEN_ADMISSION' || status === 'FROZEN_READY';
   beforeEach(async () => {
-    site = await createHostLocalRequestSite(status === 'MIXED_START' ? 2 : 1);
+    site = await createHostLocalRequestSite(mixed ? 2 : 1);
   }, 60_000);
-  if (status === 'FINAL_REJECTED' || status === 'MIXED_START') {
+  if (status === 'FINAL_REJECTED' || mixed) {
     net.reviewSubmitted(status === 'FINAL_REJECTED' ? 'REJECT' : 'MIXED', () => ({
       h: site.h,
       p: site.p,
@@ -140,7 +146,40 @@ describe.each([
       }
     }, 30_000);
   }
-  if (status !== 'MIXED_START') {
+  if (status === 'FROZEN_ADMISSION') {
+    it('keeps sibling tabs absent when the campaign freezes before or during preparation', async () => {
+      const { command } = await site.openPublicationDecision('ACCEPT');
+      const { p, batch, origin } = site;
+      const allocate = vi.fn(() => randomUUID());
+      allocate.mockImplementationOnce(() => {
+        fenceReplicaFailure(p.db, origin.campaignId);
+        return randomUUID();
+      });
+      const before = p.db.serialize();
+      const prepare = () =>
+        prepareLocalAdmissionDecision(
+          p.db,
+          p.scope(),
+          {
+            requestId: batch.requestId,
+            commandId: command.commandId,
+            expectedCampaignRevision: Number(command.payload.expectedCampaignRevision),
+            decision: 'ACCEPT',
+          },
+          allocate,
+          () => undefined,
+        );
+      expect(prepare).toThrow('UNAVAILABLE');
+      expect(allocate).toHaveBeenCalled();
+      expect(p.db.serialize().equals(before)).toBe(true);
+      allocate.mockClear();
+      expect(prepare).toThrow('UNAVAILABLE');
+      expect(allocate).not.toHaveBeenCalled();
+      expect(p.db.serialize().equals(before)).toBe(true);
+    }, 30_000);
+    return;
+  }
+  if (!mixed) {
     it('restores the exact submitted owner then hands the existing request back to NET-017 without creating a seat', async () => {
       const { h, p, gm, origin, batch, profile } = site;
       if (status === 'PRELIMINARY_REJECTED') net.gmDecision(h, batch.requestId, true);
@@ -261,6 +300,65 @@ describe.each([
     function beforeLobbyPhase(name: string, run: () => Promise<void>) {
       beforeEach(() => net.measure('mixed-start.' + name, run), 30_000);
     }
+    async function readyRequest() {
+      const commandId = randomUUID(),
+        view = await owner();
+      const payload = campaignLobbyPlayerProjectionValue(
+        view.presentation.base.roleFilteredPayload,
+      );
+      expect(payload.lobby.ready).toBe(false);
+      expect(view.presentation.base.availableActionKeys).toContain('NET-006::CTA::003');
+      return {
+        messageType: 'command.request',
+        protocolVersion: 1,
+        commandKind: 'workflow-command',
+        role: 'player',
+        commandId,
+        workflowCommandId: 'UI-CMD-CAMPAIGN-READY-SET',
+        expectedRevisions: view.revisions,
+        payload: {
+          campaignId: site.h.campaignId,
+          expectedLobbySnapshotRevision: payload.lobby.lobbySnapshotRevision,
+          ready: true,
+        },
+      } as const;
+    }
+    if (status === 'FROZEN_READY') {
+      it('refuses Ready after the lobby read without recording an intent or its network mirror', async () => {
+        const command = await readyRequest();
+        const { p, batch } = site;
+        const admission = () => readLocalAdmission(p.db, p.scope(), batch.requestId);
+        const before = admission(),
+          application = p.state();
+        const intent = before?.events.find((event) => event.payload.kind === 'INTENT')?.payload;
+        if (intent?.kind !== 'INTENT') throw Error('Missing accepted admission intent');
+        fenceReplicaFailure(site.p.db, site.origin.campaignId);
+        await p.send(command);
+        expect(p.sent[0]).toMatchObject({
+          messageType: 'command.refusal',
+          commandId: command.commandId,
+          refusal: { code: 'GUARD_REJECTED' },
+        });
+        expect(admission()).toEqual(before);
+        expect(p.state()).toEqual(application);
+        expect(
+          prepareLocalAdmissionDecision(
+            p.db,
+            p.scope(),
+            {
+              requestId: batch.requestId,
+              commandId: intent.request.commandId,
+              expectedCampaignRevision: intent.request.expectedCampaignRevision,
+              decision: intent.request.decision,
+            },
+            randomUUID,
+            () => undefined,
+            intent.clientRequestJsonOrNull,
+          ),
+        ).toEqual(before);
+      }, 30_000);
+      return;
+    }
     async function ready(sibling = false) {
       if (sibling) {
         const { binding } = readHostLocalRoster(site.p.db, site.device, site.origin.campaignId)[1]!;
@@ -277,26 +375,9 @@ describe.each([
         ownerControl = site.coordinator();
         rootKey = delivered.key;
       }
-      const commandId = randomUUID(),
-        view = await owner();
-      const payload = campaignLobbyPlayerProjectionValue(
-        view.presentation.base.roleFilteredPayload,
-      );
-      expect(payload.lobby.ready).toBe(false);
-      await site.p.send({
-        messageType: 'command.request',
-        protocolVersion: 1,
-        commandKind: 'workflow-command',
-        role: 'player',
-        commandId,
-        workflowCommandId: 'UI-CMD-CAMPAIGN-READY-SET',
-        expectedRevisions: view.revisions,
-        payload: {
-          campaignId: site.h.campaignId,
-          expectedLobbySnapshotRevision: payload.lobby.lobbySnapshotRevision,
-          ready: true,
-        },
-      });
+      const command = await readyRequest();
+      const { commandId } = command;
+      await site.p.send(command);
       expect(site.p.sent[0]).toMatchObject({ messageType: 'command.result' });
       expect(
         campaignLobbyPlayerProjectionValue((await owner()).presentation.base.roleFilteredPayload)

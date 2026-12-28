@@ -45,6 +45,7 @@ import {
 } from './gm-character-import.js';
 import { readDeviceInstallationIdentity } from './network-installation-identity.js';
 import { networkApplicationStorage as s } from './network-local-application.js';
+import { fenceReplicaFailure } from './replica-storage-witness.js';
 
 let db: Database.Database, directory: string, filename: string;
 let authority: GmImportAuthority;
@@ -112,7 +113,7 @@ function openFixture(schema: 31 | 'CURRENT' | 'LATE_IDENTITY' = 'CURRENT') {
   const profile = readLocalGmProfile(db, scope.ownerDeviceId)!;
   initializeNetworkInstallation(db);
   if (schema === 'CURRENT') reopen();
-  expect(readAppliedMigrationVersion(db)).toBe(schema === 31 ? 31 : 32);
+  expect(readAppliedMigrationVersion(db)).toBe(schema === 31 ? 31 : 33);
   authority = {
     ...scope,
     masterProfileId: profile.masterProfileId,
@@ -127,6 +128,32 @@ afterEach(() => {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+it('keeps the original GM panel readable after a replica freeze without opening a new dialog', () => {
+  openFixture();
+  const id = randomUUID();
+  const panel = store().openPanel(id)!;
+  const nextId = randomUUID();
+  const guarded = createGmImportStore(
+    db,
+    () => {
+      if (db.prepare('SELECT 1 FROM gm_import_event WHERE request_id=?').get(nextId))
+        expect(fenceReplicaFailure(db, authority.campaignId)).toBe(true);
+      return authority;
+    },
+    () => committedAt,
+  );
+  expect(() => guarded.beginImport(nextId, panel.revision)).toThrow('UNAVAILABLE');
+  reopen();
+  const owner = store();
+  const before = db.serialize();
+  expect(owner.openPanel(id)).toEqual(panel);
+  expect(() => owner.beginImport(randomUUID(), panel.revision)).toThrow('UNAVAILABLE');
+  expect(() => owner.openFinish(randomUUID(), panel.revision)).toThrow('UNAVAILABLE');
+  expect(() => owner.closePanel(randomUUID(), panel.revision)).toThrow('UNAVAILABLE');
+  expect(owner.readPanel()).toEqual(panel);
+  expect(db.serialize().equals(before)).toBe(true);
 });
 
 it('binds the private picker before file selection, returns to its confirmed context and reserves no character on refusal or cancellation', () => {
@@ -516,7 +543,7 @@ it('upgrades a populated schema 27 without rewriting any signed import, file or 
   const original = eventRow(request.commandId);
   expect(owner.readCommittedDocument(receipt.importId)).toBe(documentText);
   reopen();
-  expect(readAppliedMigrationVersion(db)).toBe(32);
+  expect(readAppliedMigrationVersion(db)).toBe(33);
   expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   const after = store();
   expect(domainRows()).toEqual(before);
@@ -534,7 +561,7 @@ it('upgrades a populated schema 27 without rewriting any signed import, file or 
   expect(db.prepare('SELECT * FROM gm_import_link_event').all()).toEqual([]);
 });
 
-it('binds a local offer to a seat, rolls back a failed return and replays only the original NET-028 answer', () => {
+function prepareLocalOffer() {
   openFixture();
   const { ownerDeviceId: device, gmLocalContextId: gmContextId, campaignId } = authority;
   const origin = { gmContextId, campaignId, returnFormId: 'CMP-009', gmDeliveryProof: s.sha('gm') };
@@ -599,7 +626,7 @@ it('binds a local offer to a seat, rolls back a failed return and replays only t
     },
     signatureBase64: 'fixture',
   };
-  owner.manage(command(0), () => ({ kind: 'CHALLENGE', challenge }), allow);
+  const issued = owner.manage(command(0), () => ({ kind: 'CHALLENGE', challenge }), allow);
   acceptImportProof(
     db,
     campaignId,
@@ -622,16 +649,36 @@ it('binds a local offer to a seat, rolls back a failed return and replays only t
     allow,
   );
   const handoffId = randomUUID();
-  const offer = (selected: LocalImportAddress) => {
+  const offer = (selected: LocalImportAddress, clock?: () => string) => {
     const message = { campaignId, selection: selected, candidateId, expectedRevisions: revisions };
     const requestSha256 = postSaveSha256(canonicalPostSaveJson(message));
     expect(requestSha256).toBe(reconnectFingerprint(message));
-    return store().manage(
+    return store(clock).manage(
       { ...command(2), requestSha256 },
       () => ({ kind: 'OFFER', address: selected, handoffId }),
       allow,
     );
   };
+  return { address, second, state, mutation, allow, candidateId, handoffId, offer, issued };
+}
+
+it('rolls back a nested local OFFER fenced by its clock and preserves the old receipt', () => {
+  const { address, offer, issued } = prepareLocalOffer();
+  const before = db.serialize();
+  const clock = () => {
+    expect(fenceReplicaFailure(db, authority.campaignId)).toBe(true);
+    return committedAt;
+  };
+  expect(() => db.transaction(() => offer(address, clock)).immediate()).toThrow('UNAVAILABLE');
+  expect(() => db.transaction(() => offer(address)).immediate()).toThrow('UNAVAILABLE');
+  expect(store().managementReceipt(issued.commandId)).toEqual(issued);
+  expect(db.serialize().equals(before)).toBe(true);
+});
+
+it('binds a local offer to a seat, rolls back a failed return and replays only the original NET-028 answer', () => {
+  const { address, second, state, mutation, allow, candidateId, handoffId, offer } =
+    prepareLocalOffer();
+  const { ownerDeviceId: device, gmLocalContextId: gmContextId, campaignId } = authority;
   expect(() => offer({ ...address, controllerSeat: second!.controllerSeat })).toThrow();
   const saved = offer(address);
   const read = () => readLocalImportRecipient(db, address, handoffId)!;

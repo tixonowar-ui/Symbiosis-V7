@@ -1,9 +1,13 @@
 import {
-  assertCampaignCheckpointHistory,
+  assertSealedCampaignBoundary,
   prepareCampaignBoundary,
   saveCampaignBirth,
 } from './campaign-checkpoint-ledger.js';
-import { networkApplicationStorage as campaignStorage } from './network-local-application.js';
+import {
+  hasReplicaIdentity,
+  networkApplicationStorage as campaignStorage,
+} from './network-local-application.js';
+import { assertReplicaWritable } from './campaign-replica-journal.js';
 import { assertNpcIdentityUnused } from './npc-identities.js';
 import { createHash } from 'node:crypto';
 
@@ -189,6 +193,8 @@ const writeLocalCharacterCreate = (
   payloadJson: string,
 ): LocalCharacter => {
   assertNpcIdentityUnused(database, localCharacterId);
+  if (hasReplicaIdentity(database, localCharacterId))
+    throw new Error('local character ID already belongs to a replica');
   const label = localCharacterLabel(localCharacterId);
   const row = database
     .prepare<
@@ -290,6 +296,11 @@ export const advanceRevisions = (
   impact: RevisionImpact,
 ): RevisionTriple => {
   const keys = Object.keys(impact);
+  if (scope.entity === 'campaign') {
+    if (!database.inTransaction)
+      return database.transaction(() => advanceRevisions(database, scope, impact)).immediate();
+    assertReplicaWritable(database, scope.entityId);
+  }
   if (
     keys.length !== IMPACT_NAMES.length ||
     IMPACT_NAMES.some((name) => !Object.hasOwn(impact, name) || typeof impact[name] !== 'boolean')
@@ -936,6 +947,12 @@ export const commitNewCampaignCheckpoint = <T>(
       )
         throw new Error(`${label} already exists; cannot create first checkpoint`);
       assertNpcIdentityUnused(database, campaignId);
+      const assertAvailable = () => {
+        assertReplicaWritable(database, campaignId);
+        if (hasReplicaIdentity(database, campaignId))
+          throw new Error(`${label} ID already belongs to a replica`);
+      };
+      assertAvailable();
       let creatorActive = true;
       let creatorFailure: { cause: unknown } | undefined;
       let expected: CampaignCheckpoint | undefined;
@@ -1015,6 +1032,8 @@ export const commitNewCampaignCheckpoint = <T>(
         const stored = readCheckpointRow(database, campaignId);
         if (stored === undefined || !checkpointsMatch(checkpointFromRow(stored), current))
           throw new Error(`${label} first checkpoint does not match its created state`);
+        // Both callbacks can change reservations or set an independent fence.
+        assertAvailable();
         saveCampaignBirth(database, current);
         return { result, checkpoint: current };
       } finally {
@@ -1102,8 +1121,9 @@ export const commitCampaignCheckpoint = <T>(
         )
           throw new Error('campaign checkpoint validation changed the saved state');
       }
-      if (!persisted) append?.();
-      else if (append) assertCampaignCheckpointHistory(database, checkpoint);
+      if (!append) assertReplicaWritable(database, campaignId);
+      else if (!persisted) append();
+      else assertSealedCampaignBoundary(database, checkpoint);
       return { result, checkpoint };
     })
     .immediate();

@@ -14,6 +14,10 @@ import { migration0030 } from '../persistence/migrations/0030-import-recipient.j
 import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
 import { openSchema31 } from '../../tests/fixtures/empty-import-schema.js';
 import { migration0032 } from '../persistence/migrations/0032-campaign-checkpoint-history.js';
+import {
+  CAMPAIGN_REPLICA_TABLES,
+  migration0033,
+} from '../persistence/migrations/0033-campaign-replica.js';
 import type * as NodeCrypto from 'node:crypto';
 import { createCampaignCreationRuntime } from './campaign-creation.js';
 import { initializeNetworkInstallation } from './network-installation.js';
@@ -1417,6 +1421,7 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
       ],
       campaign_checkpoint_version: [],
       campaign_checkpoint_head: [],
+      ...Object.fromEntries(CAMPAIGN_REPLICA_TABLES.map((name) => [name, []] as const)),
       schema_migration: [
         ...originalRegistry,
         {
@@ -1474,6 +1479,11 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
           name: migration0032.name,
           checksum_sha256: createHash('sha256').update(migration0032.sql).digest('hex'),
         },
+        {
+          version: migration0033.version,
+          name: migration0033.name,
+          checksum_sha256: createHash('sha256').update(migration0033.sql).digest('hex'),
+        },
       ],
     };
     db = openPersistenceDatabase(filename);
@@ -1507,7 +1517,7 @@ it('CORE216 runtime reads genuine pre257 bytes and keeps a pending legacy upgrad
     expect(compositionStorageRows({ db: database() })).toEqual(migratedRows);
     expect(
       database().prepare('SELECT MAX(version) version,COUNT(*) count FROM schema_migration').get(),
-    ).toEqual({ version: 32, count: 32 });
+    ).toEqual({ version: 33, count: 33 });
     expect(database().pragma('user_version', { simple: true })).toBe(0);
     const current = enemyAuthoringProjectionValue(app().project().base.roleFilteredPayload);
     expect(current.formId).toBe('ENM-009');

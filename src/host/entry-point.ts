@@ -1,9 +1,10 @@
 import { randomInt, randomUUID } from 'node:crypto';
-import { mkdir, stat } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { mkdir, readdir, stat } from 'node:fs/promises';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { bootstrapDeviceIdentity, openPersistenceDatabase } from '../persistence/index.js';
 import type { DeviceId } from '../persistence/index.js';
+import { initializeReplicaStorage } from '../persistence/replica-storage-witness.js';
 import { createHost, startHost } from './server.js';
 import { createShellRevisionTracker } from './shell-revisions.js';
 import { initializeNetworkInstallation } from './network-installation.js';
@@ -132,7 +133,21 @@ export async function startHostApplication(
   dependencies: HostEntryDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<RunningHost> {
   await requireWebBuild(config.staticRoot);
-  await mkdir(config.dataDirectory, { recursive: true });
+  const created = await mkdir(config.dataDirectory, { recursive: true });
+  const data = resolve(config.dataDirectory);
+  const standardLocation = basename(data) === LOCAL_DATA_DIRECTORY_NAME;
+  // Migration and device bootstrap erase the distinction between an existing
+  // installation and a first launch. Keep the standard anchor outside a data
+  // directory that can be replaced. Isolated callers own their entire directory.
+  const fresh =
+    (!standardLocation || created !== undefined) &&
+    (await readdir(data).then(
+      (entries) => entries.length === 0,
+      () => false,
+    ));
+  const witness = standardLocation
+    ? `${data}.replica-storage.witness`
+    : join(data, 'replica-storage.witness');
   const database = dependencies.openPersistenceDatabase(
     join(config.dataDirectory, DATABASE_FILENAME),
   );
@@ -140,6 +155,7 @@ export async function startHostApplication(
   try {
     const deviceId = dependencies.bootstrapDeviceIdentity(database);
     initializeNetworkInstallation(database);
+    initializeReplicaStorage(database, { kind: 'FILE', path: witness, fresh });
     const revisions = createShellRevisionTracker();
     app = await dependencies.createHost({
       advanceRevisions: revisions.advance,

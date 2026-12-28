@@ -43,6 +43,10 @@ import { migration0029 } from '../persistence/migrations/0029-master-import-admi
 import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
 import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
 import { migration0032 } from '../persistence/migrations/0032-campaign-checkpoint-history.js';
+import {
+  CAMPAIGN_REPLICA_TABLES,
+  migration0033,
+} from '../persistence/migrations/0033-campaign-replica.js';
 import { sentientEnemyAuthoringProjectionValue } from '@shared/enemy-authoring.js';
 import {
   createLocalGmContext,
@@ -342,7 +346,7 @@ it('commits a closed manual NONE V1, retains literal definitions and full HP thr
   }
 });
 
-it('refuses a corrupted schema32 prefix missing mandatory22 after an unpatched monster NAV and cancelled attempt', () => {
+it('refuses a corrupted schema33 prefix missing mandatory22 after an unpatched monster NAV and cancelled attempt', () => {
   const f = fixture();
   try {
     f.selectTab('MONSTERS');
@@ -779,7 +783,7 @@ it('binds Adviser losses to accepted graph/body changes, ignores speculative pre
   // ADR 0088: clean02 confirmed 68.535 s at 60 s; give only this case finite 120 s headroom.
 }, 120_000);
 
-it('physically migrates genuine old257 composed SENTIENT V1 and open plan through32 and preserves all old bytes and original receipt', () => {
+it('physically migrates genuine old257 composed SENTIENT V1 and open plan through33 and preserves all old bytes and original receipt', () => {
   const root = join(process.cwd(), 'tests/fixtures/enemy-composed-v1');
   const metadata = JSON.parse(readFileSync(join(root, 'metadata.json'), 'utf8')) as {
     sourceCommit: string;
@@ -805,7 +809,7 @@ it('physically migrates genuine old257 composed SENTIENT V1 and open plan throug
   expect(createHash('sha256').update(compressed).digest('hex')).toBe(metadata.gzipSha256);
   const bytes = gunzipSync(compressed);
   expect(createHash('sha256').update(bytes).digest('hex')).toBe(metadata.inflatedPreOpenSha256);
-  const directory = mkdtempSync(join(tmpdir(), 'symbiosis-old257-through32-')),
+  const directory = mkdtempSync(join(tmpdir(), 'symbiosis-old257-through33-')),
     filename = join(directory, 'history.sqlite');
   writeFileSync(filename, bytes);
   const rows = (db: Database.Database): Record<string, unknown[]> =>
@@ -865,6 +869,7 @@ it('physically migrates genuine old257 composed SENTIENT V1 and open plan throug
       ],
       campaign_checkpoint_version: [],
       campaign_checkpoint_head: [],
+      ...Object.fromEntries(CAMPAIGN_REPLICA_TABLES.map((name) => [name, []] as const)),
       schema_migration: [
         ...registry,
         {
@@ -921,6 +926,11 @@ it('physically migrates genuine old257 composed SENTIENT V1 and open plan throug
           version: migration0032.version,
           name: migration0032.name,
           checksum_sha256: createHash('sha256').update(migration0032.sql).digest('hex'),
+        },
+        {
+          version: migration0033.version,
+          name: migration0033.name,
+          checksum_sha256: createHash('sha256').update(migration0033.sql).digest('hex'),
         },
       ],
     };

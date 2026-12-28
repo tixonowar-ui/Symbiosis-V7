@@ -1,4 +1,6 @@
 import { prepareCampaignBoundary, commitReceiptBoundary } from './campaign-checkpoint-ledger.js';
+import { assertReplicaWritable } from './campaign-replica-journal.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import type Database from 'better-sqlite3';
 import {
   importRecipientAddressValue,
@@ -1352,6 +1354,7 @@ export function createGmImportStore(
           equal(old.operation, operation);
           return state.cursor;
         }
+        assertReplicaWritable(db, a.campaignId);
         s.uuid(requestId);
         s.assertUnused(db, requestId);
         if (a.parentEntryIdOrNull === null || (state.cursor?.revision ?? null) !== expectedRevision)
@@ -1373,6 +1376,7 @@ export function createGmImportStore(
         equal(authority(), a);
         equal(history(a).cursor, cursor);
         if (s.changes(db) !== before + 2) unavailable();
+        assertNoReplicaFailure(db, a.campaignId);
         return cursor;
       })
       .immediate();
@@ -1538,6 +1542,7 @@ export function createGmImportStore(
             !pending(link)
           )
             unavailable();
+          assertReplicaWritable(db, a.campaignId);
           const text = documentOf(a, link.commit),
             before = s.changes(db);
           const option = authorize(text);
@@ -1590,11 +1595,13 @@ export function createGmImportStore(
                     handoffIdOrNull: null,
                   }
               : option;
-          // A local handoff also owns the signed BEGIN_IMPORT and panel return.
+          // A local handoff owns the combined checkpoint, but even a nested
+          // OFFER must enforce the campaign's write fence before appending.
           const saveVersion =
             nested && option.kind === 'OFFER' && 'handoffId' in option
               ? undefined
               : prepareCampaignBoundary(db, a.campaignId);
+          if (!saveVersion) assertReplicaWritable(db, a.campaignId);
           const receipt = appendLink(
             db,
             link,
@@ -1607,7 +1614,8 @@ export function createGmImportStore(
             freshId(request.commandId),
             readHostTime(),
           );
-          saveVersion?.();
+          if (saveVersion) saveVersion();
+          else assertNoReplicaFailure(db, a.campaignId);
           return receipt;
         })
         .immediate();

@@ -39,6 +39,8 @@ import {
   type LocalNetworkTabCloseInput,
 } from './network-local-tab.js';
 import { admissionReviewStorage } from './campaign-admission-review.js';
+import { assertReplicaParticipation } from './campaign-replica-journal.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import type { RevisionTriple } from './store.js';
 import { readAppliedMigrationVersion } from './migrations/index.js';
 import {
@@ -1262,6 +1264,7 @@ export function prepareLocalAdmissionDecision(
         if (original.tabId !== current.record.originalTabId) return s.fail('SOURCE_CHANGED');
         const pointer = decisionPointer(db, loaded);
         s.guarded(db, guard, current, 'APPLY');
+        assertReplicaParticipation(db, proposal.campaignId);
         s.assertUnused(db, commandId);
         let preparation = current.preparationOrNull;
         const additional: LocalNetworkTabEntryInput[] = [],
@@ -1329,6 +1332,8 @@ export function prepareLocalAdmissionDecision(
             proposalChecksum: proposal.proposalChecksum,
             controllerBindings: bindings,
           });
+          // An allocator can trip the independent fence without changing SQLite's write count.
+          assertReplicaParticipation(db, proposal.campaignId);
         }
         const request = admissionPlayerDecisionRequestValue({
           commandId,
@@ -1361,6 +1366,7 @@ export function prepareLocalAdmissionDecision(
         if (tabs.activeAnchor(db, scope.ownerDeviceId)?.tabId !== pointer?.tabId)
           return s.fail('SOURCE_CHANGED');
         s.guarded(db, guard, saved, 'APPLY');
+        assertNoReplicaFailure(db, proposal.campaignId);
         return saved;
       })
       .immediate(),
@@ -1436,7 +1442,7 @@ export function assertLocalAdmissionTabMutable(db: Database.Database, tab: Local
   const version = (db.prepare('SELECT MAX(version) AS version FROM schema_migration').get() as Row)[
     'version'
   ];
-  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1 || version > 32)
+  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1 || version > 33)
     return s.fail();
   if (version < 12) return;
   const entry = tabs.entryAnchor(db, tab.ownerDeviceId, tab.entryCommandId) ?? s.fail();
@@ -1965,12 +1971,16 @@ export function commitLocalLobbyEvent(
         )
           return s.fail('STALE_REVISION');
         s.guarded(db, guard, current, 'APPLY');
+        if (payload.kind === 'READY_INTENT')
+          assertReplicaParticipation(db, current.record.publication.gmDecision.campaignId);
         const changes = s.changes(db);
         append(db, current, id, payload);
         if (s.changes(db) !== changes + 2) return s.fail('SOURCE_CHANGED');
         mirror(db, readJournal(db, scope, requestId) ?? s.fail(), id, presentation.application);
         const saved = readInTransaction(db, scope, requestId) ?? s.fail();
         s.guarded(db, guard, saved, 'APPLY');
+        if (payload.kind === 'READY_INTENT')
+          assertNoReplicaFailure(db, current.record.publication.gmDecision.campaignId);
         return saved;
       })
       .immediate(),

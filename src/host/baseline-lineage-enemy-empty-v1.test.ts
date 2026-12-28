@@ -20,6 +20,10 @@ import { migration0029 } from '../persistence/migrations/0029-master-import-admi
 import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
 import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
 import { migration0032 } from '../persistence/migrations/0032-campaign-checkpoint-history.js';
+import {
+  CAMPAIGN_REPLICA_TABLES,
+  migration0033,
+} from '../persistence/migrations/0033-campaign-replica.js';
 import type { GmRequestReviewScope } from '../persistence/campaign-creation.js';
 import { readGmRequestReviewSourceWith } from '../persistence/network-device-request.js';
 import { loadLocalCharacterExportBaseline } from './local-character-export.js';
@@ -149,6 +153,11 @@ it('physically opens genuine B15 schema21 empty V1 and open attempt under B23 an
                 name: migration0032.name,
                 checksum_sha256: createHash('sha256').update(migration0032.sql).digest('hex'),
               },
+              {
+                version: migration0033.version,
+                name: migration0033.name,
+                checksum_sha256: createHash('sha256').update(migration0033.sql).digest('hex'),
+              },
             ],
           },
     );
@@ -185,6 +194,7 @@ it('physically opens genuine B15 schema21 empty V1 and open attempt under B23 an
       },
       { name: 'campaign_checkpoint_version', rows: [] },
       { name: 'campaign_checkpoint_head', rows: [] },
+      ...CAMPAIGN_REPLICA_TABLES.map((name) => ({ name, rows: [] })),
     );
     expectedRows.sort((left, right) =>
       Buffer.compare(Buffer.from(left.name), Buffer.from(right.name)),
@@ -233,7 +243,7 @@ it('physically opens genuine B15 schema21 empty V1 and open attempt under B23 an
     expect(database().memory).toBe(false);
     expect(
       database().prepare('SELECT MAX(version) version,COUNT(*) count FROM schema_migration').get(),
-    ).toEqual({ version: 32, count: 32 });
+    ).toEqual({ version: 33, count: 33 });
     expect(database().pragma('user_version', { simple: true })).toBe(0);
     const view = enemyAuthoringProjectionValue(app().project().base.roleFilteredPayload);
     expect(storedBaselines).toEqual([BASELINE_FIXTURE_IDS.B15]);

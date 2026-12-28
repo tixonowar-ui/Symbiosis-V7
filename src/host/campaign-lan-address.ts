@@ -1,4 +1,5 @@
 import { isIP } from 'node:net';
+import { campaignLanRange } from '@shared/campaign-lan-range.js';
 import { normalizedHostIp } from './local-master-trust.js';
 
 export interface CampaignLanAddress {
@@ -32,18 +33,6 @@ const CONTROL_OR_LONE_SURROGATE = /[\p{Cc}\uD800-\uDFFF]/u;
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const IPV4 = /^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$/u;
 
-function lanIpv4(host: string): boolean {
-  const [first, second] = host.split('.').map(Number);
-  // Technical offline-network policy; these ranges confer no campaign authority.
-  return (
-    first === 127 ||
-    first === 10 ||
-    (first === 172 && second !== undefined && second >= 16 && second <= 31) ||
-    (first === 192 && second === 168) ||
-    (first === 169 && second === 254)
-  );
-}
-
 function normalizedLanHost(value: string, bracketed: boolean): string {
   const family = isIP(value);
   if (
@@ -55,14 +44,7 @@ function normalizedLanHost(value: string, bracketed: boolean): string {
   // Validate raw syntax before WHATWG URL can normalize shorthand, octal or encoded hosts.
   const normalized = normalizedHostIp(value);
   if (normalized === null) return fail('UNSUPPORTED_ADDRESS', 'host');
-  if (isIP(normalized) === 4) {
-    if (!lanIpv4(normalized)) return fail('UNSUPPORTED_ADDRESS', 'host');
-  } else if (
-    normalized !== '::1' &&
-    !/^f[cd][0-9a-f]{2}:/u.test(normalized) &&
-    !/^fe[89ab][0-9a-f]:/u.test(normalized)
-  )
-    return fail('UNSUPPORTED_ADDRESS', 'host');
+  if (!campaignLanRange(normalized)) return fail('UNSUPPORTED_ADDRESS', 'host');
   return normalized;
 }
 

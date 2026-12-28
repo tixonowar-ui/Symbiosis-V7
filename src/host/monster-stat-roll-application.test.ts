@@ -12,6 +12,7 @@ import {
   enemyAuthoringProjectionValue,
 } from '@shared/enemy-authoring.js';
 import { monsterStatRollReceiptValue } from '@shared/monster-stat-roll.js';
+import { fenceReplicaFailure } from '../persistence/replica-storage-witness.js';
 import { wireCodecPrimitives as w } from '@shared/wire-codec.js';
 import { createEnemyLibraryFixture } from '../../tests/fixtures/enemy-library.js';
 import { loadLocalCharacterExportBaseline } from './local-character-export.js';
@@ -442,7 +443,7 @@ for (const mode of ['MANUAL', 'AUTO'] as const)
           W: null,
           C: null,
         });
-        expect(readAppliedMigrationVersion(f.db)).toBe(32);
+        expect(readAppliedMigrationVersion(f.db)).toBe(33);
         const initial = h.view().enemyAuthoring?.attemptOrNull;
         expect(initial?.kind === 'CUSTOM_MONSTER' && initial.statsOrNull).toBeNull();
         vi.mocked(randomInt).mockClear();
@@ -709,6 +710,29 @@ it('refuses stale and foreign AUTO requests before native RNG, rolls back reache
   verifyAutoRollHistory('legacy');
 }, 120_000);
 
+it.each([false, true])(
+  'checks the replica fence before sampling AUTO, previously rolled=%s',
+  (replay) => {
+    const h = fixture('AUTO');
+    const { f } = h;
+    try {
+      h.begin();
+      h.open('ENM-012::CTA::005');
+      const request = h.rollRequest();
+      const prior = replay ? h.app().command(request) : null;
+      vi.mocked(randomInt).mockClear();
+      fenceReplicaFailure(f.db, f.scope.campaignId);
+      const before = f.db.serialize();
+      if (prior) expect(h.app().command(request)).toEqual({ ...prior, replayed: true });
+      else expect(() => h.app().command(request)).toThrow('UNAVAILABLE');
+      expect(randomInt).not.toHaveBeenCalled();
+      expect(f.db.serialize().equals(before)).toBe(true);
+    } finally {
+      f.close();
+    }
+  },
+);
+
 it('checks stale and foreign AUTO, rollback and exact replay on the current checkpoint schema', () => {
   verifyAutoRollHistory('current');
 }, 120_000);
@@ -859,7 +883,7 @@ function verifyAutoRollHistory(variant: 'legacy' | 'current') {
     expect(f.db.serialize().equals(replayBytes)).toBe(true);
     expect(randomInt).toHaveBeenCalledTimes(expectedCalls);
     if (variant === 'current') {
-      expect(readAppliedMigrationVersion(f.db)).toBe(32);
+      expect(readAppliedMigrationVersion(f.db)).toBe(33);
       return;
     }
     removeEmptyImportSchema(f.db);

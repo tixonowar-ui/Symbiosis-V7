@@ -1,3 +1,4 @@
+import { CAMPAIGN_REPLICA_TABLES, migration0033 } from './migrations/0033-campaign-replica.js';
 import { CAMPAIGN_CHECKPOINT_HISTORY_TABLES } from './migrations/0032-campaign-checkpoint-history.js';
 import { IMPORT_OWNER_IDENTITIES } from './migrations/0028-import-owner-link.js';
 import { MASTER_IMPORT_IDENTITIES } from './migrations/0029-master-import-admission.js';
@@ -47,6 +48,7 @@ import {
   validateLocalAdmissionNetworkEvent,
   createLocalAdmissionNetworkVerifier,
 } from './local-campaign-admission.js';
+import { assertReplicaParticipation } from './campaign-replica-journal.js';
 
 export interface NetworkPublicIdentity {
   readonly schemaVersion: 1;
@@ -955,7 +957,8 @@ function schema(db: Database.Database): void {
     row['version'] !== 29 &&
     row['version'] !== 30 &&
     row['version'] !== 31 &&
-    row['version'] !== 32
+    row['version'] !== 32 &&
+    row['version'] !== 33
   )
     return fail();
   if (
@@ -978,11 +981,15 @@ function schema(db: Database.Database): void {
     row['version'] === 29 ||
     row['version'] === 30 ||
     row['version'] === 31 ||
-    row['version'] === 32
+    row['version'] === 32 ||
+    row['version'] === 33
   )
     probeSchemaTables(db, CAMPAIGN_LOBBY_TABLES);
-  if (row['version'] === 31 || row['version'] === 32) probeSchemaTables(db, ['campaign_finish']);
-  if (row['version'] === 32) probeSchemaTables(db, CAMPAIGN_CHECKPOINT_HISTORY_TABLES);
+  if (row['version'] === 31 || row['version'] === 32 || row['version'] === 33)
+    probeSchemaTables(db, ['campaign_finish']);
+  if (row['version'] === 32 || row['version'] === 33)
+    probeSchemaTables(db, CAMPAIGN_CHECKPOINT_HISTORY_TABLES);
+  if (hasReplicaSchema(db) !== (row['version'] === 33)) return fail();
   if (db.prepare('SELECT 1 FROM schema_migration WHERE version=14').get() !== undefined)
     probeSchemaTables(db, CAMPAIGN_LIFECYCLE_TABLES);
   if (
@@ -1003,7 +1010,8 @@ function schema(db: Database.Database): void {
     row['version'] === 29 ||
     row['version'] === 30 ||
     row['version'] === 31 ||
-    row['version'] === 32
+    row['version'] === 32 ||
+    row['version'] === 33
   )
     probeSchemaTables(db, NPC_TABLES);
   probeSchemaTables(db, NETWORK_APPLICATION_TABLES);
@@ -1029,7 +1037,8 @@ function schema(db: Database.Database): void {
     row['version'] === 29 ||
     row['version'] === 30 ||
     row['version'] === 31 ||
-    row['version'] === 32
+    row['version'] === 32 ||
+    row['version'] === 33
   )
     probeSchemaTables(db, DEVICE_REQUEST_REVIEW_TABLES);
   if (
@@ -1053,7 +1062,8 @@ function schema(db: Database.Database): void {
     row['version'] === 29 ||
     row['version'] === 30 ||
     row['version'] === 31 ||
-    row['version'] === 32
+    row['version'] === 32 ||
+    row['version'] === 33
   )
     probeSchemaTables(db, CAMPAIGN_ADMISSION_TABLES);
 }
@@ -1084,7 +1094,8 @@ function hasRequestReviewSchema(db: Database.Database): boolean {
     version !== 29 &&
     version !== 30 &&
     version !== 31 &&
-    version !== 32
+    version !== 32 &&
+    version !== 33
   )
     return fail();
   return (
@@ -1109,7 +1120,8 @@ function hasRequestReviewSchema(db: Database.Database): boolean {
     version === 29 ||
     version === 30 ||
     version === 31 ||
-    version === 32
+    version === 32 ||
+    version === 33
   );
 }
 function owner(db: Database.Database, id: string): void {
@@ -2579,7 +2591,8 @@ function readHistory(
     version === 29 ||
     version === 30 ||
     version === 31 ||
-    version === 32
+    version === 32 ||
+    version === 33
   ) {
     for (const [table, records, key] of [
       ['local_network_lane_binding', review.lanes, 'request_id'],
@@ -3004,8 +3017,55 @@ function assertUnusedOutsideNpc(db: Database.Database, id: string): void {
   if (hasFinishedExportIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   assertUnusedInCampaignJournals(db, id);
 }
+const REPLICA_MIGRATION_HASH = createHash('sha256').update(migration0033.sql).digest('hex');
+
+// A partial restore must not turn a reserved identity into an available one.
+// Consult the live schema even on an already-open database.
+export function hasReplicaSchema(db: Database.Database): boolean {
+  const registration = db
+    .prepare(
+      'SELECT version,name,checksum_sha256 FROM schema_migration WHERE version>=33 ORDER BY version DESC LIMIT 1',
+    )
+    .get() as Row | undefined;
+  if (!registration) {
+    if (
+      db
+        .prepare(
+          `SELECT 1 FROM sqlite_schema WHERE name IN (${CAMPAIGN_REPLICA_TABLES.map(() => '?').join(',')}) LIMIT 1`,
+        )
+        .get(...CAMPAIGN_REPLICA_TABLES)
+    )
+      return fail();
+    return false;
+  }
+  if (
+    registration['version'] !== migration0033.version ||
+    registration['name'] !== migration0033.name ||
+    registration['checksum_sha256'] !== REPLICA_MIGRATION_HASH
+  )
+    return fail();
+  probeSchemaTables(db, CAMPAIGN_REPLICA_TABLES);
+  return true;
+}
+
+export function hasReplicaIdentity(db: Database.Database, id: string): boolean {
+  if (!hasReplicaSchema(db)) return false;
+  // The paths match the identity indexes in migration 33. A report of a
+  // foreign branch is evidence only and does not reserve its command IDs.
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM replica_storage_event
+     WHERE json_extract(record_json,'$.event.offer.body.commandId')=?
+        OR json_extract(record_json,'$.event.offer.body.assignmentId')=?
+        OR json_extract(record_json,'$.event.decision.body.commandId')=? LIMIT 1`,
+      )
+      .get(id, id, id) !== undefined
+  );
+}
 /** Replay of a signed post-save export already owns the matching post-save row. */
 function assertUnusedInCampaignJournals(db: Database.Database, id: string): void {
+  if (hasReplicaIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   for (const [version, identities] of [
     ['31', CAMPAIGN_FINISH_IDENTITIES],
     ['30', IMPORT_RECIPIENT_IDENTITIES],
@@ -3155,8 +3215,23 @@ function writeLocalNetworkMutation(
             i.eventId,
           ),
           receipt = receiptFor(h.current, next, i);
-        guarded(db, guard, h.current, 'APPLY');
-        owner(db, i.ownerDeviceId);
+        const guardApply = () => {
+          guarded(db, guard, h.current, 'APPLY');
+          owner(db, i.ownerDeviceId);
+          // Either callback can fence the target campaign without changing SQLite.
+          if (i.mutation.kind === 'INTENT') {
+            const intent = i.mutation.intent;
+            const campaignId =
+              intent.operation === 'OPEN'
+                ? intent.campaignId
+                : (h.current.sessionOrNull ?? fail('UNAVAILABLE')).campaignProof.campaignId;
+            assertReplicaParticipation(db, campaignId);
+          } else if (i.mutation.kind === 'LANE_BIND_INTENT') {
+            const submit = localSubmit(h.outboxes, i.mutation.outbox.requestId);
+            assertReplicaParticipation(db, submit.intent.batch.campaignProof.campaignId);
+          }
+        };
+        guardApply();
         const event: EventRecord = {
           input: i,
           receipt,
@@ -3250,8 +3325,7 @@ function writeLocalNetworkMutation(
         }
         const verified = readLocalNetworkApplicationEvent(db, i, i.eventId) ?? fail();
         if (!same(verified, { input: i, receipt, current: next })) return fail('SOURCE_CHANGED');
-        guarded(db, guard, h.current, 'APPLY');
-        owner(db, i.ownerDeviceId);
+        guardApply();
         return verified;
       })
       .immediate(),

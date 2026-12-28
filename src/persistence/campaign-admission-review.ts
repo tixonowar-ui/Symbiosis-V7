@@ -1,7 +1,12 @@
-import { prepareCampaignBoundary, commitReceiptBoundary } from './campaign-checkpoint-ledger.js';
+import {
+  assertCampaignCheckpointHistory,
+  prepareCampaignBoundary,
+} from './campaign-checkpoint-ledger.js';
+import { assertReplicaWritable } from './campaign-replica-journal.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import type Database from 'better-sqlite3';
 import { campaignCheckpointParts } from './campaign-lifecycle-state.js';
-import { readRevisions, type CampaignCheckpoint } from './store.js';
+import { loadCampaignCheckpoint, readRevisions, type CampaignCheckpoint } from './store.js';
 import { types } from 'node:util';
 import type { WorkflowCommandRequestMessage } from '@shared/wire-protocol.js';
 import {
@@ -128,7 +133,7 @@ function schema(db: Database.Database): void {
   if (
     !(
       [
-        12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
       ] as readonly unknown[]
     ).includes(
       (db.prepare('SELECT MAX(version) AS version FROM schema_migration').get() as Row)['version'],
@@ -624,7 +629,11 @@ export function readAdmissionReview(
     readInTransaction(db, readGmRequestReviewSource(db, scope, validate), batchId, rules),
   );
 }
-function openInTransaction(
+type OpenResult = Readonly<{
+  kind: 'CREATED' | 'REPLAYED' | 'RECOVERED';
+  review: AdmissionReviewRead;
+}>;
+function prepareOpenInTransaction(
   db: Database.Database,
   scope: GmRequestReviewScope,
   value: {
@@ -636,7 +645,7 @@ function openInTransaction(
   rules: AdmissionReviewRules,
   prepare: (request: HostedRequestReviewCurrent) => AdmissionReviewState,
   guard: NetworkStoreGuard<GmRequestReviewSource>,
-): Readonly<{ kind: 'CREATED' | 'REPLAYED' | 'RECOVERED'; review: AdmissionReviewRead }> {
+): OpenResult & { readonly saveVersion?: ReturnType<typeof prepareCampaignBoundary> } {
   if (!db.inTransaction) return s.fail('INVALID_INPUT');
   const input = s.input(() => s.object(value, ['request', 'receiptId', 'timestamp'])),
     request = s.input(() => openRequest(JSON.parse(s.canonical(input['request'])) as unknown)),
@@ -654,9 +663,12 @@ function openInTransaction(
         rules,
       );
       if (!s.same(review.open.request, request)) return s.fail('IDEMPOTENCY_CONFLICT');
+      // An existing standalone receipt needs a verified history, not write authority.
+      assertCampaignCheckpointHistory(db, loadCampaignCheckpoint(db, scope.campaignId));
       s.guarded(db, guard, source, 'REPLAY');
       return { kind: 'REPLAYED' as const, review };
     }
+    const saveVersion = prepareCampaignBoundary(db, scope.campaignId);
     // A new OPEN may recover an existing workspace, but it cannot reuse another command's ID.
     if (source.currentCampaign.firstStartCompleted) return s.fail('UNAVAILABLE');
     s.assertUnused(db, request.commandId);
@@ -740,8 +752,13 @@ function openInTransaction(
     const after = readGmRequestReviewSource(db, scope, validate),
       review = readInTransaction(db, after, initial.admissionBatchId, rules);
     s.guarded(db, guard, after, 'APPLY');
-    return { kind: 'CREATED' as const, review };
+    return { kind: 'CREATED' as const, review, saveVersion };
   });
+}
+function openInTransaction(...args: Parameters<typeof prepareOpenInTransaction>): OpenResult {
+  const { saveVersion, ...opened } = prepareOpenInTransaction(...args);
+  saveVersion?.();
+  return opened;
 }
 /** Public callers retain a top-level transaction; UI composition uses the same guarded writer. */
 export function commitAdmissionReviewOpen(
@@ -749,9 +766,7 @@ export function commitAdmissionReviewOpen(
 ): ReturnType<typeof openInTransaction> {
   const [db] = args;
   if (db.inTransaction) return s.fail('INVALID_INPUT');
-  return s.safe(() =>
-    commitReceiptBoundary(db, args[1].campaignId, () => openInTransaction(...args)),
-  );
+  return s.safe(() => db.transaction(() => openInTransaction(...args)).immediate());
 }
 /** The first workspace and its presentation cursor are one atomic owner operation. */
 export function commitAdmissionReviewOpenWithView(...args: Parameters<typeof openInTransaction>) {
@@ -783,8 +798,7 @@ export function commitAdmissionReviewOpenWithView(...args: Parameters<typeof ope
             entryOrNull: known,
           };
         }
-        const saveVersion = prepareCampaignBoundary(db, scope.campaignId);
-        const opened = openInTransaction(
+        const { saveVersion, ...opened } = prepareOpenInTransaction(
           db,
           scope,
           { request, receiptId: s.text(receiptValue), timestamp: s.text(timestampValue) },
@@ -812,7 +826,8 @@ export function commitAdmissionReviewOpenWithView(...args: Parameters<typeof ope
         const source = readGmRequestReviewSource(db, scope, validate),
           review = readInTransaction(db, source, opened.review.current.admissionBatchId, rules);
         s.guarded(db, guard, source, 'APPLY');
-        if (opened.kind === 'CREATED') saveVersion?.();
+        if (saveVersion) saveVersion();
+        else assertNoReplicaFailure(db, scope.campaignId);
         return { kind: opened.kind, review, viewOrNull: saved.current, entryOrNull: saved.event };
       })
       .immediate(),
@@ -856,6 +871,7 @@ export function commitAdmissionViewValues(
           boundView = known?.view ?? state.viewOrNull;
         if (boundView?.admissionBatchId !== request.admissionBatchId)
           return s.fail('FOREIGN_OWNER');
+        if (!known) assertReplicaWritable(db, scope.campaignId);
         if (
           known === undefined &&
           (!boundView.active ||
@@ -908,6 +924,7 @@ export function commitAdmissionViewValues(
           rules,
         );
         s.guarded(db, guard, after, saved.replayed ? 'REPLAY' : 'APPLY');
+        if (!saved.replayed) assertNoReplicaFailure(db, scope.campaignId);
         return { ...saved, review: after };
       })
       .immediate(),
@@ -932,6 +949,7 @@ export function commitAdmissionViewNavigation(
         const state = readGmAdmissionViewStateInTransaction(db, scope),
           known = state.events.find((event) => event.eventId === input.navigationRequestId),
           batchId = (known?.view ?? state.viewOrNull)?.admissionBatchId ?? s.fail('UNAVAILABLE');
+        if (!known) assertReplicaWritable(db, scope.campaignId);
         if (
           known !== undefined &&
           (known.mutation.kind !== (returnToQueue ? 'RETURN' : 'NAV') ||
@@ -959,6 +977,7 @@ export function commitAdmissionViewNavigation(
           rules,
         );
         s.guarded(db, guard, after, saved.replayed ? 'REPLAY' : 'APPLY');
+        if (!saved.replayed) assertNoReplicaFailure(db, scope.campaignId);
         return { event: saved.event, replayed: saved.replayed, review: after };
       })
       .immediate(),

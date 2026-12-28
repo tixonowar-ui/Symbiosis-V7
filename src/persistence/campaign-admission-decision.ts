@@ -1,4 +1,5 @@
 import { commitReceiptBoundary } from './campaign-checkpoint-ledger.js';
+import { assertNoReplicaFailure } from './replica-storage-witness.js';
 import { campaignSourcesInUse } from './gm-character-import.js';
 import {
   importedCampaignStream,
@@ -246,6 +247,7 @@ export function enterPublishedAdmissionView(
         });
         const after = readAdmissionDecision(db, scope, batchId, validate, rules);
         s.guarded(db, guard, after, 'APPLY');
+        assertNoReplicaFailure(db, scope.campaignId);
         return { event: saved.event, current: after, replayed: false };
       })
       .immediate(),
@@ -1160,7 +1162,8 @@ export function readCampaignAdmissionAvailability(
       version !== 29 &&
       version !== 30 &&
       version !== 31 &&
-      version !== 32
+      version !== 32 &&
+      version !== 33
     )
       return s.fail();
     return readGmRequestReviewSourceWith(db, scope, validate, (source) => {
@@ -1502,6 +1505,7 @@ export const admissionDecisionStorage = {
       state: GmRequestReviewViewState,
     ) => AdmissionPublicationRules | null,
     observeRoots?: (roots: ReadonlyMap<number, CampaignCheckpoint>) => void,
+    batchScope: 'PUBLISHED' | 'ALL_BATCHES' = 'PUBLISHED',
   ): { source: GmRequestReviewSource; historyOrNull: AdmissionHistory | null } {
     const { source, observed } = readGmRequestReviewSourceWith(
       db,
@@ -1509,7 +1513,13 @@ export const admissionDecisionStorage = {
       validate,
       (current, state) => {
         const rules = rulesFor(current, state);
-        return rules === null ? null : verifyCampaignHistory(db, current, rules, observeRoots);
+        if (rules === null) return null;
+        const history = verifyCampaignHistory(db, current, rules, observeRoots);
+        // Pending and rejected reviews have receipts but no checkpoint event.
+        // Their initial state and edits still need the same verified queue events.
+        if (batchScope === 'ALL_BATCHES')
+          readAvailabilityFromHistory(db, scope, current, rules, history);
+        return history;
       },
     );
     return { source, historyOrNull: observed };

@@ -71,22 +71,54 @@ const TABLES = [
 ];
 export type CampaignEvidence = readonly (readonly [string, readonly string[]])[];
 
-/** Keep the original table order and digest algorithm for every existing Finish seal. */
-export function campaignEvidence(db: Database.Database, id: string): CampaignEvidence {
-  return TABLES.map((query) => {
-    const hashes: string[] = [];
+export const campaignEvidenceFamilies = TABLES.map((query) => query.split(' ')[0]!);
+
+/** Reuse the exact campaign-scoped joins. Callers must never serialize private rows. */
+export function* campaignEvidenceRows(
+  db: Database.Database,
+  id: string,
+  mode: 'read' | 'capture' = 'read',
+) {
+  for (const [index, query] of TABLES.entries()) {
+    const family = campaignEvidenceFamilies[index]!;
+    if (mode === 'capture') {
+      // better-sqlite3 cannot INSERT with a live iterator. Materialize only
+      // row locators inside the transaction, never a table of large images.
+      // These locators are private to the query and never part of a digest.
+      if (!db.inTransaction) return s.fail();
+      const ids = db
+        .prepare<[string], bigint>('SELECT rowid FROM ' + query)
+        .safeIntegers(true)
+        .pluck()
+        .all(id);
+      if (ids.length) {
+        const get = db.prepare<[bigint], Record<string, unknown>>(
+          'SELECT * FROM ' + family + ' WHERE rowid=?',
+        );
+        for (const rowid of ids) yield { family, row: get.get(rowid) ?? s.fail('SOURCE_CHANGED') };
+      }
+      continue;
+    }
     for (const row of db
       .prepare<[string], Record<string, unknown>>('SELECT * FROM ' + query)
-      .iterate(id)) {
-      if (Buffer.isBuffer(row['bytes'])) {
-        const digest = createHash('sha256').update(row['bytes']).digest('hex');
-        if (digest !== row['sha256']) return s.fail();
-        row['bytes'] = digest;
-      }
-      hashes.push(s.sha(s.canonical(row)));
-    }
-    return [query.split(' ')[0]!, hashes.sort()] as const;
-  });
+      .iterate(id))
+      yield { family, row };
+  }
+}
+
+export function campaignEvidenceRowHash(row: Record<string, unknown>): string {
+  if (!Buffer.isBuffer(row['bytes'])) return s.sha(s.canonical(row));
+  const digest = createHash('sha256').update(row['bytes']).digest('hex');
+  if (digest !== row['sha256']) return s.fail();
+  return s.sha(s.canonical({ ...row, bytes: digest }));
+}
+
+/** Keep the original table order and digest algorithm for every existing Finish seal. */
+export function campaignEvidence(db: Database.Database, id: string): CampaignEvidence {
+  const hashes = new Map(campaignEvidenceFamilies.map((family) => [family, [] as string[]]));
+  for (const { family, row } of campaignEvidenceRows(db, id))
+    hashes.get(family)!.push(campaignEvidenceRowHash(row));
+  return campaignEvidenceFamilies.map((family) => [family, hashes.get(family)!.sort()] as const);
 }
 
 // Only approved operations in mixed journals advance the receipt frontier.
@@ -144,6 +176,10 @@ const CURSORS = new Set([
   'master_admission_head',
 ]);
 
+export function immutableEvidenceFamily(name: string) {
+  return !CURSORS.has(name) && !REPLACEABLE.has(name);
+}
+
 export function assertEvidencePrefix(
   previous: CampaignEvidence,
   current: CampaignEvidence,
@@ -153,7 +189,7 @@ export function assertEvidencePrefix(
   for (const [index, [name, hashes]] of previous.entries()) {
     const [nextName, next] = current[index] ?? s.fail();
     if (name !== nextName) return s.fail();
-    if (CURSORS.has(name) || (!atHead && REPLACEABLE.has(name))) continue;
+    if (atHead ? CURSORS.has(name) : !immutableEvidenceFamily(name)) continue;
     if (atHead && !AUXILIARY.has(name) && hashes.length !== next.length) return s.fail();
     // Digests are sorted. Count equal entries individually.
     let cursor = 0;

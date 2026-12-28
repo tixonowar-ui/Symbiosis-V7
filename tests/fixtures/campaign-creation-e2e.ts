@@ -8,6 +8,7 @@ import WebSocket from 'ws';
 import { createHost, startHost } from '../../src/host/server.js';
 import { initializeNetworkInstallation } from '../../src/host/network-installation.js';
 import { CAMPAIGN_CHECKPOINT_HISTORY_TABLES } from '../../src/persistence/migrations/0032-campaign-checkpoint-history.js';
+import { CAMPAIGN_REPLICA_TABLES } from '../../src/persistence/migrations/0033-campaign-replica.js';
 import {
   bootstrapDeviceIdentity,
   openPersistenceDatabase,
@@ -153,6 +154,7 @@ export async function createCampaignBrowserHost() {
         'campaign',
         'campaign_checkpoint',
         ...CAMPAIGN_CHECKPOINT_HISTORY_TABLES,
+        ...CAMPAIGN_REPLICA_TABLES,
       ].some((table) =>
         JSON.stringify(db.prepare(`SELECT * FROM ${table}`).all()).includes(secret),
       ),

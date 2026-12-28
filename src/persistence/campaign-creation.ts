@@ -1,6 +1,7 @@
-import { CampaignArchiveIntegrityError } from './network-local-application.js';
+import { CampaignArchiveIntegrityError, hasReplicaIdentity } from './network-local-application.js';
 import { hasFinishedExportIdentity } from './identity-existence.js';
 import { verifiedCampaignFinish } from './campaign-finish.js';
+import { assertReplicaWritable } from './campaign-replica-journal.js';
 import { IMPORT_OWNER_IDENTITIES } from './migrations/0028-import-owner-link.js';
 import { MASTER_IMPORT_IDENTITIES } from './migrations/0029-master-import-admission.js';
 import { CAMPAIGN_FINISH_IDENTITIES } from './migrations/0031-campaign-finish.js';
@@ -647,6 +648,7 @@ export function createLocalGmContext(
 
 function assertUnusedId(db: Database.Database, id: string): void {
   if (hasFinishedExportIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
+  if (hasReplicaIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   if (campaignEnemyIdentityInUse(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   if (npcIdentityInUse(db, id)) return fail('IDEMPOTENCY_CONFLICT');
   text(id);
@@ -691,7 +693,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 29 ||
     version === 30 ||
     version === 31 ||
-    version === 32
+    version === 32 ||
+    version === 33
       ? ([
           ['local_network_application_event', ['event_id', 'receipt_id']],
           ['hosted_network_command', ['command_id', 'receipt_id']],
@@ -724,7 +727,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 29 ||
     version === 30 ||
     version === 31 ||
-    version === 32
+    version === 32 ||
+    version === 33
       ? ([
           ['hosted_device_request_decision', ['command_id', 'receipt_id']],
           ['hosted_device_request_lane_binding', ['command_id', 'receipt_id']],
@@ -753,7 +757,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 29 ||
     version === 30 ||
     version === 31 ||
-    version === 32
+    version === 32 ||
+    version === 33
       ? [
           ...CAMPAIGN_ADMISSION_IDENTITIES,
           ...(version === 26 ||
@@ -762,7 +767,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
           version === 29 ||
           version === 30 ||
           version === 31 ||
-          version === 32
+          version === 32 ||
+          version === 33
             ? LOCAL_SEAT_HANDOFF_IDENTITIES
             : []),
           ...(version === 27 ||
@@ -770,19 +776,25 @@ function assertUnusedId(db: Database.Database, id: string): void {
           version === 29 ||
           version === 30 ||
           version === 31 ||
-          version === 32
+          version === 32 ||
+          version === 33
             ? GM_IMPORT_IDENTITIES
             : []),
-          ...(version === 28 || version === 29 || version === 30 || version === 31 || version === 32
+          ...(version === 28 ||
+          version === 29 ||
+          version === 30 ||
+          version === 31 ||
+          version === 32 ||
+          version === 33
             ? IMPORT_OWNER_IDENTITIES
             : []),
-          ...(version === 29 || version === 30 || version === 31 || version === 32
+          ...(version === 29 || version === 30 || version === 31 || version === 32 || version === 33
             ? MASTER_IMPORT_IDENTITIES
             : []),
-          ...(version === 30 || version === 31 || version === 32
+          ...(version === 30 || version === 31 || version === 32 || version === 33
             ? IMPORT_RECIPIENT_IDENTITIES
             : []),
-          ...(version === 31 || version === 32 ? CAMPAIGN_FINISH_IDENTITIES : []),
+          ...(version === 31 || version === 32 || version === 33 ? CAMPAIGN_FINISH_IDENTITIES : []),
         ]
       : [];
   if (
@@ -805,7 +817,8 @@ function assertUnusedId(db: Database.Database, id: string): void {
     version === 29 ||
     version === 30 ||
     version === 31 ||
-    version === 32
+    version === 32 ||
+    version === 33
   )
     for (const [table, columns] of [
       ...CAMPAIGN_LOBBY_IDENTITIES,
@@ -3292,7 +3305,8 @@ function queueSchema(db: Database.Database): void {
     row['version'] !== 29 &&
     row['version'] !== 30 &&
     row['version'] !== 31 &&
-    row['version'] !== 32
+    row['version'] !== 32 &&
+    row['version'] !== 33
   )
     return fail();
   for (const table of DEVICE_REQUEST_REVIEW_TABLES)
@@ -3318,7 +3332,8 @@ function queueSchema(db: Database.Database): void {
     row['version'] === 29 ||
     row['version'] === 30 ||
     row['version'] === 31 ||
-    row['version'] === 32
+    row['version'] === 32 ||
+    row['version'] === 33
   )
     for (const table of CAMPAIGN_ADMISSION_TABLES)
       db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
@@ -3691,6 +3706,8 @@ export function appendGmRequestReviewEventInTransaction(
     if (!same(known.mutation, mutation)) return fail('IDEMPOTENCY_CONFLICT');
     return { event: known, view: state.viewOrNull ?? fail(), rowWrites: 0 };
   }
+  // Selection and navigation can move the durable cursor without a checkpoint.
+  assertReplicaWritable(db, scope.campaignId);
   if (
     db.prepare('SELECT 1 FROM gm_request_queue_event WHERE event_id=?').get(eventId) !== undefined
   )
@@ -4829,6 +4846,7 @@ export function appendGmAdmissionViewEventInTransaction(
     if (!same(old.mutation, mutation)) return fail('IDEMPOTENCY_CONFLICT');
     return { event: old, current: state.viewOrNull ?? fail(), replayed: true };
   }
+  assertReplicaWritable(db, scope.campaignId);
   assertUnusedId(db, eventId);
   const openCommandId =
     mutation.kind === 'ENTER' ? admissionEnterRequest(mutation.clientRequestJson).commandId : null;

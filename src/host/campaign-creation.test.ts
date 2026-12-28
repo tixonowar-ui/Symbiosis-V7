@@ -23,6 +23,7 @@ import {
 } from '../persistence/campaign-creation.js';
 import { CAMPAIGN_CREATION_TABLES } from '../persistence/migrations/0007-campaign-creation.js';
 import { CAMPAIGN_CHECKPOINT_HISTORY_TABLES } from '../persistence/migrations/0032-campaign-checkpoint-history.js';
+import { CAMPAIGN_REPLICA_TABLES } from '../persistence/migrations/0033-campaign-replica.js';
 import { initializeNetworkInstallation } from './network-installation.js';
 import {
   BASELINE_FIXTURE_IDS,
@@ -118,6 +119,7 @@ function storageSnapshot(db: Database.Database) {
       'campaign',
       'campaign_checkpoint',
       ...CAMPAIGN_CHECKPOINT_HISTORY_TABLES,
+      ...CAMPAIGN_REPLICA_TABLES,
       'campaign_character_copy',
     ].map((table) => [table, db.prepare(`SELECT * FROM ${table} ORDER BY 1`).all()]),
   );

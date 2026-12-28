@@ -21,6 +21,10 @@ import { migration0029 } from '../persistence/migrations/0029-master-import-admi
 import { migration0030 } from '../persistence/migrations/0030-import-recipient.js';
 import { migration0031 } from '../persistence/migrations/0031-campaign-finish.js';
 import { migration0032 } from '../persistence/migrations/0032-campaign-checkpoint-history.js';
+import {
+  CAMPAIGN_REPLICA_TABLES,
+  migration0033,
+} from '../persistence/migrations/0033-campaign-replica.js';
 import type { GmRequestReviewScope } from '../persistence/campaign-creation.js';
 import { readGmRequestReviewSourceWith } from '../persistence/network-device-request.js';
 import { loadLocalCharacterExportBaseline } from './local-character-export.js';
@@ -137,6 +141,7 @@ it.each([
                   migration0030,
                   migration0031,
                   migration0032,
+                  migration0033,
                 ]
                   .filter((migration) => migration.version > fixture.schema)
                   .map((migration) => ({
@@ -180,6 +185,7 @@ it.each([
         },
         { name: 'campaign_checkpoint_version', rows: [] },
         { name: 'campaign_checkpoint_head', rows: [] },
+        ...CAMPAIGN_REPLICA_TABLES.map((name) => ({ name, rows: [] })),
       );
       expected.sort((left, right) =>
         Buffer.compare(Buffer.from(left.name), Buffer.from(right.name)),

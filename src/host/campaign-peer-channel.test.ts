@@ -533,6 +533,26 @@ describe('actual Node campaign peer channel', () => {
     rejected(await request, 'CLOSED');
   });
 
+  it('rechecks a queued call after the preceding reply and withholds its frame on revocation', async () => {
+    const p = await pair();
+    const first = captured(p.client.call('{"order":1}'));
+    let allowed = true;
+    const authorize = vi.fn(() => {
+      if (!allowed) throw new Error(PRIVATE);
+    });
+    const queued = captured(p.client.call('{"order":2}', authorize));
+    expect(await p.server.receiveRequest()).toEqual({ sequenceNumber: 1, bodyJson: '{"order":1}' });
+    expect(authorize).not.toHaveBeenCalled();
+    allowed = false;
+    await p.server.respond(1, 'true');
+    expect(success(await first)).toBe('true');
+    rejected(await queued, 'INVALID_STATE');
+    expect(authorize).toHaveBeenCalledTimes(1);
+    // Observe the peer's close before counting frames, including any in flight.
+    rejected(await captured(p.server.receiveRequest()));
+    expect(p.frames.filter((frame) => frame.includes('network.peer.rpc.request'))).toHaveLength(1);
+  });
+
   it('bounds queued client calls including the currently unanswered call', async () => {
     const p = await pair({ ...config, maxPendingCalls: 1 });
     const first = captured(p.client.call('null'));

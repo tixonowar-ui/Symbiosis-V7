@@ -20,6 +20,12 @@ import { GM_LINK_COMMANDS, gmImportProjectionValue } from '@shared/gm-import.js'
 import { importedBinding, type ImportedEdit } from '../../src/shared/campaign-admission-review.js';
 import { importedOwnerAdmissionValue } from '../../src/shared/campaign-admission-import.js';
 import { processImportedAdmission } from '../../src/persistence/campaign-admission-import.js';
+import {
+  fenceReplicaFailure,
+  initializeReplicaStorage,
+} from '../../src/persistence/replica-storage-witness.js';
+import { assertReplicaContent } from '../../src/persistence/campaign-replica-content.js';
+import type { CampaignEvidence } from '../../src/persistence/campaign-checkpoint-evidence.js';
 import { planPlacement } from '../../src/persistence/campaign-admission-player.js';
 import { admissionDecisionStorage } from '../../src/persistence/campaign-admission-decision.js';
 import { readLocalGmProfile } from '../../src/persistence/campaign-creation.js';
@@ -134,7 +140,11 @@ import { migration0010 } from '../../src/persistence/migrations/0010-network-app
 import { migration0011 } from '../../src/persistence/migrations/0011-device-request-review.js';
 import { readCampaignAdmissionAvailability } from '../../src/persistence/campaign-admission-decision.js';
 import { verifiedCampaignFinish } from '../../src/persistence/campaign-finish.js';
-import { advanceRevisions, commitCampaignCheckpoint } from '../../src/persistence/store.js';
+import {
+  advanceRevisions,
+  commitCampaignCheckpoint,
+  type CampaignCheckpoint,
+} from '../../src/persistence/store.js';
 import { createCampaignAdmissionRules } from '../../src/host/campaign-admission-service.js';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -173,6 +183,7 @@ import {
   type NetworkGmDecisionRequest,
 } from '../../src/persistence/network-device-request.js';
 import {
+  networkApplicationStorage as replicaFields,
   readLocalNetworkApplication,
   readLocalNetworkApplicationEvent,
   readLocalNetworkZeroSeatReturn,
@@ -1016,7 +1027,7 @@ async function submitConnectedPlayer(
         h.db.prepare('SELECT * FROM hosted_network_command WHERE command_id=?').get(commandId),
       ).toEqual(originalHostedSubmit);
       expect(h.db.prepare('SELECT MAX(version) AS version FROM schema_migration').get()).toEqual({
-        version: 32,
+        version: 33,
       });
     });
   if (loseFirstBindingAck)
@@ -1885,7 +1896,7 @@ const transportCases = () => {
             db.prepare("UPDATE hosted_import_recipient SET signature=printf('%088d',0)").run()
               .changes,
           ).toBe(1);
-        expect(applyMigrations(db)).toBe(32);
+        expect(applyMigrations(db)).toBe(33);
         const before = db.serialize();
         const advance = () =>
           commitCampaignCheckpoint(db, h.campaignId, () =>
@@ -2066,7 +2077,8 @@ const transportCases = () => {
         resize || outcome === 'PROPOSED' ? mkdtempSync(join(tmpdir(), 'master-import-')) : null;
       if (directory) dirs.push(directory);
       const path = directory ? join(directory, 'host.sqlite') : ':memory:';
-      let h = ordinary?.h ?? (await host({ capacity: 1, path }));
+      const replica = upgradeAfterExport === undefined;
+      let h = ordinary?.h ?? (await host({ capacity: 1, path, replica }));
       const p = await connectedPlayer(h);
       let gm = ordinary?.gm ?? gmClient(h);
       const workflows = [
@@ -2202,7 +2214,7 @@ const transportCases = () => {
         gm.runtime.close();
         gm.gmScheduler.close();
         await h.close();
-        h = await host({ path, port, campaignId });
+        h = await host({ path, port, campaignId, replica });
         gm = gmClient(h);
         gm.c.executableReview = workflows;
         expect(readImportRecipient(h.db, address)?.receiptOrNull).toEqual(committed);
@@ -2230,6 +2242,7 @@ const transportCases = () => {
       const receipt = claimed.importedRecipient.offerOrNull!.receiptOrNull!;
       expect(receipt).toMatchObject({ candidateId, decision: 'CLAIM' });
       expect(claimed.importedRecipient.admissionOrNull).toBeNull();
+      if (replica) expectReplicaClaim(h.db, h.campaignId, claim.commandId);
       const { campaignCharacterId, admissionBatchId, ownerClaimReceiptId } = receipt;
       expect(copies()).toMatchObject([
         {
@@ -2253,9 +2266,8 @@ const transportCases = () => {
         await visitGmPanel(gm, 'CMP-007', 'CMP-007::CTA::006');
         await gm.nav();
       }
-      const view = async () => {
-        const current = await gm.runtime.project(gm.c),
-          active = current.layers?.at(-1) ?? current.base;
+      const reviewView = (current: Awaited<ReturnType<typeof gm.runtime.project>>) => {
+        const active = current.layers?.at(-1) ?? current.base;
         return {
           id: active.formId,
           p: active.roleFilteredPayload,
@@ -2263,6 +2275,7 @@ const transportCases = () => {
           actions: active.availableActionKeys,
         };
       };
+      const view = async () => reviewView(await gm.runtime.project(gm.c));
       const queue = await view();
       expect(queue.id).toBe('NET-017');
       expect(queue.p['importedReviews']).toMatchObject([
@@ -2275,15 +2288,16 @@ const transportCases = () => {
           requestIdOrNull: null,
         },
       ]);
-      // Bind each action to the exact projection just checked. Read again
-      // after every intervening send, even a refused update.
+      // Drive the next action from the addressed response, just as a GM client does.
+      // Keep the original request for retries after a mismatched binding or checksum.
+      // Re-read after independent commands, explicit rollback checks and restarts.
       type ReviewView = Awaited<ReturnType<typeof view>>;
       const edit = async (
         sourceFormId: 'NET-017' | 'NET-019' | 'NET-020' | 'NET-022' | 'GM-019',
         values: ImportedEdit,
-        checked?: ReviewView,
+        checked: ReviewView,
       ) => {
-        const { id, p: payload, revisions } = checked ?? (await view());
+        const { id, p: payload, revisions } = checked;
         expect(id).toBe(sourceFormId);
         const binding = importedBinding(
           sourceFormId === 'NET-017' ? (payload['importedReviews'] as JsonObject[])[0] : payload,
@@ -2301,9 +2315,67 @@ const transportCases = () => {
           values,
         } as const;
         await gm.send({ ...update, ownerClaimReceiptId: randomUUID() });
-        expect(gm.sent[0]?.messageType).toBe('network.admission-draft.refusal');
+        expect(gm.sent[0]).toMatchObject({
+          messageType: 'network.admission-draft.refusal',
+          draftUpdateId: update.draftUpdateId,
+          contextId: update.contextId,
+          campaignId: update.campaignId,
+          admissionBatchId,
+          presentationUnchanged: true,
+        });
+        if (resize && checked === queue) {
+          // Schedule a fault from the actual INSERT, before the first post-commit
+          // continuation. Neither the cursor nor the campaign checkpoint moves.
+          const db = h.db;
+          const head = db.prepare<[string], { record_sha256: string }>(
+            'SELECT record_sha256 FROM master_admission_head WHERE campaign_id=?',
+          );
+          const change = db.prepare(
+            'UPDATE master_admission_head SET record_sha256=? WHERE campaign_id=?',
+          );
+          const fault: { saved?: string; changed?: number; outside?: boolean } = {};
+          db.function('interrupt_import_publication', () => {
+            queueMicrotask(() => {
+              fault.outside = !db.inTransaction;
+              const saved = head.get(h.campaignId);
+              if (!saved) return;
+              fault.saved = saved.record_sha256;
+              fault.changed = change.run('0'.repeat(64), h.campaignId).changes;
+            });
+            return 1;
+          });
+          db.exec(`CREATE TEMP TRIGGER hold_import_response AFTER INSERT ON master_admission_event
+            BEGIN SELECT interrupt_import_publication(); END`);
+          try {
+            await expect(gm.send(update)).rejects.toThrow(
+              'Network publication failed after durable acknowledgement',
+            );
+            expect(fault).toMatchObject({ outside: true, changed: 1 });
+            expect(gm.sent).toEqual([]);
+            expect(
+              db
+                .prepare('SELECT COUNT(*) AS n FROM master_admission_event WHERE command_id=?')
+                .get(update.draftUpdateId),
+            ).toEqual({ n: 1 });
+          } finally {
+            db.exec('DROP TRIGGER hold_import_response');
+            if (fault.saved !== undefined) change.run(fault.saved, h.campaignId);
+          }
+        }
         await gm.send(update);
-        expect(gm.sent[0]?.messageType).toBe('network.admission-draft.result');
+        const result = gm.sent[0];
+        expect(result).toMatchObject({
+          messageType: 'network.admission-draft.result',
+          protocolVersion: 3,
+          projectionRole: 'gm',
+          draftUpdateId: update.draftUpdateId,
+          contextId: update.contextId,
+          campaignId: update.campaignId,
+          admissionBatchId,
+        });
+        if (result?.messageType !== 'network.admission-draft.result')
+          throw new Error('Missing addressed draft result');
+        return reviewView({ ...result.presentation, revisions: result.revisions });
       };
       const nav = async (
         sourceFormId: FormActionIntentV2Message['sourceFormId'],
@@ -2313,27 +2385,36 @@ const transportCases = () => {
         const { id, revisions, actions } = checked ?? (await view());
         expect(id).toBe(sourceFormId);
         expect(actions).toContain(actionKey);
+        const navigationRequestId = randomUUID();
         await gm.send({
           messageType: 'navigation.form-action',
           protocolVersion: 2,
-          navigationRequestId: randomUUID(),
+          navigationRequestId,
           sourceFormId,
           actionKey,
           expectedProjectionRevision: revisions.projectionRevision,
         });
-        expect(gm.sent[0]?.messageType).toBe('projection.snapshot');
+        const result = gm.sent[0];
+        expect(result).toMatchObject({
+          messageType: 'projection.snapshot',
+          protocolVersion: 2,
+          projectionRole: 'gm',
+          presentation: {
+            assignment: { correlationId: navigationRequestId, reason: 'FORM_ACTION' },
+          },
+        });
+        if (result?.messageType !== 'projection.snapshot' || result.protocolVersion !== 2)
+          throw new Error('Missing addressed navigation response');
+        return reviewView({ ...result.presentation, revisions: result.revisions });
       };
-      await edit('NET-017', { kind: 'OPEN', actionKey: 'NET-017::CTA::001' }, queue);
-      await nav('NET-018', 'NET-018::CTA::004');
-      const reviewPreview = await view();
+      const opened = await edit('NET-017', { kind: 'OPEN', actionKey: 'NET-017::CTA::001' }, queue);
+      const reviewPreview = await nav('NET-018', 'NET-018::CTA::004', opened);
       expect(reviewPreview.actions).not.toContain('NET-021::CTA::005');
       if (outcome === 'GM_REJECTED') {
-        await nav('NET-021', 'NET-021::CTA::002', reviewPreview);
-        const rejection = await view();
+        const rejection = await nav('NET-021', 'NET-021::CTA::002', reviewPreview);
         expect(rejection.actions).not.toContain('NET-022::CTA::003');
         const reason = 'Персонаж не подходит для этой кампании.';
-        await edit('NET-022', { kind: 'REASON', reason }, rejection);
-        const current = await view();
+        const current = await edit('NET-022', { kind: 'REASON', reason }, rejection);
         expect(current.actions).toContain('NET-022::CTA::003');
         const reject = {
           messageType: 'command.request',
@@ -2376,10 +2457,13 @@ const transportCases = () => {
         ]);
         return;
       }
-      await nav('NET-021', 'NET-021::CTA::001', reviewPreview);
-      await edit('NET-017', { kind: 'OPEN', actionKey: 'NET-017::CTA::001' });
-      await nav('NET-018', 'NET-018::CTA::003');
-      let groupView = await view();
+      const returned = await nav('NET-021', 'NET-021::CTA::001', reviewPreview);
+      const reopened = await edit(
+        'NET-017',
+        { kind: 'OPEN', actionKey: 'NET-017::CTA::001' },
+        returned,
+      );
+      let groupView = await nav('NET-018', 'NET-018::CTA::003', reopened);
       const draft = admissionReviewInputsValue(groupView.p['reviewDraft']);
       if (outcome === 'ACTIVE') {
         const before = groupView;
@@ -2409,7 +2493,7 @@ const transportCases = () => {
         groupView = await view();
         expect(groupView).toEqual(before);
       }
-      await edit(
+      const assigned = await edit(
         'NET-020',
         {
           kind: 'EDIT',
@@ -2421,11 +2505,10 @@ const transportCases = () => {
         },
         groupView,
       );
-      await nav('NET-020', 'NET-020::CTA::002');
-      await nav('NET-018', 'NET-018::CTA::002');
-      const inventoryView = await view();
+      const afterGroup = await nav('NET-020', 'NET-020::CTA::002', assigned);
+      const inventoryView = await nav('NET-018', 'NET-018::CTA::002', afterGroup);
       const inputs = admissionReviewInputsValue(inventoryView.p['reviewDraft']);
-      await edit(
+      let weaponView = await edit(
         'NET-019',
         {
           kind: 'EDIT',
@@ -2445,21 +2528,19 @@ const transportCases = () => {
         },
         inventoryView,
       );
-      let weaponView = await view();
       const weaponRequests = weaponView.p['validatedWeaponRequests'] as readonly {
         requestId: string;
         validationReceiptId: string;
       }[];
       for (const { requestId, validationReceiptId } of weaponRequests) {
-        await nav('NET-019', 'NET-019::CTA::004', weaponView);
+        const weapon = await nav('NET-019', 'NET-019::CTA::004', weaponView);
         const input = {
           weaponReviewInput: { kind: 'VALIDATED_REQUEST', requestId, validationReceiptId },
           decision: 'APPROVE',
           overrideProfileOrNull: null,
           reasonOrNull: null,
         } as const;
-        await edit('GM-019', { kind: 'WEAPON_DRAFT', input });
-        const preview = await view();
+        const preview = await edit('GM-019', { kind: 'WEAPON_DRAFT', input }, weapon);
         expect(preview.p['requestIdOrNull']).toBeNull();
         expect(preview.p['weaponRequestIdOrNull']).toBe(requestId);
         expect(preview.actions).toContain('GM-019::CTA::005');
@@ -2482,9 +2563,8 @@ const transportCases = () => {
         expect(gm.sent[0]?.messageType).toBe('command.result');
         weaponView = await view();
       }
-      await nav('NET-019', 'NET-019::CTA::002', weaponView);
-      await nav('NET-018', 'NET-018::CTA::004');
-      const ready = await view();
+      const afterInventory = await nav('NET-019', 'NET-019::CTA::002', weaponView);
+      const ready = await nav('NET-018', 'NET-018::CTA::004', afterInventory);
       expect(ready.p['missingRequiredFields']).toEqual([]);
       expect(ready.p['fullCampaignCopyDiffs']).toMatchObject([
         {
@@ -2549,7 +2629,10 @@ const transportCases = () => {
         ...publish,
         payload: { ...publish.payload, previewChecksumOrNull: '0'.repeat(64) },
       });
-      expect(gm.sent[0]?.messageType).toBe('command.refusal');
+      expect(gm.sent[0]).toMatchObject({
+        messageType: 'command.refusal',
+        commandId: publish.commandId,
+      });
       await gm.send(publish);
       expect(gm.sent[0]?.messageType).toBe('command.result');
       expect(h.db.prepare('SELECT * FROM master_admission_controller').all()).toEqual([]);
@@ -3069,6 +3152,31 @@ const transportCases = () => {
         expect(p.sent[0]).toMatchObject({ messageType: 'command.replay', receipt });
         expect((await waitFor('NET-006')).importedRecipient).toEqual(afterCancel);
         expect(ledger()).toEqual(cancelled);
+        if (replica) {
+          // The host still accepts changes. Only the recipient has learned of the conflict.
+          const next = importBrowserCommand(
+            'NET-006::CTA::003',
+            randomUUID(),
+            vector(recipientPresentationValue('NET-006', p.payload())),
+            p.payload(),
+          );
+          const before = local();
+          expect(fenceReplicaFailure(p.db, h.campaignId)).toBe(true);
+          await p.send(next);
+          expect(p.sent).toMatchObject([
+            {
+              messageType: 'command.refusal',
+              commandId: next.commandId,
+              refusal: { code: 'GUARD_REJECTED' },
+            },
+          ]);
+          expect(local()).toEqual(before);
+          await p.send(ready);
+          expect(p.sent[0]).toMatchObject({ messageType: 'command.replay', receipt });
+          expect((await waitFor('NET-006')).importedRecipient).toEqual(afterCancel);
+          expect(local()).toEqual(before);
+          expect(ledger()).toEqual(cancelled);
+        }
       }
       expect(copies()).toEqual(terminal);
       expect(h.db.prepare('SELECT * FROM master_admission_controller').all()).toHaveLength(1);
@@ -3166,7 +3274,7 @@ const transportCases = () => {
     'MASTER_IMPORT sharing a device with %s',
     (kind) => {
       const mixed = kind === 'MIXED';
-      const suite = createAdmissionScenario(kind, undefined, mixed ? 2 : 3);
+      const suite = createAdmissionScenario(kind, undefined, mixed ? 2 : 3, true);
       it(
         mixed
           ? 'recovers the owner and an interrupted registration after CMP-014 lowers the limit below occupied places'
@@ -4260,6 +4368,83 @@ const transportCases = () => {
     ).toEqual({ count: 1 });
   }, 30000);
 };
+function expectReplicaClaim(db: Database.Database, campaignId: string, commandId: string) {
+  const saved = db
+    .prepare<[string], { content_json: string; record_json: string; version_index: number }>(
+      `SELECT s.content_json,v.record_json,v.version_index FROM campaign_replica_source s
+      JOIN campaign_checkpoint_version v USING(campaign_id,version_index)
+      JOIN campaign_checkpoint_head h USING(campaign_id,version_index)
+      WHERE v.campaign_id=?`,
+    )
+    .get(campaignId);
+  if (!saved) throw new Error('Missing portable claim');
+  const { acceptedReceiptFrontier: frontier, checkpoint } = JSON.parse(saved.record_json) as {
+    acceptedReceiptFrontier: CampaignEvidence;
+    checkpoint: CampaignCheckpoint;
+  };
+  const versionIndex = saved.version_index;
+  const manifest = replicaFields.parseCanonicalObject(saved.content_json);
+  const parts = db.prepare<[string, string], { body_json: string }>(
+    "SELECT body_json FROM replica_content_part WHERE side='host' AND owner_id=? AND part_hash=?",
+  );
+  const content: unknown = {
+    campaignId: manifest['campaignId'],
+    versionIndex: manifest['versionIndex'],
+    entries: (manifest['entries'] as unknown[]).map((value) => {
+      const ref = replicaFields.object(value);
+      const hash = replicaFields.hash(ref['partHash']);
+      const text = parts.get(campaignId, hash)?.body_json;
+      if (!text || replicaFields.sha(text) !== hash) throw new Error('Missing portable row');
+      return { ...replicaFields.parseCanonicalObject(text), factHash: ref['factHash'] };
+    }),
+  };
+  assertReplicaContent(content, campaignId, versionIndex, frontier, checkpoint);
+  expect(replicaFields.canonical(content)).not.toMatch(
+    /Valid fixture secret|verifierSha256|passwordTransitionOrNull|privateKeyPkcs8Base64|canonicalWitnessText|exportDocument|documentText|clientRequestJson|localHandoffId/u,
+  );
+  const event = content.entries.find(
+    (e) => e.family === 'master_admission_event' && e.fields['command_id'] === commandId,
+  );
+  if (!event) throw new Error('Missing MASTER_IMPORT admission event');
+  const mirror = content.entries.find(
+    (e) =>
+      e.family === 'gm_request_queue_event' &&
+      e.fields['kind'] === 'SOURCE_ADVANCE' &&
+      replicaFields.object(replicaFields.object(e.fact?.['mutation'])['cause'])['commandId'] ===
+        commandId,
+  );
+  if (!mirror) throw new Error('Missing MASTER_IMPORT source reference');
+  const { family, fields, sourceHash, fact } = mirror;
+  const mutation = replicaFields.object(fact?.['mutation']);
+  const cause = replicaFields.object(mutation['cause']);
+  expect(cause['recordSha256']).toBe(event.fields['record_sha256']);
+  // The receiving side must check the actual edge even when this entry's
+  // own checksum has been updated after substituting its referenced digest.
+  const body = {
+    family,
+    fields,
+    sourceHash,
+    fact: {
+      ...fact,
+      mutation: {
+        ...mutation,
+        cause: { ...cause, recordSha256: replicaFields.sha('unrelated event') },
+      },
+    },
+  };
+  const changed = {
+    ...body,
+    factHash: replicaFields.sha(replicaFields.canonical({ campaignId, versionIndex, ...body })),
+  };
+  const replaced = {
+    ...content,
+    entries: content.entries.map((e) => (e === mirror ? changed : e)),
+  };
+  expect(() =>
+    assertReplicaContent(replaced, campaignId, versionIndex, frontier, checkpoint),
+  ).toThrow();
+}
+
 async function host(
   options: {
     path?: string;
@@ -4268,6 +4453,7 @@ async function host(
     capacity?: number;
     limits?: Partial<DeviceAdmissionPeerRuntimeLimits>;
     legacySchema?: 10 | 11 | 31;
+    replica?: boolean;
   } = {},
 ) {
   const preparePhase = phaseDiagnostics.begin('host.prepare');
@@ -4297,6 +4483,22 @@ async function host(
   phaseDiagnostics.end(openPhase);
   bootstrapDeviceIdentity(db);
   initializeNetworkInstallation(db);
+  if (options.replica && options.legacySchema === undefined) {
+    const witness = initializeReplicaStorage(
+      db,
+      db.memory
+        ? { kind: 'MEMORY' }
+        : {
+            kind: 'FILE',
+            path: db.name + '.replica',
+            fresh: options.campaignId === undefined,
+          },
+    );
+    if (!witness) {
+      db.close();
+      throw new Error('Expected registered replica storage');
+    }
+  }
   const http = createServer((_request, response) => {
     response.writeHead(404);
     response.end();
@@ -5198,6 +5400,7 @@ function createAdmissionScenario(
   scenario: AdmissionScenario,
   existing?: () => SubmittedSite,
   capacity?: number,
+  replica = false,
 ) {
   let h: Awaited<ReturnType<typeof host>>,
     p: Awaited<ReturnType<typeof client>>,
@@ -5265,7 +5468,9 @@ function createAdmissionScenario(
     });
   };
   beforeEach(async () => {
-    h = existing ? existing().h : await host(capacity === undefined ? {} : { capacity });
+    h = existing
+      ? existing().h
+      : await host(capacity === undefined ? { replica } : { capacity, replica });
   });
   beforeEach(async () => {
     p = existing ? existing().p : await connectedPlayer(h, twoSources);
@@ -8283,6 +8488,77 @@ const gmReviewCases = () => {
       n: 0,
     });
   });
+  it('replays NET-017 with a fresh lifecycle pair after a connection-only revision', async () => {
+    const h = await host(),
+      { p, batch } = await submittedPlayer(h),
+      gm = gmClient(h);
+    gm.c.executableReview = [
+      ...NETWORK_GM_REQUEST_REVIEW_WORKFLOW_IDS,
+      ...CAMPAIGN_LIFECYCLE_WORKFLOW_IDS,
+    ];
+    const entering = await gm.nav();
+    const before = gm.view();
+    gm.runtime.unwatch(gm.c);
+    p.disconnect();
+    await expect
+      .poll(() => h.runtime.requestConnectionFacts(h.campaignId, [batch.requestId])[0]!.connected)
+      .toBe(false);
+
+    // Observe real pairs. An unchanged campaign checkpoint alone cannot distinguish
+    // history from before and after the connection event.
+    const used: number[] = [];
+    const read = admissionDecisionStorage.readSourceAndHistory.bind(admissionDecisionStorage);
+    const spy = vi
+      .spyOn(admissionDecisionStorage, 'readSourceAndHistory')
+      .mockImplementation((...args) => {
+        const pair = read(...args);
+        const history = pair.historyOrNull;
+        if (history === null || pair.source.viewOrNull?.formId !== 'NET-017') return pair;
+        const lifecycle = history.lifecycleOrNull;
+        if (lifecycle === undefined) return pair;
+        const revision = pair.source.viewOrNull.projectionRevision;
+        return {
+          source: pair.source,
+          historyOrNull: {
+            ...history,
+            get lifecycleOrNull() {
+              used.push(revision);
+              return lifecycle;
+            },
+          },
+        };
+      });
+    try {
+      await gm.send(entering);
+    } finally {
+      spy.mockRestore();
+    }
+    const revisions = {
+      ...vector(before),
+      projectionRevision: before.projectionRevision + 1,
+    };
+    expect(used).toContain(revisions.projectionRevision);
+    expect(used).not.toContain(before.projectionRevision);
+    expect(gm.sent[0]).toMatchObject({
+      messageType: 'projection.snapshot',
+      projectionRole: 'gm',
+      revisions,
+      presentation: {
+        assignment: { correlationId: entering.navigationRequestId, reason: 'FORM_ACTION' },
+        base: {
+          formId: 'NET-017',
+          roleFilteredPayload: {
+            requests: [{ connectionState: 'LOST' }],
+            currentCampaignLifecycle: revisions,
+          },
+        },
+      },
+    });
+    expect(gm.view().requestQueueRevision).toBe(before.requestQueueRevision);
+    const settled = h.db.serialize();
+    await gm.send(entering);
+    expect(h.db.serialize().equals(settled)).toBe(true);
+  });
   it('seals a disconnected owner as a technical view revision on explicit GM reconnect without rewriting campaign or SUBMIT', async () => {
     const h = await host(),
       { p, submit, batch } = await submittedPlayer(h),
@@ -9851,6 +10127,46 @@ const gmLifecycleCases = () => {
           recovery.mockRestore();
         }
       });
+      it('never restores ordinary access through NET009 after a replica conflict', async () => {
+        const id = state().campaignId;
+        fenceReplicaFailure(h.db, id);
+        const before = h.db.serialize();
+        await p.send(retry);
+        expect(state().retryOutcome).not.toBe('CONFIRMED');
+        expect(h.db.prepare('SELECT COUNT(*) AS n FROM campaign_disconnect_retry').get()).toEqual({
+          n: 0,
+        });
+        expect(h.db.serialize().equals(before)).toBe(true);
+        expect(p.state().requestOrNull).toEqual(request);
+      });
+      it.each(['before', 'last guard'] as const)(
+        'rejects new NET009 intents when the holder detects divergence %s',
+        (when) => {
+          p.disconnect();
+          gm.runtime.close();
+          const scope = p.scope();
+          const saved = readLocalCampaignConnection(p.db, scope);
+          const disconnect = saved.statusOrNull?.disconnectOrNull;
+          if (!disconnect) throw Error('Missing authenticated GM disconnect');
+          const intent = {
+            commandId: attempt,
+            expectedConnectionRevision: saved.revision,
+            canonicalOrigin: saved.lastAuthenticatedEndpoint,
+            disconnectCommandIdOrNull: disconnect.disconnectCommandId,
+          };
+          if (when === 'before') fenceReplicaFailure(p.db, h.campaignId);
+          const bytes = p.db.serialize();
+          let calls = 0;
+          expect(() =>
+            prepareLocalCampaignReconnect(p.db, scope, intent, () => {
+              if (++calls === 2) fenceReplicaFailure(p.db, h.campaignId);
+            }),
+          ).toThrow();
+          expect(calls).toBe(when === 'before' ? 1 : 2);
+          expect(readLocalCampaignConnection(p.db, scope)).toEqual(saved);
+          expect(p.db.serialize().equals(bytes)).toBe(true);
+        },
+      );
       it('uses real NET009 controls for a pinned pre-Start retry', async () => {
         await p.send(retry);
         expect(state()).toMatchObject({

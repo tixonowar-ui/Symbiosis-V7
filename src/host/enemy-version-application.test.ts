@@ -2389,7 +2389,7 @@ it.each(['intact', 'history ID', 'rehashed audit', 'orphan upload'] as const)(
         ).toBe(1);
       }
       expect(current.pragma('foreign_key_check')).toEqual([]);
-      expect(applyMigrations(current)).toBe(32);
+      expect(applyMigrations(current)).toBe(33);
       const saved = current.serialize();
       const advance = () =>
         commitCampaignCheckpoint(current, campaignId, () =>
