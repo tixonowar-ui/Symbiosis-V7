@@ -23,6 +23,7 @@ import type {
   WorkflowCommandRequestMessage,
 } from '@shared/wire-protocol.js';
 import { readImportChallenge, acceptImportProof } from '../persistence/gm-character-import.js';
+import { assertReplicaParticipation } from '../persistence/campaign-replica-journal.js';
 import {
   appendArchiveSourceConsent,
   archiveSourceConsents,
@@ -161,6 +162,13 @@ export function openImportSeal(privateKey: KeyObject, context: string, envelope:
 
 type Rpc = { schemaVersion: 1; operation: 'IMPORT_SOURCE' } & (
   | { kind: 'READ'; candidateId: string; publicKey: string }
+  | {
+      kind: 'RECOVER';
+      candidateId: string;
+      challengeId: string;
+      commandId: string;
+      requestSha256: string;
+    }
   | { kind: 'BEGIN'; candidateId: string; challengeId: string; commandId: string; bytes: number }
   | { kind: 'CHUNK'; transferId: string; index: number; chunk: string }
   | { kind: 'COMMIT'; transferId: string }
@@ -304,14 +312,14 @@ export function createImportSourcePeer(d: {
           close(channel);
         }
       }
-      requireSource(!stage && (request.kind === 'BEGIN' || request.kind === 'READ'));
+      requireSource(
+        !stage &&
+          (request.kind === 'BEGIN' || request.kind === 'READ' || request.kind === 'RECOVER'),
+      );
       const { candidateId, kind } = request;
       identifier(candidateId);
-      const { challenge, accepting, acceptedCommandIdOrNull } = readImportChallenge(
-        d.database,
-        campaignId,
-        candidateId,
-      );
+      const state = readImportChallenge(d.database, campaignId, candidateId);
+      const { challenge, accepting, acceptedCommandIdOrNull } = state;
       requireSource(challenge.candidateId === candidateId && challenge.campaignId === campaignId);
       sameSourceValue(challenge.host, importPeer(channel.hostIdentity));
       sameSourceValue(challenge.source, importPeer(channel.deviceIdentity));
@@ -326,9 +334,35 @@ export function createImportSourcePeer(d: {
         );
         return canonical({ sealed: data.toString('base64') });
       }
-      const { commandId, challengeId, bytes } = request;
+      const { commandId, challengeId } = request;
       identifier(commandId);
       requireSource(accepting || acceptedCommandIdOrNull === commandId);
+      if (request.kind === 'RECOVER') {
+        const requestSha256 = networkApplicationStorage.hash(request.requestSha256);
+        sameSourceValue(request, {
+          ...base,
+          kind,
+          candidateId,
+          commandId,
+          challengeId,
+          requestSha256,
+        });
+        requireSource(challenge.challengeId === challengeId);
+        const accepted = state.acceptedProofOrNull;
+        if (!accepted) return canonical({ commandId, receiptId: null });
+        requireSource(accepted.requestSha256 === requestSha256);
+        sameSourceValue(accepted.proof.sourceIdentity, principal.peerIdentity);
+        verifyImportProof(
+          d.database,
+          d.baseline,
+          state.documentText,
+          challenge,
+          accepted.proof,
+          d.limits,
+        );
+        return canonical({ commandId, receiptId: accepted.receiptId });
+      }
+      const { bytes } = request;
       sameSourceValue(request, { ...base, kind, candidateId, commandId, challengeId, bytes });
       requireSource(
         challenge.challengeId === challengeId &&
@@ -473,7 +507,13 @@ async function requestChallenge(
     candidateId: selection.candidateId,
     publicKey: pair.publicKey,
   };
-  const reply = parse<{ sealed: string }>(await channel.call(canonical(request)));
+  const reply = parse<{ sealed: string } | { refused: true }>(
+    await channel.call(canonical(request)),
+  );
+  if ('refused' in reply) {
+    sameSourceValue(reply, { refused: true });
+    return null;
+  }
   sameSourceValue(reply, { sealed: reply.sealed });
   const challenge = unseal<ImportSourceChallenge>(
     pair.privateKey,
@@ -694,9 +734,11 @@ export async function readImportSource(
     requireSource(selected.exportReceiptId === selection.exportReceiptId);
   }
   const preview = selection
-    ? await withSourceHost(d, selection, async (channel) =>
-        sourcePreview(selection, await requestChallenge(d, channel, selection)),
-      )
+    ? await withSourceHost(d, selection, async (channel) => {
+        const challenge = await requestChallenge(d, channel, selection);
+        requireSource(challenge);
+        return sourcePreview(selection, challenge);
+      })
     : null;
   const db = d.local.database;
   return db
@@ -723,9 +765,32 @@ export async function readImportSource(
     .deferred();
 }
 
+// A lost reply must be recoverable even when this sender can no longer submit a proof.
+// Only an explicit absence permits the caller to consider resuming the transfer.
+async function recover(d: PeerOptions, channel: CampaignPeerClientChannel, consent: Consent) {
+  const { challenge, proof } = consent;
+  const request: Rpc = {
+    ...base,
+    kind: 'RECOVER',
+    candidateId: challenge.candidateId,
+    challengeId: challenge.challengeId,
+    commandId: proof.commandId,
+    requestSha256: networkApplicationStorage.sha(canonical({ challenge, proof })),
+  };
+  const result = parse<{ commandId: string; receiptId: string | null }>(
+    await channel.call(canonical(request)),
+  );
+  sameSourceValue(result, { commandId: proof.commandId, receiptId: result.receiptId });
+  if (result.receiptId === null) return null;
+  identifier(result.receiptId);
+  return receiptFor(d, consent.request, result.receiptId);
+}
+
 async function transfer(d: PeerOptions, channel: CampaignPeerClientChannel, consent: Consent) {
   const { proof, challenge } = consent;
   const { candidateId, challengeId } = challenge;
+  const check = () => assertReplicaParticipation(d.local.database, challenge.campaignId);
+  check();
   const bytes = Buffer.from(canonical(proof));
   let sealed: Buffer | undefined;
   try {
@@ -739,7 +804,7 @@ async function transfer(d: PeerOptions, channel: CampaignPeerClientChannel, cons
     };
     requireSource(begin.bytes <= d.config.transfer.maxSubmitBodyBytes);
     const start = parse<{ transferId: string; publicKey: string }>(
-      await channel.call(canonical(begin)),
+      await channel.call(canonical(begin), check),
     );
     const { transferId, publicKey } = start;
     identifier(transferId);
@@ -776,6 +841,7 @@ async function transfer(d: PeerOptions, channel: CampaignPeerClientChannel, cons
             index: next,
             chunk: chunk.toString('base64'),
           }),
+          check,
         ),
       );
       offset += chunk.length;
@@ -784,7 +850,7 @@ async function transfer(d: PeerOptions, channel: CampaignPeerClientChannel, cons
     }
     validate();
     const result = parse<Receipt>(
-      await channel.call(canonical({ ...base, kind: 'COMMIT', transferId })),
+      await channel.call(canonical({ ...base, kind: 'COMMIT', transferId }), check),
     );
     identifier(result.receiptId);
     sameSourceValue(result, { commandId: proof.commandId, receiptId: result.receiptId });
@@ -800,7 +866,7 @@ async function transfer(d: PeerOptions, channel: CampaignPeerClientChannel, cons
 export async function sendImportSource(d: PeerOptions, request: WorkflowCommandRequestMessage) {
   const { preview, commandId, postSaveScopeId, expectedRevisions } = sourceRequest(d, request);
   const db = d.local.database;
-  const read = () => {
+  const read = (checkNew = true) => {
     const active = activeSource(d);
     const previous = storedConsent(d, active, commandId);
     if (previous) {
@@ -808,6 +874,7 @@ export async function sendImportSource(d: PeerOptions, request: WorkflowCommandR
       sameSourceValue(request, saved.record.request);
       return saved;
     }
+    if (!checkNew) return null;
     requireSource(
       active.scope.scopeId === postSaveScopeId &&
         readPostSaveCommandById(db, commandId, active.scope.ownerDeviceId) === null,
@@ -824,16 +891,35 @@ export async function sendImportSource(d: PeerOptions, request: WorkflowCommandR
   requireSource(
     checkedPin(db, preview.campaignId)?.keyFingerprintSha256 === preview.hostFingerprint,
   );
+  let awaitingHost = true;
   return withSourceHost(d, preview, async (channel) => {
+    awaitingHost = false;
     requireSource(
       channel.campaign.campaignId === preview.campaignId &&
         channel.hostIdentity.ownerDeviceId === preview.hostDeviceId,
     );
-    const challenge = existing?.record.challenge ?? (await requestChallenge(d, channel, preview));
+    // Another tab may have committed the exact command while this channel
+    // was connecting. The host then stops issuing READ challenges.
+    const connected = read(false);
+    if (existing) requireSource(connected);
+    if (connected?.receipt) {
+      if (!existing) d.consentPersisted?.();
+      return { replayed: true, receipt: connected.receipt };
+    }
+    awaitingHost = !connected;
+    const advertised = connected?.record.challenge ?? (await requestChallenge(d, channel, preview));
+    awaitingHost = false;
+    const recoveryOnly = advertised === null;
+    // A refused READ establishes nothing. Only a verified, independently
+    // saved consent can still authorize a lookup, never a new proof here.
+    const challenge = advertised ?? read(false)?.record.challenge;
+    requireSource(challenge);
     sameSourceValue(preview, sourcePreview(preview, challenge));
-    const consent = db
+    const { consent, replayed } = db
       .transaction(() => {
         const previous = read();
+        if (connected || recoveryOnly) requireSource(previous);
+        if (!previous) assertReplicaParticipation(db, challenge.campaignId);
         // Sharing a database with the receiving host must not alias an author consent
         // and the host's acceptance. Pin both command IDs in the signed outbox before BEGIN.
         const proofCommandId = previous?.record.proof.commandId ?? randomUUID();
@@ -873,12 +959,19 @@ export async function sendImportSource(d: PeerOptions, request: WorkflowCommandR
         const saved = read();
         requireSource(saved);
         sameSourceValue(record, saved.record);
-        return saved;
+        // Reading the source or checking its archive authority can independently
+        // invalidate this new consent even when SQLite reports no other changes.
+        if (!previous) assertReplicaParticipation(db, challenge.campaignId);
+        // Another tab can commit this consent while the challenge is in flight.
+        // Recover its reply before attempting a new transfer, even under a local veto.
+        return { consent: saved, replayed: previous !== null };
       })
       .immediate();
     d.consentPersisted?.();
     if (consent.receipt) return { replayed: true, receipt: consent.receipt };
-    const receipt = await transfer(d, channel, consent.record);
+    const recovered = replayed ? await recover(d, channel, consent.record) : null;
+    if (recoveryOnly) requireSource(recovered);
+    const receipt = recovered ?? (await transfer(d, channel, consent.record));
     return db
       .transaction(() => {
         const head = activeSource(d);
@@ -897,8 +990,20 @@ export async function sendImportSource(d: PeerOptions, request: WorkflowCommandR
           else confirmSourceConsent(db, commandId, previous.consent_json, result);
         }
         sameSourceValue(read()?.receipt, receipt);
-        return { replayed: !!existing, receipt };
+        return { replayed, receipt };
       })
       .immediate();
+  }).catch((error: unknown) => {
+    // If connecting or receiving READ failed, a concurrent completion is still
+    // replayable by the same checks as at entry. Never infer success from
+    // the command ID or a pending outbox entry.
+    if (awaitingHost && !d.signal.aborted) {
+      const completed = read(false);
+      if (completed?.receipt) {
+        if (!existing) d.consentPersisted?.();
+        return { replayed: true, receipt: completed.receipt };
+      }
+    }
+    throw error;
   });
 }

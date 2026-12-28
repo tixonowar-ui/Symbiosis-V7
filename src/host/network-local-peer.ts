@@ -2,6 +2,7 @@ import {
   encodeCampaignLobbyCheckCommand,
   decodeCampaignLobbyCheckResponse,
 } from './campaign-connection-peer.js';
+import { assertReplicaParticipation } from '../persistence/campaign-replica-journal.js';
 import { localLobbyState } from '../persistence/local-campaign-admission.js';
 import type { CampaignLobbyOwnerObservation } from '@shared/campaign-lobby-presentation.js';
 import { randomUUID } from 'node:crypto';
@@ -277,6 +278,44 @@ export function createLocalNetworkPeer(d: {
     // Once bytes arrived, a later close cannot prove their correlation, validity or checksum.
     return !(handoffRead === 'HANDOFF_READ' && channel.closed) && live(scope) === channel;
   }
+  function receiptOnly(channel: CampaignPeerClientChannel): boolean {
+    try {
+      assertReplicaParticipation(d.database, channel.campaign.campaignId);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+  function send(
+    channel: CampaignPeerClientChannel,
+    operation:
+      | DeviceAdmissionPeerCommand['operation']
+      | AdmissionPeerCommand['operation']
+      | CampaignConnectionPeerCommand['operation'],
+    request: string,
+  ): Promise<string> {
+    // A prepared intent or an earlier transfer chunk can predate the local veto.
+    // Keep reconciliation available without resending the original mutation.
+    if (
+      operation === 'CONNECTION_RECOVER' ||
+      operation === 'DEVICE_REQUEST_RECOVER' ||
+      operation === 'ADMISSION_PLAYER_RECOVER' ||
+      operation === 'ADMISSION_PUBLICATION_BEGIN' ||
+      operation === 'ADMISSION_LOBBY_BEGIN' ||
+      operation === 'ADMISSION_PUBLICATION_CHUNK' ||
+      operation === 'ADMISSION_LOBBY_READY_RECOVER' ||
+      operation === 'CAMPAIGN_CONNECTION_RECOVER' ||
+      operation === 'CAMPAIGN_CONNECTION_READ'
+    )
+      return channel.call(request);
+    const check = () => assertReplicaParticipation(d.database, channel.campaign.campaignId);
+    try {
+      check();
+    } catch {
+      return fail('UNCONFIRMED_OUTCOME');
+    }
+    return channel.call(request, check);
+  }
   async function call(
     scope: LocalNetworkScope,
     command: DeviceAdmissionPeerCommand,
@@ -292,7 +331,7 @@ export function createLocalNetworkPeer(d: {
     try {
       const request = encodeDeviceAdmissionPeerCommand(command, limits);
       awaitingReply = true;
-      const wire = await channel.call(request);
+      const wire = await send(channel, command.operation, request);
       awaitingReply = false;
       const response = decodeDeviceAdmissionPeerResponse(wire);
       owned(scope);
@@ -317,7 +356,7 @@ export function createLocalNetworkPeer(d: {
     try {
       const request = encodeAdmissionPeerCommand(command);
       awaitingPeer = true;
-      const wire = await channel.call(request);
+      const wire = await send(channel, command.operation, request);
       awaitingPeer = false;
       const response = decodeAdmissionPeerResponse(wire, admissionLimits);
       owned(scope);
@@ -345,7 +384,7 @@ export function createLocalNetworkPeer(d: {
       target = channels.get(scope.networkScopeId)!.target,
       before = readLocalCampaignConnection(d.database, scope);
     const response = decodeCampaignConnectionPeerResponse(
-      await channel.call(encodeCampaignConnectionPeerCommand(command)),
+      await send(channel, command.operation, encodeCampaignConnectionPeerCommand(command)),
     );
     owned(scope);
     if (live(scope) !== channel || response.operation !== command.operation)
@@ -364,7 +403,7 @@ export function createLocalNetworkPeer(d: {
     }
     if (
       response.outcome === 'RETRIED' &&
-      (command.operation !== 'CAMPAIGN_CONNECTION_RETRY' ||
+      (command.operation === 'CAMPAIGN_CONNECTION_READ' ||
         response.receipt.commandId !== command.commandId ||
         response.receipt.disconnectCommandId !== command.disconnectCommandId)
     )
@@ -573,18 +612,19 @@ export function createLocalNetworkPeer(d: {
         const status = await readConnection(scope, guard);
         outcome = campaignConnectionGate(status) === null ? 'REFUSED' : 'CONFIRMED';
       } else {
+        const recover = receiptOnly(live(scope));
         const response = await connectionCall(
           scope,
           {
             schemaVersion: 1,
-            operation: 'CAMPAIGN_CONNECTION_RETRY',
+            operation: recover ? 'CAMPAIGN_CONNECTION_RECOVER' : 'CAMPAIGN_CONNECTION_RETRY',
             commandId: intent.commandId,
             disconnectCommandId: intent.disconnectCommandIdOrNull,
           },
           guard,
         );
         if (response.outcome === 'REFUSED') {
-          if (response.code === 'UNAVAILABLE') return fail('UNCONFIRMED_OUTCOME');
+          if (recover || response.code === 'UNAVAILABLE') return fail('UNCONFIRMED_OUTCOME');
           await readConnection(scope, guard);
           outcome = 'REFUSED';
         } else {
@@ -771,15 +811,24 @@ export function createLocalNetworkPeer(d: {
         )
       )
         return fail('UNCONFIRMED_OUTCOME');
-      const response = await admissionCall(scope, {
-        schemaVersion: 1,
-        operation: 'ADMISSION_LOBBY_READY',
+      const binding = {
+        schemaVersion: 1 as const,
         requestId,
         technicalSessionId: saved.record.technicalSessionId,
         submitCommandId: saved.record.submitCommandId,
         admittedTabId,
-        command,
-      });
+      };
+      const response = await admissionCall(
+        scope,
+        receiptOnly(channel)
+          ? {
+              ...binding,
+              operation: 'ADMISSION_LOBBY_READY_RECOVER',
+              commandId: command.commandId,
+              semanticBodySha256: postSaveSha256(canonicalPostSaveJson(command)),
+            }
+          : { ...binding, operation: 'ADMISSION_LOBBY_READY', command },
+      );
       if (live(scope) !== channel) return fail('UNCONFIRMED_OUTCOME');
       return { response, hostIdentity: channel.hostIdentity };
     },

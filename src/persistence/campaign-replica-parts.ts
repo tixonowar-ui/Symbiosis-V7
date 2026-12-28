@@ -239,9 +239,13 @@ export function storedReplicaParts(
   id: string,
   registrationId: string,
   identity: NetworkPublicIdentity,
+  purpose: 'READ' | 'CHECK' = 'READ',
 ) {
   const anchors = placements(side, id, registrationId, identity);
-  const byVersion = new Map<number, Map<string, string>>();
+  // Mutation gates check every surviving byte but need bodies only when
+  // investigating a gap. Reread such a body in the same SQL snapshot.
+  const retained = purpose === 'CHECK' && db.inTransaction ? null : new Map<string, string>();
+  const byVersion = new Map<number, Set<string>>();
   const location = new Map<string, number>();
   const earlier = new Map<string, number>();
   const rowHashes = new Map<string, string>();
@@ -253,7 +257,7 @@ export function storedReplicaParts(
   }
   for (const row of db
     .prepare<[Side, string], Row>(
-      'SELECT CAST(first_version AS TEXT) AS n,part_hash,body_json,placement_json FROM replica_content_part WHERE side=? AND owner_id=? ORDER BY first_version,part_hash',
+      'SELECT CAST(first_version AS TEXT) AS n,part_hash,body_json,placement_json FROM replica_content_part WHERE side=? AND owner_id=? ORDER BY part_hash',
     )
     .iterate(side, id)) {
     const index = s.integer(Number(s.text(row['n'])));
@@ -263,20 +267,37 @@ export function storedReplicaParts(
     anchors.add(index, hash, s.text(row['placement_json']));
     let found = byVersion.get(index);
     if (!found) {
-      found = new Map();
+      found = new Set();
       byVersion.set(index, found);
     }
-    found.set(hash, json);
+    if (found.has(hash)) return s.fail('SOURCE_CHANGED');
+    found.add(hash);
+    retained?.set(hash, json);
     location.set(hash, index);
+  }
+  // Sorting only compact keys avoids an SQLite sort of every large payload.
+  const indices = [...byVersion.keys()].sort((a, b) => a - b);
+  const read = retained
+    ? null
+    : db.prepare<[Side, string, string], Row>(
+        'SELECT first_version,body_json FROM replica_content_part WHERE side=? AND owner_id=? AND part_hash=?',
+      );
+  function bodyFor(index: number, hash: string) {
+    if (retained) return retained.get(hash) ?? s.fail();
+    if (!db.inTransaction || !read) return s.fail();
+    const row = read.get(side, id, hash);
+    const body = s.text(row?.['body_json']);
+    if (row?.['first_version'] !== index || s.sha(body) !== hash) return s.fail('SOURCE_CHANGED');
+    return body;
   }
   return {
     check: anchors.check,
     positions: anchors.positions,
-    indices: byVersion.keys(),
+    indices,
     *bodies() {
-      for (const [first, rows] of byVersion) {
-        for (const [hash, json] of rows) {
-          const body = s.parseCanonicalObject(json);
+      for (const first of indices) {
+        for (const hash of byVersion.get(first) ?? s.fail()) {
+          const body = s.parseCanonicalObject(bodyFor(first, hash));
           bind(s.text(body['family']), s.hash(body['sourceHash']), hash);
           yield [first, body] as const;
         }
@@ -284,7 +305,7 @@ export function storedReplicaParts(
     },
     forVersion(index: number, contentJson: string) {
       const { introduced, entries } = manifest(contentJson);
-      const parts = byVersion.get(index) ?? new Map<string, string>();
+      const parts = byVersion.get(index) ?? new Set<string>();
       const expected = new Set(introduced);
       // An absent manifest at the recorded location cannot hide a contradiction
       // with another surviving manifest. Introductions are exact; a reference
@@ -307,7 +328,16 @@ export function storedReplicaParts(
         }
       }
       for (const hash of parts.keys()) if (!expected.has(hash)) return s.fail('SOURCE_CHANGED');
-      return { parts: [...parts.values()], complete: parts.size === expected.size };
+      return { partHashes: [...parts], complete: parts.size === expected.size };
+    },
+    materialize(index: number, hashes: readonly string[]) {
+      if (purpose !== 'READ') return s.fail('INVALID_INPUT');
+      const actual = byVersion.get(index) ?? new Set<string>();
+      if (hashes.length !== actual.size) return s.fail('SOURCE_CHANGED');
+      return Array.from(actual, (hash, i) => {
+        if (hashes[i] !== hash) return s.fail('SOURCE_CHANGED');
+        return bodyFor(index, hash);
+      });
     },
   };
 }
@@ -322,7 +352,17 @@ export function replicaVersionHeader(v: ReplicaVersion) {
 // or describing broken histories. Digests bind the exact order and contents.
 export function replicaVersionHash(v: ReplicaVersion) {
   const header = replicaVersionHeader(v);
-  return s.sha(s.canonical({ header, partHashes: v.parts.map((json) => s.sha(s.text(json))) }));
+  return replicaCommitmentHash(
+    header,
+    v.parts.map((json) => s.sha(s.text(json))),
+  );
+}
+
+export function replicaCommitmentHash(
+  header: Omit<ReplicaVersion, 'parts'>,
+  partHashes: readonly string[],
+) {
+  return s.sha(s.canonical({ header, partHashes }));
 }
 
 export function replicaPartReader() {

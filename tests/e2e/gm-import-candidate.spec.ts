@@ -393,6 +393,9 @@ async function importAdmissionScenario(browser: Browser, accept: boolean, finish
     );
     const { author, source, bytes, file, archive } = prepared;
     const sheetName = wireText(file['metadata'] as JsonObject, 'name');
+    // Only the keeper participates in the import. Keep both original databases
+    // for the byte checks without retaining a fifth browser renderer.
+    if (archive) await archive.playerPage.context().close();
     const scenario = await createNetworkBrowserScenario(browser, 0);
     resources.unshift(() => scenario.close());
     const { gm, player, masterPage: master, playerPage: owner } = scenario;

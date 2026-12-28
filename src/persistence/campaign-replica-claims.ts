@@ -33,10 +33,20 @@ export interface ReplicaTarget {
 
 export function targetFor(point: ReplicaPoint, versions: readonly ReplicaVersion[]): ReplicaTarget {
   if (point.versionIndex !== versions.length || !versions.length) return s.fail();
-  return { point, versionsHash: s.sha(s.canonical(versions.map(replicaVersionHash))) };
+  return targetForCommitments(point, versions.map(replicaVersionHash));
+}
+
+export function targetForCommitments(
+  point: ReplicaPoint,
+  commitments: readonly string[],
+): ReplicaTarget {
+  if (point.versionIndex !== commitments.length || !commitments.length) return s.fail();
+  return { point, versionsHash: s.sha(s.canonical(commitments)) };
 }
 
 interface Proposal {
+  /** The already authenticated game listener at assignment. Never a redirect. */
+  readonly archiveOrigin?: string;
   readonly kind: 'OFFER';
   readonly assignmentId: string;
   readonly commandId: string;
@@ -191,6 +201,7 @@ export function verifyReplicaOffer(offer: ReplicaOffer, parties: ReplicaParties)
   s.object(parties, ['host', 'peer']);
   const { host, peer } = parties;
   const b = check(offer, host, [
+    ...(Object.hasOwn(offer.body, 'archiveOrigin') ? ['archiveOrigin'] : []),
     'assignmentId',
     'commandId',
     'binding',
@@ -200,6 +211,11 @@ export function verifyReplicaOffer(offer: ReplicaOffer, parties: ReplicaParties)
     'target',
   ]);
   s.uuid(b.assignmentId);
+  if (Object.hasOwn(b, 'archiveOrigin')) {
+    const origin = s.text(b.archiveOrigin);
+    const address = URL.parse(origin);
+    if (!address || address.protocol !== 'http:' || address.origin !== origin) return s.fail();
+  }
   s.uuid(b.commandId);
   verifyReplicaReport(b.availability, peer, b.availability.body.challengeId, b.binding);
   if (b.availability.body.offerHash !== null || !s.same(b.availability.body.witness, b.peerStorage))

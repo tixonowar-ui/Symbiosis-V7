@@ -206,6 +206,29 @@ export function fenceReplicaFailure(db: Db, campaignId: string): boolean {
   return false;
 }
 
+/** Only a complete, durable marker may retire an unresolved visit on another
+ * campaign. Unreadable paths and in-memory fences still prohibit new writes. */
+export function hasDurableReplicaFailure(db: Db, campaignId: string): boolean {
+  const paths = failurePaths(db, s.text(campaignId));
+  const marker = s.canonical({ purpose: 'REPLICA-CONFLICT/v1', campaignId });
+  for (const path of paths) {
+    try {
+      const entry = lstatSync(path, { throwIfNoEntry: false });
+      if (
+        entry?.isFile() &&
+        entry.size === Buffer.byteLength(marker) &&
+        readFileSync(path, 'utf8') === marker
+      ) {
+        rememberFailure(db, campaignId, paths);
+        return true;
+      }
+    } catch {
+      // The independent location may still be readable.
+    }
+  }
+  return false;
+}
+
 /** Check the campaign on ordinary writes and recovery. Do not call this from
  * the generic head writer: FREEZE itself must remain committable after fencing. */
 export function assertNoReplicaFailure(db: Db, campaignId: string): void {

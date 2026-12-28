@@ -389,6 +389,7 @@ export function createImportRecipientRuntime(d: Dependencies) {
       mode === 'READ' && b.current && sha(json(b.current)) === state.digest ? state.digest : null;
     const fetchCurrent = () =>
       exchangeImport(
+        db,
         channel,
         {
           binding: {

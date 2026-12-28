@@ -40,6 +40,7 @@ export interface AdmissionPeerLimits {
 export const ADMISSION_PEER_OPERATIONS = [
   'ADMISSION_LOBBY_BEGIN',
   'ADMISSION_LOBBY_READY',
+  'ADMISSION_LOBBY_READY_RECOVER',
   'ADMISSION_PUBLICATION_BEGIN',
   'ADMISSION_PUBLICATION_CHUNK',
   'ADMISSION_PLAYER_DECIDE',
@@ -52,6 +53,12 @@ export type AdmissionPeerCommand = AdmissionPeerScope & { readonly schemaVersion
         readonly operation: 'ADMISSION_LOBBY_READY';
         readonly admittedTabId: string;
         readonly command: CampaignReadyCommand;
+      }
+    | {
+        readonly operation: 'ADMISSION_LOBBY_READY_RECOVER';
+        readonly admittedTabId: string;
+        readonly commandId: string;
+        readonly semanticBodySha256: string;
       }
     | { readonly operation: 'ADMISSION_PUBLICATION_BEGIN' }
     | {
@@ -106,7 +113,10 @@ export type AdmissionPeerResponse = AdmissionPeerScope & { readonly schemaVersio
       }
     | {
         readonly operation:
-          'ADMISSION_PLAYER_DECIDE' | 'ADMISSION_PLAYER_RECOVER' | 'ADMISSION_LOBBY_READY';
+          | 'ADMISSION_PLAYER_DECIDE'
+          | 'ADMISSION_PLAYER_RECOVER'
+          | 'ADMISSION_LOBBY_READY'
+          | 'ADMISSION_LOBBY_READY_RECOVER';
         readonly outcome: 'DECIDED';
         readonly receiptCanonicalJson: string;
         readonly receiptSha256: string;
@@ -303,6 +313,15 @@ function command(row: Row): AdmissionPeerCommand {
     case 'ADMISSION_LOBBY_BEGIN':
       object(row, [...scopeKeys, 'admittedTabId']);
       return { ...base, operation, admittedTabId: uuid(row['admittedTabId']) };
+    case 'ADMISSION_LOBBY_READY_RECOVER':
+      object(row, [...scopeKeys, 'admittedTabId', 'commandId', 'semanticBodySha256']);
+      return {
+        ...base,
+        operation,
+        admittedTabId: uuid(row['admittedTabId']),
+        commandId: uuid(row['commandId']),
+        semanticBodySha256: hash(row['semanticBodySha256']),
+      };
     case 'ADMISSION_LOBBY_READY': {
       object(row, [...scopeKeys, 'admittedTabId', 'command']);
       const request = campaignLobbyCommandValue(row['command']);
@@ -418,7 +437,8 @@ function response(row: Row, limits: AdmissionPeerLimits): AdmissionPeerResponse 
   if (
     (operation === 'ADMISSION_PLAYER_DECIDE' ||
       operation === 'ADMISSION_PLAYER_RECOVER' ||
-      operation === 'ADMISSION_LOBBY_READY') &&
+      operation === 'ADMISSION_LOBBY_READY' ||
+      operation === 'ADMISSION_LOBBY_READY_RECOVER') &&
     outcome === 'DECIDED'
   ) {
     closed('receiptCanonicalJson', 'receiptSha256');

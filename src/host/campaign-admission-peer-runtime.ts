@@ -517,6 +517,39 @@ export function createCampaignAdmissionPeerRuntime<C extends Connection>(d: Opti
           : null,
     });
   }
+  function recoverReady(
+    connection: C,
+    command: Extract<AdmissionPeerCommand, { operation: 'ADMISSION_LOBBY_READY_RECOVER' }>,
+  ): AdmissionPeerResponse {
+    const state = authoritative(connection, command);
+    const observed = ownerLobby(state, command.admittedTabId);
+    // ownerLobby already checked the authenticated session, request and selected controller.
+    // A missing event cannot justify an absence proof or applying the original Ready.
+    const event = state.lobbyOrNull?.events.find((e) => e.request.commandId === command.commandId);
+    if (
+      !event ||
+      event.request.workflowCommandId !== 'UI-CMD-CAMPAIGN-READY-SET' ||
+      event.clientRequestJsonOrNull !== null ||
+      !same(event.authority, { kind: 'PLAYER', binding: observed.selectedCopy.controller }) ||
+      postSaveSha256(canonicalPostSaveJson(event.request)) !== command.semanticBodySha256
+    )
+      return fail('UNAVAILABLE');
+    const lease = d.executor.recoverScope(connection.handle, {
+      kind: 'SESSION',
+      id: command.technicalSessionId,
+    });
+    d.executor.assertCurrent(lease);
+    if (!same(d.principal(connection), state.principal)) return fail('FOREIGN_OWNER');
+    const receiptCanonicalJson = canonicalPostSaveJson(event.receipt);
+    return bounded({
+      schemaVersion: 1,
+      operation: command.operation,
+      ...scopeOf(command),
+      outcome: 'DECIDED',
+      receiptCanonicalJson,
+      receiptSha256: postSaveSha256(receiptCanonicalJson),
+    });
+  }
   function ready(
     connection: C,
     command: Extract<AdmissionPeerCommand, { operation: 'ADMISSION_LOBBY_READY' }>,
@@ -582,6 +615,8 @@ export function createCampaignAdmissionPeerRuntime<C extends Connection>(d: Opti
   function execute(connection: C, command: AdmissionPeerCommand): AdmissionPeerResponse {
     try {
       switch (command.operation) {
+        case 'ADMISSION_LOBBY_READY_RECOVER':
+          return recoverReady(connection, command);
         case 'ADMISSION_LOBBY_READY':
           return bounded(ready(connection, command));
         case 'ADMISSION_LOBBY_BEGIN':

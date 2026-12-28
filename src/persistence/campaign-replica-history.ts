@@ -22,14 +22,18 @@ import {
   verifyReplicaRecord,
   replicaProgress,
   checkReplicaProgress,
-  verifyReplicaRow,
+  verifyReplicaSeals,
   verifyReplicaVersions,
   type ReplicaOrigin,
   type ReplicaVersion,
 } from './campaign-replica-version.js';
 import { partialReplicaEvidence } from './campaign-replica-content.js';
-import { storedReplicaParts, replicaVersionHash } from './campaign-replica-parts.js';
-import { targetFor, type ReplicaTarget } from './campaign-replica-claims.js';
+import {
+  storedReplicaParts,
+  replicaVersionHash,
+  replicaCommitmentHash,
+} from './campaign-replica-parts.js';
+import { targetFor, targetForCommitments, type ReplicaTarget } from './campaign-replica-claims.js';
 import { readReplicaStorageWitness } from './replica-storage-witness.js';
 import type { ReplicaAssignment } from './campaign-replica-journal.js';
 
@@ -49,7 +53,8 @@ export interface ReplicaHistory {
   readonly versions: readonly ReplicaVersion[];
 }
 
-type Fragment = readonly [number, ReplicaVersion];
+type Header = Omit<ReplicaVersion, 'parts'>;
+type Fragment<T = ReplicaVersion> = readonly [number, T];
 type RecordOnly = readonly [number, string, string];
 
 function guardedCompatibility(db: Db, accept: ReplicaCompatibility): ReplicaCompatibility {
@@ -141,8 +146,8 @@ export function divergentHostEvidence(
 function intactFragments(
   origin: ReplicaOrigin,
   proof: ReplicaComparison,
-  prefix: readonly ReplicaVersion[],
-  tail: readonly Fragment[],
+  prefix: readonly Header[],
+  tail: readonly Fragment<Header>[],
   parts: Iterable<readonly [number, Row]>,
   records: readonly RecordOnly[] = [],
   head?: Row,
@@ -176,8 +181,8 @@ function intactFragments(
         if (index > 1) bind(index - 1, 'version', s.hash(body['previousVersionHashOrNull']));
         else if (body['previousVersionHashOrNull'] !== null) return s.fail();
       }
-      function row(index: number, item: ReplicaVersion) {
-        record(index, item.recordJson, verifyReplicaRow(key, origin, index, item));
+      function row(index: number, item: Header) {
+        record(index, item.recordJson, verifyReplicaSeals(key, origin, index, item));
         bind(index, 'source', item.sourceHash);
         if (index > 1) bind(index - 1, 'source', s.hash(item.previousSourceHash));
       }
@@ -229,7 +234,7 @@ export function assertReplicaSourcePrefix(
   let previous: string | null = null;
   for (const [i, version] of versions.entries()) {
     if (version.previousSourceHash !== previous) return s.fail('SOURCE_CHANGED');
-    verifyReplicaRow(key, origin, i + 1, version);
+    verifyReplicaSeals(key, origin, i + 1, version);
     previous = version.sourceHash;
   }
 }
@@ -239,11 +244,13 @@ function readOriginalVersions(
   origin: ReplicaOrigin,
   count: number | null,
   promised?: ReplicaComparison,
+  purpose: 'CHECK' | 'READ' = 'CHECK',
 ) {
-  const versions: ReplicaVersion[] = [];
+  const versions: Header[] = [];
+  const hashes: string[][] = [];
   const id = origin.campaignId;
-  const stored = storedReplicaParts(db, 'host', id, origin.registrationId, origin.host);
-  const tail: Fragment[] = [];
+  const stored = storedReplicaParts(db, 'host', id, origin.registrationId, origin.host, purpose);
+  const tail: Fragment<Header>[] = [];
   const records: RecordOnly[] = [];
   const rows = db
     .prepare<[string], Row>(
@@ -266,21 +273,22 @@ function readOriginalVersions(
     }
     if (row['registration_id'] !== origin.registrationId) return s.fail('SOURCE_CHANGED');
     const contentJson = s.text(row['content_json']);
-    const { parts, complete } = stored.forVersion(index, contentJson);
+    const { partHashes, complete } = stored.forVersion(index, contentJson);
     const item = {
       recordJson,
       versionSignature,
       headSignature: s.text(row['head_signature']),
       contentJson,
-      parts,
       previousSourceHash:
         row['previous_source_hash'] === null ? null : s.hash(row['previous_source_hash']),
       sourceHash: s.hash(row['source_hash']),
       sourceSignature: s.text(row['source_signature']),
     };
     stored.check(index, s.sha(recordJson), item.sourceHash);
-    if (complete && index === versions.length + 1) versions.push(item);
-    else tail.push([index, item]);
+    if (complete && index === versions.length + 1) {
+      versions.push(item);
+      hashes.push(partHashes);
+    } else tail.push([index, item]);
   }
   // A lost suffix can leave its original parts behind, including versions
   // written after the last SEND. Check those bytes below. Their mere presence
@@ -314,7 +322,7 @@ function readOriginalVersions(
       )
     )
       return s.fail('SOURCE_CHANGED');
-    return { versions, contiguous: contiguous && current };
+    return { versions, hashes, stored, contiguous: contiguous && current };
   }
   if (!contiguous || versions.length !== count) return s.fail('SOURCE_CHANGED');
   if (
@@ -325,7 +333,7 @@ function readOriginalVersions(
       .get(id, count)
   )
     return s.fail('SOURCE_CHANGED');
-  return { versions, contiguous };
+  return { versions, hashes, stored, contiguous };
 }
 
 /** Never derive the transferred frontier from live auxiliary navigation.
@@ -376,7 +384,15 @@ export function readVerifiedReplicaSource(db: Db, context: ReplicaSourceScope): 
     )
       return s.fail('UNAVAILABLE');
     const origin = { campaignId, registrationId, host };
-    const { versions } = readOriginalVersions(db, origin, link.versionIndex);
+    const {
+      versions: headers,
+      hashes,
+      stored,
+    } = readOriginalVersions(db, origin, link.versionIndex, undefined, 'READ');
+    const versions = headers.map((header, i) => ({
+      ...header,
+      parts: stored.materialize(i + 1, hashes[i] ?? s.fail()),
+    }));
     const point = verifyReplicaVersions(origin, versions, guardedCompatibility(db, acceptBaseline));
     if (
       point.masterAuthorityRevision !== authority.masterAuthorityRevision ||
@@ -416,7 +432,10 @@ type Inspection =
 
 /** Detect damage even when the live campaign can no longer be replayed. A
  * match here only removes a veto. Sending still needs full authoritative replay. */
-export function inspectPromisedReplica(db: Db, a: ReplicaAssignment): Inspection {
+export function inspectPromisedReplica(
+  db: Db,
+  a: ReplicaAssignment,
+): Exclude<Inspection, { status: 'CONFIRMED' }> | { status: 'CONFIRMED' } {
   const expected = a.writes.at(-1)?.obligation.body.target;
   if (a.side !== 'host' || !expected) return s.fail('INVALID_INPUT');
   const origin = assignmentOrigin(a);
@@ -425,10 +444,11 @@ export function inspectPromisedReplica(db: Db, a: ReplicaAssignment): Inspection
     status: 'DIVERGENT',
     evidenceHash: s.sha(s.canonical({ expected: target, observed })),
   });
-  let versions: ReplicaVersion[];
+  let versions: Header[];
+  let hashes: string[][];
   let contiguous: boolean;
   try {
-    ({ versions, contiguous } = readOriginalVersions(db, origin, count, {
+    ({ versions, hashes, contiguous } = readOriginalVersions(db, origin, count, {
       targets: committed(a),
       positions: [],
     }));
@@ -443,12 +463,22 @@ export function inspectPromisedReplica(db: Db, a: ReplicaAssignment): Inspection
   );
   if (!available) return { status: 'UNVERIFIED' };
   const { target } = available.obligation.body;
-  if (!isReplicaPrefix(versions, target)) {
-    const prefix = versions.slice(0, target.point.versionIndex);
-    return divergent(target, targetFor(target.point, prefix).versionsHash);
-  }
+  const n = target.point.versionIndex;
+  const last = versions[n - 1] ?? s.fail();
+  // Only fully verified, consecutive placements enter this commitment.
+  // Missing bytes beyond that boundary never constitute proof of a fork.
+  const prefix = versions
+    .slice(0, n)
+    .map((header, i) => replicaCommitmentHash(header, hashes[i] ?? s.fail()));
+  const actual = targetForCommitments(target.point, prefix);
+  if (
+    target.point.versionHash !== s.sha(last.recordJson) ||
+    target.point.sourceHash !== last.sourceHash ||
+    !s.same(target, actual)
+  )
+    return divergent(target, actual.versionsHash);
   if (!contiguous || versions.length < count) return { status: 'UNVERIFIED' };
-  return { status: 'CONFIRMED', versions };
+  return { status: 'CONFIRMED' };
 }
 
 export function inspectReplicaSource(a: ReplicaAssignment, source: ReplicaHistory): Inspection {
@@ -548,7 +578,8 @@ export function inspectRetainedReplica(
         'sourceSignature',
       ]);
       const contentJson = s.text(header['contentJson']);
-      const { parts, complete } = stored.forVersion(index, contentJson);
+      const { partHashes, complete } = stored.forVersion(index, contentJson);
+      const parts = stored.materialize(index, partHashes);
       const item: ReplicaVersion = {
         recordJson: s.text(header['recordJson']),
         versionSignature: s.text(header['versionSignature']),
