@@ -20,7 +20,7 @@ import {
 export type CampaignConnectionPeerCommand = { readonly schemaVersion: 1 } & (
   | { readonly operation: 'CAMPAIGN_CONNECTION_READ' }
   | {
-      readonly operation: 'CAMPAIGN_CONNECTION_RETRY';
+      readonly operation: 'CAMPAIGN_CONNECTION_RETRY' | 'CAMPAIGN_CONNECTION_RECOVER';
       readonly commandId: string;
       readonly disconnectCommandId: string;
     }
@@ -40,7 +40,11 @@ export type CampaignConnectionPeerResponse = {
       readonly code: 'UNAVAILABLE' | 'IDEMPOTENCY_CONFLICT' | 'STALE_REVISION';
     }
 );
-const operations = ['CAMPAIGN_CONNECTION_READ', 'CAMPAIGN_CONNECTION_RETRY'] as const;
+const operations = [
+  'CAMPAIGN_CONNECTION_READ',
+  'CAMPAIGN_CONNECTION_RETRY',
+  'CAMPAIGN_CONNECTION_RECOVER',
+] as const;
 function command(value: unknown): CampaignConnectionPeerCommand {
   const probe = r.exact(
     value,

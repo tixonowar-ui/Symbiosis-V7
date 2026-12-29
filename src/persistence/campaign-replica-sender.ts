@@ -52,6 +52,8 @@ export interface HostedReplicaScope extends ReplicaSourceScope {
 }
 
 export interface AssignmentCommand {
+  readonly archiveOrigin?: string;
+  readonly gmRequestJson?: string;
   readonly assignmentId: string;
   readonly commandId: string;
   readonly target: ReplicaTarget;
@@ -199,13 +201,25 @@ export function assignReplica(
     const { campaignId } = binding.pair;
     assertNoReplicaFailure(db, campaignId);
     if (journal.frozen.has(campaignId)) return s.fail('UNAVAILABLE');
-    s.object(cmd, ['assignmentId', 'commandId', 'binding', 'target']);
+    const { gmRequestJson, ...order } = cmd;
+    const client = Object.hasOwn(cmd, 'gmRequestJson')
+      ? { gmRequestJson: s.text(gmRequestJson) }
+      : {};
+    const route = Object.hasOwn(order, 'archiveOrigin')
+      ? { archiveOrigin: s.text(order.archiveOrigin) }
+      : {};
+    s.object(order, ['assignmentId', 'commandId', 'binding', 'target', ...Object.keys(route)]);
+    if (gmRequestJson !== undefined && !order.archiveOrigin) return s.fail('INVALID_INPUT');
     if (!s.same(cmd.binding, binding)) return s.fail('SOURCE_CHANGED');
     const old = addressed.find((a) => a.offer.body.commandId === cmd.commandId);
     s.guarded(db, authorize, cmd, old ? 'REPLAY' : 'APPLY');
     if (old) {
       const { assignmentId, commandId, target, binding } = old.offer.body;
-      if (!s.same(cmd, { assignmentId, commandId, binding, target }))
+      if (
+        !s.same(order, { assignmentId, commandId, binding, target, ...route }) ||
+        old.offer.body.archiveOrigin !== order.archiveOrigin ||
+        old.gmRequestJson !== gmRequestJson
+      )
         return s.fail('INVALID_INPUT');
       assertNoReplicaFailure(db, campaignId);
       return { result: old.offer };
@@ -217,12 +231,12 @@ export function assignReplica(
     if (!s.same(cmd.target, target)) return s.fail('SOURCE_CHANGED');
     const offer: ReplicaOffer = makeReplicaProof(db, c.scope.ownerDeviceId, {
       kind: 'OFFER',
-      ...cmd,
+      ...order,
       hostStorage: journal.witness,
       peerStorage: report.body.witness,
       availability: report,
     });
-    return { result: offer, event: { kind: 'OPEN', parties, offer } };
+    return { result: offer, event: { kind: 'OPEN', parties, offer, ...client } };
   });
 }
 

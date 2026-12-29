@@ -22,7 +22,9 @@ import { importedOwnerAdmissionValue } from '../../src/shared/campaign-admission
 import { processImportedAdmission } from '../../src/persistence/campaign-admission-import.js';
 import {
   fenceReplicaFailure,
+  hasReplicaStorageHistory,
   initializeReplicaStorage,
+  readReplicaStorageWitness,
 } from '../../src/persistence/replica-storage-witness.js';
 import { assertReplicaContent } from '../../src/persistence/campaign-replica-content.js';
 import type { CampaignEvidence } from '../../src/persistence/campaign-checkpoint-evidence.js';
@@ -147,8 +149,9 @@ import {
 } from '../../src/persistence/store.js';
 import { createCampaignAdmissionRules } from '../../src/host/campaign-admission-service.js';
 import { randomUUID } from 'node:crypto';
+import WebSocket from 'ws';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { constants, copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
@@ -777,6 +780,9 @@ function client(twoSources = false, transportClosed?: () => boolean) {
       loseNextReadyResponse(holdRecovery = false) {
         loseReadyResponse = true;
         holdReadyRecoveryAfterLoss = holdRecovery;
+      },
+      holdReadyDelivery() {
+        holdReadyRecovery = true;
       },
       holdDecisionRecovery() {
         holdDecisionRecovery = true;
@@ -1712,6 +1718,7 @@ const transportCases = () => {
       controllerSeat: p.state().tabId,
     };
     const transcript: string[] = [];
+    let fenced = false;
     const channel: peerChannelModule.CampaignPeerClientChannel = {
       deviceIdentity: current.deviceIdentity,
       hostIdentity: current.hostIdentity,
@@ -1724,9 +1731,12 @@ const transportCases = () => {
       },
       close: () => current.close(),
       confirmHostPin: (identity) => current.confirmHostPin(identity),
-      async call(request) {
+      async call(request, beforeSend) {
+        // The host committed at BEGIN. A later veto must not discard the reply.
+        if (!fenced && request.includes('IMPORT_PLAYER_CHUNK'))
+          fenced = fenceReplicaFailure(p.db, h.campaignId);
         transcript.push(request);
-        const reply = await current.call(request);
+        const reply = await current.call(request, beforeSend);
         transcript.push(reply);
         return reply;
       },
@@ -1738,15 +1748,21 @@ const transportCases = () => {
       requestSha256: postSaveSha256(randomUUID()),
     } as const;
     const check = () => expect(channel.closed).toBe(false);
-    const first = await exchangeImport(
-      channel,
-      { binding, registrationId: null, mode: 'APPLY', intent, knownDigest: null },
-      config.transfer,
-      check,
-    );
+    const apply = {
+      binding,
+      registrationId: null,
+      mode: 'APPLY',
+      intent,
+      knownDigest: null,
+    } as const;
+    const first = await exchangeImport(p.db, channel, apply, config.transfer, check);
     if (first === 'UNCHANGED' || !first.current) throw new Error('Missing registration');
     const registration = first.current.registration;
     expect(registration.address.label).toBe(intent.label);
+    expect(fenced).toBe(true);
+    const frames = transcript.length;
+    await expect(exchangeImport(p.db, channel, apply, config.transfer, check)).rejects.toThrow();
+    expect(transcript).toHaveLength(frames);
     const read = {
       binding,
       registrationId: registration.receiptId,
@@ -1754,7 +1770,7 @@ const transportCases = () => {
       intent: null,
       knownDigest: postSaveSha256(canonicalPostSaveJson(first.current)),
     } as const;
-    expect(await exchangeImport(channel, read, config.transfer, check)).toBe('UNCHANGED');
+    expect(await exchangeImport(p.db, channel, read, config.transfer, check)).toBe('UNCHANGED');
     const wire = transcript.join('\n');
     expect(wire).toContain('IMPORT_PLAYER_CHUNK');
     for (const value of [
@@ -1768,6 +1784,7 @@ const transportCases = () => {
       expect(wire).not.toContain(value);
     await expect(
       exchangeImport(
+        p.db,
         channel,
         { ...read, binding: { ...binding, controllerSeat: randomUUID() } },
         config.transfer,
@@ -1955,7 +1972,7 @@ const transportCases = () => {
     try {
       await vi.waitFor(() => expect(restored).toBe(true), { timeout: 15000 });
       expect(listImportRecipients(h.db, h.campaignId)).toEqual([before.registration?.address]);
-      expect(lookup.mock.calls.slice(0, 2).map(([, request]) => request.mode)).toEqual([
+      expect(lookup.mock.calls.slice(0, 2).map(([, , request]) => request.mode)).toEqual([
         'READ',
         'READ',
       ]);
@@ -1975,6 +1992,83 @@ const transportCases = () => {
       lookup.mockRestore();
     }
   });
+
+  it.each(['IMPORT_PLAYER_KEY', 'IMPORT_PLAYER_BEGIN'])(
+    'blocks queued %s on a recipient conflict and recovers the absent registration',
+    async (operation) => {
+      const h = await host();
+      const p = await connectedPlayer(h);
+      const open = p.state();
+      const cmd = importBrowserCommand(
+        'NET-003::CTA::006',
+        randomUUID(),
+        vector(open),
+        p.payload(),
+        'Получатель',
+      );
+      const channel = p.peerForTest.current(open.networkScopeId)!;
+      const call = channel.call.bind(channel);
+      const capacity = encodeAdmissionCapacityCommand({
+        schemaVersion: 1,
+        operation: 'ADMISSION_CAPACITY_READ',
+        technicalSessionId: open.sessionOrNull!.technicalSessionId,
+      });
+      let confirmed = false;
+      const writes = vi.spyOn(WebSocket.prototype, 'send');
+      const exchange = importTransport.exchangeImport;
+      const dispatch = vi
+        .spyOn(importTransport, 'exchangeImport')
+        .mockImplementationOnce((db, peer, lookup, limits, check) => {
+          expect(peer).toBe(channel);
+          expect(lookup.mode).toBe('APPLY');
+          // The live channel is frozen. Keep the actual channel and its queue for both calls.
+          return exchange(
+            db,
+            {
+              ...peer,
+              get closed() {
+                return peer.closed;
+              },
+              get needsHostPin() {
+                return peer.needsHostPin;
+              },
+              confirmHostPin: peer.confirmHostPin.bind(peer),
+              close: peer.close.bind(peer),
+              call(request, beforeSend) {
+                if (!request.includes(operation)) return call(request, beforeSend);
+                const read = call(capacity).then((response) => {
+                  const result = admissionPeerCodec.decodeAdmissionCapacityResponse(response);
+                  confirmed = result.outcome === 'CAPACITY';
+                });
+                const queued = call(request, beforeSend);
+                fenceReplicaFailure(p.db, h.campaignId);
+                return Promise.all([read, queued]).then(([, reply]) => reply);
+              },
+            },
+            lookup,
+            limits,
+            check,
+          );
+        });
+      try {
+        await expect(p.send(cmd)).rejects.toThrow();
+        expect(confirmed).toBe(true);
+        const frames = writes.mock.calls.map(([frame]) => frame);
+        expect(frames).toContainEqual(expect.stringContaining('ADMISSION_CAPACITY_READ'));
+        expect(frames).not.toContainEqual(expect.stringContaining(operation));
+      } finally {
+        dispatch.mockRestore();
+        writes.mockRestore();
+      }
+      const local = () => readLocalRecipient(p.db, p.scope());
+      expect(local().pending?.request).toEqual(cmd);
+      await p.restart([cmd.commandId]);
+      expect(p.sent[0]).toMatchObject({ messageType: 'command.refusal', commandId: cmd.commandId });
+      expect(local()).toMatchObject({ pending: null, registration: null });
+      expect(local().receipts.has(cmd.commandId)).toBe(false);
+      expect(h.db.prepare('SELECT * FROM hosted_import_recipient').all()).toEqual([]);
+    },
+  );
 
   it('restores ordinary NET-003 on the first reconnect when REGISTER never reached the host', async () => {
     const h = await host();
@@ -2039,6 +2133,7 @@ const transportCases = () => {
     const row = () => h.db.prepare('SELECT * FROM hosted_import_recipient').all();
     const before = row();
     expect(before).toHaveLength(1);
+    expect(fenceReplicaFailure(p.db, h.campaignId)).toBe(true);
     await p.restart([cmd.commandId]);
     expect(p.sent).toMatchObject([
       { messageType: 'command.replay', receipt: { commandId: cmd.commandId } },
@@ -2073,11 +2168,13 @@ const transportCases = () => {
     ) {
       const resize = outcome === 'PLAYER_DECLINED_AFTER_CAPACITY_CHANGE';
       const blocked = outcome === 'PROPOSED' || outcome === 'BLOCKED_SIBLING';
+      const replica = upgradeAfterExport === undefined;
       const directory =
-        resize || outcome === 'PROPOSED' ? mkdtempSync(join(tmpdir(), 'master-import-')) : null;
+        resize || outcome === 'PROPOSED' || (replica && outcome === 'ACTIVE')
+          ? mkdtempSync(join(tmpdir(), 'master-import-'))
+          : null;
       if (directory) dirs.push(directory);
       const path = directory ? join(directory, 'host.sqlite') : ':memory:';
-      const replica = upgradeAfterExport === undefined;
       let h = ordinary?.h ?? (await host({ capacity: 1, path, replica }));
       const p = await connectedPlayer(h);
       let gm = ordinary?.gm ?? gmClient(h);
@@ -2158,6 +2255,36 @@ const transportCases = () => {
           : h.db
               .prepare('SELECT * FROM campaign_character_copy WHERE campaign_id=?')
               .all(h.campaignId);
+      // Only the recipient sees the conflict. Recovery must leave
+      // the original host rows intact and settle precisely the pending intent.
+      async function recoverImportAfterFence(command: ReturnType<typeof importBrowserCommand>) {
+        const recipient = () => readLocalRecipient(p.db, p.scope());
+        const snapshot = () => ({
+          copies: copies(),
+          claim: readImportRecipient(h.db, address)?.receiptOrNull,
+          review: h.db
+            .prepare('SELECT * FROM master_admission_event WHERE campaign_id=? ORDER BY command_id')
+            .all(h.campaignId),
+          ready: h.db
+            .prepare("SELECT * FROM campaign_lobby_event WHERE kind='READY' ORDER BY command_id")
+            .all(),
+        });
+        p.db
+          .exec(`CREATE TEMP TRIGGER lose_recipient_ack BEFORE INSERT ON local_import_recipient_event
+          WHEN json_extract(NEW.record_json,'$.event.kind')='ACK'
+          BEGIN SELECT RAISE(ABORT,'lost recipient ACK'); END;`);
+        await expect(p.send(command)).rejects.toThrow();
+        expect(recipient().pending?.request).toEqual(command);
+        const accepted = snapshot();
+        expect(fenceReplicaFailure(p.db, h.campaignId)).toBe(true);
+        await p.restart([command.commandId]);
+        const saved = recipient();
+        expect(saved.pending).toBeNull();
+        const receipt = saved.receipts.get(command.commandId);
+        expect(receipt?.commandId).toBe(command.commandId);
+        expect(p.sent[0]).toMatchObject({ messageType: 'command.replay', receipt });
+        expect(snapshot()).toEqual(accepted);
+      }
       expect(copies()).toHaveLength(0);
       if (outcome === 'ACTIVE') {
         const { offerId, offerRevision, authorityRevision, signature } =
@@ -2230,6 +2357,8 @@ const transportCases = () => {
           committed,
         );
         expect(snapshot()).toEqual(before);
+      } else if (outcome === 'GM_REJECTED') {
+        await recoverImportAfterFence(claim);
       } else {
         await p.send(claim);
       }
@@ -3006,7 +3135,8 @@ const transportCases = () => {
         vector(review),
         presented,
       );
-      await p.send(accept);
+      if (outcome === 'PROPOSED') await recoverImportAfterFence(accept);
+      else await p.send(accept);
       const admitted = (await waitFor('NET-006')).importedRecipient.admissionOrNull!;
       expect(admitted.lobbyOrNull?.selectedCopy).toMatchObject({
         campaignCharacterId,
@@ -3135,11 +3265,14 @@ const transportCases = () => {
           vector(afterReady),
           p.payload(),
         );
-        await p.send(cancel);
-        expect(p.sent[0]).toMatchObject({
-          messageType: 'command.result',
-          receipt: { commandId: cancel.commandId },
-        });
+        if (replica) await recoverImportAfterFence(cancel);
+        else {
+          await p.send(cancel);
+          expect(p.sent[0]).toMatchObject({
+            messageType: 'command.result',
+            receipt: { commandId: cancel.commandId },
+          });
+        }
         const afterCancel = (await waitFor('NET-006')).importedRecipient;
         expect(afterCancel.admissionOrNull?.lobbyOrNull).toMatchObject({
           ready: false,
@@ -4862,8 +4995,41 @@ function gmClient(h: Awaited<ReturnType<typeof host>>) {
   };
 }
 
+// Keep WAL snapshots file-backed. Each simulated restart needs its own independent
+// marker and failure paths so damage in one branch cannot freeze its siblings.
+function reopenArchiveSnapshot(source: Database.Database, bytes: Buffer, omitWitness = false) {
+  const registered = hasReplicaStorageHistory(source);
+  let input: string | Buffer = bytes;
+  if (!source.memory) {
+    const directory = mkdtempSync(join(tmpdir(), 'archive-restart-'));
+    dirs.push(directory);
+    input = join(directory, 'archive.sqlite');
+    writeFileSync(input, bytes, { flag: 'wx' });
+    if (registered && !omitWitness)
+      copyFileSync(source.name + '.replica', input + '.replica', constants.COPYFILE_EXCL);
+  }
+  const database = new Database(input);
+  cleaners.push(() => {
+    if (database.open) database.close();
+    return Promise.resolve();
+  });
+  configurePersistenceDatabase(database);
+  if (registered) {
+    const original = readReplicaStorageWitness(source);
+    expect(original).not.toBeNull();
+    expect(database.memory).toBe(false);
+    const witness = initializeReplicaStorage(database, {
+      kind: 'FILE',
+      path: database.name + '.replica',
+      fresh: false,
+    });
+    expect(witness).toEqual(omitWitness ? null : original);
+  }
+  return database;
+}
+
 /** The receiving campaign and the custodian have independent installations and journals.
- * Reopen a copy of the signed archive so both fault injections leave the original intact. */
+ * Reopen a copy of the signed archive so fault injections leave the original intact. */
 async function checkArchiveConsent(
   h: Awaited<ReturnType<typeof host>>,
   snapshot: Buffer,
@@ -4873,13 +5039,8 @@ async function checkArchiveConsent(
   documentText: string,
   checksum: string,
 ) {
-  const open = (bytes: Buffer) => {
-    const database = new Database(bytes);
-    configurePersistenceDatabase(database);
-    cleaners.push(() => {
-      if (database.open) database.close();
-      return Promise.resolve();
-    });
+  const open = (bytes: Buffer, source = h.db, omitWitness = false) => {
+    const database = reopenArchiveSnapshot(source, bytes, omitWitness);
     const gm = gmClient({ ...h, db: database });
     gm.archiveAllowed.mockReturnValue(true);
     gm.c.executableReview = [
@@ -4958,8 +5119,25 @@ async function checkArchiveConsent(
   ).rejects.toThrow();
   expect(database.serialize().equals(pristine)).toBe(true);
   expect(link().accepting).toBe(true);
+  // The keeper's completed campaign and the receiving campaign have different IDs.
+  if (hasReplicaStorageHistory(database)) {
+    const isolated = open(pristine, database, true);
+    const before = isolated.database.serialize();
+    const beforeReceiver = receiver.db.serialize();
+    await expect(sendImportSource(isolated.peer, request)).rejects.toThrow('UNAVAILABLE');
+    expect(isolated.database.serialize().equals(before)).toBe(true);
+    expect(receiver.db.serialize().equals(beforeReceiver)).toBe(true);
+  }
+  const blocked = open(pristine, database);
+  expect(campaignId).not.toBe(h.campaignId);
+  fenceReplicaFailure(blocked.database, campaignId);
+  const beforeConsent = blocked.database.serialize();
+  const receiverBefore = receiver.db.serialize();
+  await expect(sendImportSource(blocked.peer, request)).rejects.toThrow('UNAVAILABLE');
+  expect(blocked.database.serialize().equals(beforeConsent)).toBe(true);
+  expect(receiver.db.serialize().equals(receiverBefore)).toBe(true);
   // Damage before the first transfer must not create even a pending consent.
-  const damagedSource = open(pristine);
+  const damagedSource = open(pristine, database);
   const changed = canonicalPostSaveJson({ commandId: exportCommandId, receiptId: randomUUID() });
   expect(
     damagedSource.database
@@ -4981,12 +5159,15 @@ async function checkArchiveConsent(
   const accepted = link();
   expect(accepted.accepting).toBe(false);
   expect(accepted.acceptedCommandIdOrNull).not.toBe(commandId);
-  const restored = open(database.serialize());
+  const restored = open(database.serialize(), database);
   const db = restored.database;
+  fenceReplicaFailure(db, campaignId);
+  const receiverAfter = receiver.db.serialize();
   expect(pendingImportSourceRequest(restored.peer, request)).toBe(true);
   const retry = () => sendImportSource(restored.peer, request);
   const receipt = await retry();
   expect(receipt.replayed).toBe(true);
+  expect(receiver.db.serialize().equals(receiverAfter)).toBe(true);
   expect(pendingImportSourceRequest(restored.peer, request)).toBe(false);
   const keys = db
     .prepare('SELECT command_id, receipt_id FROM local_character_post_save_command')
@@ -5318,12 +5499,7 @@ async function checkFinishedExport(
       validateGmImportBytes(Buffer.from(text), baseline, (id) => id === copy.source_uuid),
     ).toEqual(file);
   }
-  const reopened = new Database(committed);
-  configurePersistenceDatabase(reopened);
-  cleaners.push(() => {
-    if (reopened.open) reopened.close();
-    return Promise.resolve();
-  });
+  const reopened = reopenArchiveSnapshot(db, committed);
   const restored = gmClient({ ...h, db: reopened });
   restored.archiveAllowed.mockReturnValue(true);
   restored.c.gmLocalContextId = null;
@@ -6869,10 +7045,115 @@ function createAdmissionScenario(
                 ).rejects.toThrow();
               });
             });
-            it.each(['lost ACK', 'lost observation'] as const)(
+            it('keeps unsent Ready pending after veto, reopen and an absent host receipt', async () => {
+              const root = p.scope();
+              p.holdReadyDelivery();
+              const command = await ready(true);
+              const pending = () =>
+                localAdmissionStore.localLobbyState(readLocalAdmission(p.db, root, requestId)!)
+                  .pendingOrNull;
+              const retained = pending();
+              expect(retained?.request.commandId).toBe(command.commandId);
+              expect(fenceReplicaFailure(p.db, h.campaignId)).toBe(true);
+              const before = h.db.prepare('SELECT * FROM campaign_lobby_event').all();
+              const responses = vi.spyOn(admissionPeerCodec, 'decodeAdmissionPeerResponse');
+              try {
+                p.releaseOwnerRecovery();
+                await p.restart([command.commandId]);
+                await expect
+                  .poll(
+                    () =>
+                      responses.mock.results.some(
+                        (result) =>
+                          result.type === 'return' &&
+                          result.value.operation === 'ADMISSION_LOBBY_READY_RECOVER' &&
+                          result.value.outcome === 'REFUSED',
+                      ),
+                    { timeout: 10000 },
+                  )
+                  .toBe(true);
+                expect(pending()).toEqual(retained);
+                expect(h.db.prepare('SELECT * FROM campaign_lobby_event').all()).toEqual(before);
+                expect(
+                  p.sent.some(
+                    (m) =>
+                      m.messageType === 'command.replay' &&
+                      m.receipt.commandId === command.commandId,
+                  ),
+                ).toBe(false);
+              } finally {
+                responses.mockRestore();
+              }
+            }, 30000);
+            it('checks only the exact committed Ready receipt after a local veto', async () => {
+              p.loseNextReadyResponse(true);
+              const command = await ready(true);
+              expect(p.payload()['pendingCommandIdOrNull']).toBe(command.commandId);
+              const peer = await isolatedLobbyPeer();
+              const root = p.scope(),
+                admittedTabId = p.state().tabId;
+              const admission = readLocalAdmission(p.db, root, requestId)!;
+              const pending = localAdmissionStore.localLobbyState(admission).pendingOrNull;
+              if (!pending) throw Error('Missing Ready intent');
+              const channel = peer.current(root.networkScopeId)!;
+              const recorded = h.db.serialize();
+              fenceReplicaFailure(p.db, h.campaignId);
+              const send = vi.spyOn(WebSocket.prototype, 'send');
+              try {
+                for (const changed of [
+                  { ...pending.request, ready: !pending.request.ready },
+                  { ...pending.request, commandId: randomUUID() },
+                ]) {
+                  const { response } = await peer.deliverLobbyReady(
+                    root,
+                    requestId,
+                    admittedTabId,
+                    changed,
+                  );
+                  expect(response).toMatchObject({
+                    operation: 'ADMISSION_LOBBY_READY_RECOVER',
+                    outcome: 'REFUSED',
+                  });
+                }
+                const { response } = await peer.deliverLobbyReady(
+                  root,
+                  requestId,
+                  admittedTabId,
+                  pending.request,
+                );
+                expect(response).toMatchObject({
+                  operation: 'ADMISSION_LOBBY_READY_RECOVER',
+                  outcome: 'DECIDED',
+                });
+                if (response.outcome !== 'DECIDED') throw Error('Missing Ready receipt');
+                expect(JSON.parse(response.receiptCanonicalJson)).toMatchObject({
+                  commandId: command.commandId,
+                  ready: true,
+                });
+                expect(
+                  send.mock.calls.filter(
+                    ([body]) =>
+                      replicaFields.text(body).includes('ADMISSION_LOBBY_READY_RECOVER') &&
+                      replicaFields.text(body).includes('network.peer.rpc.request'),
+                  ),
+                ).toHaveLength(3);
+                expect(
+                  send.mock.calls.some(
+                    ([body]) =>
+                      replicaFields.text(body).includes('UI-CMD-CAMPAIGN-READY-SET') &&
+                      replicaFields.text(body).includes('network.peer.rpc.request'),
+                  ),
+                ).toBe(false);
+                expect(channel.closed).toBe(false);
+                expect(h.db.serialize().equals(recorded)).toBe(true);
+              } finally {
+                send.mockRestore();
+              }
+            });
+            it.each(['lost ACK', 'lost observation', 'lost ACK before local veto'] as const)(
               'recovers %s through the background channel without manual reconnect',
               async (fault) => {
-                if (fault === 'lost ACK') p.loseNextReadyResponse(true);
+                if (fault !== 'lost observation') p.loseNextReadyResponse(true);
                 else p.loseNextLobbyObservation();
                 const command = await ready(true);
                 expect(
@@ -6908,6 +7189,7 @@ function createAdmissionScenario(
                 } finally {
                   reopened.close();
                 }
+                if (fault === 'lost ACK before local veto') fenceReplicaFailure(p.db, h.campaignId);
                 p.releaseOwnerRecovery();
                 await expect
                   .poll(
@@ -10167,6 +10449,46 @@ const gmLifecycleCases = () => {
           expect(p.db.serialize().equals(bytes)).toBe(true);
         },
       );
+      it('blocks a prepared NET009 retry at the holder while keeping status reads available', async () => {
+        const scope = p.scope();
+        // Stop the browser polls so every frame belongs to the resumed peer.
+        p.disconnect();
+        gm.runtime.close();
+        const saved = readLocalCampaignConnection(p.db, scope);
+        const disconnect = saved.statusOrNull?.disconnectOrNull;
+        if (!disconnect) throw Error('Missing authenticated GM disconnect');
+        const intent = {
+          commandId: attempt,
+          expectedConnectionRevision: saved.revision,
+          canonicalOrigin: saved.lastAuthenticatedEndpoint,
+          disconnectCommandIdOrNull: disconnect.disconnectCommandId,
+        };
+        prepareLocalCampaignReconnect(p.db, scope, intent, () => {});
+        fenceReplicaFailure(p.db, h.campaignId);
+        const peer = createLocalNetworkPeer({ database: p.db, baseline, config });
+        const writes = vi.spyOn(WebSocket.prototype, 'send');
+        try {
+          await peer.reconnect(scope, intent.canonicalOrigin, h.campaignId);
+          const before = h.db.serialize();
+          writes.mockClear();
+          await expect(peer.retryConnection(scope, intent, () => {})).rejects.toMatchObject({
+            code: 'UNCONFIRMED_OUTCOME',
+          });
+          expect(writes.mock.calls[0]?.[0]).toContain('CAMPAIGN_CONNECTION_RECOVER');
+          expect(
+            writes.mock.calls.some(([body]) =>
+              replicaFields.text(body).includes('CAMPAIGN_CONNECTION_RETRY'),
+            ),
+          ).toBe(false);
+          expect(await peer.readConnection(scope, () => {})).toEqual(saved.statusOrNull);
+          expect(writes).toHaveBeenCalled();
+          expect(readLocalCampaignConnection(p.db, scope).pendingOrNull).toEqual(intent);
+          expect(h.db.serialize().equals(before)).toBe(true);
+        } finally {
+          writes.mockRestore();
+          peer.close();
+        }
+      });
       it('uses real NET009 controls for a pinned pre-Start retry', async () => {
         await p.send(retry);
         expect(state()).toMatchObject({
@@ -10601,89 +10923,146 @@ const gmLifecycleCases = () => {
       });
     });
   });
-  it('retains pinned endpoint and explicit reconnect intent across lost acknowledgement and local reopen', async () => {
-    const { p } = await submittedPlayer(h);
-    p.disconnect();
-    const scope = p.scope(),
-      address = parseCampaignLanAddress(p.state().addressOrQrPayload).canonicalOrigin;
-    let peer = createLocalNetworkPeer({ database: p.db, baseline, config });
-    cleaners.push(() => {
-      peer.close();
-      return Promise.resolve();
-    });
-    await peer.reconnect(scope, address, h.campaignId);
-    const first = await peer.readConnection(scope, () => {});
-    const stable = p.db.serialize();
-    await peer.readConnection(scope, () => {});
-    expect(p.db.serialize().equals(stable)).toBe(true);
-    await nav('CMP-008', 'CMP-008::CTA::007');
-    const disconnect = campaignLifecycleGmRequest(
-      await current(),
-      'NET-023::CTA::002',
-      randomUUID(),
-      {
-        deviceId: scope.ownerDeviceId,
-        selectedControllerSeatOrNull: null,
-        reason: 'Ручной повтор после отключения',
-      },
-    );
-    await gm.send(disconnect);
-    expect(gm.sent[0]?.messageType).toBe('command.result');
-    await peer.reconnect(scope, address, h.campaignId);
-    const blocked = await peer.readConnection(scope, () => {});
-    expect(blocked.campaignRevision).toBeGreaterThan(first.campaignRevision);
-    const state = readLocalCampaignConnection(p.db, scope);
-    const intent = {
-      commandId: randomUUID(),
-      expectedConnectionRevision: state.revision,
-      canonicalOrigin: address,
-      disconnectCommandIdOrNull: disconnect.commandId,
-    };
-    prepareLocalCampaignReconnect(p.db, scope, intent, () => {});
-    const pendingBytes = p.db.serialize();
-    prepareLocalCampaignReconnect(p.db, scope, intent, () => {});
-    expect(p.db.serialize().equals(pendingBytes)).toBe(true);
-    expect(() =>
-      prepareLocalCampaignReconnect(
-        p.db,
-        scope,
-        { ...intent, canonicalOrigin: 'http://127.0.0.1:1' },
-        () => {},
-      ),
-    ).toThrow();
-    expect(p.db.serialize().equals(pendingBytes)).toBe(true);
-    const lostAcknowledgement = vi
-      .spyOn(localConnectionStore, 'observeLocalCampaignConnection')
-      .mockImplementationOnce(() => {
-        throw Error('Lost committed reconnect ACK before local persistence');
+  it.each(['ordinary', 'fenced', 'fenced after another disconnect'] as const)(
+    'retains pinned endpoint and explicit reconnect intent across lost acknowledgement and local reopen (%s)',
+    async (mode) => {
+      const { p } = await submittedPlayer(h);
+      p.disconnect();
+      const scope = p.scope(),
+        address = parseCampaignLanAddress(p.state().addressOrQrPayload).canonicalOrigin;
+      let peer = createLocalNetworkPeer({ database: p.db, baseline, config });
+      cleaners.push(() => {
+        peer.close();
+        return Promise.resolve();
       });
-    await expect(peer.retryConnection(scope, intent, () => {})).rejects.toThrow();
-    lostAcknowledgement.mockRestore();
-    expect(readLocalCampaignConnection(p.db, scope).pendingOrNull).toEqual(intent);
-    // Channel observation writes its own GM projection events; isolate peer replay's no-write proof.
-    gm.runtime.close();
-    const hostBytes = h.db.serialize();
-    peer.close();
-    const reopened = openPersistenceDatabase(p.path);
-    peer = createLocalNetworkPeer({ database: reopened, baseline, config });
-    try {
-      expect(readLocalCampaignConnection(reopened, scope).pendingOrNull).toEqual(intent);
       await peer.reconnect(scope, address, h.campaignId);
-      const result = await peer.retryConnection(scope, intent, () => {});
-      expect(result).toMatchObject({
-        lastAuthenticatedEndpoint: address,
-        pendingOrNull: null,
-        statusOrNull: { disconnectOrNull: { retryReceiptOrNull: { commandId: intent.commandId } } },
-      });
-      expect(h.db.serialize().equals(hostBytes)).toBe(true);
-      const bytes = reopened.serialize();
-      expect(prepareLocalCampaignReconnect(reopened, scope, intent, () => {})).toEqual(result);
-      expect(reopened.serialize().equals(bytes)).toBe(true);
-    } finally {
+      const first = await peer.readConnection(scope, () => {});
+      const stable = p.db.serialize();
+      await peer.readConnection(scope, () => {});
+      expect(p.db.serialize().equals(stable)).toBe(true);
+      await nav('CMP-008', 'CMP-008::CTA::007');
+      const disconnect = campaignLifecycleGmRequest(
+        await current(),
+        'NET-023::CTA::002',
+        randomUUID(),
+        {
+          deviceId: scope.ownerDeviceId,
+          selectedControllerSeatOrNull: null,
+          reason: 'Ручной повтор после отключения',
+        },
+      );
+      await gm.send(disconnect);
+      expect(gm.sent[0]?.messageType).toBe('command.result');
+      await peer.reconnect(scope, address, h.campaignId);
+      const blocked = await peer.readConnection(scope, () => {});
+      expect(blocked.campaignRevision).toBeGreaterThan(first.campaignRevision);
+      const state = readLocalCampaignConnection(p.db, scope);
+      const intent = {
+        commandId: randomUUID(),
+        expectedConnectionRevision: state.revision,
+        canonicalOrigin: address,
+        disconnectCommandIdOrNull: disconnect.commandId,
+      };
+      prepareLocalCampaignReconnect(p.db, scope, intent, () => {});
+      const pendingBytes = p.db.serialize();
+      prepareLocalCampaignReconnect(p.db, scope, intent, () => {});
+      expect(p.db.serialize().equals(pendingBytes)).toBe(true);
+      expect(() =>
+        prepareLocalCampaignReconnect(
+          p.db,
+          scope,
+          { ...intent, canonicalOrigin: 'http://127.0.0.1:1' },
+          () => {},
+        ),
+      ).toThrow();
+      expect(p.db.serialize().equals(pendingBytes)).toBe(true);
+      const lostAcknowledgement = vi
+        .spyOn(localConnectionStore, 'observeLocalCampaignConnection')
+        .mockImplementationOnce(() => {
+          throw Error('Lost committed reconnect ACK before local persistence');
+        });
+      await expect(peer.retryConnection(scope, intent, () => {})).rejects.toThrow();
+      lostAcknowledgement.mockRestore();
+      expect(readLocalCampaignConnection(p.db, scope).pendingOrNull).toEqual(intent);
+      let laterId: string | null = null;
+      if (mode === 'fenced after another disconnect') {
+        laterId = randomUUID();
+        await gm.send(
+          campaignLifecycleGmRequest(await current(), 'NET-023::CTA::002', laterId, {
+            deviceId: scope.ownerDeviceId,
+            selectedControllerSeatOrNull: null,
+            reason: 'Второе отключение до сверки',
+          }),
+        );
+        expect(gm.sent[0]?.messageType).toBe('command.result');
+      }
+      // Channel observation writes its own GM projection events; isolate peer replay's no-write proof.
+      gm.runtime.close();
+      const hostBytes = h.db.serialize();
       peer.close();
-      reopened.close();
-    }
-  });
+      const reopened = openPersistenceDatabase(p.path);
+      peer = createLocalNetworkPeer({ database: reopened, baseline, config });
+      try {
+        expect(readLocalCampaignConnection(reopened, scope).pendingOrNull).toEqual(intent);
+        await peer.reconnect(scope, address, h.campaignId);
+        if (mode !== 'ordinary') fenceReplicaFailure(reopened, h.campaignId);
+        const send = vi.spyOn(WebSocket.prototype, 'send');
+        const result = await peer
+          .retryConnection(scope, intent, () => {})
+          .then((value) => {
+            expect(send.mock.calls[0]?.[0]).toContain(
+              mode === 'ordinary' ? 'CAMPAIGN_CONNECTION_RETRY' : 'CAMPAIGN_CONNECTION_RECOVER',
+            );
+            return value;
+          })
+          .finally(() => {
+            send.mockRestore();
+          });
+        expect(result).toMatchObject({
+          lastAuthenticatedEndpoint: address,
+          pendingOrNull: null,
+          statusOrNull: {
+            disconnectOrNull:
+              laterId === null
+                ? { retryReceiptOrNull: { commandId: intent.commandId } }
+                : { disconnectCommandId: laterId, retryReceiptOrNull: null },
+          },
+        });
+        expect(
+          localConnectionStore.readLocalCampaignReconnectSettlement(
+            reopened,
+            scope,
+            intent.commandId,
+          ),
+        ).toMatchObject({
+          outcome: 'CONFIRMED',
+          receiptOrNull: { commandId: intent.commandId, disconnectCommandId: disconnect.commandId },
+        });
+        expect(h.db.serialize().equals(hostBytes)).toBe(true);
+        const bytes = reopened.serialize();
+        expect(prepareLocalCampaignReconnect(reopened, scope, intent, () => {})).toEqual(result);
+        expect(reopened.serialize().equals(bytes)).toBe(true);
+        if (laterId !== null) {
+          const channel = peer.current(scope.networkScopeId);
+          if (!channel) throw Error('Missing channel after RECOVER');
+          const session = readLocalNetworkApplication(reopened, scope).sessionOrNull!;
+          await expect(
+            channel.call(
+              encodeAdmissionCapacityCommand({
+                schemaVersion: 1,
+                operation: 'ADMISSION_CAPACITY_READ',
+                technicalSessionId: session.technicalSessionId,
+              }),
+            ),
+          ).rejects.toThrow();
+          expect(h.db.serialize().equals(hostBytes)).toBe(true);
+        }
+      } finally {
+        peer.close();
+        reopened.close();
+      }
+    },
+  );
   it('rejects local reconnect settlement without a fresh authenticated endpoint and rolls back hostile guards', async () => {
     const { p } = await submittedPlayer(h);
     p.disconnect();

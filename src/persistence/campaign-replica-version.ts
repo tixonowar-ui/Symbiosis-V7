@@ -311,6 +311,17 @@ export function verifyReplicaRow(
     'sourceHash',
     'sourceSignature',
   ]);
+  return verifyReplicaSeals(key, origin, versionIndex, item);
+}
+
+/** Storage-only inspections reconstruct headers from explicit SQL fields.
+ * Network rows still require the complete object check in verifyReplicaRow. */
+export function verifyReplicaSeals(
+  key: ReturnType<typeof replicaPublicKey>,
+  origin: ReplicaOrigin,
+  versionIndex: number,
+  item: Omit<ReplicaVersion, 'parts'>,
+) {
   const signed = verifyReplicaRecord(
     key,
     origin.campaignId,

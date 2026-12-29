@@ -7,6 +7,10 @@ import {
   type CampaignPrivateOwnerValidator,
 } from './campaign-creation.js';
 import { verifiedCampaignFinish } from './campaign-finish.js';
+import { proofHash } from './campaign-replica-claims.js';
+import { readReplicaJournal, replicaActive } from './campaign-replica-journal.js';
+import { readRecordedCampaignConnection } from './local-campaign-connection.js';
+import { readLocalNetworkTabClosure } from './network-local-tab.js';
 import {
   readHostedTechnicalSession,
   verifyCheckpointSessions,
@@ -163,91 +167,157 @@ export function readLocalReplicaPeer(
   host: NetworkPublicIdentity,
   campaignId: string,
 ): ReplicaPeerBinding {
+  return s.readDeliveryWith(db, scope, { kind: 'CURRENT_REQUEST' }, (history) =>
+    localOpen(db, scope, host, campaignId, history),
+  ).observed;
+}
+
+type OpenHistory = ReturnType<typeof s.admissionHistory>;
+
+export interface ReplicaArchiveSelection {
+  readonly assignmentId: string;
+  readonly offerHash: string;
+}
+
+/** Only the private archive transport can use a retired OPEN. A signed
+ * assignment identifies the exact outbox. The closing receipt fixes
+ * its historical revision vector without making the tab current again. */
+export function readArchiveReplicaPeer(
+  db: Db,
+  scope: LocalNetworkScope,
+  host: NetworkPublicIdentity,
+  campaignId: string,
+  archive: ReplicaArchiveSelection,
+): { binding: ReplicaPeerBinding; origin: string; retired: boolean } {
   const { ownerDeviceId } = scope;
   return s.read(db, ownerDeviceId, () => {
-    const remote = identity(host);
-    const parties = pair(campaignId, remote, installation(db, ownerDeviceId));
-    const pin = readLocalNetworkHostPin(db, ownerDeviceId, campaignId);
-    if (!pin || !s.same(pin.identity, remote)) return s.fail('KEY_CONFLICT');
-    assertCompatibleHostPins(db, ownerDeviceId, campaignId, remote);
-    return s.readDeliveryWith(
-      db,
-      scope,
-      { kind: 'CURRENT_REQUEST' },
-      ({ current, outboxes, events }) => {
-        const session = current.sessionOrNull ?? s.fail('UNAVAILABLE');
-        const opened =
-          [...outboxes.values()].find(
-            ({ intent }) => intent.operation === 'OPEN' && intent.attemptId === session.attemptId,
-          ) ?? s.fail('NOT_FOUND');
-        const { intent, acknowledgementOrNull: ack } = opened;
-        if (
-          intent.operation !== 'OPEN' ||
-          ack?.operation !== 'OPEN' ||
-          intent.campaignId !== campaignId ||
-          current.lastAttemptIdOrNull !== session.attemptId ||
-          opened.ownerDeviceId !== ownerDeviceId ||
-          opened.networkScopeId !== scope.networkScopeId ||
-          ack.commandId !== intent.commandId ||
-          !s.same(ack.session, session)
-        )
-          return s.fail();
-        const request = s.parseCanonicalObject(intent.clientRequestJson);
-        const payload = networkWorkflowPayloadValue('UI-CMD-CONNECTION-OPEN', request['payload']);
-        // A retry can reuse a previous ADDRESS. Later edits cannot amend a committed OPEN.
-        let address: string | undefined;
-        let original: LocalNetworkMutationInput | undefined;
-        for (const { input } of events) {
-          const { mutation } = input;
-          if (mutation.kind === 'ADDRESS') address = mutation.addressOrQrPayload;
-          if (mutation.kind === 'INTENT' && mutation.intent.commandId === intent.commandId) {
-            original = input;
-            break;
-          }
-        }
-        if (
-          original === undefined ||
-          address === undefined ||
-          payload['addressOrQrPayload'] !== address ||
-          request['messageType'] !== 'command.request' ||
-          request['protocolVersion'] !== 1 ||
-          request['commandKind'] !== 'workflow-command' ||
-          request['role'] !== 'player' ||
-          request['workflowCommandId'] !== 'UI-CMD-CONNECTION-OPEN' ||
-          request['commandId'] !== intent.commandId ||
-          !s.same(request['expectedRevisions'], opened.sourceRevisions) ||
-          original.clientRequestJsonOrNull !== intent.clientRequestJson ||
-          payload['attemptId'] !== session.attemptId ||
-          payload.networkScopeId !== scope.networkScopeId ||
-          payload.expectedDraftRevision !== original.expectedDraftRevision ||
-          (payload['selectedCampaignIdOrNull'] !== null &&
-            payload['selectedCampaignIdOrNull'] !== campaignId)
-        )
-          return s.fail();
-        verifyOpenAddress(address, intent.canonicalOrigin, campaignId);
-        const result = binding(parties, session, intent.commandId, intent.semanticBodyJson);
-        const { commandId, receiptId, semanticBodySha256 } = result;
-        const verified = ack.verifiedReceipt;
-        const delivery = verified['delivery'];
-        const operation = delivery === 'RECOVERED' ? 'CONNECTION_RECOVER' : 'CONNECTION_OPEN';
-        if (
-          opened.semanticBodySha256 !== semanticBodySha256 ||
-          ack.semanticBodySha256 !== semanticBodySha256 ||
-          (delivery !== 'COMMITTED' && delivery !== 'REPLAY' && delivery !== 'RECOVERED') ||
-          !s.same(verified, {
-            schemaVersion: 1,
-            operation,
-            outcome: 'ACK',
-            delivery,
-            receipt: { operation: 'OPEN', commandId, receiptId, semanticBodySha256, session },
-            current: { kind: 'SESSION', session },
-          })
-        )
-          return s.fail();
-        return result;
-      },
-    ).observed;
+    const journal = readReplicaJournal(db);
+    const assigned = journal.assignments.get(s.uuid(archive.assignmentId));
+    if (
+      !assigned ||
+      assigned.side !== 'peer' ||
+      !replicaActive(assigned) ||
+      proofHash(assigned.offer) !== s.hash(archive.offerHash) ||
+      !s.same(assigned.parties.host, host) ||
+      assigned.offer.body.binding.pair.campaignId !== campaignId ||
+      s.at(db, 'campaign', 'campaign_id', campaignId)
+    )
+      return s.fail('FOREIGN_OWNER');
+    const closed = readLocalNetworkTabClosure(db, ownerDeviceId, scope.networkScopeId);
+    const recorded = assigned.offer.body.binding;
+    const inspect = (history: OpenHistory) => {
+      const { current } = history;
+      if (
+        closed &&
+        (current.pendingCommandIdOrNull !== null ||
+          closed.receipt.tabId !== current.tabId ||
+          !s.same(closed.receipt.sourceRevisions, s.vectorOf(current)) ||
+          ((assigned.confirmed || assigned.pending) && assigned.decision?.body.kind !== 'ACCEPT'))
+      )
+        return s.fail('UNAVAILABLE');
+      const verified = localOpen(db, scope, host, campaignId, history, assigned.parties.peer);
+      assertReplicaPeerBinding(verified, recorded);
+      const proof = s.deliverySnapshot(history, recorded.commandId);
+      const intent = proof.outbox?.intent;
+      if (intent?.operation !== 'OPEN' || !proof.acknowledgementEvent) return s.fail();
+      const observed = readRecordedCampaignConnection(db, history);
+      if (observed && observed.campaignId !== campaignId) return s.fail('FOREIGN_OWNER');
+      const origin = observed?.statusOrNull
+        ? observed.lastAuthenticatedEndpoint
+        : intent.canonicalOrigin;
+      return { binding: verified, origin, retired: closed !== null };
+    };
+    if (closed) return inspect(s.admissionHistory(db, scope));
+    return s.readDeliveryWith(db, scope, { kind: 'CURRENT_REQUEST' }, inspect).observed;
   });
+}
+
+function localOpen(
+  db: Db,
+  scope: LocalNetworkScope,
+  host: NetworkPublicIdentity,
+  campaignId: string,
+  { current, outboxes, events }: OpenHistory,
+  expectedPeer?: NetworkPublicIdentity,
+): ReplicaPeerBinding {
+  const { ownerDeviceId } = scope;
+  const remote = identity(host);
+  const peer = installation(db, ownerDeviceId);
+  if (expectedPeer && !s.same(peer, expectedPeer)) return s.fail('FOREIGN_OWNER');
+  const parties = pair(campaignId, remote, peer);
+  const pin = readLocalNetworkHostPin(db, ownerDeviceId, campaignId);
+  if (!pin || !s.same(pin.identity, remote)) return s.fail('KEY_CONFLICT');
+  assertCompatibleHostPins(db, ownerDeviceId, campaignId, remote);
+  const session = current.sessionOrNull ?? s.fail('UNAVAILABLE');
+  const opened =
+    [...outboxes.values()].find(
+      ({ intent }) => intent.operation === 'OPEN' && intent.attemptId === session.attemptId,
+    ) ?? s.fail('NOT_FOUND');
+  const { intent, acknowledgementOrNull: ack } = opened;
+  if (
+    intent.operation !== 'OPEN' ||
+    ack?.operation !== 'OPEN' ||
+    intent.campaignId !== campaignId ||
+    current.lastAttemptIdOrNull !== session.attemptId ||
+    opened.ownerDeviceId !== ownerDeviceId ||
+    opened.networkScopeId !== scope.networkScopeId ||
+    ack.commandId !== intent.commandId ||
+    !s.same(ack.session, session)
+  )
+    return s.fail();
+  const request = s.parseCanonicalObject(intent.clientRequestJson);
+  const payload = networkWorkflowPayloadValue('UI-CMD-CONNECTION-OPEN', request['payload']);
+  // A retry can reuse a previous ADDRESS. Later edits cannot amend a committed OPEN.
+  let address: string | undefined;
+  let original: LocalNetworkMutationInput | undefined;
+  for (const { input } of events) {
+    const { mutation } = input;
+    if (mutation.kind === 'ADDRESS') address = mutation.addressOrQrPayload;
+    if (mutation.kind === 'INTENT' && mutation.intent.commandId === intent.commandId) {
+      original = input;
+      break;
+    }
+  }
+  if (
+    original === undefined ||
+    address === undefined ||
+    payload['addressOrQrPayload'] !== address ||
+    request['messageType'] !== 'command.request' ||
+    request['protocolVersion'] !== 1 ||
+    request['commandKind'] !== 'workflow-command' ||
+    request['role'] !== 'player' ||
+    request['workflowCommandId'] !== 'UI-CMD-CONNECTION-OPEN' ||
+    request['commandId'] !== intent.commandId ||
+    !s.same(request['expectedRevisions'], opened.sourceRevisions) ||
+    original.clientRequestJsonOrNull !== intent.clientRequestJson ||
+    payload['attemptId'] !== session.attemptId ||
+    payload.networkScopeId !== scope.networkScopeId ||
+    payload.expectedDraftRevision !== original.expectedDraftRevision ||
+    (payload['selectedCampaignIdOrNull'] !== null &&
+      payload['selectedCampaignIdOrNull'] !== campaignId)
+  )
+    return s.fail();
+  verifyOpenAddress(address, intent.canonicalOrigin, campaignId);
+  const result = binding(parties, session, intent.commandId, intent.semanticBodyJson);
+  const { commandId, receiptId, semanticBodySha256 } = result;
+  const verified = ack.verifiedReceipt;
+  const delivery = verified['delivery'];
+  const operation = delivery === 'RECOVERED' ? 'CONNECTION_RECOVER' : 'CONNECTION_OPEN';
+  if (
+    opened.semanticBodySha256 !== semanticBodySha256 ||
+    ack.semanticBodySha256 !== semanticBodySha256 ||
+    (delivery !== 'COMMITTED' && delivery !== 'REPLAY' && delivery !== 'RECOVERED') ||
+    !s.same(verified, {
+      schemaVersion: 1,
+      operation,
+      outcome: 'ACK',
+      delivery,
+      receipt: { operation: 'OPEN', commandId, receiptId, semanticBodySha256, session },
+      current: { kind: 'SESSION', session },
+    })
+  )
+    return s.fail();
+  return result;
 }
 
 /** A live channel must supply this principal and currently bound session.

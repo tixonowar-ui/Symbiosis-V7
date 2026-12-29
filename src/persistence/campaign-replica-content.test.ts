@@ -1148,6 +1148,89 @@ describe('campaign-scoped replica evidence', () => {
     },
   );
 
+  it('checks a confirmed prefix from verified placements without returning any transferable body', () => {
+    const p = confirmedPair();
+    p.time();
+    p.exchange('STORE');
+    p.exchange('CONFIRMED');
+    const { db } = p.host;
+    const source = p.source();
+    const before = db.serialize();
+    const commitments = source.versions.map(({ parts, ...header }) =>
+      s.sha(
+        s.canonical({
+          header,
+          partHashes: parts.map((body) => s.sha(body)),
+        }),
+      ),
+    );
+    expect(source.target.versionsHash).toBe(s.sha(s.canonical(commitments)));
+    db.transaction(() => {
+      const [a] = readReplicaJournal(db).assignments.values();
+      expect(a!.writes.at(-1)!.obligation.body.target).toEqual(source.target);
+      expect(inspectPromisedReplica(db, a!)).toEqual({ status: 'CONFIRMED' });
+      const index = storedReplicaParts(
+        db,
+        'host',
+        p.campaignId,
+        source.origin.registrationId,
+        source.origin.host,
+        'CHECK',
+      );
+      const readable = storedReplicaParts(
+        db,
+        'host',
+        p.campaignId,
+        source.origin.registrationId,
+        source.origin.host,
+      );
+      const fromSecond = source.versions[1]!.parts.map((part) => s.sha(part));
+      expect(fromSecond.length).toBeGreaterThan(0);
+      expect(() => readable.materialize(1, fromSecond)).toThrow('SOURCE_CHANGED');
+      for (const [offset, v] of source.versions.entries()) {
+        const n = offset + 1;
+        const actual = index.forVersion(n, v.contentJson);
+        expect(actual).toEqual({ complete: true, partHashes: v.parts.map((body) => s.sha(body)) });
+        expect(() => index.materialize(n, actual.partHashes)).toThrow('INVALID_INPUT');
+      }
+      const expected = source.versions.flatMap((v, i) => v.parts.map((body) => [i + 1, body]));
+      expect(Array.from(index.bodies(), ([n, part]) => [n, s.canonical(part)])).toEqual(expected);
+    }).deferred();
+    expect(db.serialize().equals(before)).toBe(true);
+    expect(p.source()).toEqual(source);
+  });
+
+  it('rechecks the original bytes during an incomplete history inspection', () => {
+    const p = confirmedPair();
+    p.time();
+    const source = p.source();
+    const { db } = p.host;
+    const body = source.versions[1]!.parts[0]!;
+    expect(body.length).toBeGreaterThan(0);
+    db.exec('BEGIN');
+    try {
+      const original = storedReplicaParts(
+        db,
+        'host',
+        p.campaignId,
+        source.origin.registrationId,
+        source.origin.host,
+        'CHECK',
+      );
+      expect(
+        db
+          .prepare("UPDATE replica_content_part SET body_json=body_json||' ' WHERE part_hash=?")
+          .run(s.sha(body)).changes,
+      ).toBe(1);
+      expect(() => Array.from(original.bodies())).toThrow('SOURCE_CHANGED');
+      const [a] = readReplicaJournal(db).assignments.values();
+      expect(inspectPromisedReplica(db, a!).status).toBe('DIVERGENT');
+    } finally {
+      db.exec('ROLLBACK');
+    }
+    expect(p.source()).toEqual(source);
+  });
+
   it('distinguishes a missing unsent row from damaged bytes beyond the gap', () => {
     const p = confirmedPair();
     p.time();
@@ -1412,6 +1495,21 @@ describe('campaign-scoped replica evidence', () => {
         .get(versionIndex)!;
       expect(manifest.length).toBeLessThan(large.length);
       expect(manifest).not.toContain(large);
+      db.transaction(() => {
+        const audit = storedReplicaParts(
+          db,
+          'host',
+          campaignId,
+          registration.registrationId,
+          replicaPublicIdentity(db, registration.ownerDeviceId),
+          'CHECK',
+        );
+        const result = audit.forVersion(versionIndex, manifest);
+        expect(result.complete).toBe(true);
+        expect(result.partHashes.length).toBeGreaterThan(0);
+        expect(s.canonical(result).length).toBeLessThan(large.length);
+        expect(() => audit.materialize(versionIndex, result.partHashes)).toThrow('INVALID_INPUT');
+      }).deferred();
       const original = s.text(operation.fields['record_json']);
       expect(original.split(large).length).toBe(3);
       const stored = db

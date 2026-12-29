@@ -1,4 +1,9 @@
 import type Database from 'better-sqlite3';
+import {
+  assertReplicaVisitRoute,
+  reduceReplicaVisit,
+  type ReplicaVisit,
+} from './campaign-replica-visit.js';
 import { replicaVersionHeader, retainReplicaParts } from './campaign-replica-parts.js';
 import { inspectPromisedReplica } from './campaign-replica-history.js';
 import { hasReplicaSchema, networkApplicationStorage as s } from './network-local-application.js';
@@ -27,6 +32,7 @@ import {
   assertNoReplicaFailure,
   commitReplicaStorageHead,
   fenceReplicaFailure,
+  hasDurableReplicaFailure,
   hasReplicaStorageHistory,
   readReplicaStorageWitness,
   replicaStorageGenesis,
@@ -43,6 +49,8 @@ type Row = Record<string, unknown>;
 type Side = 'host' | 'peer';
 
 export interface ReplicaAssignment {
+  /** Private, signed with the local OPEN. Never part of the transmitted offer. */
+  readonly gmRequestJson?: string;
   readonly side: Side;
   readonly parties: ReplicaParties;
   readonly offer: ReplicaOffer;
@@ -55,7 +63,8 @@ export interface ReplicaAssignment {
 }
 
 export type ReplicaChange =
-  | { kind: 'OPEN'; parties: ReplicaParties; offer: ReplicaOffer }
+  | { kind: 'VISIT'; visit: ReplicaVisit; retiredByVeto: boolean }
+  | { kind: 'OPEN'; parties: ReplicaParties; offer: ReplicaOffer; gmRequestJson?: string }
   | {
       kind: 'OBSERVED_CONFLICT';
       parties: ReplicaParties;
@@ -77,6 +86,9 @@ export type ReplicaChange =
 const EVENT = 'REPLICA-STORAGE-EVENT/v1';
 export type ReplicaJournal = {
   readonly witness: ReplicaStorageWitness;
+  visit: ReplicaVisit | null;
+  previousVisit: ReplicaVisit | null;
+  readonly visitIds: Set<string>;
   readonly assignments: Map<string, ReplicaAssignment>;
   readonly commands: Set<string>;
   readonly frozen: Set<string>;
@@ -88,13 +100,35 @@ export function replicaActive(a: ReplicaAssignment) {
   return !a.withdrawal && a.decision?.body.kind !== 'DECLINE';
 }
 
-function unique(journal: ReplicaJournal, id: string) {
+function unique(
+  journal: ReplicaJournal,
+  id: string,
+  local?: { campaignId: string; decision: ReplicaDecision },
+) {
   if (journal.commands.has(id)) return s.fail('INVALID_INPUT');
+  const reserved = journal.visitIds.has(id);
+  const visit = local && journal.visit?.campaignId === local.campaignId ? journal.visit : null;
+  // A fresh UUID must not bypass the intent already displayed or saved on
+  // this installation. The same restriction applies when replaying the log.
+  if (reserved || (visit && visit.phase !== 'RELEASED')) {
+    const pending = visit?.decision;
+    if (
+      !local ||
+      !reserved ||
+      visit?.phase !== 'ENTER' ||
+      pending?.receiptId !== null ||
+      pending.commandId !== id ||
+      pending.kind !== local.decision.body.kind ||
+      pending.offerHash !== local.decision.body.offerHash
+    )
+      return s.fail('IDEMPOTENCY_CONFLICT');
+  }
   journal.commands.add(id);
 }
 
 function open(journal: ReplicaJournal, event: Extract<ReplicaChange, { kind: 'OPEN' }>) {
-  s.object(event, ['kind', 'parties', 'offer']);
+  const request = Object.hasOwn(event, 'gmRequestJson') ? s.text(event.gmRequestJson) : null;
+  s.object(event, ['kind', 'parties', 'offer', ...(request === null ? [] : ['gmRequestJson'])]);
   const { parties, offer } = event;
   verifyReplicaOffer(offer, parties);
   const {
@@ -106,6 +140,44 @@ function open(journal: ReplicaJournal, event: Extract<ReplicaChange, { kind: 'OP
   } = offer.body;
   const { registration } = journal.witness;
   const side = registration.ownerDeviceId === pair.hostDeviceId ? 'host' : 'peer';
+  if (request !== null) {
+    const command = s.object(s.parseCanonicalObject(request), [
+      'commandId',
+      'messageType',
+      'protocolVersion',
+      'role',
+      'expectedRevisions',
+      'commandKind',
+      'workflowCommandId',
+      'payload',
+    ]);
+    const payload = s.object(command['payload'], [
+      'contextId',
+      'campaignId',
+      'deviceId',
+      'signedSelection',
+      'checkpointInspection',
+      'confirmed',
+    ]);
+    s.vector(command['expectedRevisions']);
+    s.uuid(payload['contextId']);
+    s.hash(payload['signedSelection']);
+    s.hash(payload['checkpointInspection']);
+    if (
+      side !== 'host' ||
+      !offer.body.archiveOrigin ||
+      command['role'] !== 'gm' ||
+      command['messageType'] !== 'command.request' ||
+      command['protocolVersion'] !== 1 ||
+      command['commandKind'] !== 'workflow-command' ||
+      command['workflowCommandId'] !== 'UI-CMD-REPLICA-ASSIGN' ||
+      command['commandId'] !== commandId ||
+      payload['campaignId'] !== pair.campaignId ||
+      payload['deviceId'] !== pair.peerDeviceId ||
+      payload['confirmed'] !== true
+    )
+      return s.fail();
+  }
   if (
     !s.same(registration, (side === 'host' ? hostStorage : peerStorage).registration) ||
     journal.frozen.has(pair.campaignId)
@@ -126,6 +198,7 @@ function open(journal: ReplicaJournal, event: Extract<ReplicaChange, { kind: 'OP
   unique(journal, assignmentId);
   unique(journal, commandId);
   journal.assignments.set(assignmentId, {
+    ...(request === null ? {} : { gmRequestJson: request }),
     side,
     parties,
     offer,
@@ -140,6 +213,10 @@ function open(journal: ReplicaJournal, event: Extract<ReplicaChange, { kind: 'OP
 
 function reduce(journal: ReplicaJournal, event: ReplicaChange) {
   journal.length = s.increment(journal.length);
+  if (event.kind === 'VISIT') {
+    s.object(event, ['kind', 'visit', 'retiredByVeto']);
+    return reduceReplicaVisit(journal, event.visit, event.retiredByVeto);
+  }
   if (event.kind === 'OPEN') return open(journal, event);
   if (event.kind === 'OBSERVED_CONFLICT') {
     s.object(event, ['kind', 'parties', 'report', 'conflict']);
@@ -189,7 +266,11 @@ function reduce(journal: ReplicaJournal, event: ReplicaChange) {
       s.object(event, [...keys, 'decision']);
       if (decision || (side === 'host' && event.decision.body.kind !== 'DECLINE')) return s.fail();
       verifyReplicaDecision(event.decision, offer, parties.peer);
-      unique(journal, event.decision.body.commandId);
+      unique(
+        journal,
+        event.decision.body.commandId,
+        side === 'peer' ? { campaignId, decision: event.decision } : undefined,
+      );
       a.decision = event.decision;
       return;
     case 'WITHDRAW':
@@ -268,6 +349,9 @@ export function readReplicaJournal(db: Db): ReplicaJournal {
   const key = replicaPublicKey(replicaPublicIdentity(db, registration.ownerDeviceId));
   const result: ReplicaJournal = {
     witness,
+    visit: null,
+    previousVisit: null,
+    visitIds: new Set(),
     assignments: new Map(),
     commands: new Set(),
     frozen: new Set(),
@@ -363,6 +447,8 @@ export function changeReplicaJournal<T>(
     }
     const now = readReplicaJournal(db);
     const reserved = new Set(now.commands);
+    const previousVisit = now.visit;
+    const alreadyFrozen = previousVisit !== null && now.frozen.has(previousVisit.campaignId);
     const { registration, headHash: previousHash } = previous;
     reduce(now, event);
     // Validate the entire transition before fencing. Any subsequent failure,
@@ -372,6 +458,17 @@ export function changeReplicaJournal<T>(
       fenceReplicaFailure(db, a.offer.body.binding.pair.campaignId);
     } else if (event.kind === 'OBSERVED_CONFLICT') {
       fenceReplicaFailure(db, event.report.body.binding.pair.campaignId);
+    } else if (event.kind === 'VISIT') {
+      assertExpectedReplicaStorage(db, now, event.visit.campaignId);
+      assertReplicaVisitRoute(db, now, event.visit, previousVisit);
+      // The guard can fence the previous campaign without changing SQLite.
+      // A replacement prepared against its RETURNED snapshot must then retry.
+      if (event.retiredByVeto) {
+        const id = previousVisit?.campaignId ?? s.fail();
+        if (!alreadyFrozen && !hasDurableReplicaFailure(db, id)) return s.fail('UNAVAILABLE');
+      } else if (previousVisit?.phase === 'RETURNED')
+        assertNoReplicaFailure(db, previousVisit.campaignId);
+      assertNoReplicaFailure(db, event.visit.campaignId);
     } else {
       // A caller can establish a veto without changing SQLite. Recheck after
       // all plan callbacks and before advancing either durable witness.
@@ -379,7 +476,12 @@ export function changeReplicaJournal<T>(
         event.kind === 'OPEN'
           ? event.offer
           : (now.assignments.get(event.assignmentId) ?? s.fail()).offer;
-      for (const id of now.commands) if (!reserved.has(id)) s.assertUnused(db, id);
+      for (const id of now.commands) {
+        if (reserved.has(id)) continue;
+        if (event.kind === 'DECIDE' && now.visitIds.has(id) && id === event.decision.body.commandId)
+          s.assertReplicaDecisionSlot(db, event.decision.body);
+        else s.assertUnused(db, id);
+      }
       assertNoReplicaFailure(db, offer.body.binding.pair.campaignId);
     }
     const sequence = now.length;
@@ -450,6 +552,17 @@ export function unexpectedReplicaStorage(db: Db, journal: ReplicaJournal, campai
   return null;
 }
 
+// A VISIT already owns a verified journal in the caller's transaction.
+// Recursing through the full participation reader could re-enter its OPEN.
+export function assertExpectedReplicaStorage(db: Db, journal: ReplicaJournal, campaignId: string) {
+  if (!db.inTransaction) return s.fail('INVALID_INPUT');
+  if (journal.frozen.has(campaignId)) return s.fail('UNAVAILABLE');
+  if (unexpectedReplicaStorage(db, journal, campaignId)) {
+    fenceReplicaFailure(db, campaignId);
+    return s.fail('UNAVAILABLE');
+  }
+}
+
 /** Earlier schemas have no replica history. A partial registration or a broken
  * independent seal cannot be treated as an empty ledger after a restart. */
 export function assertReplicaWritable(db: Db, campaignId: string): void {
@@ -469,11 +582,7 @@ function checkAccess(db: Db, campaignId: string, writing: boolean): void {
   if (!hasReplicaSchema(db)) return;
   if (hasReplicaStorageHistory(db)) {
     const journal = readReplicaJournal(db);
-    if (journal.frozen.has(campaignId)) return s.fail('UNAVAILABLE');
-    if (unexpectedReplicaStorage(db, journal, campaignId)) {
-      fenceReplicaFailure(db, campaignId);
-      return s.fail('UNAVAILABLE');
-    }
+    assertExpectedReplicaStorage(db, journal, campaignId);
     for (const a of journal.assignments.values()) {
       if (a.offer.body.binding.pair.campaignId !== campaignId || !replicaActive(a)) continue;
       if (a.side === 'peer') {
@@ -489,6 +598,10 @@ function checkAccess(db: Db, campaignId: string, writing: boolean): void {
     }
     return;
   }
+  assertEmptyReplicaStorage(db);
+}
+
+export function assertEmptyReplicaStorage(db: Db): void {
   if (
     db
       .prepare(

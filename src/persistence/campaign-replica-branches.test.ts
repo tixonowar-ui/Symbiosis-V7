@@ -19,6 +19,7 @@ import {
   assignReplica,
   readReplicaChallenge,
 } from './campaign-replica-sender.js';
+import { readArchiveReplicaPeer, readLocalReplicaPeer } from './campaign-replica-peer.js';
 import {
   createReplicaReport,
   recordReplicaDecision,
@@ -26,8 +27,17 @@ import {
 } from './campaign-replica-receiver.js';
 import { commitPostSaveCommand, createPostSaveHead } from './local-character-post-save.js';
 import { CAMPAIGN_REPLICA_TABLES } from './migrations/0033-campaign-replica.js';
-import { networkApplicationStorage as s } from './network-local-application.js';
-import { commitLocalNetworkTabEntry } from './network-local-tab.js';
+import {
+  commitLocalNetworkMutation,
+  networkApplicationStorage as s,
+  readLocalNetworkApplication,
+} from './network-local-application.js';
+import {
+  commitLocalNetworkTabClose,
+  commitLocalNetworkTabEntry,
+  readLocalNetworkTabClosure,
+  readOwnedLocalNetworkTab,
+} from './network-local-tab.js';
 import { commitNewCampaignCheckpoint, commitNewLocalCharacterCheckpoint } from './store.js';
 
 function setup() {
@@ -64,6 +74,267 @@ function followUp(p: Pair, prior: ReturnType<Pair['poll']>) {
   p.receive(reply);
   return reply;
 }
+
+describe('host-only assignment receipt and verified archive route', () => {
+  it('recovers the exact GM request after restart without sending the settings context', () => {
+    const p = setup();
+    const { challengeId, binding, report } = p.poll();
+    const assignmentId = randomUUID();
+    const commandId = randomUUID();
+    const payload = {
+      campaignId: p.campaignId,
+      contextId: p.sitesAndSession.gmLocalContextId,
+      deviceId: binding.pair.peerDeviceId,
+      signedSelection: s.sha(randomUUID()),
+      checkpointInspection: s.sha(randomUUID()),
+      confirmed: true,
+    };
+    const request = {
+      messageType: 'command.request',
+      protocolVersion: 1,
+      commandId,
+      commandKind: 'workflow-command',
+      role: 'gm',
+      workflowCommandId: 'UI-CMD-REPLICA-ASSIGN',
+      expectedRevisions: s.zero(),
+      payload,
+    };
+    const gmRequestJson = s.canonical(request);
+    const archiveOrigin = 'http://127.0.0.1:' + String(p.sitesAndSession.gamePort);
+    const cmd = {
+      assignmentId,
+      commandId,
+      binding,
+      target: p.source().target,
+      gmRequestJson,
+      archiveOrigin,
+    };
+    const assign = (input: Parameters<typeof assignReplica>[2]) =>
+      assignReplica(p.host.db, p.server, input, challengeId, report, allow);
+    for (const bad of [
+      { ...request, role: 'player' },
+      { ...request, commandId: randomUUID() },
+      { ...request, payload: { ...payload, confirmed: false } },
+      { ...request, payload: { ...payload, deviceId: randomUUID() } },
+      { ...request, payload: { ...payload, campaignId: randomUUID() } },
+      { ...request, payload: { ...payload, signedSelection: 'unknown' } },
+      { ...request, payload: { ...payload, extra: true } },
+    ])
+      expect(() => assign({ ...cmd, gmRequestJson: s.canonical(bad) })).toThrow();
+    expect(readJournal(p).assignments.size).toBe(0);
+    const offer = assign(cmd);
+    const delivery = p.exchange('OFFER');
+    expect(delivery).toEqual({ kind: 'OFFER', offer });
+    expect(offer.body.archiveOrigin).toBe(archiveOrigin);
+    p.reopen();
+    const peer = p.local.db.transaction(() => readReplicaJournal(p.local.db)).deferred();
+    expect(peer.assignments.get(assignmentId)).not.toHaveProperty('gmRequestJson');
+    for (const label of [
+      payload.contextId,
+      payload.signedSelection,
+      payload.checkpointInspection,
+      'gmRequestJson',
+    ]) {
+      expect(s.canonical(delivery)).not.toContain(label);
+      expect(s.canonical(p.poll().report)).not.toContain(label);
+      expect(
+        s.canonical(p.local.db.prepare('SELECT record_json FROM replica_storage_event').all()),
+      ).not.toContain(label);
+    }
+    expect(readJournal(p).assignments.get(assignmentId)?.gmRequestJson).toBe(gmRequestJson);
+    expect(assign(cmd)).toEqual(offer);
+    expect(() => assign({ ...cmd, archiveOrigin: 'http://127.0.0.1:30123' })).toThrow();
+    const changed = { ...request, payload: { ...payload, contextId: randomUUID() } };
+    expect(() => assign({ ...cmd, gmRequestJson: s.canonical(changed) })).toThrow();
+    expect(() =>
+      assign({ assignmentId, commandId, binding, target: cmd.target, archiveOrigin }),
+    ).toThrow();
+    expect(readJournal(p).assignments.size).toBe(1);
+    expect(assign(cmd)).toEqual(offer);
+  });
+
+  it('refuses even a signed offer if the address differs from the acknowledged OPEN', () => {
+    const p = setup();
+    const foreign = 'http://127.0.0.1:' + String(p.sitesAndSession.gamePort + 1);
+    const { offer } = p.propose(foreign);
+    expect(offer.body.archiveOrigin).toBe(foreign);
+    const delivery = p.answer();
+    expect(delivery).toEqual({ kind: 'OFFER', offer });
+    expect(() => p.receive(delivery)).toThrow();
+    p.reopen();
+    expect(() => p.receive(delivery)).toThrow();
+    const peer = p.local.db.transaction(() => readReplicaJournal(p.local.db)).deferred();
+    expect(peer.assignments.size).toBe(0);
+    expect(peer.length).toBe(0);
+    expect(p.prior()).toEqual([]);
+  });
+});
+
+function retireTechnicalTab(p: Pair) {
+  const { db } = p.local;
+  const { scope } = p.client;
+  const before = readLocalNetworkApplication(db, scope);
+  expect(before).toMatchObject({
+    formId: 'NET-003',
+    requestOrNull: null,
+    pendingCommandIdOrNull: null,
+  });
+  const { current } = commitLocalNetworkMutation(
+    db,
+    {
+      ...scope,
+      expectedRevisions: s.vectorOf(before),
+      expectedDraftRevision: before.draftRevision,
+      eventId: randomUUID(),
+      receiptId: randomUUID(),
+      clientRequestJsonOrNull: null,
+      mutation: { kind: 'DIAGNOSTIC', code: 'PEER_UNAVAILABLE' },
+    },
+    allow,
+  );
+  expect(current.formId).toBe('NET-011');
+  const closeCommandId = randomUUID();
+  return commitLocalNetworkTabClose(
+    db,
+    {
+      ...scope,
+      closeCommandId,
+      closeReceiptId: randomUUID(),
+      expectedRevisions: s.vectorOf(current),
+      applicationExit: {
+        schemaVersion: 1,
+        clientRequestJson: s.canonical({
+          messageType: 'navigation.form-action',
+          protocolVersion: 2,
+          sourceFormId: current.formId,
+          actionKey: 'NET-011::CTA::005',
+          navigationRequestId: closeCommandId,
+          expectedProjectionRevision: current.projectionRevision,
+        }),
+        target: { kind: 'PLAYER_MENU' },
+      },
+    },
+    allow,
+  );
+}
+
+describe('storage evidence after retiring the original technical tab', () => {
+  it('keeps the exact OPEN and previous receipt without restoring a live session', () => {
+    const p = setup();
+    const { assignmentId, binding } = store(p);
+    const a = readJournal(p).assignments.get(assignmentId)!;
+    const archive = { assignmentId, offerHash: proofHash(a.offer) };
+    const context = { ...p.client, archive };
+    const { scope, host, campaignId } = context;
+    const live = readArchiveReplicaPeer(p.local.db, scope, host, campaignId, archive);
+    expect(live).toMatchObject({ binding, retired: false });
+    const before = p.prior();
+    p.time();
+    const suffix = p.answer();
+    expect(suffix.kind).toBe('STORE');
+    const closed = retireTechnicalTab(p);
+    p.reopen();
+    const { db } = p.local;
+    const report = () => createReplicaReport(db, context, randomUUID(), archive.offerHash);
+    expect(() => readLocalReplicaPeer(db, scope, host, campaignId)).toThrow();
+    expect(() => createReplicaReport(db, p.client, randomUUID(), archive.offerHash)).toThrow();
+    expect(readArchiveReplicaPeer(db, scope, host, campaignId, archive)).toEqual({
+      ...live,
+      retired: true,
+    });
+    expect(() =>
+      readArchiveReplicaPeer(db, scope, p.local.identity, campaignId, archive),
+    ).toThrow();
+    expect(() =>
+      readArchiveReplicaPeer(db, scope, host, campaignId, {
+        ...archive,
+        assignmentId: randomUUID(),
+      }),
+    ).toThrow();
+    expect(() =>
+      readArchiveReplicaPeer(db, scope, host, campaignId, {
+        ...archive,
+        offerHash: '0'.repeat(64),
+      }),
+    ).toThrow();
+    expect(() => createReplicaReport(db, context, randomUUID(), null)).toThrow();
+    expect(report().body.receipt).toEqual(a.confirmed);
+    receiveReplicaDelivery(db, context, suffix);
+    expect(report().body.receipt?.body.target).toEqual(p.source().target);
+    expect(p.prior().slice(0, before.length)).toEqual(before);
+    expect(readLocalNetworkTabClosure(db, scope.ownerDeviceId, scope.networkScopeId)).toEqual(
+      closed,
+    );
+    expect(readOwnedLocalNetworkTab(db, scope.ownerDeviceId, scope.networkScopeId)).toBeNull();
+    expect(() => readLocalNetworkApplication(db, scope)).toThrow();
+    const retained = p.prior();
+    db.prepare('UPDATE local_network_tab_close SET journal_sha256=? WHERE close_command_id=?').run(
+      '0'.repeat(64),
+      closed.request.closeCommandId,
+    );
+    expect(report).toThrow();
+    expect(() => receiveReplicaDelivery(db, context, suffix)).toThrow();
+    expect(p.prior()).toEqual(retained);
+  });
+
+  it.each(['STORE', 'WITHDRAW'] as const)(
+    'settles only the signed pre-existing obligation or withdrawal through a retired OPEN (%s)',
+    (kind) => {
+      const p = setup();
+      const { cmd, offer, decide } = p.propose();
+      const received = p.exchange('OFFER');
+      const archive = { assignmentId: cmd.assignmentId, offerHash: proofHash(offer) };
+      const context = { ...p.client, archive };
+      const { scope, host, campaignId } = context;
+      expect(readArchiveReplicaPeer(p.local.db, scope, host, campaignId, archive).retired).toBe(
+        false,
+      );
+      const id = randomUUID();
+      decide('ACCEPT', id);
+      if (kind === 'WITHDRAW') p.blockAssignment();
+      const delivery = p.answer();
+      expect(delivery.kind).toBe(kind);
+      retireTechnicalTab(p);
+      p.reopen();
+      const { db } = p.local;
+      expect(() =>
+        recordReplicaDecision(db, context, archive.offerHash, id, 'ACCEPT', allow),
+      ).toThrow();
+      expect(() => receiveReplicaDelivery(db, context, received)).toThrow();
+      expect(
+        createReplicaReport(db, context, randomUUID(), archive.offerHash).body.receipt,
+      ).toBeNull();
+      if (delivery.kind === 'STORE') {
+        const invalid = {
+          ...delivery,
+          obligation: {
+            ...delivery.obligation,
+            body: {
+              ...delivery.obligation.body,
+              acceptanceHash: '0'.repeat(64),
+            },
+          },
+        };
+        expect(() => receiveReplicaDelivery(db, context, invalid)).toThrow();
+        expect(p.prior()).toEqual([]);
+        receiveReplicaDelivery(db, context, delivery);
+        const stored = createReplicaReport(db, context, randomUUID(), archive.offerHash);
+        expect(stored.body.receipt?.body.obligationHash).toBe(proofHash(delivery.obligation));
+        expect(stored.body.receipt?.body.target).toEqual(offer.body.target);
+        expect(p.prior()).toHaveLength(offer.body.target.point.versionIndex);
+      } else {
+        receiveReplicaDelivery(db, context, delivery);
+        const saved = db
+          .transaction(() => readReplicaJournal(db).assignments.get(cmd.assignmentId))
+          .deferred();
+        expect(delivery).toEqual({ kind: 'WITHDRAW', withdrawal: saved?.withdrawal });
+        expect(() => readArchiveReplicaPeer(db, scope, host, campaignId, archive)).toThrow();
+        expect(p.prior()).toEqual([]);
+      }
+      expect(readOwnedLocalNetworkTab(db, scope.ownerDeviceId, scope.networkScopeId)).toBeNull();
+    },
+  );
+});
 
 describe('retained evidence after losing an assignment', () => {
   it.each(['declined', 'absent', 'shorter', 'damaged'] as const)(

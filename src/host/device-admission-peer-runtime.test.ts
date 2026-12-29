@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
+import WebSocket from 'ws';
 import { configurePersistenceDatabase } from '../persistence/database.js';
+import { fenceReplicaFailure } from '../persistence/replica-storage-witness.js';
 import { applyMigrations, applyMigrationSequence } from '../persistence/migrations/index.js';
 import { migration0001 } from '../persistence/migrations/0001-initial.js';
 import { migration0002 } from '../persistence/migrations/0002-local-character-checkpoint.js';
@@ -137,6 +139,7 @@ import {
   generateDeviceInstallationIdentityMaterial,
 } from './campaign-peer-identity.js';
 import { acceptCampaignPeerChannel, connectCampaignPeerChannel } from './campaign-peer-channel.js';
+import * as peerChannel from './campaign-peer-channel.js';
 import { parseCampaignLanAddress } from './campaign-lan-address.js';
 import { validatePeerCampaignHeader } from './campaign-peer-handshake.js';
 import { prepareMasterSecret, validateMasterSecretVerifier } from './campaign-secret.js';
@@ -735,9 +738,34 @@ function assignExportedFinal(h: Host, descriptor: typeof candidate.descriptor) {
   return profile.targetLocalOwnerId;
 }
 
-it.each([false, true])(
-  'APP-010 resumes the exact proof after a lost local receipt and isolates a subsequent profile binding (source is host: %s)',
-  async (sameInstallation) => {
+function proofRequests(writes: readonly (readonly unknown[])[]) {
+  return writes.flatMap(([raw]) => {
+    if (typeof raw !== 'string') return [];
+    const frame = JSON.parse(raw) as { messageType: string; bodyJson: string };
+    if (frame.messageType !== 'network.peer.rpc.request') return [];
+    const body = JSON.parse(frame.bodyJson) as { operation: string; kind: string };
+    return body.operation === 'IMPORT_SOURCE' ? [body.kind] : [];
+  });
+}
+
+it.each([
+  [false, 'CONSENT'],
+  [false, 'CONSENT_SAVED'],
+  [false, 'BEGIN'],
+  [false, 'CHUNK'],
+  [false, 'COMMIT'],
+  [false, 'READ_RACE'],
+  [false, 'READ_LOST'],
+  [false, 'READ_REFUSED'],
+  [false, 'READ_CLOSED_PENDING'],
+  [false, 'READ_CLOSED_CONFIRMED'],
+  [false, 'CONNECT_CONFIRMED'],
+  [false, 'CONNECT_FAILED'],
+  [false, 'LOST_RECEIPT'],
+  [true, 'LOST_RECEIPT'],
+] as const)(
+  'APP-010 protects the exact proof and its receipt (source is host: %s, interruption: %s)',
+  async (sameInstallation, interruption) => {
     const dir = mkdtempSync(join(tmpdir(), 'symbiosis-source-proof-peer-'));
     dirs.push(dir);
     const path = join(dir, 'author.sqlite');
@@ -865,7 +893,7 @@ it.each([false, true])(
     ).rejects.toThrow();
     const { preview } = await readImportSource(d(), postSaveScopeId, expectedRevisions, selection);
     expect(preview?.challengeId).toBe(challenge.challengeId);
-    if (!sameInstallation) {
+    if (!sameInstallation && interruption === 'LOST_RECEIPT') {
       // Finish must see a pending proof between BEGIN and COMMIT, even though its
       // sender need not own an admission session or an executor lease.
       const sender = await h.connect(loadNetworkInstallation(db));
@@ -915,6 +943,173 @@ it.each([false, true])(
       sendImportSource(d(), { ...request, payload: { ...request.payload, confirmed: false } }),
     ).rejects.toThrow();
     expect(sourceConsent(db, commandId)).toBeUndefined();
+    if (interruption !== 'LOST_RECEIPT') {
+      const before = h.db.serialize();
+      const veto = () => fenceReplicaFailure(db, campaignId);
+      if (interruption === 'CONSENT') veto();
+      const competing: { host?: Buffer; consent?: string; receiptId?: string } = {};
+      let heldRead = false;
+      const duringRead = interruption === 'READ_RACE' || interruption === 'READ_LOST';
+      const duringConnection =
+        interruption === 'CONNECT_CONFIRMED' || interruption === 'CONNECT_FAILED';
+      const closedRead =
+        interruption === 'READ_CLOSED_PENDING' || interruption === 'READ_CLOSED_CONFIRMED';
+      const loseAck = interruption === 'READ_RACE' || interruption === 'READ_CLOSED_PENDING';
+      async function commitWhileReading() {
+        // Both tabs enter with the same exact request. The second may finish
+        // before connect, before READ, or after the real READ was answered.
+        heldRead = true;
+        if (!loseAck) {
+          expect((await sendImportSource(d(), request)).replayed).toBe(false);
+        } else {
+          db.exec(
+            "CREATE TEMP TRIGGER lose_receipt BEFORE UPDATE ON import_source_consent BEGIN SELECT RAISE(FAIL,'lost result'); END",
+          );
+          try {
+            await expect(sendImportSource(d(), request)).rejects.toThrow('lost result');
+          } finally {
+            db.exec('DROP TRIGGER lose_receipt');
+          }
+        }
+        const pending = sourceConsent(db, commandId)!;
+        expect(pending.result_json === null).toBe(loseAck);
+        competing.consent = pending.consent_json;
+        const accepted = readImportChallenge(h.db, campaignId, candidateId).acceptedProofOrNull;
+        if (!accepted) throw new Error('Missing receipt for committed proof');
+        competing.receiptId = accepted.receiptId;
+        competing.host = h.db.serialize();
+        expect(veto()).toBe(true);
+      }
+      const connect = peerChannel.connectCampaignPeerChannel;
+      const connections = vi
+        .spyOn(peerChannel, 'connectCampaignPeerChannel')
+        .mockImplementation(async (options): Promise<Client> => {
+          if (duringConnection && !heldRead) {
+            await commitWhileReading();
+            if (interruption === 'CONNECT_FAILED') throw new Error('Lost connection to host');
+          }
+          const peer = await connect(options);
+          return {
+            hostIdentity: peer.hostIdentity,
+            deviceIdentity: peer.deviceIdentity,
+            campaign: peer.campaign,
+            get closed() {
+              return peer.closed;
+            },
+            get needsHostPin() {
+              return peer.needsHostPin;
+            },
+            confirmHostPin: (identity) => peer.confirmHostPin(identity),
+            close: () => peer.close(),
+            // Inject the veto inside the real queue, after the application has prepared the RPC.
+            async call(body, check) {
+              const { kind } = JSON.parse(body) as { kind: string };
+              if (kind === 'READ' && closedRead && !heldRead) await commitWhileReading();
+              const reply = await peer.call(body, () => {
+                if (kind === interruption) veto();
+                check?.();
+              });
+              if (kind === 'READ' && interruption === 'READ_REFUSED')
+                return JSON.stringify({ refused: true });
+              if (kind === 'READ' && duringRead && !heldRead) {
+                await commitWhileReading();
+                if (interruption === 'READ_LOST') {
+                  peer.close();
+                  throw new Error('Lost READ response');
+                }
+              }
+              return reply;
+            },
+          };
+        });
+      const writes = vi.spyOn(WebSocket.prototype, 'send');
+      try {
+        if (interruption === 'READ_REFUSED') {
+          await expect(sendImportSource(d(), request)).rejects.toThrow();
+          expect(sourceConsent(db, commandId)).toBeUndefined();
+          expect(proofRequests(writes.mock.calls)).toEqual(['READ']);
+          expect(h.db.serialize().equals(before)).toBe(true);
+          return;
+        }
+        if (duringRead || closedRead || duringConnection) {
+          const replay = await sendImportSource(d(), request);
+          if (!competing.host) throw new Error('Missing competing PROOF');
+          expect(replay.replayed).toBe(true);
+          expect(replay.receipt.receiptId).toBe(competing.receiptId);
+          expect(sourceConsent(db, commandId)?.consent_json).toBe(competing.consent);
+          expect(pendingImportSourceRequest(d(), request)).toBe(false);
+          expect(await sendImportSource(d(), request)).toEqual(replay);
+          expect(h.db.serialize().equals(competing.host)).toBe(true);
+          const frames = proofRequests(writes.mock.calls);
+          expect(frames).toContain('CHUNK');
+          expect(frames.filter((kind) => kind !== 'CHUNK')).toEqual([
+            ...(duringRead ? ['READ'] : []),
+            'READ',
+            'BEGIN',
+            'COMMIT',
+            ...(closedRead ? ['READ'] : []),
+            ...(loseAck ? ['RECOVER'] : []),
+          ]);
+          return;
+        }
+        const peerOptions = d();
+        const originalActive = peerOptions.active;
+        let observedPending = false;
+        if (interruption === 'CONSENT_SAVED')
+          peerOptions.active = () => {
+            if (db.inTransaction && sourceConsent(db, commandId)) {
+              observedPending = true;
+              veto();
+            }
+            return originalActive();
+          };
+        const beforeTransfer = interruption === 'CONSENT' || interruption === 'CONSENT_SAVED';
+        await expect(sendImportSource(peerOptions, request)).rejects.toThrow(
+          beforeTransfer ? 'UNAVAILABLE' : 'INVALID_STATE',
+        );
+        expect(observedPending).toBe(interruption === 'CONSENT_SAVED');
+        const frames = proofRequests(writes.mock.calls);
+        expect(frames[0]).toBe('READ');
+        expect(frames).not.toContain(interruption);
+        if (beforeTransfer) {
+          expect(frames).toEqual(['READ']);
+          expect(sourceConsent(db, commandId)).toBeUndefined();
+        } else {
+          if (interruption === 'CHUNK') expect(frames).toEqual(['READ', 'BEGIN']);
+          if (interruption === 'COMMIT') expect(frames).toContain('CHUNK');
+          const pending = sourceConsent(db, commandId)!;
+          expect(pending.result_json).toBeNull();
+          writes.mockClear();
+          await expect(sendImportSource(d(), request)).rejects.toThrow('UNAVAILABLE');
+          expect(proofRequests(writes.mock.calls)).toEqual(['RECOVER']);
+          expect(sourceConsent(db, commandId)).toEqual(pending);
+        }
+        await vi.waitFor(() => expect(h.runtime.pendingTransferCount(campaignId)).toBe(0));
+        expect(readImportChallenge(h.db, campaignId, candidateId).accepting).toBe(true);
+        expect(h.db.serialize().equals(before)).toBe(true);
+      } finally {
+        connections.mockRestore();
+        writes.mockRestore();
+      }
+      return;
+    }
+    // A veto in an unrelated campaign must leave this export available.
+    fenceReplicaFailure(db, randomUUID());
+    if (!sameInstallation) {
+      // The command was saved but never submitted. A negative RECOVER must still allow
+      // this healthy sender to resume the exact pending proof.
+      const interrupted = {
+        ...d(),
+        consentPersisted: () => {
+          throw new Error('interrupted before BEGIN');
+        },
+      };
+      await expect(sendImportSource(interrupted, request)).rejects.toThrow(
+        'interrupted before BEGIN',
+      );
+      expect(pendingImportSourceRequest(d(), request)).toBe(true);
+      expect(readImportChallenge(h.db, campaignId, candidateId).accepting).toBe(true);
+    }
     db.exec(
       "CREATE TRIGGER lose_receipt BEFORE UPDATE ON import_source_consent BEGIN SELECT RAISE(FAIL,'lost result'); END",
     );
@@ -926,6 +1121,7 @@ it.each([false, true])(
     if (!sameInstallation) {
       db.close();
       db = openPersistenceDatabase(path);
+      fenceReplicaFailure(db, campaignId);
     }
     const recovered = await readImportSource(d(), postSaveScopeId, expectedRevisions, null);
     expect(recovered.confirmations).toMatchObject([{ commandId, preview, receiptId: null }]);
@@ -936,9 +1132,46 @@ it.each([false, true])(
         payload: { ...request.payload, preview: { ...preview!, address: 'http://127.0.0.1:1' } },
       }),
     ).rejects.toThrow();
-    const replay = await sendImportSource(d(), request);
+    const beforeRecovery = h.db.serialize();
+    if (!sameInstallation) {
+      const { proof } = JSON.parse(outbox.consent_json) as JsonObject;
+      const recovery = {
+        schemaVersion: 1,
+        operation: 'IMPORT_SOURCE',
+        kind: 'RECOVER',
+        candidateId,
+        challengeId: preview!.challengeId,
+        commandId: (proof as JsonObject)['commandId'],
+        requestSha256: postSaveSha256(canonicalPostSaveJson({ challenge, proof })),
+      };
+      const sender = await h.connect(loadNetworkInstallation(db));
+      for (const change of [
+        { commandId: randomUUID() },
+        { challengeId: randomUUID() },
+        { requestSha256: postSaveSha256(randomUUID()) },
+      ])
+        expect(await sender.call(canonicalPostSaveJson({ ...recovery, ...change }))).toBe(
+          canonicalPostSaveJson({ refused: true }),
+        );
+      sender.close();
+      const other = await h.connect(generateDeviceInstallationIdentityMaterial(randomUUID()));
+      expect(await other.call(canonicalPostSaveJson(recovery))).toBe(
+        canonicalPostSaveJson({ refused: true }),
+      );
+      other.close();
+    }
+    const writes = vi.spyOn(WebSocket.prototype, 'send');
+    let replay: Awaited<ReturnType<typeof sendImportSource>>;
+    try {
+      replay = await sendImportSource(d(), request);
+      expect(proofRequests(writes.mock.calls)).toEqual(['RECOVER']);
+      expect(await sendImportSource(d(), request)).toEqual(replay);
+      expect(proofRequests(writes.mock.calls)).toEqual(['RECOVER']);
+    } finally {
+      writes.mockRestore();
+    }
+    if (!sameInstallation) expect(h.db.serialize().equals(beforeRecovery)).toBe(true);
     expect(replay.replayed).toBe(true);
-    expect(await sendImportSource(d(), request)).toEqual(replay);
     expect(sourceConsent(db, commandId)?.consent_json).toEqual(outbox.consent_json);
     const hostEvents = h.db
       .prepare<[string], { command_id: string; receipt_id: string }>(

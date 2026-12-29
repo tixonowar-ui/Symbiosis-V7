@@ -79,6 +79,13 @@ const decision = {
   expectedCampaignRevision: 2,
   controllerPreparationOrNull: null,
 };
+const recoverReady = {
+  ...scope,
+  operation: 'ADMISSION_LOBBY_READY_RECOVER' as const,
+  admittedTabId: id(7),
+  commandId: id(8),
+  semanticBodySha256: 'c'.repeat(64),
+};
 const commands: AdmissionPeerCommand[] = [
   { ...scope, operation: 'ADMISSION_PUBLICATION_BEGIN' },
   {
@@ -96,6 +103,7 @@ const commands: AdmissionPeerCommand[] = [
     admissionBatchId: decision.admissionBatchId,
     semanticBodySha256: postSaveSha256(canonicalPostSaveJson(decision)),
   },
+  recoverReady,
 ];
 const responses: AdmissionPeerResponse[] = [
   { ...scope, operation: 'ADMISSION_PUBLICATION_BEGIN', outcome: 'NOT_READY' },
@@ -169,6 +177,30 @@ describe('NET-027 bounded authenticated admission message syntax', () => {
       ).toThrow();
     },
   );
+  it('never applies a Ready command or accepts an absence proof in receipt-only recovery', () => {
+    for (const input of [
+      { ...recoverReady, commandId: 'unknown' },
+      { ...recoverReady, semanticBodySha256: 'not-a-digest' },
+      { ...recoverReady, command: {} },
+      { ...recoverReady, admittedTabId: null },
+      { ...recoverReady, operation: 'ADMISSION_LOBBY_READY' },
+    ])
+      expect(() => decodeAdmissionPeerCommand(canonicalPostSaveJson(input))).toThrow();
+    expect(() =>
+      decodeAdmissionPeerResponse(
+        canonicalPostSaveJson({
+          ...scope,
+          operation: recoverReady.operation,
+          outcome: 'READY_REFUSED',
+          code: 'UNAVAILABLE',
+          semanticBodySha256: recoverReady.semanticBodySha256,
+          generation: 1,
+          fenced: true,
+        }),
+        limits,
+      ),
+    ).toThrow();
+  });
   it('delegates legacy operations but refuses noncanonical, extended and oversized messages', () => {
     expect(
       decodeAdmissionPeerCommand(

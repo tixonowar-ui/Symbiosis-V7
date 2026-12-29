@@ -7,6 +7,8 @@ import {
 } from './network-local-application.js';
 import {
   readLocalReplicaPeer,
+  readArchiveReplicaPeer,
+  type ReplicaArchiveSelection,
   assertReplicaPeerBinding,
   type ReplicaPeerBinding,
 } from './campaign-replica-peer.js';
@@ -52,11 +54,14 @@ import {
   type ReplicaCompatibility,
   type ReplicaComparison,
 } from './campaign-replica-history.js';
+import { readRecordedCampaignConnection } from './local-campaign-connection.js';
 import { assertNoReplicaFailure, fenceReplicaFailure } from './replica-storage-witness.js';
 
 type Db = Database.Database;
 
 export interface LocalReplicaScope {
+  /** Private archive channel only. Never inferred from a failed live OPEN. */
+  readonly archive?: ReplicaArchiveSelection;
   readonly scope: LocalNetworkScope;
   readonly campaignId: string;
   readonly host: NetworkPublicIdentity;
@@ -104,10 +109,12 @@ export function blockReplica(
 
 function local(db: Db, context: LocalReplicaScope) {
   const { scope, host, campaignId } = context;
-  const binding = readLocalReplicaPeer(db, scope, host, campaignId);
+  const { binding, retired } = context.archive
+    ? readArchiveReplicaPeer(db, scope, host, campaignId, context.archive)
+    : { binding: readLocalReplicaPeer(db, scope, host, campaignId), retired: false };
   s.guarded(db, context.current, binding, 'APPLY');
   const peer = replicaPublicIdentity(db, scope.ownerDeviceId);
-  return { binding, parties: { host, peer } };
+  return { binding, retired, parties: { host, peer } };
 }
 
 function find(journal: ReplicaJournal, binding: ReplicaPeerBinding, hash: string | null) {
@@ -170,6 +177,8 @@ export function createReplicaReport(
   comparisonIndex: number | null = null,
 ): ReplicaReport {
   if (db.inTransaction) return s.fail('INVALID_INPUT');
+  if (context.archive && requestedOfferHash !== context.archive.offerHash)
+    return s.fail('FOREIGN_OWNER');
   verifyStored(db, context);
   return db
     .transaction(() => {
@@ -185,6 +194,9 @@ export function createReplicaReport(
           : find(journal, binding, requestedOfferHash);
       let boundary: ReturnType<typeof replicaBoundary> | null = null;
       if (!a?.conflict) {
+        // A signed retirement can retain a permanent veto even if the
+        // restored files no longer include the original external marker.
+        if (journal.frozen.has(context.campaignId)) return s.fail('UNAVAILABLE');
         assertNoReplicaFailure(db, context.campaignId);
         assertReplicaArea(db, journal.assignments);
         if (a) {
@@ -240,6 +252,7 @@ export function recordReplicaDecision(
   kind: 'ACCEPT' | 'DECLINE',
   verifyContext: (offer: ReplicaOffer) => void,
 ): ReplicaDecision {
+  if (context.archive) return s.fail('UNAVAILABLE');
   return changeReplicaJournal(db, (journal) => {
     const { binding, parties } = local(db, context);
     const a = find(journal, binding, s.hash(offerHash)) ?? s.fail('NOT_FOUND');
@@ -389,9 +402,30 @@ export function receiveReplicaDelivery(
   context: LocalReplicaScope,
   delivery: ReplicaDelivery,
 ) {
+  if (
+    context.archive &&
+    (delivery.kind === 'OFFER' ||
+      delivery.kind === 'NO_OFFER' ||
+      (delivery.kind === 'WITHDRAW' &&
+        delivery.withdrawal.body.offerHash !== context.archive.offerHash))
+  )
+    return s.fail('UNAVAILABLE');
   return changeReplicaJournal(db, (journal) => {
-    const { binding, parties } = local(db, context);
+    const { binding, parties, retired } = local(db, context);
     const a = find(journal, binding, null);
+    // A prior SEND may have lost its very first packet. The archive host
+    // cannot make a new assignment. acceptBytes verifies the signed obligation
+    // against this exact ACCEPT and the previously agreed version.
+    if (
+      retired &&
+      delivery.kind === 'STORE' &&
+      (!context.archive ||
+        !a ||
+        a.offer.body.assignmentId !== context.archive.assignmentId ||
+        proofHash(a.offer) !== context.archive.offerHash ||
+        a.decision?.body.kind !== 'ACCEPT')
+    )
+      return s.fail('UNAVAILABLE');
     if (a?.conflict) return { result: undefined };
     if (delivery.kind === 'DIVERGENT') {
       const { conflict } = delivery;
@@ -421,6 +455,25 @@ export function receiveReplicaDelivery(
         return { result: undefined };
       }
       assertReplicaArea(db, journal.assignments);
+      if (offer.body.archiveOrigin !== undefined) {
+        // Check the host's address against this exact acknowledged OPEN or the
+        // latest verified move. A future draft and a retry are not evidence.
+        const { delivery, observed } = s.readDeliveryWith(
+          db,
+          context.scope,
+          { kind: 'COMMAND', commandId: binding.commandId },
+          (journal) => readRecordedCampaignConnection(db, journal),
+        );
+        const intent = delivery.outbox?.intent;
+        if (
+          intent?.operation !== 'OPEN' ||
+          intent.campaignId !== context.campaignId ||
+          (observed && observed.campaignId !== context.campaignId) ||
+          (observed?.statusOrNull ? observed.lastAuthenticatedEndpoint : intent.canonicalOrigin) !==
+            offer.body.archiveOrigin
+        )
+          return s.fail('FOREIGN_OWNER');
+      }
       if (!s.same(offer.body.peerStorage.registration, journal.witness.registration))
         return s.fail('FOREIGN_OWNER');
       return { result: undefined, event: { kind: 'OPEN', parties, offer } };

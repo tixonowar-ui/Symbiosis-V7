@@ -263,18 +263,26 @@ describe.each([
     let rootKey: string;
     let ownerControl: ReturnType<typeof site.coordinator>;
     const owner = () => ownerControl.resume(rootKey);
-    beforeEach(async () => {
-      const accepted = await site.acceptPublication('mixed-start.accept');
-      rootKey = accepted.key;
-      ownerControl = accepted.control;
-      expect(
-        readLocalAdmission(
-          site.p.db,
-          site.p.scope(),
-          site.batch.requestId,
-        )?.receiptOrNull?.copies.map((x) => x.lifecycleState),
-      ).toEqual(['ACTIVE', 'PROPOSED']);
-    }, 30_000);
+    // Both cases exercise the same signed path. Keep their timings separate
+    // so the MIXED_START budget is measured independently (ADR 0088).
+    const mixedStart = status === 'MIXED_START';
+    beforeEach(
+      async () => {
+        const accepted = await site.acceptPublication(
+          mixedStart ? 'mixed-start.accept' : 'frozen-ready.accept',
+        );
+        rootKey = accepted.key;
+        ownerControl = accepted.control;
+        expect(
+          readLocalAdmission(
+            site.p.db,
+            site.p.scope(),
+            site.batch.requestId,
+          )?.receiptOrNull?.copies.map((x) => x.lifecycleState),
+        ).toEqual(['ACTIVE', 'PROPOSED']);
+      },
+      mixedStart ? 40_000 : 30_000,
+    );
     for (const [form, action] of [
       ['NET-021', 'NET-021::CTA::001'],
       ['NET-017', 'NET-017::CTA::009'],

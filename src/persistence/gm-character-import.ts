@@ -665,11 +665,20 @@ export function readImportChallenge(
   candidateId: string,
 ) {
   const link = hostingLinks(db, campaignId).get(s.uuid(candidateId)) ?? unavailable();
+  const challenge = link.challenge ?? unavailable();
+  const proof = link.proof;
+  const accepted = proof && (link.entries.find((e) => e.action.kind === 'PROOF') ?? unavailable());
+  if (accepted && accepted.requestSha256 !== s.sha(s.canonical({ challenge, proof })))
+    unavailable();
   return {
-    challenge: link.challenge ?? unavailable(),
+    challenge,
     documentText: linkDocument(db, link),
     accepting: link.status === 'WAITING' && !link.proof,
     acceptedCommandIdOrNull: link.proof?.commandId ?? null,
+    acceptedProofOrNull:
+      proof && accepted
+        ? { proof, receiptId: accepted.receiptId, requestSha256: accepted.requestSha256 }
+        : null,
   };
 }
 

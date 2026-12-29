@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import { admissionCodecReaders as r } from '../shared/campaign-admission-codec.js';
 import { campaignReadyReceiptValue } from '../shared/campaign-lobby.js';
+import { assertReplicaParticipation } from '../persistence/campaign-replica-journal.js';
 import {
   commitCampaignLobbyCommand,
   readCampaignLobbyCommand,
@@ -578,6 +579,7 @@ export function createImportRecipientPeer<C extends Connection>(d: Options<C>) {
 
 /** This runs only on the recipient installation, never in the browser or on the file supplier. */
 export async function exchangeImport(
+  db: Db,
   channel: CampaignPeerClientChannel,
   lookup: ImportLookup,
   limits: Pick<
@@ -593,9 +595,17 @@ export async function exchangeImport(
     nonce: randomUUID(),
     publicKey: key.publicKey,
   });
+  // Both requests can wait behind another RPC. Once BEGIN has been sent,
+  // fetching the reply chunks only reconciles the outcome of that command.
+  const send = (request: string) => {
+    if (begin.mode !== 'APPLY') return channel.call(request);
+    const beforeSend = () => assertReplicaParticipation(db, channel.campaign.campaignId);
+    beforeSend();
+    return channel.call(request, beforeSend);
+  };
   check();
   const greeting = body(
-    await channel.call(encoded({ operation: 'IMPORT_PLAYER_KEY', nonce: begin.nonce })),
+    await send(encoded({ operation: 'IMPORT_PLAYER_KEY', nonce: begin.nonce })),
   );
   check();
   r.exact(greeting, 'operation nonce publicKey', 'key');
@@ -608,7 +618,7 @@ export async function exchangeImport(
   } finally {
     payload.fill(0);
   }
-  const manifest = body(await channel.call(requestFrame(begin.nonce, sealed)));
+  const manifest = body(await send(requestFrame(begin.nonce, sealed)));
   check();
   if (manifest['operation'] !== begin.operation || manifest['nonce'] !== begin.nonce) fail();
   if (manifest['outcome'] === 'UNCHANGED') {

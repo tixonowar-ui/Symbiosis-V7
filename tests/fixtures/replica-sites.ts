@@ -82,7 +82,7 @@ export function installation(root?: string) {
 }
 
 // Use a real CREATE without a browser, a listener or a player request.
-export function sites(root?: string) {
+export function sites(root?: string, gamePort = 30111) {
   const host = installation(root);
   const local = installation(root);
   const { db, ownerDeviceId } = host;
@@ -123,7 +123,7 @@ export function sites(root?: string) {
       values: {
         activePlayerCapacity: 5,
         hostAddress: '127.0.0.1',
-        hostPort: 30111,
+        hostPort: gamePort,
         networkInterface: 'loopback',
       },
     },
@@ -163,7 +163,7 @@ export function sites(root?: string) {
       campaignId,
       receiptId: randomUUID(),
       baselineVersion: 'baseline',
-      qrPayload: `http://127.0.0.1:30111/?campaignId=${campaignId}`,
+      qrPayload: `http://127.0.0.1:${String(gamePort)}/?campaignId=${campaignId}`,
       createdAt: '2026-12-26T00:00:00.000Z',
       request: {
         messageType: 'command.request',
@@ -185,7 +185,7 @@ export function sites(root?: string) {
     allow,
   );
   const principal = { hostOwnerDeviceId: ownerDeviceId, campaignId, peerIdentity: local.identity };
-  return { host, local, principal, gmLocalContextId, masterProfileId };
+  return { host, local, principal, gmLocalContextId, masterProfileId, gamePort };
 }
 
 export function connected(
@@ -227,7 +227,7 @@ export function connected(
   const attemptId = randomUUID();
   const commandId = randomUUID();
   const technicalSessionId = randomUUID();
-  const canonicalOrigin = 'http://127.0.0.1:30111';
+  const canonicalOrigin = 'http://127.0.0.1:' + String(source.gamePort);
   const { draft = canonicalOrigin, payload = draft } = address;
   const { selectedCampaignIdOrNull = campaignId } = address;
   let current = readLocalNetworkApplication(db, scope);
@@ -386,8 +386,8 @@ export function snapshot(node: ReturnType<typeof installation>) {
   };
 }
 
-export function paired(root?: string, openSettings = true) {
-  const sitesAndSession = connected(sites(root));
+export function paired(root?: string, openSettings = true, gamePort = 30111) {
+  const sitesAndSession = connected(sites(root, gamePort));
   const {
     host,
     local,
@@ -489,9 +489,10 @@ export function paired(root?: string, openSettings = true) {
     expect(report.body.binding).toEqual(binding);
     return { challengeId, binding, report };
   };
-  const propose = () => {
+  const propose = (archiveOrigin?: string) => {
     const { challengeId, binding, report } = poll();
     const cmd = {
+      ...(archiveOrigin === undefined ? {} : { archiveOrigin }),
       assignmentId: randomUUID(),
       commandId: randomUUID(),
       target: source().target,

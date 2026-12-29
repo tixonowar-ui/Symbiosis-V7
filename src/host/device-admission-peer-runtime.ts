@@ -6,6 +6,7 @@ import {
 import { campaignConnectionGate } from '@shared/campaign-lifecycle.js';
 import {
   readCampaignConnectionStatus,
+  readCampaignReconnectReceipt,
   commitCampaignReconnect,
 } from '../persistence/campaign-lifecycle.js';
 import { readCampaignLifecycleLedger } from '../persistence/campaign-lifecycle-ledger.js';
@@ -384,6 +385,23 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
           status: connectionStatus(c),
         };
       const { principal, scope } = connectionSource(c);
+      if (command.operation === 'CAMPAIGN_CONNECTION_RECOVER') {
+        const { status, receipt } = readCampaignReconnectReceipt(
+          d.database,
+          scope,
+          principal,
+          command,
+          validateOwner,
+          createCampaignAdmissionRules(d.baseline, limits.maxWitnessBytes, d.npc).rules,
+        );
+        return {
+          schemaVersion: 1,
+          operation: command.operation,
+          outcome: 'RETRIED',
+          status,
+          receipt,
+        };
+      }
       const saved = commitCampaignReconnect(
         d.database,
         scope,
@@ -1260,7 +1278,8 @@ export function createDeviceAdmissionPeerRuntime(d: DeviceAdmissionPeerRuntimeOp
             // Enqueuing each poll as pending work would make safe-boundary CTAs flicker.
             // Mutations and staged transfers still count toward lifecycle guards.
             const result =
-              connectionCommand.operation === 'CAMPAIGN_CONNECTION_READ'
+              connectionCommand.operation === 'CAMPAIGN_CONNECTION_READ' ||
+              connectionCommand.operation === 'CAMPAIGN_CONNECTION_RECOVER'
                 ? connectionRpc(c, connectionCommand)
                 : await d.executor.run(handle, () => connectionRpc(c, connectionCommand));
             await channel.respond(

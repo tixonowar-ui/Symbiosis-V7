@@ -3050,6 +3050,24 @@ export function hasReplicaSchema(db: Database.Database): boolean {
 
 export function hasReplicaIdentity(db: Database.Database, id: string): boolean {
   if (!hasReplicaSchema(db)) return false;
+  if (assignedReplicaIdentity(db, id)) return true;
+  // VISIT lives only in the signed local journal. Skip parsing unrelated
+  // records while preserving the original indexed lookup for assignments.
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM replica_storage_event WHERE instr(record_json,?)>0 AND
+      json_extract(record_json,'$.event.kind')='VISIT' AND ? IN (
+        json_extract(record_json,'$.event.visit.logicalTabId'),
+        json_extract(record_json,'$.event.visit.sessionId'),
+        json_extract(record_json,'$.event.visit.issuedCommand')
+      ) LIMIT 1`,
+      )
+      .get(id, id) !== undefined
+  );
+}
+
+function assignedReplicaIdentity(db: Database.Database, id: string): boolean {
   // The paths match the identity indexes in migration 33. A report of a
   // foreign branch is evidence only and does not reserve its command IDs.
   return (
@@ -3063,9 +3081,53 @@ export function hasReplicaIdentity(db: Database.Database, id: string): boolean {
       .get(id, id, id) !== undefined
   );
 }
+/** The signed VISIT already reserved this ID. Only its exact pending answer
+ * can consume it. Preserve all non-visit namespace checks under the same lock. */
+function assertReplicaDecisionSlot(
+  db: Database.Database,
+  decision: {
+    readonly commandId: string;
+    readonly kind: 'ACCEPT' | 'DECLINE';
+    readonly offerHash: string;
+  },
+): void {
+  const { commandId: id, kind, offerHash } = decision;
+  if (!db.inTransaction || !hasReplicaSchema(db) || assignedReplicaIdentity(db, id))
+    return fail('IDEMPOTENCY_CONFLICT');
+  const row =
+    db
+      .prepare<[], Row>(
+        `SELECT record_json FROM replica_storage_event
+     WHERE json_extract(record_json,'$.event.kind')='VISIT' ORDER BY sequence DESC LIMIT 1`,
+      )
+      .get() ?? fail('IDEMPOTENCY_CONFLICT');
+  const visit = object(object(parseCanonicalObject(text(row['record_json']))['event'])['visit']);
+  const pending = object(visit['decision']);
+  if (
+    visit['phase'] !== 'ENTER' ||
+    visit['lastCommand'] !== id ||
+    pending['commandId'] !== id ||
+    pending['kind'] !== kind ||
+    pending['offerHash'] !== offerHash ||
+    pending['receiptId'] !== null
+  )
+    return fail('IDEMPOTENCY_CONFLICT');
+  if (
+    campaignEnemyIdentityInUse(db, id) ||
+    npcIdentityInUse(db, id) ||
+    hasFinishedExportIdentity(db, id)
+  )
+    return fail('IDEMPOTENCY_CONFLICT');
+  assertUnusedOutsideReplica(db, id);
+}
+
 /** Replay of a signed post-save export already owns the matching post-save row. */
 function assertUnusedInCampaignJournals(db: Database.Database, id: string): void {
   if (hasReplicaIdentity(db, id)) return fail('IDEMPOTENCY_CONFLICT');
+  assertUnusedOutsideReplica(db, id);
+}
+
+function assertUnusedOutsideReplica(db: Database.Database, id: string): void {
   for (const [version, identities] of [
     ['31', CAMPAIGN_FINISH_IDENTITIES],
     ['30', IMPORT_RECIPIENT_IDENTITIES],
@@ -3823,6 +3885,7 @@ export const networkApplicationStorage = {
   candidate,
   batch,
   assertUnused,
+  assertReplicaDecisionSlot,
   assertUnusedOutsideNpc,
   assertUnusedInCampaignJournals,
   semanticBody,

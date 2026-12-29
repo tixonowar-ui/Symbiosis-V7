@@ -348,6 +348,28 @@ export function readCampaignConnectionStatus(
     () => source(db, scope, principal, validate, rules).status,
   );
 }
+/** Lookup never releases a gate. An older receipt can coexist with a later disconnect. */
+export function readCampaignReconnectReceipt(
+  db: Database.Database,
+  scope: GmRequestReviewScope,
+  principal: HostedNetworkPrincipal,
+  input: { readonly commandId: string; readonly disconnectCommandId: string },
+  validate: CampaignPrivateOwnerValidator,
+  rules: AdmissionPublicationRules,
+) {
+  return s.read(db, scope.ownerDeviceId, () => {
+    const { status, retries } = source(db, scope, principal, validate, rules);
+    const receipt = retries.find(
+      (r) =>
+        r.campaignId === scope.campaignId &&
+        r.deviceId === principal.peerIdentity.ownerDeviceId &&
+        r.commandId === input.commandId &&
+        r.disconnectCommandId === input.disconnectCommandId,
+    );
+    if (!receipt) return s.fail('UNAVAILABLE');
+    return { status, receipt };
+  });
+}
 /** Only an explicit authenticated retry releases the latest durable disconnect gate. */
 export function commitCampaignReconnect(
   db: Database.Database,
